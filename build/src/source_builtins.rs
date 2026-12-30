@@ -1,5 +1,8 @@
 //! Select and bind checked source implementations before HIR lowering.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::features::{
@@ -7,11 +10,14 @@ use crate::features::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
-use nts_core::hir::features::{InvalidGlobals, ModuleEvaluation, ReachContext, reached_features};
-use nts_frontend_ts::{Frontend, planning::BundledSource};
+use nts_core::hir::features::{ModuleEvaluation, reached_requirements};
+use nts_frontend_ts::{
+    Frontend,
+    planning::{BundledProject, BundledSource},
+};
 use nts_semantic_schema::{
-    DeclarationIdentity, ModuleId, NodeId, SemanticSnapshot, SymbolFlags,
-    schema::SourceBuiltinCall, syntax, walk,
+    ModuleId, NodeId, SemanticSnapshot, SymbolFlags, SymbolId, schema::SourceBuiltinCall, syntax,
+    walk,
 };
 
 macro_rules! ecmascript_source {
@@ -37,14 +43,25 @@ struct Entry {
     instance: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Call {
-    site: DeclarationIdentity,
-    overload: Option<DeclarationIdentity>,
-    entry: Entry,
+type Calls = BTreeMap<NodeId, Entry>;
+
+struct Selection<'a> {
+    builtins: &'a Builtins,
+    features: BTreeMap<&'a str, Vec<&'a FeatureId>>,
+    target: SourceTarget<'a>,
+    sources: fn(&str, &str) -> Option<SourceClosure>,
 }
 
-type Calls = BTreeMap<Call, NodeId>;
+struct ProviderPlan {
+    root: Utf8PathBuf,
+    pending: Calls,
+    implementations: BTreeMap<FeatureId, (String, String)>,
+    exports: BTreeSet<(ModuleId, SymbolId)>,
+    first_provider_node: usize,
+    first_provider_symbol: usize,
+}
+
+type Round = Option<(BundledProject, ProviderPlan)>;
 
 static CATALOGUE: std::sync::OnceLock<Result<Builtins, String>> = std::sync::OnceLock::new();
 
@@ -85,7 +102,7 @@ impl<'a> From<&'a crate::config::Target> for SourceTarget<'a> {
 /// Startup always runs. Library entry modules and explicit entries can also
 /// contribute externally callable roots.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct SourceRoots<'a> {
+struct SourceRoots<'a> {
     pub entry_uris: &'a [String],
     /// None selects every published name, an empty slice only startup.
     pub exported_names: Option<&'a [String]>,
@@ -127,68 +144,218 @@ impl SourceRoots<'_> {
     }
 }
 
-/// Add and bind the selected source implementations to the checked program.
+/// Capture the program and the selected source implementations together.
 ///
 /// # Errors
-/// A provider's source closure could not be checked, or rechecking changed a
-/// selected call's declaration or overload.
-pub fn bind(
+/// Capture failed or the selected provider does not export its claimed entry.
+pub fn capture(
     source: &mut Frontend,
     config: &Utf8Path,
-    snapshot: SemanticSnapshot,
     target: SourceTarget<'_>,
-    roots: SourceRoots<'_>,
+    entry_uris: impl FnOnce(&SemanticSnapshot) -> Vec<String> + Send,
+    exported_names: Option<&[String]>,
 ) -> Result<SemanticSnapshot> {
-    if snapshot.has_errors() {
-        return Ok(snapshot);
-    }
     let builtins = CATALOGUE
         .get_or_init(Builtins::load)
         .as_ref()
         .map_err(|error| anyhow!("the compiler's provider catalogue: {error}"))?;
-    let features = source_features(builtins);
-    if !snapshot.symbols.iter().any(|symbol| {
-        (symbol.flags.contains(SymbolFlags::GLOBAL_VALUE)
-            || symbol.flags.contains(SymbolFlags::GLOBAL_TYPE))
-            && symbol
-                .name
-                .public_name()
-                .is_some_and(|name| features.contains_key(name))
-    }) {
-        return Ok(snapshot);
-    }
-    let calls = select(builtins, &features, &snapshot, target, roots)?;
-    let Some(first) = calls.keys().next() else {
-        return Ok(snapshot);
+    let selection = Selection {
+        builtins,
+        features: source_features(builtins),
+        target,
+        sources: source_closure,
     };
-    let root = snapshot
-        .sources
-        .iter()
-        .find(|source| {
-            source.root
-                && source.bundled.is_none()
-                && !nts_core::reachability::is_declaration_file(&source.uri)
-        })
-        .map_or(first.site.source.path.as_path(), |source| {
-            source.display_path.as_path()
-        })
-        .parent()
-        .context("builtin call has no source directory")?;
-    let root = root.join(".nts/builtin-providers");
-    let sources = bundled(&root, &calls)?;
-    drop(snapshot);
-    let mut snapshot = source.snapshot_with_bundled_sources(config, &sources)?;
-    if snapshot.has_errors() {
-        return Ok(snapshot);
+    selection.capture(source, config, entry_uris, exported_names)
+}
+
+impl Selection<'_> {
+    fn capture(
+        &self,
+        source: &mut Frontend,
+        config: &Utf8Path,
+        entry_uris: impl FnOnce(&SemanticSnapshot) -> Vec<String> + Send,
+        exported_names: Option<&[String]>,
+    ) -> Result<SemanticSnapshot> {
+        source.snapshot_with_source_providers(
+            config,
+            |snapshot| self.plan(snapshot, entry_uris, exported_names),
+            |snapshot, plan| self.advance(snapshot, plan),
+        )
     }
-    let verified = select(builtins, &features, &snapshot, target, roots)?;
-    ensure!(
-        calls.keys().eq(verified.keys()),
-        "rechecking with source providers changed a checked builtin call or provider choice"
-    );
-    install(&mut snapshot, &root, verified)?;
-    snapshot.validate()?;
-    Ok(snapshot)
+
+    fn plan(
+        &self,
+        snapshot: &SemanticSnapshot,
+        entry_uris: impl FnOnce(&SemanticSnapshot) -> Vec<String>,
+        exported_names: Option<&[String]>,
+    ) -> Result<Round> {
+        if !self.has_candidates(&snapshot.symbols) {
+            return Ok(None);
+        }
+        let uris = entry_uris(snapshot);
+        let roots = SourceRoots {
+            entry_uris: &uris,
+            exported_names,
+        };
+        let evaluation = ModuleEvaluation::of(snapshot);
+        let mut implementations = BTreeMap::new();
+        let calls = self.select(
+            snapshot,
+            roots.symbols(snapshot),
+            &evaluation,
+            evaluation.startup().iter().copied(),
+            &mut implementations,
+        )?;
+        let Some(first) = calls.keys().next() else {
+            return Ok(None);
+        };
+        let caller =
+            &snapshot.sources[snapshot.nodes[first.0 as usize].origin.location.file.0 as usize];
+        let root = snapshot
+            .sources
+            .iter()
+            .find(|source| {
+                source.root
+                    && source.bundled.is_none()
+                    && !nts_core::reachability::is_declaration_file(&source.uri)
+            })
+            .unwrap_or(caller)
+            .display_path
+            .parent()
+            .context("builtin call has no source directory")?
+            .join(".nts/builtin-providers");
+        let sources = self.bundled(&root, &calls)?;
+        Ok(Some((
+            BundledProject {
+                root: root.clone(),
+                sources,
+            },
+            ProviderPlan {
+                root,
+                pending: calls,
+                implementations,
+                exports: BTreeSet::new(),
+                first_provider_node: snapshot.nodes.len(),
+                first_provider_symbol: snapshot.symbols.len(),
+            },
+        )))
+    }
+
+    fn advance(&self, snapshot: &mut SemanticSnapshot, mut plan: ProviderPlan) -> Result<Round> {
+        loop {
+            let pending = std::mem::take(&mut plan.pending);
+            plan.exports.extend(install(snapshot, &plan.root, pending)?);
+            if !self.has_candidates(&snapshot.symbols[plan.first_provider_symbol..]) {
+                return Ok(None);
+            }
+            let evaluation = ModuleEvaluation::from_node(snapshot, plan.first_provider_node);
+            plan.pending = self.select(
+                snapshot,
+                plan.exports.iter().map(|(_, symbol)| *symbol),
+                &evaluation,
+                provider_initializers(snapshot, &plan.exports),
+                &mut plan.implementations,
+            )?;
+            if plan.pending.is_empty() {
+                return Ok(None);
+            }
+            let sources = self.bundled(&plan.root, &plan.pending)?;
+            if sources.keys().any(|path| {
+                !snapshot
+                    .sources
+                    .iter()
+                    .any(|s| s.bundled.is_some() && s.display_path == *path)
+            }) {
+                return Ok(Some((
+                    BundledProject {
+                        root: plan.root.clone(),
+                        sources,
+                    },
+                    plan,
+                )));
+            }
+        }
+    }
+
+    fn has_candidates(&self, symbols: &[nts_semantic_schema::SymbolRecord]) -> bool {
+        symbols.iter().any(|symbol| {
+            (symbol.flags.contains(SymbolFlags::GLOBAL_VALUE)
+                || symbol.flags.contains(SymbolFlags::GLOBAL_TYPE))
+                && symbol
+                    .name
+                    .public_name()
+                    .is_some_and(|name| self.features.contains_key(name))
+        })
+    }
+
+    fn select(
+        &self,
+        snapshot: &SemanticSnapshot,
+        roots: impl IntoIterator<Item = SymbolId>,
+        evaluation: &ModuleEvaluation,
+        nodes: impl IntoIterator<Item = NodeId>,
+        implementations: &mut BTreeMap<FeatureId, (String, String)>,
+    ) -> Result<Calls> {
+        let profile = self
+            .builtins
+            .profile(self.target.profile)
+            .map_err(|error| anyhow!("{error}"))?;
+        let target = self
+            .builtins
+            .target(&self.target.platform, profile)
+            .map_err(|error| anyhow!("{error}"))?;
+        // Redeclared library values stay with lowering, which diagnoses their
+        // uses independently of source-provider selection.
+        let reached = reached_requirements(snapshot, roots, evaluation, nodes)?;
+        let mut calls = BTreeMap::new();
+        for reached in &reached {
+            let name = &reached.feature.name;
+            let key = feature_name(&reached.feature);
+            let Some(feature) = self
+                .features
+                .get(name.as_str())
+                .and_then(|ids| ids.iter().copied().find(|id| id.as_str() == key))
+            else {
+                continue;
+            };
+            collect_calls(
+                snapshot,
+                reached,
+                (self.builtins, &target, profile),
+                feature,
+                implementations,
+                &mut calls,
+            )?;
+        }
+        Ok(calls)
+    }
+
+    fn bundled(
+        &self,
+        root: &Utf8Path,
+        calls: &Calls,
+    ) -> Result<BTreeMap<Utf8PathBuf, BundledSource>> {
+        let entries: BTreeSet<_> = calls
+            .values()
+            .map(|entry| (entry.package.as_str(), entry.path.as_str()))
+            .collect();
+        let mut sources = BTreeMap::new();
+        for (package, path) in entries {
+            let closure = (self.sources)(package, path).with_context(|| {
+                format!("source provider {package} has no bundled closure for {path}")
+            })?;
+            for &(path, text) in closure {
+                sources.insert(
+                    source_path(root, package, path),
+                    BundledSource {
+                        provider: package.to_owned(),
+                        text: text.to_owned(),
+                    },
+                );
+            }
+        }
+        Ok(sources)
+    }
 }
 
 /// A reached feature's identity, as manifests name it.
@@ -218,69 +385,19 @@ fn source_features(builtins: &Builtins) -> BTreeMap<&str, Vec<&FeatureId>> {
     features
 }
 
-fn select(
-    builtins: &Builtins,
-    features: &BTreeMap<&str, Vec<&FeatureId>>,
-    snapshot: &SemanticSnapshot,
-    source_target: SourceTarget<'_>,
-    roots: SourceRoots<'_>,
-) -> Result<Calls> {
-    let profile = builtins
-        .profile(source_target.profile)
-        .map_err(|error| anyhow!("{error}"))?;
-    let target = builtins
-        .target(&source_target.platform, profile)
-        .map_err(|error| anyhow!("{error}"))?;
-    let context = ReachContext {
-        revision: nts_diagnostics::Digest(snapshot.digest()?),
-        profile: builtins
-            .reach_identity(profile)
-            .map_err(|error| anyhow!("{error}"))?,
-    };
-    let roots = roots.symbols(snapshot);
-    let evaluation = ModuleEvaluation::of(snapshot);
-    // A builtin the program re-declares with its own type is no feature this
-    // selection binds: lowering refuses each use of it by name, as without the
-    // source provider.
-    let reached = reached_features(
-        snapshot,
-        roots,
-        evaluation.startup().iter().copied(),
-        context,
-        |_| None,
-        InvalidGlobals::Skip,
-    )?;
-    let mut calls = BTreeMap::new();
-    for reached in reached.features() {
-        let name = &reached.feature.name;
-        let key = feature_name(&reached.feature);
-        let Some(feature) = features
-            .get(name.as_str())
-            .and_then(|ids| ids.iter().copied().find(|id| id.as_str() == key))
-        else {
-            continue;
-        };
-        collect_calls(
-            snapshot,
-            reached,
-            (builtins, &target, profile),
-            feature,
-            &mut calls,
-        )?;
-    }
-    Ok(calls)
-}
-
 fn collect_calls(
     snapshot: &SemanticSnapshot,
     reached: &nts_core::hir::features::ReachedFeature,
     (builtins, target, profile): (&Builtins, &Target, &Profile),
     feature: &FeatureId,
+    implementations: &mut BTreeMap<FeatureId, (String, String)>,
     calls: &mut Calls,
 ) -> Result<()> {
     let mut choices = BTreeMap::new();
-    let mut implementation = None;
     for (site, member) in reached.direct_calls(snapshot) {
+        if snapshot.source_builtin_calls.contains_key(&site) {
+            continue;
+        }
         let entry = match choices.entry(member) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => {
@@ -298,29 +415,17 @@ fn collect_calls(
         let Some(entry) = entry else { continue };
         let selected = (entry.package.clone(), entry.path.clone());
         ensure!(
-            implementation
-                .as_ref()
+            implementations
+                .get(feature)
                 .is_none_or(|first| first == &selected),
             "{feature} resolved to multiple source implementations in one program"
         );
-        implementation = Some(selected);
-        let locator = snapshot
-            .node_identity(site)
-            .context("a selected builtin call has no source identity")?;
-        let overload = snapshot
-            .call_targets
-            .get(&site)
-            .with_context(|| format!("a call to {feature} has no checked signature"))?
-            .declaration
-            .and_then(|site| snapshot.declaration_identity(site));
-        calls.insert(
-            Call {
-                site: locator,
-                overload,
-                entry: entry.clone(),
-            },
-            site,
+        implementations.entry(feature.clone()).or_insert(selected);
+        ensure!(
+            snapshot.call_targets.contains_key(&site),
+            "a call to {feature} has no checked signature"
         );
+        calls.insert(site, entry.clone());
     }
     Ok(())
 }
@@ -365,38 +470,23 @@ fn source_entry(
 }
 
 fn source_path(root: &Utf8Path, package: &str, path: &str) -> Utf8PathBuf {
-    root.join(package).join(path).with_extension("mts")
+    root.join(package).join(path)
 }
 
-fn bundled(root: &Utf8Path, calls: &Calls) -> Result<BTreeMap<Utf8PathBuf, BundledSource>> {
-    let entries: BTreeSet<_> = calls
-        .keys()
-        .map(|call| (call.entry.package.as_str(), call.entry.path.as_str()))
-        .collect();
-    let mut sources = BTreeMap::new();
-    for (package, path) in entries {
-        let closure = match (package, path) {
-            ("@nts/ecmascript", "src/date/provider.ts") => ECMASCRIPT_DATE,
-            _ => {
-                return Err(anyhow!(
-                    "source provider {package} has no bundled closure for {path}"
-                ));
-            }
-        };
-        for &(path, text) in closure {
-            sources.insert(
-                source_path(root, package, path),
-                BundledSource {
-                    provider: "@nts/ecmascript",
-                    text: text.replace(".ts\"", ".mjs\""),
-                },
-            );
-        }
+type SourceClosure = &'static [(&'static str, &'static str)];
+
+fn source_closure(package: &str, path: &str) -> Option<SourceClosure> {
+    match (package, path) {
+        ("@nts/ecmascript", "src/date/provider.ts") => Some(ECMASCRIPT_DATE),
+        _ => None,
     }
-    Ok(sources)
 }
 
-fn install(snapshot: &mut SemanticSnapshot, root: &Utf8Path, calls: Calls) -> Result<()> {
+fn install(
+    snapshot: &mut SemanticSnapshot,
+    root: &Utf8Path,
+    calls: Calls,
+) -> Result<BTreeSet<(ModuleId, SymbolId)>> {
     let modules: BTreeMap<_, _> = snapshot
         .modules
         .iter()
@@ -410,25 +500,30 @@ fn install(snapshot: &mut SemanticSnapshot, root: &Utf8Path, calls: Calls) -> Re
         .collect();
     let mut exports = BTreeMap::new();
     let mut imports = BTreeSet::new();
-    for (call, node) in calls {
-        let (module, function) = if let Some(&entry) = exports.get(&call.entry) {
+    let mut roots = BTreeSet::new();
+    for (node, binding) in calls {
+        let (module, function, export) = if let Some(&entry) = exports.get(&binding) {
             entry
         } else {
-            let entry = resolve_export(snapshot, root, &modules, &call.entry)?;
-            exports.insert(call.entry.clone(), entry);
+            let entry = resolve_export(snapshot, root, &modules, &binding)?;
+            exports.insert(binding.clone(), entry);
             entry
         };
+        let entry_module = ModuleId(u32::try_from(module)?);
+        roots.insert((entry_module, export));
+        let source =
+            &snapshot.sources[snapshot.nodes[node.0 as usize].origin.location.file.0 as usize];
         let caller = *modules
-            .get(&call.site.source.path)
+            .get(&source.display_path)
             .context("builtin call has no module")?;
         if caller != module {
-            imports.insert((caller, ModuleId(u32::try_from(module)?)));
+            imports.insert((caller, entry_module));
         }
         snapshot.source_builtin_calls.insert(
             node,
             SourceBuiltinCall {
                 function,
-                instance: call.entry.instance,
+                instance: binding.instance,
             },
         );
     }
@@ -438,7 +533,30 @@ fn install(snapshot: &mut SemanticSnapshot, root: &Utf8Path, calls: Calls) -> Re
             imports.insert(0, module);
         }
     }
-    Ok(())
+    Ok(roots)
+}
+
+/// Source imports of selected entries are evaluated with those entries.
+/// A file reachable only through a dynamic import enters through the
+/// feature walk's evaluation edge at the reached import call.
+fn provider_initializers(
+    snapshot: &SemanticSnapshot,
+    exports: &BTreeSet<(ModuleId, SymbolId)>,
+) -> Vec<NodeId> {
+    let mut pending = exports
+        .iter()
+        .map(|(module, _)| *module)
+        .collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    let mut roots = Vec::new();
+    while let Some(module) = pending.pop() {
+        if seen.insert(module) {
+            let module = &snapshot.modules[module.0 as usize];
+            pending.extend(module.imports.iter().copied());
+            roots.push(module.root);
+        }
+    }
+    roots
 }
 
 fn resolve_export(
@@ -446,7 +564,7 @@ fn resolve_export(
     root: &Utf8Path,
     modules: &BTreeMap<&Utf8PathBuf, usize>,
     entry: &Entry,
-) -> Result<(usize, NodeId)> {
+) -> Result<(usize, NodeId, SymbolId)> {
     let path = source_path(root, &entry.package, &entry.path);
     let module = *modules
         .get(&path)
@@ -477,7 +595,7 @@ fn resolve_export(
                     && walk::child(snapshot, node, "body").is_some()
             })
             .ok_or_else(missing)?;
-        return Ok((module, function));
+        return Ok((module, function, symbol));
     }
     Err(missing())
 }

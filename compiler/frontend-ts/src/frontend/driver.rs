@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use camino::Utf8PathBuf;
-use nts_diagnostics::{BundledText, Diagnostic, Location, Severity, SourceId, Span};
+use camino::{Utf8Path, Utf8PathBuf};
+use nts_diagnostics::{
+    BundledText, Diagnostic, Location, Severity, SourceId, SourceLocations, Span,
+};
 use nts_frontend_tsrs::{
     self as native, Checked, DiagnosticScope, DiagnosticsSelected, Project, ProjectSpec, Session,
     SourceChanges, SyntaxPhase,
@@ -221,7 +223,7 @@ pub(super) fn capture_with_plan<P: CapturePlanner>(
                         }
                         overlays.insert(path.clone(), Some(bundled.text.clone()));
                         let bundled = BundledText {
-                            provider: bundled.provider.to_owned(),
+                            provider: bundled.provider,
                             text: bundled.text,
                         };
                         driver.bundled.insert(path.clone(), bundled);
@@ -279,6 +281,200 @@ pub(super) fn capture_with_plan<P: CapturePlanner>(
             }))
         },
     )
+}
+
+/// Check a closed set of bundled modules on the same thread, with a private
+/// TypeScript program. The application checker has already returned its
+/// owned facts and diagnostics before this opens the provider program.
+pub(super) fn capture_provider(
+    session: &mut Session,
+    workspace_root: &camino::Utf8Path,
+    bundled: &crate::planning::BundledProject,
+    snapshot: SemanticSnapshot,
+) -> Result<SemanticSnapshot, SnapshotError> {
+    let providers = bundled
+        .sources
+        .values()
+        .map(|source| source.provider.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ");
+    load_provider(session, workspace_root, bundled, snapshot).map_err(|error| {
+        SnapshotError::Project(format!(
+            "internal error in source provider {providers}: {error}"
+        ))
+    })
+}
+
+fn load_provider(
+    session: &mut Session,
+    workspace_root: &Utf8Path,
+    bundled: &crate::planning::BundledProject,
+    snapshot: SemanticSnapshot,
+) -> Result<SemanticSnapshot, SnapshotError> {
+    if let Some(source) = snapshot.sources.iter().find(|source| {
+        source.bundled.is_none() && bundled.sources.contains_key(&source.display_path)
+    }) {
+        return Err(SnapshotError::Project(format!(
+            "an application source occupies bundled path {}",
+            source.display_path
+        )));
+    }
+    let checked = session
+        .open(provider_spec(bundled)?)
+        .map_err(|error| SnapshotError::Project(error.to_string()))?;
+    let missing =
+        || SnapshotError::Project("the source providers' native program is missing".into());
+    let project = checked.projects().next().ok_or_else(missing)?;
+    let paths = provider_paths(project, &bundled.sources)?;
+    let checked = checked.start_diagnostics(DiagnosticScope::Files(&paths));
+    let project = checked.projects().next().ok_or_else(missing)?;
+    let files = project
+        .files()
+        .filter(|file| bundled.sources.contains_key(file.path()));
+    let first_source = snapshot.sources.len();
+    let first_diagnostic = snapshot.diagnostics.len();
+    let captured = Capture::extend(
+        workspace_root,
+        files,
+        &rustc_hash::FxHashSet::default(),
+        snapshot,
+    )
+    .and_then(Capture::finish);
+    let finished = checked.finish();
+    let project = finished.projects().next().ok_or_else(missing)?;
+    let reported = finished.diagnostics();
+    let config = project.config_path();
+    // Global diagnostics belong to the virtual config, which has no disk
+    // file for the ordinary diagnostic source reader.
+    if reported
+        .iter()
+        .any(|d| d.path.as_deref().is_none_or(|path| path == config))
+    {
+        return Err(native_provider_error(config, &reported));
+    }
+    let mut snapshot = match captured {
+        Ok(snapshot) => snapshot,
+        Err(error) if reported.is_empty() => return Err(error),
+        Err(error) => {
+            return Err(SnapshotError::Project(format!(
+                "{error}\n{}",
+                native_provider_error(config, &reported)
+            )));
+        }
+    };
+    for source in &mut snapshot.sources[first_source..] {
+        if let Some(bundled) = bundled.sources.get(&source.display_path) {
+            source.bundled = Some(BundledText {
+                provider: bundled.provider.clone(),
+                text: bundled.text.clone(),
+            });
+        }
+    }
+    crate::capture::append_diagnostics(&mut snapshot, workspace_root, project, reported)?;
+    reject_provider_diagnostics(&snapshot, first_diagnostic)?;
+    Ok(snapshot)
+}
+
+fn native_provider_error(config: &Utf8Path, diagnostics: &[native::Diagnostic]) -> SnapshotError {
+    let mut lines = Vec::new();
+    let mut pending = diagnostics.iter().rev().collect::<Vec<_>>();
+    while let Some(diagnostic) = pending.pop() {
+        let path = diagnostic.path.as_deref().unwrap_or(config);
+        lines.push(format!(
+            "{path}: TS{} {}",
+            diagnostic.code, diagnostic.message
+        ));
+        pending.extend(diagnostic.chain.iter().chain(&diagnostic.related).rev());
+    }
+    SnapshotError::Project(lines.join("\n"))
+}
+
+fn reject_provider_diagnostics(
+    snapshot: &SemanticSnapshot,
+    first: usize,
+) -> Result<(), SnapshotError> {
+    let diagnostics = &snapshot.diagnostics[first..];
+    if diagnostics.is_empty() {
+        return Ok(());
+    }
+    let mut locations = SourceLocations::new(&snapshot.sources);
+    let mut lines = Vec::new();
+    for diagnostic in diagnostics {
+        lines.push(locations.diagnostic_line(diagnostic));
+        for label in &diagnostic.labels {
+            lines.push(format!(
+                "{}: {}",
+                locations.where_it_is(&label.location),
+                label.message
+            ));
+        }
+    }
+    Err(SnapshotError::Project(lines.join("\n")))
+}
+
+fn provider_spec(bundled: &crate::planning::BundledProject) -> Result<ProjectSpec, SnapshotError> {
+    let config = bundled.root.join("tsconfig.json");
+    if !config.is_absolute() || std::fs::symlink_metadata(&config).is_ok() {
+        return Err(SnapshotError::Project(format!(
+            "the bundled provider config needs an unused absolute path: {config}"
+        )));
+    }
+    let mut spec = ProjectSpec::new(config.clone());
+    let mut files = Vec::with_capacity(bundled.sources.len());
+    for (path, source) in &bundled.sources {
+        let relative = path.strip_prefix(&bundled.root).map_err(|error| {
+            SnapshotError::Project(format!(
+                "provider source {path} is outside {}: {error}",
+                bundled.root
+            ))
+        })?;
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(SnapshotError::Project(format!(
+                "a physical file occupies bundled source {path}"
+            )));
+        }
+        files.push(relative.as_str());
+        spec.overlays.insert(path.clone(), source.text.clone());
+    }
+    let options = serde_json::json!({
+        "compilerOptions": {
+            "target": "ESNext",
+            "module": "ESNext",
+            "moduleResolution": "bundler",
+            "allowImportingTsExtensions": true,
+            "strict": true,
+            "noEmit": true,
+            "types": [],
+            "lib": ["ESNext"],
+        },
+        "files": files,
+    });
+    spec.overlays.insert(config, options.to_string());
+    Ok(spec)
+}
+
+fn provider_paths(
+    project: Project<'_>,
+    sources: &BTreeMap<Utf8PathBuf, crate::planning::BundledSource>,
+) -> Result<Vec<Utf8PathBuf>, SnapshotError> {
+    let mut paths = Vec::with_capacity(sources.len());
+    for file in project.files().filter(|file| !file.is_default_library()) {
+        if !sources.contains_key(file.path()) {
+            return Err(SnapshotError::Project(format!(
+                "source providers loaded {} outside their bundled closure",
+                file.path()
+            )));
+        }
+        paths.push(file.path().to_owned());
+    }
+    if paths.len() != sources.len() {
+        return Err(SnapshotError::Project(
+            "the checked provider project omitted a bundled source".into(),
+        ));
+    }
+    Ok(paths)
 }
 
 fn run_sources<R, E: From<SnapshotError>>(

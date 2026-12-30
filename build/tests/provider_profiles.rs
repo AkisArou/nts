@@ -415,3 +415,58 @@ fn the_census_records_every_denial_and_intl_is_unavailable_everywhere() {
         assert!(!denies(id, "node:*"), "{id}");
     }
 }
+
+#[test]
+fn a_source_builtin_preserves_the_checked_application_and_its_libraries() {
+    use nts_build::source_builtins::{SourceTarget, capture};
+    use nts_frontend_ts::Frontend;
+
+    let folder = super::scratch::ScratchDir::in_target("isolated-date-provider");
+    let config = folder.join("tsconfig.json");
+    let entry = folder.join("main.ts");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ES2015","lib":["ES5"],"strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &entry,
+        "export function iso(ms: number): string { return new Date(ms).toISOString(); }",
+    )
+    .unwrap();
+
+    let mut frontend = Frontend::new(folder.as_path().to_owned());
+    let checked = frontend.snapshot_for_compilation(&config).unwrap();
+    let target = SourceTarget::host("c");
+    let linked = capture(&mut frontend, &config, target, |_| Vec::new(), None).unwrap();
+    assert!(linked.diagnostics.is_empty(), "{:?}", linked.diagnostics);
+    assert_eq!(linked.source_builtin_calls.len(), 1);
+    assert_eq!(linked.nodes[..checked.nodes.len()], checked.nodes);
+    assert_eq!(linked.types[..checked.types.len()], checked.types);
+    assert_eq!(linked.symbols[..checked.symbols.len()], checked.symbols);
+    for (node, target) in &checked.call_targets {
+        assert_eq!(&linked.call_targets[node], target);
+    }
+    assert_eq!(linked.modules[0].root, checked.modules[0].root);
+    let again = capture(&mut frontend, &config, target, |_| Vec::new(), None).unwrap();
+    let mut fresh = Frontend::new(folder.as_path().to_owned());
+    let fresh = capture(&mut fresh, &config, target, |_| Vec::new(), None).unwrap();
+    assert_eq!(linked.digest().unwrap(), again.digest().unwrap());
+    assert_eq!(linked.digest().unwrap(), fresh.digest().unwrap());
+    assert!(
+        linked.sources[checked.sources.len()..]
+            .iter()
+            .all(|source| {
+                !source.root
+                    && source
+                        .bundled
+                        .as_ref()
+                        .is_some_and(|text| text.provider == "@nts/ecmascript")
+            })
+    );
+
+    std::fs::write(&entry, "export function iso(ms: number): string { return new Date(ms).toISOString() + \"other\".padStart(30); }").unwrap();
+    let invalid = capture(&mut frontend, &config, target, |_| Vec::new(), None).unwrap();
+    assert!(invalid.diagnostics.iter().any(|d| d.code == "TS2550"));
+    assert!(invalid.source_builtin_calls.is_empty());
+}

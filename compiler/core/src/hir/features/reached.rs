@@ -500,6 +500,7 @@ impl FeatureReachPlan {
 /// [`Self::startup`] and [`reached_features`] follows the rest.
 #[derive(Debug, Clone, Default)]
 pub struct ModuleEvaluation {
+    first_node: usize,
     startup: Vec<NodeId>,
     on_import: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
 }
@@ -509,16 +510,24 @@ impl ModuleEvaluation {
     /// that runs: they declare what another provides.
     #[must_use]
     pub fn of(snapshot: &SemanticSnapshot) -> Self {
-        let roles = crate::hir::lower::module_roles(snapshot);
+        Self::from_node(snapshot, 0)
+    }
+
+    /// The evaluation edges from a privately checked source domain.
+    #[must_use]
+    pub fn from_node(snapshot: &SemanticSnapshot, first_node: usize) -> Self {
+        let roles = crate::hir::lower::module_roles(snapshot, first_node);
         let runs = |at: &usize| {
             let module = &snapshot.modules[*at];
-            snapshot
-                .sources
-                .get(module.file.0 as usize)
-                .is_some_and(|source| !reachability::is_declaration_file(&source.uri))
-                .then_some(module.root)
+            ((module.root.0 as usize) >= first_node
+                && snapshot
+                    .sources
+                    .get(module.file.0 as usize)
+                    .is_some_and(|source| !reachability::is_declaration_file(&source.uri)))
+            .then_some(module.root)
         };
         Self {
+            first_node,
             startup: roles.at_startup().filter_map(|at| runs(&at)).collect(),
             on_import: roles
                 .on_import(snapshot)
@@ -553,22 +562,86 @@ pub fn reached_features(
 ) -> Result<ReachedFeatures, SnapshotError> {
     let roots = ordered(roots);
     let nodes = ordered(nodes);
-    let evaluates = ModuleEvaluation::of(snapshot).on_import;
-    let contexts = contexts(snapshot)?;
-    let mut facts = Facts::new(snapshot, &contexts, available, invalid)?;
+    let evaluation = ModuleEvaluation::of(snapshot);
+    let mut walk = walk_features(
+        snapshot,
+        roots.iter().copied(),
+        nodes.iter().copied(),
+        &evaluation,
+        available,
+        invalid,
+    )?;
+    walk.probes.sort_by_key(|probe| probe.node.0);
+    walk.guards.sort_unstable_by_key(|(node, _)| *node);
+    Ok(ReachedFeatures {
+        features: walk.features,
+        probes: walk.probes,
+        plan: FeatureReachPlan {
+            snapshot: Digest(snapshot.digest()?),
+            roots,
+            root_nodes: nodes,
+            context,
+            reached: ordered(walk.reached.nodes),
+            demanded: ordered(walk.reached.node_demands),
+            guards: walk.guards,
+            work: walk.work,
+        },
+    })
+}
+
+/// Requirements consumed immediately by the capture selecting source providers.
+/// The result has no plan to replay on a different snapshot or profile.
+pub fn reached_requirements(
+    snapshot: &SemanticSnapshot,
+    roots: impl IntoIterator<Item = SymbolId>,
+    evaluation: &ModuleEvaluation,
+    nodes: impl IntoIterator<Item = NodeId>,
+) -> Result<Vec<ReachedFeature>, SnapshotError> {
+    let roots = ordered(roots);
+    let nodes = ordered(nodes);
+    walk_features(
+        snapshot,
+        roots,
+        nodes,
+        evaluation,
+        |_| None,
+        InvalidGlobals::Skip,
+    )
+    .map(|walk| walk.features)
+}
+
+struct FeatureWalk {
+    features: Vec<ReachedFeature>,
+    probes: Vec<AvailabilityProbe>,
+    reached: reachability::Reachability,
+    guards: Vec<(NodeId, bool)>,
+    work: ReachWork,
+}
+
+fn walk_features(
+    snapshot: &SemanticSnapshot,
+    roots: impl IntoIterator<Item = SymbolId>,
+    nodes: impl IntoIterator<Item = NodeId>,
+    evaluation: &ModuleEvaluation,
+    available: impl Fn(&FeatureId) -> Option<bool>,
+    invalid: InvalidGlobals,
+) -> Result<FeatureWalk, SnapshotError> {
+    let first_node = evaluation.first_node;
+    let contexts = contexts(snapshot, first_node)?;
+    let mut facts = Facts::new(snapshot, &contexts, available, invalid, first_node)?;
     // Branches are selected before their edges reach a declaration. Guard
     // answers never depend on the accumulated requirements.
     let mut failure = None;
     let reached = reachability::from_roots_with(
         snapshot,
-        roots.iter().copied(),
-        nodes.iter().copied(),
-        &evaluates,
+        roots,
+        nodes,
+        &evaluation.on_import,
         |from, edge, demanded| {
             if failure.is_some() {
                 return None;
             }
-            match facts.follow(from, edge, demanded, &contexts) {
+            match facts.follow(from, edge, demanded) {
                 Ok(follow) => follow,
                 Err(error) => {
                     failure = Some(error);
@@ -584,7 +657,7 @@ pub fn reached_features(
     let mut probes = Vec::new();
     for &node in &reached.nodes {
         let record = &snapshot.nodes[node.0 as usize];
-        let context = contexts[node.0 as usize];
+        let context = facts.context(node);
         let probe = facts.probe(node)?;
         if let Some(probe) = probe {
             probes.push(probe);
@@ -615,32 +688,19 @@ pub fn reached_features(
                 use_kind,
             });
     }
-    let features = ordered_features(features);
-    probes.sort_by_key(|probe| probe.node.0);
-    let reached_nodes = ordered(reached.nodes);
-    let demanded = ordered(reached.node_demands);
     facts.work.owner_hops = facts.attribution.work().owner_hops;
     facts.work.alias_hops = facts.attribution.work().alias_hops;
-    let mut guards = facts.profile_guards;
-    guards.extend(facts.guards);
-    let mut guards: Vec<_> = guards
-        .into_iter()
-        .filter_map(|(node, value)| value.map(|value| (node, value)))
-        .collect();
-    guards.sort_unstable_by_key(|(node, _)| *node);
-    Ok(ReachedFeatures {
-        features,
+    facts.profile_guards.extend(facts.guards);
+    Ok(FeatureWalk {
+        features: ordered_features(features),
         probes,
-        plan: FeatureReachPlan {
-            snapshot: Digest(snapshot.digest()?),
-            roots,
-            root_nodes: nodes,
-            context,
-            reached: reached_nodes,
-            demanded,
-            guards,
-            work: facts.work,
-        },
+        reached,
+        guards: facts
+            .profile_guards
+            .into_iter()
+            .filter_map(|(node, value)| value.map(|value| (node, value)))
+            .collect(),
+        work: facts.work,
     })
 }
 
@@ -655,15 +715,18 @@ struct Context {
 // Syntax parents supply occurrence roles, not declaration graph predecessors:
 // the same helper reached first through `typeof helper` in an annotation must
 // still be followed when a later executable reference calls it.
-fn contexts(snapshot: &SemanticSnapshot) -> Result<Vec<Context>, SnapshotError> {
-    let mut contexts = vec![None; snapshot.nodes.len()];
-    for index in 0..snapshot.nodes.len() {
+fn contexts(snapshot: &SemanticSnapshot, first_node: usize) -> Result<Vec<Context>, SnapshotError> {
+    let mut contexts = vec![None; snapshot.nodes.len() - first_node];
+    for index in first_node..snapshot.nodes.len() {
         let mut pending = Vec::new();
         let mut at = Some(NodeId(
             u32::try_from(index).map_err(|_| invalid("node arena is too large"))?,
         ));
         while let Some(id) = at {
-            if contexts.get(id.0 as usize).is_some_and(Option::is_some) {
+            if contexts
+                .get(id.0 as usize - first_node)
+                .is_some_and(Option::is_some)
+            {
                 break;
             }
             let node = snapshot
@@ -677,7 +740,7 @@ fn contexts(snapshot: &SemanticSnapshot) -> Result<Vec<Context>, SnapshotError> 
             at = node.parent;
         }
         let mut context = at
-            .and_then(|id| contexts[id.0 as usize])
+            .and_then(|id| contexts[id.0 as usize - first_node])
             .unwrap_or(Context {
                 type_only: false,
                 meaning: GlobalMeaning::Value,
@@ -686,7 +749,7 @@ fn contexts(snapshot: &SemanticSnapshot) -> Result<Vec<Context>, SnapshotError> 
             });
         while let Some(id) = pending.pop() {
             context = child_context(snapshot, id, context);
-            contexts[id.0 as usize] = Some(context);
+            contexts[id.0 as usize - first_node] = Some(context);
         }
     }
     Ok(contexts.into_iter().flatten().collect())
@@ -802,6 +865,7 @@ struct Facts<'a, A> {
     live_statements: std::collections::HashSet<NodeId>,
     work: ReachWork,
     contexts: &'a [Context],
+    first_node: usize,
     normalized: Vec<NodeId>,
     bindings: HashMap<NodeId, Option<FeatureId>>,
     probes: HashMap<NodeId, Option<AvailabilityProbe>>,
@@ -814,8 +878,9 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
         contexts: &'a [Context],
         available: A,
         invalid: InvalidGlobals,
+        first_node: usize,
     ) -> Result<Self, SnapshotError> {
-        let (normalized, normalization_visits) = normalized_operands(snapshot)?;
+        let (normalized, normalization_visits) = normalized_operands(snapshot, first_node)?;
         Ok(Self {
             snapshot,
             available,
@@ -831,6 +896,7 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
                 ..ReachWork::default()
             },
             contexts,
+            first_node,
             normalized,
             bindings: HashMap::new(),
             probes: HashMap::new(),
@@ -838,12 +904,19 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
         })
     }
 
+    fn context(&self, node: NodeId) -> Context {
+        self.contexts[node.0 as usize - self.first_node]
+    }
+
+    fn normalized(&self, node: NodeId) -> NodeId {
+        self.normalized[node.0 as usize - self.first_node]
+    }
+
     fn follow(
         &mut self,
         from: NodeId,
         edge: Edge,
         demanded: Demand,
-        contexts: &[Context],
     ) -> Result<Option<Demand>, SnapshotError> {
         self.work.graph_edges += 1;
         let snapshot = self.snapshot;
@@ -869,13 +942,13 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
             {
                 return Ok(None);
             }
-            return Ok((!contexts[from.0 as usize].type_only
+            return Ok((!self.context(from).type_only
                 && !self.probe_operand(from)?
                 && !definition_name(snapshot, from))
             .then_some(
                 if matches!(edge, Edge::Call(_))
                     && walk::kind_of(snapshot, from) == Some(syntax::NEW_EXPRESSION)
-                    || contexts[from.0 as usize].reference_demand == Demand::Construct
+                    || self.context(from).reference_demand == Demand::Construct
                 {
                     if demanded == Demand::Value {
                         Demand::Value
@@ -1140,7 +1213,7 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
                 let condition = match walk::child(snapshot, node, slot) {
                     Some(condition)
                         if walk::kind_of(snapshot, node) != Some(syntax::DO_STATEMENT)
-                            && walk::kind_of(snapshot, self.normalized[condition.0 as usize])
+                            && walk::kind_of(snapshot, self.normalized(condition))
                                 == Some(syntax::TRUE_KEYWORD) =>
                     {
                         Some(true)
@@ -1183,7 +1256,7 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
     }
 
     fn binding(&mut self, node: NodeId) -> Result<Option<FeatureId>, SnapshotError> {
-        let node = self.normalized[node.0 as usize];
+        let node = self.normalized(node);
         if let Some(binding) = self.bindings.get(&node) {
             return Ok(binding.clone());
         }
@@ -1221,7 +1294,7 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
                 let Some(right) = walk::child(snapshot, node, "right") else {
                     return Ok(None);
                 };
-                let right = self.normalized[right.0 as usize];
+                let right = self.normalized(right);
                 let receiver = snapshot.nodes[right.0 as usize]
                     .symbol
                     .and_then(|symbol| snapshot.symbols.get(symbol.0 as usize));
@@ -1251,7 +1324,7 @@ impl<'a, A: Fn(&FeatureId) -> Option<bool>> Facts<'a, A> {
 
     fn probe_operand(&mut self, node: NodeId) -> Result<bool, SnapshotError> {
         self.work.probe_role_checks += 1;
-        let Some(root) = self.contexts[node.0 as usize].probe_root else {
+        let Some(root) = self.context(node).probe_root else {
             return Ok(false);
         };
         let Some(binding) = self.binding(node)? else {
@@ -1388,13 +1461,16 @@ fn invalid(message: &str) -> SnapshotError {
     SnapshotError::Project(message.into())
 }
 
-fn normalized_operands(snapshot: &SemanticSnapshot) -> Result<(Vec<NodeId>, usize), SnapshotError> {
-    let mut normalized = vec![None; snapshot.nodes.len()];
+fn normalized_operands(
+    snapshot: &SemanticSnapshot,
+    first_node: usize,
+) -> Result<(Vec<NodeId>, usize), SnapshotError> {
+    let mut normalized = vec![None; snapshot.nodes.len() - first_node];
     let mut visits = 0;
-    for index in 0..snapshot.nodes.len() {
+    for index in first_node..snapshot.nodes.len() {
         let mut path = Vec::new();
         let mut at = NodeId(u32::try_from(index).map_err(|_| invalid("node arena is too large"))?);
-        while normalized[at.0 as usize].is_none() {
+        while normalized[at.0 as usize - first_node].is_none() {
             visits += 1;
             path.push(at);
             if path.len() > snapshot.nodes.len() {
@@ -1405,12 +1481,12 @@ fn normalized_operands(snapshot: &SemanticSnapshot) -> Result<(Vec<NodeId>, usiz
             {
                 at = child;
             } else {
-                normalized[at.0 as usize] = Some(at);
+                normalized[at.0 as usize - first_node] = Some(at);
             }
         }
-        let target = normalized[at.0 as usize];
+        let target = normalized[at.0 as usize - first_node];
         for node in path {
-            normalized[node.0 as usize] = target;
+            normalized[node.0 as usize - first_node] = target;
         }
     }
     Ok((normalized.into_iter().flatten().collect(), visits))

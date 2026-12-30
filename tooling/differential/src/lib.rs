@@ -875,10 +875,9 @@ fn prepare_check(
             }
         }
     };
-    let snapshot = capture(tsconfig, source)?;
+    let snapshot = capture_with_builtins(tsconfig, source, backend)?;
     let population =
         case_population(&snapshot).map_err(|error| annotate(error, FailureKind::SourcePlan))?;
-    let snapshot = bind_checked_builtins(tsconfig, source, backend, snapshot)?;
     // Reference counting compiles the program *and* the runtime for it. Both
     // halves matter and they have to agree: the provider decides what the
     // compiler emits, not only what the runtime does with it, so selecting one
@@ -973,19 +972,15 @@ fn capture(
     Ok(snapshot)
 }
 
-fn bind_checked_builtins(
+fn capture_with_builtins(
     tsconfig: &Utf8Path,
     source: &mut Frontend,
     backend: Backend,
-    snapshot: nts_semantic_schema::SemanticSnapshot,
 ) -> Result<nts_semantic_schema::SemanticSnapshot> {
-    let snapshot = nts_build::source_builtins::bind(
-        source,
-        tsconfig,
-        snapshot,
-        nts_build::source_builtins::SourceTarget::host(backend.name()),
-        nts_build::source_builtins::SourceRoots::default(),
-    )
+    let target = nts_build::source_builtins::SourceTarget::host(backend.name());
+    let snapshot = case_costs::measure("capture", || {
+        nts_build::source_builtins::capture(source, tsconfig, target, |_| Vec::new(), None)
+    })
     .map_err(|error| annotate(error, FailureKind::Capture))?;
     check_capture_diagnostics(&snapshot)?;
     Ok(snapshot)

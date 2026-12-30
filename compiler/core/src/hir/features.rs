@@ -40,6 +40,7 @@ pub use identity::{
 pub use reached::{
     AvailabilityProbe, FeatureDemand, FeatureId, FeatureReachPlan, FeatureUse, FeatureWitness,
     ModuleEvaluation, ReachContext, ReachWork, ReachedFeature, ReachedFeatures, reached_features,
+    reached_requirements,
 };
 pub(super) use realm::number_constant;
 pub use realm::{

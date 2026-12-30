@@ -80,8 +80,15 @@ pub struct Planned<P> {
 /// the root's path for a file it may read or copy.
 #[derive(Debug, Clone)]
 pub struct BundledSource {
-    pub provider: &'static str,
+    pub provider: String,
     pub text: String,
+}
+
+/// A complete bundled source closure selected for a checked application.
+#[derive(Debug)]
+pub struct BundledProject {
+    pub root: Utf8PathBuf,
+    pub sources: std::collections::BTreeMap<Utf8PathBuf, BundledSource>,
 }
 
 /// One selection, followed by at most one final-world verification. A changed

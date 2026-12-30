@@ -102,7 +102,7 @@ impl<'p> Capture<'p, '_> {
                     .iter()
                     .copied()
                     .find(has_kind)
-                    .and_then(|id| self.native_nodes[id.0 as usize]);
+                    .and_then(|id| self.native_node(id));
             }
         }
         None
@@ -166,8 +166,9 @@ impl<'p> Capture<'p, '_> {
     }
 
     pub(super) fn capture_calls_and_constants(&mut self) -> Result<(), SnapshotError> {
-        for index in 0..self.native_nodes.len() {
-            let Some(node) = self.native_nodes[index] else {
+        for local in 0..self.native_nodes.len() {
+            let index = self.first_node + local;
+            let Some(node) = self.native_nodes[local] else {
                 continue;
             };
             let id = NodeId(arena_index(index)?);
@@ -175,7 +176,7 @@ impl<'p> Capture<'p, '_> {
             // Only where it differs from what the declaration's type already
             // says, which is every declaration of an overload set but the first:
             // see `SemanticSnapshot::declared_signatures`.
-            if self.queries[index].types
+            if self.queries[local].types
                 && let Some(declared) = node.declared_signature()
                 && node
                     .ty()

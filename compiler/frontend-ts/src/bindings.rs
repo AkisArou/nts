@@ -7,7 +7,7 @@
 //! type alias declared in the ambient module `"nts:dom"`. Both are nodes this
 //! frontend decoded, so the answer is read from the snapshot rather than asked
 //! of the checker.
-use nts_semantic_schema::binding::{module_declarations, parse};
+use nts_semantic_schema::binding::{module_declarations_from, parse};
 use nts_semantic_schema::{NodeId, NodeKind, SemanticSnapshot, TypeId, TypeKind, syntax};
 use rustc_hash::FxHashMap;
 
@@ -16,10 +16,14 @@ use rustc_hash::FxHashMap;
 /// A binding naming a module or a name this program does not declare is left
 /// out, not guessed at: the interface then has no representation and lowering
 /// refuses it by name, as it does today.
-pub(crate) fn bound_types(snapshot: &SemanticSnapshot) -> FxHashMap<TypeId, TypeId> {
-    let declared = module_declarations(snapshot);
+pub(crate) fn bound_types_from(
+    snapshot: &SemanticSnapshot,
+    first_node: usize,
+    first_type: usize,
+) -> FxHashMap<TypeId, TypeId> {
+    let declared = module_declarations_from(snapshot, first_node);
     let mut bound = FxHashMap::default();
-    for (at, node) in snapshot.nodes.iter().enumerate() {
+    for (at, node) in snapshot.nodes.iter().enumerate().skip(first_node) {
         if node.kind != NodeKind::Syntax(syntax::INTERFACE_DECLARATION) {
             continue;
         }
@@ -43,8 +47,8 @@ pub(crate) fn bound_types(snapshot: &SemanticSnapshot) -> FxHashMap<TypeId, Type
             bound.insert(*used, *target);
         }
     }
-    instantiations(snapshot, &mut bound);
-    intersections(snapshot, &mut bound);
+    instantiations(snapshot, &mut bound, first_type);
+    intersections(snapshot, &mut bound, first_type);
     bound
 }
 
@@ -52,8 +56,12 @@ pub(crate) fn bound_types(snapshot: &SemanticSnapshot) -> FxHashMap<TypeId, Type
 /// lib.dom's `window` is `Window & typeof globalThis`, and the object is the
 /// `Window`. A member only another part declares (`window.Array`) is none of
 /// the handle's, and refused where it is read.
-fn intersections(snapshot: &SemanticSnapshot, bound: &mut FxHashMap<TypeId, TypeId>) {
-    for (at, record) in snapshot.types.iter().enumerate() {
+fn intersections(
+    snapshot: &SemanticSnapshot,
+    bound: &mut FxHashMap<TypeId, TypeId>,
+    first_type: usize,
+) {
+    for (at, record) in snapshot.types.iter().enumerate().skip(first_type) {
         let (TypeKind::Intersection(parts), Ok(at)) = (&record.kind, u32::try_from(at)) else {
             continue;
         };
@@ -73,12 +81,16 @@ fn intersections(snapshot: &SemanticSnapshot, bound: &mut FxHashMap<TypeId, Type
 /// `NodeListOf<HTMLLIElement>` beside it. The declaration's node has the type
 /// with its own parameters; each instantiation is another type of the same
 /// symbol, so the symbol is what carries the binding to it.
-fn instantiations(snapshot: &SemanticSnapshot, bound: &mut FxHashMap<TypeId, TypeId>) {
+fn instantiations(
+    snapshot: &SemanticSnapshot,
+    bound: &mut FxHashMap<TypeId, TypeId>,
+    first_type: usize,
+) {
     let by_symbol: FxHashMap<_, TypeId> = bound
         .iter()
         .filter_map(|(used, target)| Some((snapshot.types.get(used.0 as usize)?.symbol?, *target)))
         .collect();
-    for (at, record) in snapshot.types.iter().enumerate() {
+    for (at, record) in snapshot.types.iter().enumerate().skip(first_type) {
         let (Some(symbol), Ok(at)) = (record.symbol, u32::try_from(at)) else {
             continue;
         };

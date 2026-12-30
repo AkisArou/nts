@@ -282,7 +282,7 @@ fn parameter_demand_fixture() -> SemanticSnapshot {
 #[test]
 fn native_parameter_edges_keep_their_callable_domain_and_source_order() {
     let snapshot = parameter_demand_fixture();
-    let demands = native_parameter_demands(&snapshot).unwrap();
+    let demands = native_parameter_demands(&snapshot, 0).unwrap();
     assert_eq!(demands.len(), 2, "{demands:?}");
     assert_eq!(
         demands.get(&TypeId(20)),

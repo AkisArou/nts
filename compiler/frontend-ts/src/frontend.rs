@@ -32,26 +32,55 @@ impl Frontend {
         &mut self,
         config: &Utf8Path,
     ) -> Result<SemanticSnapshot, SnapshotError> {
-        self.snapshot_with_bundled_sources(config, &std::collections::BTreeMap::new())
+        self.snapshot_with_source_providers(config, |_| Ok(None), |_, ()| Ok(None))
     }
 
-    /// Check the project's program with the selected bundled implementation roots.
+    /// Capture the ordinary program once and append its checked provider sources.
+    /// The provider project has a private library and module-resolution scope.
+    /// Both planning and binding execute on the original checking thread.
     ///
     /// # Errors
-    /// The project, the bundled roots or the Node timer binding could not be checked.
-    pub fn snapshot_with_bundled_sources(
+    /// The application or provider capture failed, or a planning callback rejected it.
+    pub fn snapshot_with_source_providers<P, E: From<SnapshotError> + Send>(
         &mut self,
         config: &Utf8Path,
-        sources: &std::collections::BTreeMap<Utf8PathBuf, crate::planning::BundledSource>,
-    ) -> Result<SemanticSnapshot, SnapshotError> {
+        plan: impl FnOnce(&SemanticSnapshot) -> Result<Option<(crate::planning::BundledProject, P)>, E>
+        + Send,
+        mut extend: impl FnMut(
+            &mut SemanticSnapshot,
+            P,
+        ) -> Result<Option<(crate::planning::BundledProject, P)>, E>
+        + Send,
+    ) -> Result<SemanticSnapshot, E> {
         let started = Instant::now();
         let config = self.options.cwd.join(config);
-        let snapshot = native::run(self.options.clone(), |session| {
-            let mut planner = crate::node_timers::TimerPlanner::new(sources);
+        let snapshot = native::run(self.options.clone(), |session| -> Result<_, E> {
+            let mut timers = crate::node_timers::TimerPlanner::new();
             let mut captured =
-                driver::capture_with_plan(self, session, &config, &mut planner, false)?;
-            planner.bind(&mut captured.snapshot, &captured.plan)?;
-            Ok::<_, SnapshotError>(captured.snapshot)
+                driver::capture_with_plan(self, session, &config, &mut timers, false)?;
+            timers.bind(&mut captured.snapshot, &captured.plan)?;
+            let snapshot = captured.snapshot;
+            if snapshot.has_errors() {
+                return Ok(snapshot);
+            }
+            let Some(initial) = plan(&snapshot)? else {
+                return Ok(snapshot);
+            };
+            let project_root = driver::project_spec(self, &config)?
+                .config_path
+                .parent()
+                .ok_or_else(|| {
+                    SnapshotError::Project("the requested config has no parent directory".into())
+                })?
+                .to_owned();
+            let mut snapshot = snapshot;
+            let mut next = Some(initial);
+            while let Some((project, plan)) = next {
+                snapshot = driver::capture_provider(session, &project_root, &project, snapshot)?;
+                next = extend(&mut snapshot, plan)?;
+            }
+            snapshot.validate()?;
+            Ok(snapshot)
         })?;
         self.stats = driver::stats(&snapshot, started.elapsed());
         Ok(snapshot)

@@ -113,8 +113,18 @@ pub fn from_exports(snapshot: &SemanticSnapshot) -> Reachability {
 /// touches a few dozen.
 #[must_use]
 pub fn for_frontend(snapshot: &SemanticSnapshot) -> Reachability {
+    for_frontend_modules(snapshot, 0, 0)
+}
+
+/// The frontend roots of fresh modules appended by an independent checker.
+#[must_use]
+pub fn for_frontend_modules(
+    snapshot: &SemanticSnapshot,
+    first_module: usize,
+    first_node: usize,
+) -> Reachability {
     let with_code = || {
-        snapshot.modules.iter().filter(|module| {
+        snapshot.modules[first_module..].iter().filter(|module| {
             snapshot
                 .sources
                 .get(module.file.0 as usize)
@@ -133,11 +143,13 @@ pub fn for_frontend(snapshot: &SemanticSnapshot) -> Reachability {
     // represents a lib.dom type as that declaration's type, so it has to be
     // resolved in depth -- a placeholder has no handle to be -- though nothing
     // in the program names it. The same reason `foreign_functions` gives.
-    let bound = crate::binding::bound_declarations(snapshot);
+    let bound = crate::binding::bound_declarations_from(snapshot, first_node);
     from_roots(
         snapshot,
         exports,
-        statements.chain(foreign_functions(snapshot)).chain(bound),
+        statements
+            .chain(foreign_functions(snapshot, first_node))
+            .chain(bound),
     )
 }
 
@@ -152,12 +164,16 @@ pub fn for_frontend(snapshot: &SemanticSnapshot) -> Reachability {
 /// than an edge per tag, which would miss the names only lowering knows. A
 /// function's signature is small; what it names is reached from it without
 /// the members of the classes it names.
-fn foreign_functions(snapshot: &SemanticSnapshot) -> impl Iterator<Item = NodeId> + '_ {
-    let declaration_files: FxHashSet<u32> = declaration_files(snapshot);
+fn foreign_functions(
+    snapshot: &SemanticSnapshot,
+    first_node: usize,
+) -> impl Iterator<Item = NodeId> + '_ {
+    let declaration_files = declaration_files(snapshot);
     snapshot
         .nodes
         .iter()
         .enumerate()
+        .skip(first_node)
         .filter_map(move |(index, node)| {
             (matches!(node.kind, NodeKind::Syntax(syntax::FUNCTION_DECLARATION))
                 && declaration_files.contains(&node.origin.location.file.0))

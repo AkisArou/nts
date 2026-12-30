@@ -84,8 +84,17 @@ pub fn declared_in(
 /// generated overlay holds.
 #[must_use]
 pub fn module_declarations(snapshot: &SemanticSnapshot) -> FxHashMap<(&str, &str, u16), NodeId> {
+    module_declarations_from(snapshot, 0)
+}
+
+/// Ambient declarations in a single appended checker domain.
+#[must_use]
+pub fn module_declarations_from(
+    snapshot: &SemanticSnapshot,
+    first_node: usize,
+) -> FxHashMap<(&str, &str, u16), NodeId> {
     let mut declared = FxHashMap::default();
-    for (at, node) in snapshot.nodes.iter().enumerate() {
+    for (at, node) in snapshot.nodes.iter().enumerate().skip(first_node) {
         let NodeKind::Syntax(
             kind @ (syntax::TYPE_ALIAS_DECLARATION
             | syntax::INTERFACE_DECLARATION
@@ -110,10 +119,17 @@ pub fn module_declarations(snapshot: &SemanticSnapshot) -> FxHashMap<(&str, &str
 /// without the program naming it, as it reaches a foreign function by name.
 #[must_use]
 pub fn bound_declarations(snapshot: &SemanticSnapshot) -> Vec<NodeId> {
-    let declared = module_declarations(snapshot);
+    bound_declarations_from(snapshot, 0)
+}
+
+/// Targets of ambient bindings confined to a single appended checker domain.
+#[must_use]
+pub fn bound_declarations_from(snapshot: &SemanticSnapshot, first_node: usize) -> Vec<NodeId> {
+    let declared = module_declarations_from(snapshot, first_node);
     snapshot
         .nodes
         .iter()
+        .skip(first_node)
         .filter_map(|node| {
             let (module, name) = parse(node.native.as_deref()?.bound_by.as_deref()?)?;
             let kind = match node.kind {

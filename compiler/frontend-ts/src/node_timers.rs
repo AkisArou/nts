@@ -1,7 +1,5 @@
 //! Add the timer source provider only for a checked Node timer call.
 
-use std::collections::BTreeMap;
-
 use camino::{Utf8Path, Utf8PathBuf};
 use nts_semantic_schema::{
     DeclarationIdentity, ModuleId, NodeId, NodeKind, SemanticSnapshot, SnapshotError, TypeKind,
@@ -34,16 +32,15 @@ const SOURCES: &[(&str, &str)] = &[
     ("priority-queue.mts", source!("src/priority-queue.ts")),
 ];
 
-pub(crate) struct TimerPlanner<'a> {
-    extra: &'a BTreeMap<Utf8PathBuf, BundledSource>,
+pub(crate) struct TimerPlanner {
     root: Option<Utf8PathBuf>,
 }
 
 type Calls = Vec<(DeclarationIdentity, DeclarationIdentity)>;
 
-impl<'a> TimerPlanner<'a> {
-    pub(crate) fn new(extra: &'a BTreeMap<Utf8PathBuf, BundledSource>) -> Self {
-        Self { extra, root: None }
+impl TimerPlanner {
+    pub(crate) fn new() -> Self {
+        Self { root: None }
     }
 
     pub(crate) fn bind(
@@ -120,7 +117,7 @@ fn calls(world: &SourceWorld<'_>) -> Result<Calls, SnapshotError> {
     Ok(calls)
 }
 
-impl CapturePlanner for TimerPlanner<'_> {
+impl CapturePlanner for TimerPlanner {
     type Plan = Calls;
     type Error = SnapshotError;
 
@@ -129,7 +126,7 @@ impl CapturePlanner for TimerPlanner<'_> {
         let Some((site, _)) = plan.first() else {
             return Ok(Planned {
                 plan,
-                source_roots: self.extra.keys().cloned().collect(),
+                source_roots: Vec::new(),
             });
         };
         // A caller is already inside any rootDir set by the project.
@@ -137,19 +134,12 @@ impl CapturePlanner for TimerPlanner<'_> {
             SnapshotError::Project(format!("no parent directory for {}", site.source.path))
         })?;
         let root = parent.join(".nts/bundled-timers/node/timers/src");
-        let source_roots = SOURCES
-            .iter()
-            .map(|(path, _)| root.join(path))
-            .chain(self.extra.keys().cloned())
-            .collect();
+        let source_roots = SOURCES.iter().map(|(path, _)| root.join(path)).collect();
         self.root = Some(root);
         Ok(Planned { plan, source_roots })
     }
 
     fn bundled_text(&self, root: &Utf8Path) -> Option<BundledSource> {
-        if let Some(source) = self.extra.get(root) {
-            return Some(source.clone());
-        }
         let path = root.strip_prefix(self.root.as_ref()?).ok()?;
         let (_, text) = SOURCES.iter().find(|(name, _)| path == *name)?;
         // The shared sources run directly on Node with .ts imports. The
@@ -158,7 +148,7 @@ impl CapturePlanner for TimerPlanner<'_> {
         // The provider brings the shared scheduler and the standalone host
         // into one virtual directory.
         Some(BundledSource {
-            provider: PROVIDER,
+            provider: PROVIDER.to_owned(),
             text: text.replace("\"../src/", "\"./").replace(".ts\"", ".mjs\""),
         })
     }

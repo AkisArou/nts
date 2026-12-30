@@ -425,15 +425,21 @@ const FAILED: i128 = 3;
 ///
 /// Over the snapshot alone, so lowering and the feature walk that precedes it
 /// (`features::ModuleEvaluation`) read one answer.
-pub(crate) fn module_roles(snapshot: &SemanticSnapshot) -> ModuleRoles {
-    module_roles_from(snapshot, &ModuleRoots::new(snapshot))
+///
+/// A provider project only contributes dynamic imports from its added syntax.
+pub(crate) fn module_roles(snapshot: &SemanticSnapshot, first_node: usize) -> ModuleRoles {
+    module_roles_from(snapshot, &ModuleRoots::new(snapshot), first_node)
 }
 
-fn module_roles_from(snapshot: &SemanticSnapshot, roots: &ModuleRoots) -> ModuleRoles {
+fn module_roles_from(
+    snapshot: &SemanticSnapshot,
+    roots: &ModuleRoots,
+    first_node: usize,
+) -> ModuleRoles {
     let count = snapshot.modules.len();
     let mut namespace: Vec<Option<TypeId>> = vec![None; count];
     let mut imports = Vec::new();
-    for at in 0..snapshot.nodes.len() {
+    for at in first_node..snapshot.nodes.len() {
         let call = NodeId(u32::try_from(at).unwrap_or(u32::MAX));
         if !imports_dynamically(snapshot, call) {
             continue;
@@ -507,7 +513,7 @@ pub fn evaluates_module_scope(name: &str) -> bool {
 /// a global has to exist before a function names it.
 pub(super) fn add_lazy_modules(snapshot: &LoweringSnapshot<'_>, module: &mut ModuleScope) {
     let probe = FuncBuilder::probe(snapshot);
-    module.roles = module_roles_from(snapshot, snapshot.module_roots());
+    module.roles = module_roles_from(snapshot, snapshot.module_roots(), 0);
     module.evaluated = vec![None; snapshot.modules.len()];
     for (at, lazy) in module.roles.lazy.iter().enumerate() {
         if !*lazy {
@@ -617,7 +623,7 @@ pub(super) fn evaluation_order(
 pub(super) fn cyclic_startup_positions(snapshot: &LoweringSnapshot<'_>) -> Option<Vec<usize>> {
     let roots = snapshot.module_roots();
     roots.cycle_entry()?;
-    let roles = module_roles_from(snapshot, roots);
+    let roles = module_roles_from(snapshot, roots, 0);
     let (order, _) = evaluation_order(snapshot, &roles.lazy);
     let mut positions = vec![usize::MAX; snapshot.modules.len()];
     for (position, module) in order.into_iter().enumerate() {

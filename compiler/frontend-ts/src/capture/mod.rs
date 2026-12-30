@@ -31,6 +31,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// comes from native source/visitor order, never a checker ID or hash iteration.
 pub(crate) struct Capture<'p, 'r> {
     snapshot: SemanticSnapshot,
+    first_node: usize,
+    first_module: usize,
+    first_type: usize,
     project_root: &'r Utf8Path,
     /// One identity map per role, indexed by `PathRole as usize`.
     workspace_uris: [FxHashMap<Utf8PathBuf, String>; 2],
@@ -47,6 +50,7 @@ pub(crate) struct Capture<'p, 'r> {
     constructor_owners: FxHashSet<Symbol<'p>>,
     types: FxHashMap<Type<'p>, TypeId>,
     type_work: Vec<Type<'p>>,
+    reused_well_known: FxHashSet<nts_semantic_schema::WellKnownSymbol>,
     signatures: FxHashMap<(Signature<'p>, bool), SignatureId>,
     type_budget_exhausted: bool,
     #[cfg(test)]
@@ -63,35 +67,48 @@ impl<'p, 'r> Capture<'p, 'r> {
         semantics: nts_frontend_tsrs::ProjectSemantics,
     ) -> Result<Self, SnapshotError> {
         let roots: FxHashSet<&Utf8Path> = semantics.root_files.iter().map(AsRef::as_ref).collect();
-        let mut capture = Self {
-            snapshot: SemanticSnapshot {
-                schema_version: SCHEMA_VERSION,
-                semantics: nts_semantic_schema::ProjectSemantics {
-                    use_define_for_class_fields: semantics.use_define_for_class_fields,
-                    experimental_decorators: semantics.experimental_decorators,
-                    emit_decorator_metadata: semantics.emit_decorator_metadata,
-                    verbatim_module_syntax: semantics.verbatim_module_syntax,
-                    preserve_const_enums: semantics.preserve_const_enums,
-                    isolated_modules: semantics.isolated_modules,
-                    strict: semantics.strict,
-                    strict_null_checks: semantics.strict_null_checks,
-                    no_implicit_any: semantics.no_implicit_any,
-                    strict_function_types: semantics.strict_function_types,
-                    strict_bind_call_apply: semantics.strict_bind_call_apply,
-                    strict_property_initialization: semantics.strict_property_initialization,
-                    strict_builtin_iterator_return: semantics.strict_builtin_iterator_return,
-                    no_implicit_this: semantics.no_implicit_this,
-                    use_unknown_in_catch_variables: semantics.use_unknown_in_catch_variables,
-                    always_strict: semantics.always_strict,
-                    no_unchecked_indexed_access: semantics.no_unchecked_indexed_access,
-                    exact_optional_property_types: semantics.exact_optional_property_types,
-                    disabled_strict_sources: strict_option_sources(
-                        project_root,
-                        semantics.disabled_strict_sources,
-                    )?,
-                },
-                ..SemanticSnapshot::default()
+        let snapshot = SemanticSnapshot {
+            schema_version: SCHEMA_VERSION,
+            semantics: nts_semantic_schema::ProjectSemantics {
+                use_define_for_class_fields: semantics.use_define_for_class_fields,
+                experimental_decorators: semantics.experimental_decorators,
+                emit_decorator_metadata: semantics.emit_decorator_metadata,
+                verbatim_module_syntax: semantics.verbatim_module_syntax,
+                preserve_const_enums: semantics.preserve_const_enums,
+                isolated_modules: semantics.isolated_modules,
+                strict: semantics.strict,
+                strict_null_checks: semantics.strict_null_checks,
+                no_implicit_any: semantics.no_implicit_any,
+                strict_function_types: semantics.strict_function_types,
+                strict_bind_call_apply: semantics.strict_bind_call_apply,
+                strict_property_initialization: semantics.strict_property_initialization,
+                strict_builtin_iterator_return: semantics.strict_builtin_iterator_return,
+                no_implicit_this: semantics.no_implicit_this,
+                use_unknown_in_catch_variables: semantics.use_unknown_in_catch_variables,
+                always_strict: semantics.always_strict,
+                no_unchecked_indexed_access: semantics.no_unchecked_indexed_access,
+                exact_optional_property_types: semantics.exact_optional_property_types,
+                disabled_strict_sources: strict_option_sources(
+                    project_root,
+                    semantics.disabled_strict_sources,
+                )?,
             },
+            ..SemanticSnapshot::default()
+        };
+        Self::extend(project_root, files, &roots, snapshot)
+    }
+
+    pub(crate) fn extend(
+        project_root: &'r Utf8Path,
+        files: impl IntoIterator<Item = File<'p>>,
+        roots: &FxHashSet<&Utf8Path>,
+        snapshot: SemanticSnapshot,
+    ) -> Result<Self, SnapshotError> {
+        let mut capture = Self {
+            first_node: snapshot.nodes.len(),
+            first_module: snapshot.modules.len(),
+            first_type: snapshot.types.len(),
+            snapshot,
             project_root,
             workspace_uris: Default::default(),
             #[cfg(test)]
@@ -107,52 +124,118 @@ impl<'p, 'r> Capture<'p, 'r> {
             constructor_owners: FxHashSet::default(),
             types: FxHashMap::default(),
             type_work: Vec::new(),
+            reused_well_known: FxHashSet::default(),
             signatures: FxHashMap::default(),
             type_budget_exhausted: false,
             #[cfg(test)]
             type_query_trace: Vec::new(),
         };
-        for file in files {
-            let source = SourceId(arena_index(capture.snapshot.sources.len())?);
-            let tree = crate::native_ast::capture(file, source)?;
-            let context = capture.intern_declaration_source(file, Some(&tree.tree))?;
-            capture.snapshot.source_contexts.insert(source, context);
-            let base = arena_index(capture.snapshot.nodes.len())?;
+        let previously_captured = if capture.first_module == 0 {
+            FxHashMap::default()
+        } else {
             capture
                 .snapshot
-                .nodes
-                .extend(tree.tree.nodes.into_iter().map(|mut node| {
-                    node.parent = node.parent.map(|id| NodeId(id.0 + base));
-                    for child in &mut node.children {
-                        child.0 += base;
-                    }
-                    node
-                }));
-            capture.snapshot.diagnostics.extend(tree.tree.diagnostics);
-            capture.native_nodes.extend(tree.native_nodes);
-            for (native, local) in tree.by_node {
-                capture.nodes.insert(native, NodeId(local.0 + base));
-            }
-            let uri = capture.workspace_uri(file.path(), PathRole::File)?;
-            capture.snapshot.sources.push(SourceFile {
-                uri,
-                display_path: file.path().to_owned(),
-                digest: tree.tree.digest,
-                rewritten_by: None,
-                rewritten_map: Vec::new(),
-                root: roots.contains(file.path()),
-                bundled: None,
-            });
-            capture.files.push((file, NodeId(base)));
-            capture.snapshot.modules.push(ModuleRecord {
-                file: source,
-                root: NodeId(base),
-                imports: Vec::new(),
-                exports: Vec::new(),
-            });
+                .modules
+                .iter()
+                .filter_map(|module| {
+                    let source = &capture.snapshot.sources[module.file.0 as usize];
+                    source
+                        .bundled
+                        .as_ref()
+                        .map(|_| (source.display_path.clone(), module.root))
+                })
+                .collect()
+        };
+        for file in files {
+            capture.add_file(file, roots, previously_captured.get(file.path()).copied())?;
         }
-        capture.queries = queries::for_nodes(&capture.snapshot, &capture.native_nodes);
+        capture.queries =
+            queries::for_nodes(&capture.snapshot, capture.first_node, &capture.native_nodes);
         Ok(capture)
+    }
+
+    fn add_file(
+        &mut self,
+        file: File<'p>,
+        roots: &FxHashSet<&Utf8Path>,
+        previous: Option<NodeId>,
+    ) -> Result<(), SnapshotError> {
+        let source = SourceId(arena_index(self.snapshot.sources.len())?);
+        let tree = crate::native_ast::capture(file, source)?;
+        if let Some(previous) = previous {
+            return self.remap_bundled_file(file, previous, tree);
+        }
+        let context = self.intern_declaration_source(file, Some(&tree.tree))?;
+        self.snapshot.source_contexts.insert(source, context);
+        let base = arena_index(self.snapshot.nodes.len())?;
+        self.snapshot
+            .nodes
+            .extend(tree.tree.nodes.into_iter().map(|mut node| {
+                node.parent = node.parent.map(|id| NodeId(id.0 + base));
+                for child in &mut node.children {
+                    child.0 += base;
+                }
+                node
+            }));
+        self.snapshot.diagnostics.extend(tree.tree.diagnostics);
+        self.native_nodes.extend(tree.native_nodes);
+        for (native, local) in tree.by_node {
+            self.nodes.insert(native, NodeId(local.0 + base));
+        }
+        let uri = self.workspace_uri(file.path(), PathRole::File)?;
+        self.snapshot.sources.push(SourceFile {
+            uri,
+            display_path: file.path().to_owned(),
+            digest: tree.tree.digest,
+            rewritten_by: None,
+            rewritten_map: Vec::new(),
+            root: roots.contains(file.path()),
+            bundled: None,
+        });
+        self.files.push((file, NodeId(base)));
+        self.snapshot.modules.push(ModuleRecord {
+            file: source,
+            root: NodeId(base),
+            imports: Vec::new(),
+            exports: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// A later dependency can import a shared file already captured by an
+    /// earlier provider project. Its native nodes have new keys. Reattach
+    /// their declarations to the existing owned syntax without querying
+    /// their graph again or adding another module to evaluate.
+    fn remap_bundled_file(
+        &mut self,
+        file: File<'p>,
+        root: NodeId,
+        tree: crate::native_ast::Captured<'p>,
+    ) -> Result<(), SnapshotError> {
+        let source_id = self.snapshot.nodes[root.0 as usize].origin.location.file;
+        let context = self.snapshot.source_contexts[&source_id];
+        let source = &self.snapshot.declaration_sources[context.0 as usize];
+        if source.project != file.project_config_path()
+            || source.digest != tree.tree.digest
+            || source.utf16_len != tree.tree.nodes[0].origin.location.span.end
+        {
+            return Err(SnapshotError::Project(format!(
+                "a later provider loaded {} with a different declaration context",
+                file.path()
+            )));
+        }
+        self.declaration_source_ids.insert(file.root(), context);
+        for (native, local) in tree.by_node {
+            self.nodes.insert(native, NodeId(root.0 + local.0));
+        }
+        Ok(())
+    }
+
+    fn native_node(&self, id: NodeId) -> Option<Node<'p>> {
+        self.native_nodes
+            .get((id.0 as usize).checked_sub(self.first_node)?)
+            .copied()
+            .flatten()
     }
 
     fn workspace_uri(&mut self, path: &Utf8Path, role: PathRole) -> Result<String, SnapshotError> {
@@ -170,20 +253,32 @@ impl<'p, 'r> Capture<'p, 'r> {
 
     pub(crate) fn finish(mut self) -> Result<SemanticSnapshot, SnapshotError> {
         self.resolve_symbols()?;
-        crate::link::modules(&mut self.snapshot);
+        crate::link::modules_from(&mut self.snapshot, self.first_module);
         self.capture_node_types()?;
         self.capture_calls_and_constants()?;
-        let seeds = nts_semantic_schema::reachability::for_frontend(&self.snapshot).seeds();
+        let seeds = nts_semantic_schema::reachability::for_frontend_modules(
+            &self.snapshot,
+            self.first_module,
+            self.first_node,
+        )
+        .seeds();
         self.expand_types(seeds)?;
         self.resolve_symbol_edges()?;
-        self.snapshot.bound_types = crate::bindings::bound_types(&self.snapshot);
-        self.snapshot.validate()?;
+        let bound =
+            crate::bindings::bound_types_from(&self.snapshot, self.first_node, self.first_type);
+        if self.first_node == 0 {
+            self.snapshot.bound_types = bound;
+            self.snapshot.validate()?;
+        } else {
+            self.snapshot.bound_types.extend(bound);
+        }
         Ok(self.snapshot)
     }
 
     /// Planning borrows this capture's syntax instead of decoding every file
     /// again. When it adds no roots, `finish` consumes this exact arena.
     pub(crate) fn world(&self, has_node_timers: bool) -> crate::planning::SourceWorld<'_> {
+        debug_assert_eq!(self.first_node, 0);
         crate::planning::SourceWorld {
             has_node_timers,
             nodes: &self.snapshot.nodes,

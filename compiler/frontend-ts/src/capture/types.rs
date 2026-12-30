@@ -10,6 +10,17 @@ impl<'p> Capture<'p, '_> {
         if let Some(id) = self.types.get(&ty) {
             return Ok(*id);
         }
+        let well_known = ty.well_known_symbol();
+        if let Some(known) = well_known
+            && let Some(&id) = self.snapshot.well_known_symbols.get(&known)
+            && (id.0 as usize) < self.first_type
+        {
+            if !self.reused_well_known.insert(known) {
+                return Err(duplicate_well_known(known));
+            }
+            self.types.insert(ty, id);
+            return Ok(id);
+        }
         let symbol = match ty.symbol() {
             Some(symbol)
                 if !symbol.classification().type_literal
@@ -34,13 +45,11 @@ impl<'p> Capture<'p, '_> {
         self.snapshot.types.push(TypeRecord { kind, symbol });
         self.types.insert(ty, id);
         self.type_work.push(ty);
-        if let Some(well_known) = ty.well_known_symbol()
+        if let Some(well_known) = well_known
             && let Some(previous) = self.snapshot.well_known_symbols.insert(well_known, id)
             && previous != id
         {
-            return Err(SnapshotError::Project(format!(
-                "the native checker supplied two identities for {well_known:?}"
-            )));
+            return Err(duplicate_well_known(well_known));
         }
         Ok(id)
     }
@@ -65,12 +74,19 @@ impl<'p> Capture<'p, '_> {
                 continue;
             };
             let ty = self.intern_type(node.ty())?;
-            self.snapshot
-                .node_types
-                .insert(nts_semantic_schema::NodeId(arena_index(index)?), ty);
+            self.snapshot.node_types.insert(
+                nts_semantic_schema::NodeId(arena_index(self.first_node + index)?),
+                ty,
+            );
         }
         Ok(())
     }
+}
+
+fn duplicate_well_known(known: nts_semantic_schema::WellKnownSymbol) -> SnapshotError {
+    SnapshotError::Project(format!(
+        "the native checker supplied two identities for {known:?}"
+    ))
 }
 
 /// Absence means a structured graph is needed. Other is deliberately a real

@@ -18,22 +18,15 @@ impl<'p> Capture<'p, '_> {
             return Ok(*id);
         }
         let declarations: Vec<_> = symbol.declarations().collect();
-        let mut declaration_sites = Vec::with_capacity(declarations.len());
-        for &node in &declarations {
-            if let Some(site) = self.declaration_site(node)? {
-                declaration_sites.push(site);
-            }
-        }
-        declaration_sites.sort_unstable();
-        declaration_sites.dedup();
-        let mut captured: Vec<_> = declarations
-            .iter()
-            .filter_map(|node| self.nodes.get(node).copied())
-            .collect();
-        captured.sort_unstable();
-        captured.dedup();
+        let (declaration_sites, captured) = self.symbol_declarations(&declarations)?;
         let classification = symbol.classification();
         let global = symbol.global_bindings();
+        let flags = schema_flags(classification, global);
+        if let Some(previous) = self.previous_provider_symbol(&captured, &declaration_sites, flags)
+        {
+            self.symbols.insert(symbol, previous);
+            return Ok(previous);
+        }
         let native_supplier = captured.iter().any(|node| {
             self.snapshot.nodes[node.0 as usize]
                 .native
@@ -94,7 +87,7 @@ impl<'p> Capture<'p, '_> {
                 }
             }),
             name: PropertyKey::Name(String::new()),
-            flags: schema_flags(classification, global),
+            flags,
             declarations: captured,
             declaration_sites,
             ty: None,
@@ -112,6 +105,47 @@ impl<'p> Capture<'p, '_> {
         }
         self.snapshot.symbols[id.0 as usize].name = name;
         Ok(id)
+    }
+
+    fn symbol_declarations(
+        &mut self,
+        declarations: &[nts_frontend_tsrs::Node<'p>],
+    ) -> Result<(Vec<nts_semantic_schema::DeclarationSite>, Vec<NodeId>), SnapshotError> {
+        let mut declaration_sites = Vec::with_capacity(declarations.len());
+        for &node in declarations {
+            if let Some(site) = self.declaration_site(node)? {
+                declaration_sites.push(site);
+            }
+        }
+        declaration_sites.sort_unstable();
+        declaration_sites.dedup();
+        let mut captured: Vec<_> = declarations
+            .iter()
+            .filter_map(|node| self.nodes.get(node).copied())
+            .collect();
+        captured.sort_unstable();
+        captured.dedup();
+        Ok((declaration_sites, captured))
+    }
+
+    fn previous_provider_symbol(
+        &self,
+        captured: &[NodeId],
+        declaration_sites: &[nts_semantic_schema::DeclarationSite],
+        flags: SymbolFlags,
+    ) -> Option<SymbolId> {
+        if let Some(&first) = captured.first()
+            && captured
+                .iter()
+                .all(|node| (node.0 as usize) < self.first_node)
+            && let Some(previous) = self.snapshot.nodes[first.0 as usize].symbol
+            && let record = &self.snapshot.symbols[previous.0 as usize]
+            && record.flags == flags
+            && record.declaration_sites == declaration_sites
+        {
+            return Some(previous);
+        }
+        None
     }
 
     pub(super) fn property_key(
@@ -171,11 +205,12 @@ impl<'p> Capture<'p, '_> {
         // The vector is arena/visitor order. The identity map is never iterated
         // to choose which symbol gets the next serialized ID.
         let mut members = Vec::new();
-        for index in 0..self.native_nodes.len() {
-            if !self.queries[index].symbols {
+        for local in 0..self.native_nodes.len() {
+            let index = self.first_node + local;
+            if !self.queries[local].symbols {
                 continue;
             }
-            if let Some(node) = self.native_nodes[index]
+            if let Some(node) = self.native_nodes[local]
                 && let Some(symbol) = node.symbol()
             {
                 let resolved = self.intern_symbol(symbol)?;
@@ -254,7 +289,7 @@ impl<'p> Capture<'p, '_> {
                     let name = semantic_name(exported.name)?;
                     exports.push((name, self.intern_symbol(exported.symbol)?));
                 }
-                self.snapshot.modules[index].exports = exports;
+                self.snapshot.modules[self.first_module + index].exports = exports;
             }
         }
         self.resolve_symbol_edges()
@@ -266,6 +301,9 @@ impl<'p> Capture<'p, '_> {
     fn capture_ambient_key_members(&mut self) -> Result<(), SnapshotError> {
         let mut accesses = FxHashSet::default();
         for &reference in self.snapshot.ambient_values.keys() {
+            if (reference.0 as usize) < self.first_node {
+                continue;
+            }
             let mut child = reference;
             while let Some(parent) = self.snapshot.nodes[child.0 as usize].parent {
                 let record = &self.snapshot.nodes[parent.0 as usize];
@@ -281,8 +319,9 @@ impl<'p> Capture<'p, '_> {
         let mut accesses: Vec<_> = accesses.into_iter().collect();
         accesses.sort_unstable();
         for (access, key) in accesses {
-            if let Some(member) =
-                self.native_nodes[key.0 as usize].and_then(nts_frontend_tsrs::Node::checked_member)
+            if let Some(member) = self
+                .native_node(key)
+                .and_then(nts_frontend_tsrs::Node::checked_member)
             {
                 self.snapshot.nodes[access.0 as usize].symbol = Some(self.intern_symbol(member)?);
             }

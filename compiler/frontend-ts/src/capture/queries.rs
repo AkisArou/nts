@@ -11,6 +11,7 @@ pub(super) struct Queries {
 
 pub(super) fn for_nodes(
     snapshot: &SemanticSnapshot,
+    first_node: usize,
     native_nodes: &[Option<Node<'_>>],
 ) -> Vec<Queries> {
     let mut queries = vec![
@@ -18,10 +19,10 @@ pub(super) fn for_nodes(
             symbols: true,
             types: true
         };
-        snapshot.nodes.len()
+        native_nodes.len()
     ];
     let mut pending = Vec::new();
-    for (index, node) in snapshot.nodes.iter().enumerate() {
+    for (index, node) in snapshot.nodes.iter().enumerate().skip(first_node) {
         if matches!(
             node.kind,
             NodeKind::Syntax(
@@ -35,7 +36,7 @@ pub(super) fn for_nodes(
             pending.extend(node.children.first().map(|id| (*id, true)));
         }
         let phase_import = node.kind == NodeKind::Syntax(syntax::META_PROPERTY)
-            && native_nodes[index].is_some_and(|native| {
+            && native_nodes[index - first_node].is_some_and(|native| {
                 matches!(
                     native.attributes().meta_property,
                     Some(MetaProperty::ImportSource | MetaProperty::ImportDefer)
@@ -58,10 +59,11 @@ pub(super) fn for_nodes(
     }
     while let Some((id, symbols)) = pending.pop() {
         let index = id.0 as usize;
-        let previous = queries[index];
-        queries[index].symbols &= symbols;
-        queries[index].types = false;
-        if previous.types || previous.symbols != queries[index].symbols {
+        let query = &mut queries[index - first_node];
+        let previous = *query;
+        query.symbols &= symbols;
+        query.types = false;
+        if previous.types || previous.symbols != query.symbols {
             pending.extend(
                 snapshot.nodes[index]
                     .children

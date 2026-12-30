@@ -1621,16 +1621,18 @@ fn capture_project_for(
     names: Option<&[String]>,
     entry: Option<&Utf8Path>,
 ) -> Result<nts_semantic_schema::SemanticSnapshot> {
-    let snapshot = source.snapshot_for_compilation(tsconfig)?;
-    let uris = entry.map_or_else(
-        || tsconfig.entry_uris(&snapshot),
-        |path| nts_frontend_ts::entry_uris_for(&[path.to_owned()], &snapshot),
-    );
-    let roots = nts_build::source_builtins::SourceRoots {
-        entry_uris: &uris,
-        exported_names: names,
-    };
-    let snapshot = nts_build::source_builtins::bind(source, tsconfig, snapshot, target, roots)?;
+    let snapshot = nts_build::source_builtins::capture(
+        source,
+        tsconfig,
+        target,
+        |snapshot| {
+            entry.map_or_else(
+                || tsconfig.entry_uris(snapshot),
+                |path| nts_frontend_ts::entry_uris_for(&[path.to_owned()], snapshot),
+            )
+        },
+        names,
+    )?;
     let snapshot = record_compilation(snapshot, tsconfig)?;
     let rejected = hir::project_policy::strict_rejections(&snapshot);
     if !rejected.is_empty() {

@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap;
 /// Edges are in source order, deduplicated, because evaluation order depends on
 /// the order a module's imports appear and a set would be discarding the
 /// answer.
-pub(crate) fn modules(snapshot: &mut SemanticSnapshot) {
+pub(crate) fn modules_from(snapshot: &mut SemanticSnapshot, first_module: usize) {
     // Keyed by each module's own *symbol*, taken from its root node.
     //
     // The first version keyed on the symbol's declaration node instead, and it
@@ -39,6 +39,9 @@ pub(crate) fn modules(snapshot: &mut SemanticSnapshot) {
         .iter()
         .enumerate()
         .filter_map(|(at, module)| {
+            if at < first_module && snapshot.sources[module.file.0 as usize].bundled.is_none() {
+                return None;
+            }
             let symbol = snapshot.nodes.get(module.root.0 as usize)?.symbol?;
             Some((symbol, ModuleId(u32::try_from(at).unwrap_or(u32::MAX))))
         })
@@ -46,12 +49,13 @@ pub(crate) fn modules(snapshot: &mut SemanticSnapshot) {
     let mut starts: Vec<u32> = snapshot
         .modules
         .iter()
+        .skip(first_module)
         .map(|module| module.root.0)
         .collect();
     starts.sort_unstable();
     let total = u32::try_from(snapshot.nodes.len()).unwrap_or(u32::MAX);
 
-    for at in 0..snapshot.modules.len() {
+    for at in first_module..snapshot.modules.len() {
         let start = snapshot.modules[at].root.0;
         // A module owns the nodes from its root up to the next module's.
         let end = starts

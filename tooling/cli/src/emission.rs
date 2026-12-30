@@ -192,14 +192,13 @@ impl hir::ReplayCapture for super::CompilationProject {
         // This capture is for attribution only. The first capture already
         // recorded the compilation's dependency resolution and diagnostics.
         let mut frontend = frontend_for(self).ok()?;
-        let snapshot = frontend.snapshot_for_compilation(self).ok()?;
         let profile = super::providers::requested_profile();
-        let snapshot = nts_build::source_builtins::bind(
+        let snapshot = nts_build::source_builtins::capture(
             &mut frontend,
             self,
-            snapshot,
             super::bare_source_target(&profile),
-            nts_build::source_builtins::SourceRoots::default(),
+            |_| Vec::new(),
+            None,
         )
         .ok()?;
         (!snapshot.has_errors() && hir::project_policy::strict_rejections(&snapshot).is_empty())

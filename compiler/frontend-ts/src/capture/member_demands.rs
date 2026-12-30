@@ -131,7 +131,7 @@ impl<'p> Capture<'p, '_> {
         // This scan performs no checker query and adds no source root.
         for (index, node) in self.native_nodes.iter().enumerate() {
             let Some(node) = *node else { continue };
-            let kind = self.snapshot.nodes[index].kind;
+            let kind = self.snapshot.nodes[self.first_node + index].kind;
             match kind {
                 NodeKind::Syntax(syntax::FOR_OF_STATEMENT) => {
                     if let Some(source) = node.child(C::ForInOrOfStatementExpression) {

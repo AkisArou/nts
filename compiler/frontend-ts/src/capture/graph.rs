@@ -19,6 +19,13 @@ impl<'p> Capture<'p, '_> {
         self.expand_types_with_allowance(seeds, allowance)
     }
 
+    /// Captured well-known types from an earlier checker are already complete.
+    fn queued_native_type(&self, id: TypeId) -> Option<nts_frontend_tsrs::Type<'p>> {
+        (id.0 as usize)
+            .checked_sub(self.first_type)
+            .map(|index| self.type_work[index])
+    }
+
     fn expand_types_with_allowance(
         &mut self,
         seeds: Vec<TypeId>,
@@ -28,7 +35,7 @@ impl<'p> Capture<'p, '_> {
         // behind one callable type. Follow only their already-owned syntax
         // edges when that callable is actually reached, through the same
         // charged expansion queue as every other type dependency.
-        let native_parameters = native_parameter_demands(&self.snapshot)?;
+        let native_parameters = native_parameter_demands(&self.snapshot, self.first_node)?;
         let mut work = seeds;
         let mut members = self.member_demands(&mut work);
         let mut expanded = FxHashSet::default();
@@ -59,7 +66,9 @@ impl<'p> Capture<'p, '_> {
             if storage_id.is_none() {
                 next += 1;
             }
-            let ty = self.type_work[id.0 as usize];
+            let Some(ty) = self.queued_native_type(id) else {
+                continue;
+            };
             // Protocol requirements can reach an already expanded owner via
             // a union, constraint or iterator factory's return. Reopen that
             // same slot, under the same service budget, only for new demand.
@@ -606,10 +615,11 @@ impl<'p> Capture<'p, '_> {
 /// shallow. Discovery order follows source nodes and written parameters.
 fn native_parameter_demands(
     snapshot: &nts_semantic_schema::SemanticSnapshot,
+    first_node: usize,
 ) -> Result<FxHashMap<TypeId, Vec<TypeId>>, SnapshotError> {
     let mut demands: FxHashMap<TypeId, Vec<TypeId>> = FxHashMap::default();
     let mut seen = FxHashSet::default();
-    for (index, node) in snapshot.nodes.iter().enumerate() {
+    for (index, node) in snapshot.nodes.iter().enumerate().skip(first_node) {
         if !matches!(
             node.kind,
             NodeKind::Syntax(syntax::METHOD_SIGNATURE | syntax::METHOD_DECLARATION)

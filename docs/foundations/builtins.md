@@ -190,8 +190,9 @@ providers: { "es:Intl": { use: "@nts/ecmascript", options: { locales: ["en", "el
    feature the target lacks become constants, and the branch they rule out is
    pruned (decision 7, G3); `globalThis` itself is deferred (L24).
    `features.rs` already does this for helpers.
-7. **Provider modules join the program** through the frontend's hook for added
-   files, and are checked once more. The hook gets a compile-time tripwire.
+7. **Provider modules join the captured graph.** The frontend checks the selected
+   bundled sources in a private TypeScript project. Reached calls inside those
+   sources can select further providers until the graph is closed.
 
 **A provider with no record is experimental.** Its manifest claim is the
 whole of its coverage and its `requires` the whole of its closure, and every
@@ -201,10 +202,12 @@ override (decision 6) selects only a recorded provider. No provider has a
 record yet.
 
 **Source calls.** The checked reach walk identifies a direct call by
-its library declaration and member path. When the catalogue selects a source
-provider, its bundled modules join the frontend project. The frontend checks
-the new world and the binding verifies the selected calls and overloads before
-lowering. A module exports the global's function under its name. For
+its library declaration and member path. The frontend keeps the application's
+checked calls, roots and ambient declarations. It appends the checked provider
+modules and links the calls to the selected exports before lowering. Each
+provider project has its own libraries and includes only its bundled source
+closure. Diagnostics in that closure report an internal provider error.
+A module exports the global's function under its name. For
 operations on a compiler-owned layout the module exports qualified functions
 such as `Date$UTC` or `Date$prototype$getUTCDay`. Instance entries receive the
 layout's representation before the written arguments. A selected call lowers

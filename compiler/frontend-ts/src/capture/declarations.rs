@@ -36,6 +36,17 @@ impl<'p> Capture<'p, '_> {
             digest,
             utf16_len,
         };
+        if self.first_node != 0
+            && let Some(index) = self
+                .snapshot
+                .declaration_sources
+                .iter()
+                .position(|old| *old == source)
+        {
+            let id = DeclarationSourceId(arena_index(index)?);
+            self.declaration_source_ids.insert(file.root(), id);
+            return Ok(id);
+        }
         let id = DeclarationSourceId(arena_index(self.snapshot.declaration_sources.len())?);
         self.snapshot.declaration_sources.push(source);
         self.declaration_source_ids.insert(file.root(), id);

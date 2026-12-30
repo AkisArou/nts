@@ -356,17 +356,10 @@ pub fn capture_snapshot(tsconfig: &Utf8Path) -> Result<nts_semantic_schema::Sema
     let cwd = Utf8PathBuf::from_path_buf(std::env::current_dir()?)
         .map_err(|_| anyhow::anyhow!("the benchmark directory is not UTF-8"))?;
     let mut source = Frontend::new(cwd).with_checkers(std::num::NonZeroU16::MIN);
-    let snapshot = source
-        .snapshot_for_compilation(tsconfig)
-        .with_context(|| format!("capturing {tsconfig}"))?;
     let target = nts_build::source_builtins::SourceTarget::host("c");
-    let snapshot = nts_build::source_builtins::bind(
-        &mut source,
-        tsconfig,
-        snapshot,
-        target,
-        nts_build::source_builtins::SourceRoots::default(),
-    )?;
+    let snapshot =
+        nts_build::source_builtins::capture(&mut source, tsconfig, target, |_| Vec::new(), None)
+            .with_context(|| format!("capturing {tsconfig}"))?;
     if snapshot.has_errors() {
         // Every error where it is: a corpus captured as one program would
         // otherwise name its configuration and never the case that failed.
