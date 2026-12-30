@@ -518,26 +518,38 @@ impl FuncBuilder<'_> {
     }
 
     fn lower_class_keys(&mut self, class: NodeId) -> Result<(), Diagnostic> {
+        let prototype = self.static_named_prototype(class);
         for member in self.children(class) {
-            let Some(key) = self.computed_class_member_key(member) else {
-                continue;
-            };
-            if self.names_one_member(key) {
-                continue;
+            if let Some(key) = self.computed_class_member_key(member) {
+                self.lower_class_key(member, key)?;
             }
-            if let Some(name) = self.sequenced_class_key(key) {
-                self.lower_selected_public_key(key, &name)?;
-                if self.is_terminated() {
-                    break;
-                }
-                continue;
+            if self.is_terminated() {
+                break;
             }
-            if self.ambient_in_operand(key).is_some() {
-                self.lower_expression(key)?;
+            // The constructor's prototype cannot be redefined. This member
+            // fails before any following key or static initializer runs.
+            if prototype == Some(member) {
+                return self.throw_provided_error(
+                    member,
+                    "TypeError",
+                    "Classes may not have a static property named 'prototype'",
+                );
             }
-            return Err(self.unsupported(member, "a member whose name the program computes"));
         }
         Ok(())
+    }
+
+    fn lower_class_key(&mut self, member: NodeId, key: NodeId) -> Result<(), Diagnostic> {
+        if self.names_one_member(key) {
+            return Ok(());
+        }
+        if let Some(name) = self.sequenced_class_key(key) {
+            return self.lower_selected_public_key(key, &name).map(drop);
+        }
+        if self.ambient_in_operand(key).is_some() {
+            self.lower_expression(key)?;
+        }
+        Err(self.unsupported(member, "a member whose name the program computes"))
     }
 
     pub(super) fn computed_class_member_key(&self, member: NodeId) -> Option<NodeId> {
@@ -618,19 +630,6 @@ impl FuncBuilder<'_> {
         self.lower_class_keys(class)?;
         if self.is_terminated() {
             return Ok(());
-        }
-        // **A static member named `prototype` throws before any of them runs**:
-        // the constructor's own `prototype` is neither writable nor
-        // configurable, so the class cannot be defined, and node throws while
-        // defining it -- for a method as for a field, and before the first
-        // static initializer or block. The loop below stops at the terminated
-        // block, as it does for a static element that throws.
-        if let Some(member) = self.static_named_prototype(class) {
-            self.throw_provided_error(
-                member,
-                "TypeError",
-                "Classes may not have a static property named 'prototype'",
-            )?;
         }
         for member in self.children(class) {
             // **A static element that throws ends the class's evaluation there.**
