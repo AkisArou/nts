@@ -177,7 +177,7 @@ impl FuncBuilder<'_> {
             }
             handled.push(node);
         }
-        if !self.printers.at(node).is_empty() {
+        if !self.printers.at(node).is_empty() || self.calls_empty_callback(node) {
             return self.check_child_calls(node, handled, deferred);
         }
         if self.invocation(node).is_some() && self.calls_compiled_code(node) {
@@ -838,7 +838,11 @@ impl FuncBuilder<'_> {
     /// a closure aborts by name instead of losing the `throw`. Measured at **0
     /// reachable entries** across all 29 runtime corpora.
     pub(super) fn a_raising_body_carries_this_call(&self, id: NodeId) -> Result<(), Diagnostic> {
-        if !self.raises || self.tested_for_a_raise(id) || erased_calls::inline_method(self, id) {
+        if !self.raises
+            || self.tested_for_a_raise(id)
+            || erased_calls::inline_method(self, id)
+            || self.calls_empty_callback(id)
+        {
             return Ok(());
         }
         let construction = an_inlined_construction(self, id);

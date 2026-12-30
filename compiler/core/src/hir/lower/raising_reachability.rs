@@ -1070,6 +1070,7 @@ pub(super) fn a_copy_can_contain(
     // Both checks raise in the current body and have no raising entry to name.
     if probe.array_constructor_may_raise(call)
         || probe.data_view_property_can_raise(call)
+        || probe.calls_empty_callback(call)
         || super::string_lengths::a_call_can_exceed_length(probe, call)
         || !a_call_that_can_raise(snapshot, probe, throwing, call)
     {
@@ -1192,6 +1193,7 @@ pub(super) fn a_call_that_can_raise(
 ) -> bool {
     if probe.array_constructor_may_raise(call)
         || probe.data_view_property_can_raise(call)
+        || probe.calls_empty_callback(call)
         || super::string_lengths::a_call_can_exceed_length(probe, call)
         || !probe.implicit_iterator_callees(call).is_empty()
         || probe.iterators.close_can_raise(call)

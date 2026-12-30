@@ -146,6 +146,25 @@ pub(super) fn unshared_name(
 
 /// The type a module-scope binding takes when it holds an arrow.
 ///
+/// A declaration without an initializer can hold closures of its declared
+/// signature. Their captures belong to their own layouts, which extend it.
+pub(super) fn late_callback_type(
+    probe: &FuncBuilder,
+    declaration: NodeId,
+    name: NodeId,
+) -> Option<super::TypeId> {
+    use nts_semantic_schema::VariableKind::{Let, Var};
+    if probe.kind_of(declaration) != Some(syntax::VARIABLE_DECLARATION)
+        || !matches!(probe.variable_kind(declaration), Some(Let | Var))
+        || !matches!(probe.child_slots::<4>(declaration), Some([_, _, _, None]))
+        || !probe.is_module_scope(declaration)
+    {
+        return None;
+    }
+    let ty = *probe.snapshot.node_types.get(&name)?;
+    super::signature_key(probe.snapshot, ty).map(|_| ty)
+}
+
 /// A `const f = (x) => x * 2` holds the *closure* the arrow becomes, not a
 /// value of its function type. Those are two different objects with two
 /// different layouts, and typing the global by the declaration produced a slot

@@ -242,7 +242,10 @@ impl FuncBuilder<'_> {
         let asks = use_ == crate::hir::claims::Use::Asks || accepts_undefined;
         let origin = self.origin(id);
         let Some(flag) = unassigned.flag else {
-            if !asks && let Some(absent) = self.absence_of(id, read) {
+            if !asks
+                && !self.reads_a_late_callee(id)
+                && let Some(absent) = self.absence_of(id, read)
+            {
                 let ready = self.push(
                     OpKind::Unary {
                         op: super::UnOp::Not,
@@ -273,6 +276,24 @@ impl FuncBuilder<'_> {
             return super::claimed_reads::narrowed(self, id, erased);
         }
         Ok(erased)
+    }
+
+    fn reads_a_late_callee(&self, read: NodeId) -> bool {
+        let mut callee = read;
+        while let Some(parent) = self.syntactic_parent(callee) {
+            if self.kind_of(parent) == Some(syntax::PARENTHESIZED_EXPRESSION) {
+                callee = parent;
+                continue;
+            }
+            return self
+                .call_site(parent)
+                .is_some_and(|site| site.callee == callee)
+                && self
+                    .initialization
+                    .unassigned_callback(self, read)
+                    .is_some();
+        }
+        false
     }
 
     /// A store to a module binding with an assigned flag sets it: any store,

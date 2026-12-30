@@ -351,6 +351,23 @@ impl Analysis {
         self.never_stored.contains(&symbol) || self.unassigned_reads.contains(&(at, symbol))
     }
 
+    /// The binding and source spelling of a callable slot that may be empty
+    /// at this load. Source effects and call lowering share the same answer.
+    pub(super) fn unassigned_callback(
+        &self,
+        probe: &FuncBuilder,
+        read: NodeId,
+    ) -> Option<(u32, NodeId)> {
+        let read = probe.through_parentheses(read);
+        let symbol = identifier_binding(probe, read)?;
+        if !self.may_read_unassigned(read, symbol) || probe.stored_before(read, symbol) {
+            return None;
+        }
+        let binding = self.bindings.get(&symbol)?;
+        super::module_binding_types::late_callback_type(probe, binding.declaration, binding.name)?;
+        Some((symbol, binding.name))
+    }
+
     /// An early access can read a var or write it. In either case its
     /// initializer has to run at the declaration.
     pub(super) fn accessed_before_declaration(&self, symbol: u32) -> bool {
@@ -1685,6 +1702,12 @@ fn preserve_synthesized_throws(
         let throws = match kind {
             syntax::AS_EXPRESSION | syntax::NON_NULL_EXPRESSION => {
                 super::assertions::can_throw(probe, at)
+            }
+            syntax::CALL_EXPRESSION => {
+                !probe.is_optional_call(at)
+                    && probe.call_site(at).is_some_and(|site| {
+                        analysis.unassigned_callback(probe, site.callee).is_some()
+                    })
             }
             syntax::PREFIX_UNARY_EXPRESSION => probe.plus_of_a_bigint(at),
             syntax::IDENTIFIER => super::snapshot_queries::unresolved_reference(probe, at),

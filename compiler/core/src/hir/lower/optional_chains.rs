@@ -557,6 +557,12 @@ impl FuncBuilder<'_> {
             return Ok(result);
         }
         let callee = self.lower_expression(callee_node)?;
+        if self.calls_empty_callback(id) {
+            return match self.type_of(id) {
+                Some(ty) => Ok(self.push(OpKind::ConstUndefined, ty, self.origin(id))),
+                None => self.lower_absent(id),
+            };
+        }
         // `o.f?.()` passes `o`, as `o.f()` does: the object the read of `o.f`
         // was made on, lowered before anything here branches.
         let this = self.read_from.get(&callee_node).copied();

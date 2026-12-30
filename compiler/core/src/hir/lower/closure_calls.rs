@@ -566,7 +566,6 @@ impl FuncBuilder<'_> {
         this: Option<ValueId>,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        let callee = self.closure_callee(id, callee_node, receiver)?;
         let mut args = vec![receiver];
         self.argument_sources
             .insert(id, UniformArguments::default());
@@ -591,7 +590,63 @@ impl FuncBuilder<'_> {
                 );
             }
         }
+        if !self.is_optional_call(id)
+            && let Some((_, name)) = self.initialization.unassigned_callback(self, callee_node)
+            && let Some(absent) = self.absence_of(callee_node, receiver)
+        {
+            if self.callback_has_no_store(name) {
+                self.throw_absent_callback(id, name)?;
+                let dead = self.new_block();
+                self.switch_to(dead);
+                let ty = self.type_of(id).unwrap_or(HirType::Void);
+                return Ok(self.push(OpKind::ConstUndefined, ty, self.origin(id)));
+            }
+            self.throw_if_callback_absent(id, name, absent)?;
+        }
+        let callee = self.closure_callee(id, callee_node, receiver)?;
         self.finish_closure_call(id, receiver, this, callee, args)
+    }
+
+    /// A call that does not dispatch. Argument evaluation and an ordinary
+    /// call's `TypeError` both run in the current body.
+    pub(super) fn calls_empty_callback(&self, id: NodeId) -> bool {
+        self.call_site(id)
+            .and_then(|site| self.initialization.unassigned_callback(self, site.callee))
+            .is_some_and(|(_, name)| self.callback_has_no_store(name))
+    }
+
+    pub(super) fn callback_has_no_store(&self, name: NodeId) -> bool {
+        super::declared_once(self, name) && !super::reassigned_anywhere(self, name)
+    }
+
+    fn throw_if_callback_absent(
+        &mut self,
+        id: NodeId,
+        name: NodeId,
+        absent: ValueId,
+    ) -> Result<(), Diagnostic> {
+        let (throw, present) = (self.new_block(), self.new_block());
+        self.terminate(super::Terminator::Branch {
+            cond: absent,
+            then_target: throw,
+            then_args: Vec::new(),
+            else_target: present,
+            else_args: Vec::new(),
+        });
+        self.switch_to(throw);
+        self.throw_absent_callback(id, name)?;
+        self.switch_to(present);
+        Ok(())
+    }
+
+    fn throw_absent_callback(&mut self, id: NodeId, name: NodeId) -> Result<(), Diagnostic> {
+        let name = self
+            .node(name)
+            .text
+            .as_ref()
+            .and_then(|text| text.as_utf8())
+            .unwrap_or("value");
+        self.throw_provided_error(id, "TypeError", &format!("{name} is not a function"))
     }
 
     /// The tail every call of a function value shares, once its arguments are

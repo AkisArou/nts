@@ -760,6 +760,15 @@ fn plan_module_binding(
         };
     }
 
+    if let Some(signature) = super::module_binding_types::late_callback_type(probe, id, name_node) {
+        let ty = HirType::Managed(super::ManagedType::Object(signature));
+        if let Err(error) = probe.materialize(name_node, &ty) {
+            return EvaluationDisposition::Unsupported(error.message);
+        }
+        declare_a_closure_global(scope, probe, name_node, symbol, ty, None);
+        return EvaluationDisposition::Static;
+    }
+
     if let Err(reason) = storable(probe, name_node, &ty) {
         return scope.refuse_binding(symbol, reason);
     }
