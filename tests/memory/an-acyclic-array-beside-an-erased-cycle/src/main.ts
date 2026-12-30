@@ -40,6 +40,8 @@ export function work(n: number): number {
   // Erased only on a path that never runs: the analysis reads the operation,
   // and the measured run releases no `Knot` above zero of its own.
   if (n < -1e9) parkedKnot = new Knot();
+  // Something has to read it, or the erase is dead and says nothing.
+  if (n < -2e9 && parkedKnot === parked) return 0;
   parked = { w: 3 + n };
   const first: Weighted[] = [{ w: 1 + n }];
   const second: Weighted[] = [{ w: 2 + n }];
