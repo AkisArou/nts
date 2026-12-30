@@ -67,78 +67,121 @@ const MERGE_DEPTH: u32 = 3;
 /// does.
 #[must_use]
 pub fn accumulator_caps(func: &Func, analysis: &Analysis) -> FxHashMap<ValueId, Facts> {
-    let mut caps = FxHashMap::default();
-    let predecessors = predecessors(func);
-    let owners = owners(func);
-    let edges = Edges {
-        predecessors: &predecessors,
-        owners: &owners,
-    };
-    let dominates = dominance(func);
+    AccumulatorLoops::of(func).map_or_else(FxHashMap::default, |loops| loops.caps(analysis))
+}
 
-    for header in headers(func, &dominates) {
-        let Some(loop_shape) = shape(&predecessors, &dominates, header) else {
-            continue;
-        };
-        // The counter is bounded by its own guard, whatever the trip count
-        // turns out to be. Those are two different facts and they were coupled:
-        // a loop over `xs.length` has up to 4294967295 trips, `MAX_TRIPS` was
-        // 1e9, so `trip_count` gave up -- and the counter lost its bound along
-        // with the accumulators, though `i < xs.length` bounds it exactly.
-        //
-        // A counter left unbounded is not a small loss. Unbounded is not a
-        // whole number, so it stays a `double`, every index becomes an
-        // `fptoui` of a floating-point induction variable, and LLVM's scalar
-        // evolution cannot model one -- so the loop never vectorizes. See
-        // `benchmarks/cases/elementwise`.
-        if let Some((counter, bound)) = counter_bound(func, analysis, &edges, header, &loop_shape) {
-            caps.insert(counter, bound);
-        }
+/// The control flow the trip proofs consult is fixed while numeric facts settle.
+pub(super) struct AccumulatorLoops<'func> {
+    func: &'func Func,
+    predecessors: Vec<Vec<(BlockId, Vec<ValueId>)>>,
+    owners: FxHashMap<ValueId, usize>,
+    headers: Vec<(BlockId, Shape)>,
+}
 
-        let Some(trips) = trip_count(func, analysis, &edges, header, &loop_shape) else {
-            continue;
-        };
-
-        let params = &func.blocks[header.0 as usize].params;
-        for (slot, param) in params.iter().enumerate() {
-            let Some(increment) = loop_step(func, analysis, &edges, &loop_shape, slot, *param)
-            else {
-                continue;
-            };
-            let Some(start) = loop_shape.entry_args.get(slot) else {
-                continue;
-            };
-            let start = analysis.get(*start);
-            if !start.lo.is_finite() || !increment.lo.is_finite() || !increment.hi.is_finite() {
-                continue;
+impl<'func> AccumulatorLoops<'func> {
+    pub(super) fn of(func: &'func Func) -> Option<Self> {
+        // Every CFG cycle must have an edge back to its own block or a block
+        // with smaller index. Leave acyclic bodies out of the loop proof.
+        let can_repeat = func.blocks.iter().enumerate().any(|(index, block)| {
+            let earlier = |target: BlockId| target.0 as usize <= index;
+            match block.terminator {
+                Terminator::Jump { target, .. } => earlier(target),
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => earlier(then_target) || earlier(else_target),
+                Terminator::Return(_) | Terminator::Unreachable | Terminator::FellThrough => false,
             }
-
-            // Over `trips` iterations the accumulator moves by at most `trips`
-            // increments in whichever direction the increment can go. The
-            // `min`/`max` against zero is because an increment that is never
-            // negative cannot lower the accumulator below where it started.
-            let downward = (trips * increment.lo).min(0.0);
-            let upward = (trips * increment.hi).max(0.0);
-            let lo = start.lo + downward;
-            let hi = start.hi + upward;
-            // Inside the safe-integer range whole numbers add and multiply
-            // exactly, so this is the true bound. Past it a rounded product
-            // can fall short of what the loop reaches, and a bound that large
-            // proves no integer representation anyway.
-            let safe = facts::SAFE_MIN..=facts::SAFE_MAX;
-            if !safe.contains(&lo) || !safe.contains(&hi) {
-                continue;
-            }
-            // Both bounds are true, so a counter -- which is a header parameter
-            // too, and is counted here like any other -- keeps the tighter of
-            // its guard's and its trips'.
-            let counted = Facts::new(lo, hi, false, true, true);
-            caps.entry(*param)
-                .and_modify(|bound| *bound = bound.narrow(counted))
-                .or_insert(counted);
+        });
+        if !can_repeat {
+            return None;
         }
+        let dominates = dominance(func);
+        let predecessors = predecessors(func);
+        let headers: Vec<_> = headers(func, &dominates)
+            .into_iter()
+            .filter_map(|header| Some((header, shape(&predecessors, &dominates, header)?)))
+            .collect();
+        if headers.is_empty() {
+            return None;
+        }
+        Some(Self {
+            func,
+            predecessors,
+            owners: owners(func),
+            headers,
+        })
     }
-    caps
+
+    pub(super) fn caps(&self, analysis: &Analysis) -> FxHashMap<ValueId, Facts> {
+        let mut caps = FxHashMap::default();
+        let func = self.func;
+        let edges = Edges {
+            predecessors: &self.predecessors,
+            owners: &self.owners,
+        };
+        for (header, loop_shape) in &self.headers {
+            let header = *header;
+            // The counter is bounded by its own guard, whatever the trip count
+            // turns out to be. Those are two different facts and they were coupled:
+            // a loop over `xs.length` has up to 4294967295 trips, `MAX_TRIPS` was
+            // 1e9, so `trip_count` gave up -- and the counter lost its bound along
+            // with the accumulators, though `i < xs.length` bounds it exactly.
+            //
+            // A counter left unbounded is not a small loss. Unbounded is not a
+            // whole number, so it stays a `double`, every index becomes an
+            // `fptoui` of a floating-point induction variable, and LLVM's scalar
+            // evolution cannot model one -- so the loop never vectorizes. See
+            // `benchmarks/cases/elementwise`.
+            if let Some((counter, bound)) =
+                counter_bound(func, analysis, &edges, header, loop_shape)
+            {
+                caps.insert(counter, bound);
+            }
+
+            let Some(trips) = trip_count(func, analysis, &edges, header, loop_shape) else {
+                continue;
+            };
+
+            let params = &func.blocks[header.0 as usize].params;
+            for (slot, param) in params.iter().enumerate() {
+                let Some(counted) =
+                    counted_accumulator(func, analysis, &edges, loop_shape, slot, *param, trips)
+                else {
+                    continue;
+                };
+                caps.entry(*param)
+                    .and_modify(|bound| *bound = bound.narrow(counted))
+                    .or_insert(counted);
+            }
+        }
+        caps
+    }
+}
+
+/// Bound the distance traveled from the loop's entry over its counted trips.
+fn counted_accumulator(
+    func: &Func,
+    analysis: &Analysis,
+    edges: &Edges<'_>,
+    shape: &Shape,
+    slot: usize,
+    param: ValueId,
+    trips: f64,
+) -> Option<Facts> {
+    let increment = loop_step(func, analysis, edges, shape, slot, param)?;
+    let start = analysis.get(*shape.entry_args.get(slot)?);
+    if !start.lo.is_finite() || !increment.lo.is_finite() || !increment.hi.is_finite() {
+        return None;
+    }
+    // A nonnegative step cannot lower the initial value, and a nonpositive
+    // step cannot raise it. Beyond the safe integers, rounding may invalidate
+    // this bound on repeated addition.
+    let lo = start.lo + (trips * increment.lo).min(0.0);
+    let hi = start.hi + (trips * increment.hi).max(0.0);
+    let safe = facts::SAFE_MIN..=facts::SAFE_MAX;
+    (safe.contains(&lo) && safe.contains(&hi)).then(|| Facts::new(lo, hi, false, true, true))
 }
 
 /// A loop with one way in: its header, the block whose edge enters it, and

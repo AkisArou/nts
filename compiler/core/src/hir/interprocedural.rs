@@ -172,15 +172,23 @@ pub fn analyze_assuming(
         #[cfg(any(test, feature = "verify-numeric-worklist"))]
         feedback: 0,
     };
+    let loops: Vec<_> = program
+        .funcs
+        .iter()
+        .map(super::loops::AccumulatorLoops::of)
+        .collect();
     let plan = worklist::Inventory::build(&inputs);
     let mut analyses = worklist::settle(&inputs, &plan, &caps);
 
     for _feedback in 1..=FEEDBACK_CAP {
-        let counted = program
-            .funcs
+        let counted = loops
             .iter()
             .zip(&analyses)
-            .map(|(func, analysis)| super::loops::accumulator_caps(func, analysis))
+            .map(|(loops, analysis)| {
+                loops
+                    .as_ref()
+                    .map_or_else(FxHashMap::default, |loops| loops.caps(analysis))
+            })
             .collect();
         let next = narrowed(counted, &caps);
         if next == caps {

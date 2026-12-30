@@ -1,6 +1,7 @@
 use super::*;
 use crate::hir::{Absent, Block, Callee, Func, Op, Program, reachable::Roots};
-use nts_diagnostics::{Location, Origin, SourceId, Span};
+use nts_diagnostics::{Location, SourceId, Span};
+use nts_semantic_schema::Origin;
 
 fn body(name: String, kind: OpKind) -> Func {
     let origin = Origin::source(Location {
