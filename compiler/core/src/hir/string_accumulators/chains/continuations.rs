@@ -204,6 +204,7 @@ fn effect(op: &OpKind) -> Effect<'_> {
         | OpKind::Return(_)
         | OpKind::ArrayNew { .. }
         | OpKind::Length(_)
+        | OpKind::IndexPresent { .. }
         | OpKind::ArrayGet { .. }
         | OpKind::Retain(_)
         | OpKind::Release(_)

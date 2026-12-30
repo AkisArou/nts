@@ -183,7 +183,7 @@ claim reads the wrong bytes. Today's behaviour, case by case:
 
 | The case | node | nts today | Question |
 |---|---|---|---|
-| an index past the end of an array the type says is full | `undefined` | stops by name: `nts: refused: index 5 is outside [0, 3)` | L4, [decided](#decisions) |
+| an index past the end of an array the type says is full | `undefined` | a tested read takes the absence arm. An untested read stops by name: `nts: refused: index 5 is outside [0, 3)` | L4, [decided](#decisions) |
 | a hole in a `number[]` or `boolean[]` (`new Array(n)`, a slot never written) | `undefined` | reads as `0` or `false` on C (`tests/outcomes/a-hole-in-an-array-of-numbers-reads-as-zero`) | L4 |
 | a field declared `x!: T` and never written | `undefined` | reads as a zero value (`tests/outcomes/a-required-field-with-no-initializer-starts-as-undefined`) | L4 |
 | a key never written, read from a `Record<string, T>` | `undefined` | read as a present `T`: `=== undefined` answers false (`tests/outcomes/an-absent-record-key-compares-as-present`), and a number or boolean read stops by name | L4 |

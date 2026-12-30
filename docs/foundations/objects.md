@@ -294,13 +294,13 @@ already and applies the permutation by cycles without another snapshot.
     tuple's length, `readonly` and `noUncheckedIndexedAccess` are claims,
     used only with a proof over every writer.
   - **Every removed check is re-checked by name** in the validation build.
-- **A read out of range stops by name** today, where JavaScript answers
-  `undefined`; by the bounds rule it is to give `undefined`
-  ([Decisions](#decisions)). Its cold path then produces what the read's uses
-  need (decided, not built). Where every use converts the read to a number,
-  it produces NaN directly, and the value stays an unboxed double. Where the
-  program itself tests the read against `undefined`, on an array with no holes
-  and no stored `undefined`, the bounds check and that test are one branch.
+- **A read out of range takes the absence arm** where its uses test the read
+  for truthiness, nullishness or its run-time type. The range test runs after
+  both operands. Its successful edge loads the slot at its own type, so
+  the value is available for reuse on that edge. The bounds analysis can
+  remove the range test with the same proof it uses for a trapping read.
+  An untested read past the end stops by name. Producing NaN directly for
+  a read whose only uses convert it to a number is decided.
 - **A write at `length` appends** to an array of numbers or other uncounted
   elements, with growth behind a call; a write further out stops by name,
   since a hole has no representation in a dense array. An array of references
@@ -650,7 +650,7 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 - **The bounds rule:** every index is proved in range or checked, and a read
   out of range gives `undefined`, as JavaScript answers (X-5, with L4; 10-28,
   [log](../records/notebooks/decisions-log.md#debugging-security-and-versioning-10-28)).
-  The checks are built; the `undefined` is not.
+  Tested reads take their absence arm. Untested reads still stop by name.
 - **Bounds checks are placed by one relational analysis** in `compiler/core`,
   whose rule for what a call ends is a whole-program summary of the effects
   that can change a length, and loops it cannot clear are versioned

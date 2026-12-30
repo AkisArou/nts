@@ -1854,6 +1854,12 @@ pub enum OpKind {
     /// it is the same field. For a string it counts UTF-16 code units, which is
     /// what `String.prototype.length` means.
     Length(ValueId),
+    /// Does this numeric key name a current slot? The true edge may load it
+    /// without another check. Kept intact until the bounds analysis has seen it.
+    IndexPresent {
+        array: ValueId,
+        index: ValueId,
+    },
     /// `array[index]`.
     ArrayGet {
         array: ValueId,
@@ -5242,6 +5248,10 @@ fn use_keeps_the_array_here(array: ValueId, kind: &OpKind) -> bool {
             array: receiver,
             index,
             ..
+        }
+        | OpKind::IndexPresent {
+            array: receiver,
+            index,
         } => *receiver == array && *index != array,
         // A store *into* it. The array must be the receiver and neither the
         // index nor the value: `xs[0] = xs` puts it somewhere a later read can
@@ -9844,6 +9854,9 @@ fn prepare_early(
     // tracking values that are copies of other values.
     let narrowed = narrow_widths(&mut program) + shed_erasure(&mut program) + unions_split;
 
+    for func in &mut program.funcs {
+        bounds::expand_presence_tests(func);
+    }
     let mut simplified = simplify_and_decide(&mut program, options.roots) + forwarded;
 
     // Reconcile *after* the passes that rewrite operands, not before.

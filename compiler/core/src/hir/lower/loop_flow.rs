@@ -548,8 +548,7 @@ impl FuncBuilder<'_> {
         for (symbol, param) in record.carried.iter().zip(&record.latch_params) {
             self.bindings.insert(*symbol, *param);
         }
-        let cond = self.lower_expression(condition)?;
-        let cond = self.truthy(condition, cond);
+        let cond = self.lower_truth(condition, condition)?;
         let carried_here = self.carried_now(&record.carried);
         let (exit, exit_params) = self.exit_of(record.depth);
         self.terminate(Terminator::Branch {
@@ -706,8 +705,7 @@ impl FuncBuilder<'_> {
                 )?;
             }
             Some(condition) => {
-                let cond = self.lower_expression(condition)?;
-                let cond = self.truthy(condition, cond);
+                let cond = self.lower_truth(condition, condition)?;
                 self.test_loop(cond, record);
             }
             None => self.terminate(Terminator::Jump {

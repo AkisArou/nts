@@ -123,6 +123,7 @@ impl Stamp {
                 index,
                 checked,
             } => (array, index, checked).hash(&mut self.0),
+            OpKind::IndexPresent { array, index } => (array, index).hash(&mut self.0),
             OpKind::ArraySet {
                 array,
                 index,

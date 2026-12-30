@@ -249,12 +249,22 @@ impl FuncBuilder<'_> {
     /// Split out so that `xs?.[i]` can share it: the optional form lowers its
     /// receiver first, to ask whether it is absent, and then wants exactly this
     /// read in the arm where it is not.
-    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     pub(super) fn element_of(
         &mut self,
         id: NodeId,
         array: ValueId,
         index: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        self.element_of_with_check(id, array, index, true)
+    }
+
+    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
+    pub(super) fn element_of_with_check(
+        &mut self,
+        id: NodeId,
+        array: ValueId,
+        index: ValueId,
+        checked: bool,
     ) -> Result<ValueId, Diagnostic> {
         if matches!(self.values[array.0 as usize].ty, HirType::NativePointer(_)) {
             return self.native_load(id, array, index);
@@ -451,7 +461,7 @@ impl FuncBuilder<'_> {
             OpKind::ArrayGet {
                 array,
                 index,
-                checked: true,
+                checked,
             },
             ty.clone(),
             origin.clone(),

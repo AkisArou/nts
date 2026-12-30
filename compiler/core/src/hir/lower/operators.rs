@@ -331,37 +331,8 @@ impl FuncBuilder<'_> {
             return Ok(after);
         }
 
-        // `~x` is `ToInt32(x) ^ -1`, which is what the specification says it is
-        // and what makes it a bitwise operator rather than an arithmetic one:
-        // the coercion is the whole of its behaviour on a non-integer, and
-        // `~3.7` is `-4` for that reason rather than by rounding.
         if small & syntax::prefix_operator::MASK == syntax::prefix_operator::TILDE {
-            let value = self.lower_expression(*operand)?;
-            if let Some(to) = super::symbol_builtins::a_symbol_conversion(self, id) {
-                return self.throw_conversion_of_a_symbol(id, to);
-            }
-            self.record_cut_native_primitive(id, *operand, value);
-            if self.may_be_object(*operand, value)
-                || self.values[value.0 as usize].ty == HirType::BigInt
-            {
-                let value = self.numeric_operand(id, *operand, value)?;
-                let answer = self.apply_numeric_unary(
-                    id,
-                    value,
-                    super::primitive_operators::NumericUnary::Complement,
-                )?;
-                return Ok(self.claim_primitive_answer(id, answer));
-            }
-            let origin = self.origin(id);
-            // A bigint has the same complement without the coercion, over
-            // however many bits it holds.
-            let (ones, ty) = if self.values[value.0 as usize].ty == HirType::BigInt {
-                (OpKind::ConstInt(-1), HirType::BigInt)
-            } else {
-                (OpKind::ConstFloat(-1.0), HirType::NUMBER)
-            };
-            let ones = self.push(ones, ty.clone(), origin.clone());
-            return self.push_bitwise(id, BinOp::BitXor, value, ones, ty, &origin);
+            return self.lower_bitwise_not(id, *operand);
         }
 
         let op = match small & syntax::prefix_operator::MASK {
@@ -380,6 +351,21 @@ impl FuncBuilder<'_> {
             return Ok(literal);
         }
 
+        if op == Some(UnOp::Not)
+            && let Some(read) = self.begin_tested_index(*operand)
+        {
+            let value =
+                self.indexed_observation(*operand, read?, super::indexed_reads::IndexUse::Truth)?;
+            let origin = self.origin(id);
+            return Ok(self.push(
+                OpKind::Unary {
+                    op: UnOp::Not,
+                    operand: value,
+                },
+                HirType::Bool,
+                origin,
+            ));
+        }
         let value = self.lower_expression(*operand)?;
         if let Some(to) = super::symbol_builtins::a_symbol_conversion(self, id) {
             return self.throw_conversion_of_a_symbol(id, to);
@@ -439,6 +425,38 @@ impl FuncBuilder<'_> {
             .type_of(id)
             .ok_or_else(|| self.unrepresentable(id, "a unary expression"))?;
         Ok(self.push(OpKind::Unary { op, operand: value }, ty, origin))
+    }
+
+    /// `~x` is `ToInt32(x) ^ -1`, which is what the specification says it is
+    /// and what makes it a bitwise operator rather than an arithmetic one:
+    /// the coercion is the whole of its behaviour on a non-integer, and
+    /// `~3.7` is `-4` for that reason rather than by rounding.
+    fn lower_bitwise_not(&mut self, id: NodeId, operand: NodeId) -> Result<ValueId, Diagnostic> {
+        let value = self.lower_expression(operand)?;
+        if let Some(to) = super::symbol_builtins::a_symbol_conversion(self, id) {
+            return self.throw_conversion_of_a_symbol(id, to);
+        }
+        self.record_cut_native_primitive(id, operand, value);
+        if self.may_be_object(operand, value) || self.values[value.0 as usize].ty == HirType::BigInt
+        {
+            let value = self.numeric_operand(id, operand, value)?;
+            let answer = self.apply_numeric_unary(
+                id,
+                value,
+                super::primitive_operators::NumericUnary::Complement,
+            )?;
+            return Ok(self.claim_primitive_answer(id, answer));
+        }
+        let origin = self.origin(id);
+        // A bigint has the same complement without the coercion, over
+        // however many bits it holds.
+        let (ones, ty) = if self.values[value.0 as usize].ty == HirType::BigInt {
+            (OpKind::ConstInt(-1), HirType::BigInt)
+        } else {
+            (OpKind::ConstFloat(-1.0), HirType::NUMBER)
+        };
+        let ones = self.push(ones, ty.clone(), origin.clone());
+        self.push_bitwise(id, BinOp::BitXor, value, ones, ty, &origin)
     }
 
     /// `void e`, which evaluates its operand and answers `undefined`.
@@ -827,6 +845,9 @@ impl FuncBuilder<'_> {
         id: NodeId,
         operands: [NodeId; 3],
     ) -> Option<Result<ValueId, Diagnostic>> {
+        if let Some(&observed) = self.indexed_observations.get(&id) {
+            return Some(Ok(observed));
+        }
         let [lhs_node, operator, rhs_node] = operands;
         // `a, b` sequences rather than combines: evaluate the left for its
         // effects, discard it, and answer the right. Handled before the operator

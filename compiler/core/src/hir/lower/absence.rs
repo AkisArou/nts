@@ -1022,16 +1022,12 @@ impl FuncBuilder<'_> {
                 || self.values[lowered.0 as usize].ty == HirType::Erased))
             || self.reads_a_tagged_slot(lowered)
         {
-            let mark = crate::hir::widened_arrays::AbsenceTest::mark(
+            return Some(Ok(self.array_slot_absence(
+                id,
+                lowered,
                 !strict_operator(operator),
                 written,
                 negated,
-            );
-            return Some(Ok(self.runtime_call(
-                mark,
-                vec![lowered],
-                HirType::Bool,
-                origin,
             )));
         }
         let answer = if negated { !equal } else { equal };
@@ -1040,6 +1036,18 @@ impl FuncBuilder<'_> {
             HirType::Bool,
             origin,
         )))
+    }
+
+    pub(super) fn array_slot_absence(
+        &mut self,
+        id: NodeId,
+        read: ValueId,
+        loose: bool,
+        written: u32,
+        negated: bool,
+    ) -> ValueId {
+        let mark = crate::hir::widened_arrays::AbsenceTest::mark(loose, written, negated);
+        self.runtime_call(mark, vec![read], HirType::Bool, self.origin(id))
     }
 
     /// Whether `node` is a getter read the checker narrowed past an absence
@@ -1172,21 +1180,16 @@ impl FuncBuilder<'_> {
         ) {
             return None;
         }
-        let absent = |builder: &Self, node: NodeId| {
-            if builder.kind_of(node) == Some(syntax::NULL_KEYWORD) {
-                Some(crate::hir::tags::NULL)
-            } else if builder.is_the_undefined_literal(node) {
-                Some(crate::hir::tags::UNDEFINED)
-            } else {
-                None
-            }
-        };
-        // Either order: `x === null` and `null === x` are the same question.
-        let (value, written) = match (absent(self, rhs), absent(self, lhs)) {
-            (Some(tag), _) => (lhs, tag),
-            (None, Some(tag)) => (rhs, tag),
-            (None, None) => return None,
-        };
+        let (value, test) = self.indexed_presence_comparison(operator, lhs, rhs)?;
+        let written = test.written;
+        if Self::tests_undefined(operator, test.written)
+            && let Some(read) = self.begin_tested_index(value)
+        {
+            use super::indexed_reads::IndexUse;
+            return Some(
+                read.and_then(|read| self.indexed_observation(id, read, IndexUse::Compare(test))),
+            );
+        }
         // Erased by its type, or -- where the checker's type has no
         // representation, as `NSObject | undefined` from a map's `get` has
         // none -- by what the name is bound to. Or a read the checker calls

@@ -4227,6 +4227,9 @@ fn render_op(index: usize, op: &nts_core::hir::Op) -> String {
             format!("%{index} = array.new{fill} %{} : {ty}", length.0)
         }
         OpKind::Length(array) => format!("%{index} = array.len %{} : {ty}", array.0),
+        OpKind::IndexPresent { array, index: slot } => {
+            format!("%{index} = index.present %{}[%{}] : {ty}", array.0, slot.0)
+        }
         OpKind::StringFragment { input, format } => {
             format!("%{index} = str.fragment {format:?} %{} : {ty}", input.0)
         }

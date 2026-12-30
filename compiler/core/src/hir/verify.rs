@@ -1392,7 +1392,7 @@ fn check_calls(program: &Program, problems: &mut Vec<Invalid>) {
         check_native_memory(func, problems);
         check_erasures(func, problems);
         check_lengths(func, problems);
-        check_numeric_coercions(func, problems);
+        check_unary_operands(func, problems);
         check_dispatch_slot_types(func, problems);
         // The ops a block still holds, not every value the lowering ever made.
         //
@@ -1745,7 +1745,7 @@ fn check_erasures(func: &Func, problems: &mut Vec<Invalid>) {
 /// the point: a rule enforced in one place and checked in another is how the next
 /// site that forgets is found here instead of by a C compiler. The arm that proves
 /// it can fire is removing that coercion, which puts these back.
-fn check_numeric_coercions(func: &Func, problems: &mut Vec<Invalid>) {
+fn check_unary_operands(func: &Func, problems: &mut Vec<Invalid>) {
     for op in func
         .blocks
         .iter()
@@ -1755,6 +1755,13 @@ fn check_numeric_coercions(func: &Func, problems: &mut Vec<Invalid>) {
             continue;
         };
         let found = &func.value(*operand).ty;
+        if *unary == UnOp::Truthy && *found == HirType::Bool {
+            problems.push(Invalid::OperandType {
+                func: func.name.clone(),
+                op: "a truthiness operation on a boolean",
+                found: found.clone(),
+            });
+        }
         if *unary == UnOp::CountLeadingZeros {
             let word = HirType::Int {
                 bits: 32,
@@ -3386,7 +3393,9 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
             value,
         } => Reads::Three(*pointer, *index, *value),
         OpKind::NativeBitStore { pointer, value, .. } => Reads::Two(*pointer, *value),
-        OpKind::ArrayGet { array, index, .. } => Reads::Two(*array, *index),
+        OpKind::ArrayGet { array, index, .. } | OpKind::IndexPresent { array, index } => {
+            Reads::Two(*array, *index)
+        }
         OpKind::ArraySet {
             array,
             index,

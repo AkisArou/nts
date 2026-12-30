@@ -901,6 +901,7 @@ fn effect(kind: &OpKind) -> Effect {
         | OpKind::FieldView { .. }
         | OpKind::Return(_)
         | OpKind::Length(_)
+        | OpKind::IndexPresent { .. }
         | OpKind::StringUnitAt { .. }
         | OpKind::ConstNull
         | OpKind::RefusedString

@@ -906,13 +906,23 @@ impl FuncBuilder<'_> {
             self.narrowed_past_an_if = outer;
             return lowered;
         }
-        for statement in self.children(id) {
+        let mut statements = self.children(id).into_iter().peekable();
+        while let Some(statement) = statements.next() {
             // Everything after a `return` in the same block is dead. Lowering it
             // would put operations in a block that has already ended.
             if self.is_terminated() {
                 break;
             }
-            if let Err(error) = self.lower_statement(statement) {
+            let result = if let Some(&next) = statements.peek()
+                && let Some(plan) = self.indexed_local_plan(statement, next)
+            {
+                statements.next();
+                self.lower_indexed_local(&plan)
+                    .and_then(|indexed| self.lower_if_with_index(next, Some(&indexed)))
+            } else {
+                self.lower_statement(statement)
+            };
+            if let Err(error) = result {
                 lowered = Err(error);
                 break;
             }
@@ -1099,6 +1109,9 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn lower_expression(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
+        if let Some(&observed) = self.indexed_observations.get(&id) {
+            return Ok(observed);
+        }
         if self.probing_cut_writes() && self.is_terminated() {
             let ty = self.type_of(id).unwrap_or(HirType::Erased);
             return Ok(self.unknown_cut_value(id, ty));

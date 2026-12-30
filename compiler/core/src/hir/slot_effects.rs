@@ -187,7 +187,8 @@ pub(super) fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
         | OpKind::CellReady { .. }
         | OpKind::ClosureStatic
         | OpKind::InstanceOf { .. }
-        | OpKind::ViewOfClass { .. } => Effect::Nothing,
+        | OpKind::ViewOfClass { .. }
+        | OpKind::IndexPresent { .. } => Effect::Nothing,
     }
 }
 

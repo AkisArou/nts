@@ -1,5 +1,6 @@
 //! Build value-producing joins and short-circuit branches, using static branch facts where proved.
 
+use super::indexed_reads::IndexUse;
 use super::literals::enum_member;
 use super::module_namespaces::{denotes_a_module, module_export_symbol};
 use super::snapshot_queries::{binding_is_immutable, names_a_member};
@@ -639,6 +640,9 @@ impl FuncBuilder<'_> {
     /// `hasLoggedError && ...` on its own still declines, which is the case the
     /// guard exists for.
     fn decided_value(&self, condition: NodeId, keeps_effects: bool) -> Option<bool> {
+        if self.condition_observes_index(condition) {
+            return None;
+        }
         decided_boolean(self.snapshot, condition, |leaf| {
             self.decided_typeof(leaf)
                 .or_else(|| self.the_checker_decided(leaf, keeps_effects))
@@ -754,6 +758,11 @@ impl FuncBuilder<'_> {
         then_branch: Branch,
         else_branch: Branch,
     ) -> Result<ValueId, Diagnostic> {
+        let ty = self.branch_value_type(id)?;
+        self.lower_branching_value_at(id, ty, condition, then_branch, else_branch)
+    }
+
+    fn branch_value_type(&mut self, id: NodeId) -> Result<HirType, Diagnostic> {
         // A merge's parameter is a slot: both arms have to arrive at one width.
         // `c ? null : null` has none, for the reason [`Self::holds_only_absences`]
         // carries, and `Erased` is the representation that holds the one value
@@ -764,8 +773,7 @@ impl FuncBuilder<'_> {
                 .type_of(id)
                 .ok_or_else(|| self.unrepresentable(id, "a conditional"))?,
         };
-        let ty = self.instead_of_an_unchosen_collection(id, ty);
-        self.lower_branching_value_at(id, ty, condition, then_branch, else_branch)
+        Ok(self.instead_of_an_unchosen_collection(id, ty))
     }
 
     /// The collection `id` is, where its type is [`an_unchosen_collection`]
@@ -827,6 +835,33 @@ impl FuncBuilder<'_> {
         then_branch: Branch,
         else_branch: Branch,
     ) -> Result<ValueId, Diagnostic> {
+        let then_block = self.new_block();
+        let else_block = self.new_block();
+        self.branch_empty(condition, then_block, else_block);
+        self.lower_value_arms_at(id, ty, (then_block, then_branch), (else_block, else_branch))
+    }
+
+    pub(super) fn lower_value_arms(
+        &mut self,
+        id: NodeId,
+        ty: Option<HirType>,
+        first: (BlockId, Branch),
+        second: (BlockId, Branch),
+    ) -> Result<ValueId, Diagnostic> {
+        let ty = match ty {
+            Some(ty) => ty,
+            None => self.branch_value_type(id)?,
+        };
+        self.lower_value_arms_at(id, ty, first, second)
+    }
+
+    fn lower_value_arms_at(
+        &mut self,
+        id: NodeId,
+        ty: HirType,
+        (then_block, then_branch): (BlockId, Branch),
+        (else_block, else_branch): (BlockId, Branch),
+    ) -> Result<ValueId, Diagnostic> {
         // The node each arm's *value* came from, where there is one. A merge's
         // own node carries the whole expression's type, which for an optional
         // chain is `T | null | undefined` -- both absences at once, and so no
@@ -838,19 +873,9 @@ impl FuncBuilder<'_> {
         let (then_node, else_node) = (arm_node(&then_branch), arm_node(&else_branch));
         // Whether each arm *is* the short-circuit's `undefined`, which the other
         // arm's absence has to set aside.
-        let then_absent = matches!(then_branch, Branch::Absent);
-        let else_absent = matches!(else_branch, Branch::Absent);
+        let then_absent = matches!(then_branch, Branch::Absent | Branch::AbsentAt(_));
+        let else_absent = matches!(else_branch, Branch::Absent | Branch::AbsentAt(_));
         let origin = self.origin(id);
-        let then_block = self.new_block();
-        let else_block = self.new_block();
-        self.terminate(Terminator::Branch {
-            cond: condition,
-            then_target: then_block,
-            then_args: Vec::new(),
-            else_target: else_block,
-            else_args: Vec::new(),
-        });
-
         let entry = self.bindings.clone();
         self.switch_to(then_block);
         let then_value = self.evaluate(id, then_branch)?;
@@ -1000,6 +1025,8 @@ impl FuncBuilder<'_> {
             Branch::CallableProjection(projection) => self.project_callable(id, projection),
             Branch::CallableSupplier(projection) => self.callable_supplier(id, &projection),
             Branch::Expression(node) => self.lower_expression(node),
+            Branch::Truth(node) => self.lower_truth(node, node),
+            Branch::Indexed(read, use_of_read) => self.observe_present_index(id, read, use_of_read),
             Branch::Value(value) => Ok(value),
             Branch::ParameterDefault {
                 call,
@@ -1015,6 +1042,7 @@ impl FuncBuilder<'_> {
                 let origin = self.origin(id);
                 Ok(self.push(OpKind::ConstUndefined, ty, origin))
             }
+            Branch::AbsentAt(ty) => Ok(self.push(OpKind::ConstUndefined, ty, self.origin(id))),
             Branch::Invoke(callee, callee_node, present) => {
                 // Here and not before the branch, for the reason above.
                 let callee = match present {
@@ -1167,8 +1195,7 @@ impl FuncBuilder<'_> {
             let arm = if taken { when_true } else { when_false };
             return self.lower_decided_arm(id, arm);
         }
-        let condition = self.lower_expression(condition)?;
-        let condition = self.truthy(id, condition);
+        let condition = self.lower_truth(id, condition)?;
         let then_branch = Branch::Expression(when_true);
         let else_branch = Branch::Expression(when_false);
         self.lower_branching_value(id, condition, then_branch, else_branch)
@@ -1208,6 +1235,12 @@ impl FuncBuilder<'_> {
         left: NodeId,
         right: NodeId,
     ) -> Result<ValueId, Diagnostic> {
+        if let Some(read) = self.begin_tested_index(left) {
+            return self.indexed_or_else(id, read?, right, true, None);
+        }
+        if self.has_tested_indexed_chain(left) {
+            return self.indexed_chain_or_else(id, left, right);
+        }
         let first = self.lower_expression(left)?;
         self.observe_indexed_absence(left, first);
         let Some(absent) = self.absence_of(left, first) else {
@@ -1234,6 +1267,18 @@ impl FuncBuilder<'_> {
         left: NodeId,
         right: NodeId,
     ) -> Result<ValueId, Diagnostic> {
+        // A logical value can forward the actual falsy element. Only collapse
+        // it to a bool when the enclosing syntax asks for its truthiness.
+        if self.tested_index(self.through_parentheses(left)).is_some()
+            && let Some(ty) = self.indexed_logical_result(id)
+            && let Some(read) = self.begin_tested_index(left)
+        {
+            let read = read?;
+            if and {
+                return self.indexed_observation(id, read, IndexUse::And(right, ty));
+            }
+            return self.indexed_or_else(id, read, right, false, Some(ty));
+        }
         let first = self.lower_expression(left)?;
         // **A dead operand is not lowered**, which is [`Self::folded_branch`]'s
         // rule one operator over and for the same reason: a construct the

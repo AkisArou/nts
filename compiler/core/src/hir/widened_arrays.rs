@@ -61,6 +61,8 @@ pub(super) const VIEW: &str = "nts_array_view";
 /// The lowering's mark for `typeof` of an element read through a narrow name,
 /// which the element answers where its array holds values.
 pub(super) const TYPEOF: &str = "nts_array_element_typeof";
+/// Truthiness of a tested read follows the slot's settled representation.
+pub(super) const TRUTHY: &str = "nts_array_element_truthy";
 
 /// The lowering's mark for a comparator sort of numbers or booleans, whose
 /// passes compare every slot as one: an array that may hold anything else has
@@ -120,7 +122,7 @@ impl AbsenceTest {
 
 /// Whether a mark asks about the element a read answers, rather than using it.
 fn asks_the_element(name: &str) -> bool {
-    name == TYPEOF || AbsenceTest::named(name).is_some()
+    matches!(name, TYPEOF | TRUTHY) || AbsenceTest::named(name).is_some()
 }
 
 /// Whether a slot of an array of `element` may turn out to hold a tagged value.
@@ -592,6 +594,7 @@ impl Classes {
             | OpKind::ConstNull
             | OpKind::ConstUndefined
             | OpKind::Length(_)
+            | OpKind::IndexPresent { .. }
             | OpKind::Binary { .. }
             | OpKind::Retain(_)
             | OpKind::Release(_) => {}
@@ -1280,7 +1283,7 @@ impl Widened<'_> {
 /// is its type's name or its tag's, and an array that is no array of values has
 /// no hole for a walk to pass over.
 fn fold_marks(func: &mut Func) {
-    let mut views: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut aliases: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     for block in 0..func.blocks.len() {
         let ops = std::mem::take(&mut func.blocks[block].ops);
         let mut placed = Vec::with_capacity(ops.len());
@@ -1288,11 +1291,23 @@ fn fold_marks(func: &mut Func) {
             match external(func.value(id)) {
                 Some((VIEW, args)) => {
                     let source = args[0];
-                    views.insert(id, views.get(&source).copied().unwrap_or(source));
+                    aliases.insert(id, aliases.get(&source).copied().unwrap_or(source));
                 }
                 Some((TYPEOF, args)) => {
                     let read = args[0];
                     element_typeof(func, id, read, &mut placed);
+                }
+                Some((TRUTHY, args)) => {
+                    let operand = args[0];
+                    if func.value(operand).ty == HirType::Bool {
+                        aliases.insert(id, operand);
+                    } else {
+                        func.values[id.0 as usize].kind = OpKind::Unary {
+                            op: UnOp::Truthy,
+                            operand,
+                        };
+                        placed.push(id);
+                    }
                 }
                 Some((ORDERS | PRESENT, _)) => {}
                 Some((name, args)) if let Some(test) = AbsenceTest::named(name) => {
@@ -1307,7 +1322,7 @@ fn fold_marks(func: &mut Func) {
                         placed.push(id);
                     } else if name == super::holes::values::FROM {
                         // The first element is the one it asks from.
-                        views.insert(id, args[1]);
+                        aliases.insert(id, args[1]);
                     }
                 }
                 _ => placed.push(id),
@@ -1315,11 +1330,11 @@ fn fold_marks(func: &mut Func) {
         }
         func.blocks[block].ops = placed;
     }
-    if views.is_empty() {
+    if aliases.is_empty() {
         return;
     }
     let of = |mut value: ValueId| {
-        while let Some(&source) = views.get(&value) {
+        while let Some(&source) = aliases.get(&value) {
             value = source;
         }
         value

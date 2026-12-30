@@ -603,7 +603,8 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
             pointer: array,
             index,
         }
-        | OpKind::ArrayGet { array, index, .. } => {
+        | OpKind::ArrayGet { array, index, .. }
+        | OpKind::IndexPresent { array, index } => {
             *array = of(*array);
             *index = of(*index);
         }

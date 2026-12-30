@@ -1999,6 +1999,7 @@ struct FuncBuilder<'a> {
     /// ([`Self::member_of`]): the `this` a call of what it read passes, which
     /// `o.f?.()` needs after lowering `o.f` as a value.
     read_from: rustc_hash::FxHashMap<NodeId, ValueId>,
+    indexed_observations: rustc_hash::FxHashMap<NodeId, ValueId>,
     /// While a `super.m()` to an Objective-C superclass is lowered, the
     /// program's class it is written in: the message it builds goes to the
     /// superclass's implementation (`native::Send::super_of`).
@@ -2288,6 +2289,7 @@ impl<'a> FuncBuilder<'a> {
             parameter_body_functions: std::collections::BTreeMap::new(),
             pending_parameter_properties: Vec::new(),
             read_from: rustc_hash::FxHashMap::default(),
+            indexed_observations: rustc_hash::FxHashMap::default(),
             super_send: None,
             forced_slot: None,
         }

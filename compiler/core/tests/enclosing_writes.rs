@@ -84,7 +84,7 @@ fn literal_member_captures_compile_at_their_normal_entries() {
 }
 
 #[test]
-fn an_indexed_read_after_a_captured_shrink_refuses_at_the_member() {
+fn indexed_reads_after_a_captured_shrink_need_an_absence_test() {
     let fixture = "a-literal-member-invalidating-an-indexed-read";
     let lowered = lowered("refusals", fixture);
     let diagnostics: Vec<_> = lowered
@@ -109,14 +109,13 @@ fn an_indexed_read_after_a_captured_shrink_refuses_at_the_member() {
             .join("src/main.ts"),
     )
     .expect("the fixture's source");
-    // Both authored bodies reach the same read through a callable field,
-    // an interface signature, and the return from an ordinary helper.
-    for (export, member) in [
-        ("afterCallingStoredMethod", "effect(): number {"),
-        ("afterCallingStoredFunction", "(): number => {"),
+    for export in [
+        "throughArgument",
+        "throughField",
+        "nullishWithTypeAssertion",
     ] {
         let export_start = source.find(&format!("export function {export}")).unwrap();
-        let member_start = export_start + source[export_start..].find(member).unwrap();
+        let member_start = export_start + source[export_start..].find("get effect()").unwrap();
         assert!(
             refused.iter().any(|diagnostic| {
                 usize::try_from(diagnostic.primary.span.start).unwrap() == member_start
@@ -125,7 +124,22 @@ fn an_indexed_read_after_a_captured_shrink_refuses_at_the_member() {
             projections.diagnostics,
         );
     }
-    assert_eq!(refused.len(), 15, "{:?}", projections.diagnostics);
+    assert_eq!(refused.len(), 3, "{:?}", projections.diagnostics);
+    // Both reads are tested after the call through an interface and a helper.
+    for export in ["afterCallingStoredMethod", "afterCallingStoredFunction"] {
+        let function = projections
+            .program
+            .funcs
+            .iter()
+            .find(|func| func.name == export)
+            .expect("the tested read compiles");
+        assert!(function.blocks.iter().any(|block| {
+            let hir::Terminator::Branch { cond, .. } = block.terminator else {
+                return false;
+            };
+            matches!(function.value(cond).kind, hir::OpKind::IndexPresent { .. })
+        }));
+    }
     assert!(projections.program.funcs.iter().any(|func| {
         func.name == "throughSharedBuffer"
             && func.values.iter().any(|value| {

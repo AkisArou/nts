@@ -218,7 +218,13 @@ impl FuncBuilder<'_> {
         let links = self.chain_links(id);
         let join = self.new_block();
         let entry = self.bindings.clone();
-        self.chain_effect_step(id, &links, join)?;
+        self.chain_to_absent_target(id, &links, join)?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Jump {
+                target: join,
+                args: Vec::new(),
+            });
+        }
         // A link that assigns a variable would need its value merged at the
         // join, as a conditional's arms are; none is written this way today.
         if self.bindings != entry {
@@ -231,21 +237,76 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    fn chain_effect_step(
+    pub(super) fn has_tested_indexed_chain(&self, operand: NodeId) -> bool {
+        let at = self.through_parentheses(operand);
+        if self.kind_of(at) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
+            return false;
+        }
+        let (receiver, optional) = self.optional_chain_link(at);
+        optional
+            && receiver.is_some_and(|receiver| {
+                self.tested_index(self.through_parentheses(receiver))
+                    .is_some()
+            })
+    }
+
+    fn chain_result_can_hold_missing(&self, id: NodeId) -> bool {
+        self.expecting == Some(HirType::Erased)
+            || self
+                .absences_of(id)
+                .is_some_and(|tags| tags.contains(&crate::hir::tags::UNDEFINED))
+    }
+
+    fn indexed_chain_value(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
+        let missing = self.new_block();
+        let value = self.chain_to_absent_target(id, &[id], missing)?;
+        let ty = if self.expecting == Some(HirType::Erased) {
+            HirType::Erased
+        } else {
+            self.type_of(id)
+                .ok_or_else(|| self.unrepresentable(id, "an optional access"))?
+        };
+        self.lower_value_arms(
+            id,
+            Some(ty.clone()),
+            (self.current, Branch::Value(value)),
+            (missing, Branch::AbsentAt(ty)),
+        )
+    }
+
+    /// Send both a short circuit in the chain and the final member's own
+    /// absence to the default. The checker may give the member a scalar type
+    /// that cannot carry the chain's absence through a value merge.
+    pub(super) fn indexed_chain_or_else(
+        &mut self,
+        id: NodeId,
+        left: NodeId,
+        right: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        let left = self.through_parentheses(left);
+        let fallback = self.new_block();
+        let value = self.chain_to_absent_target(left, &[left], fallback)?;
+        let mut keep = self.current;
+        if let Some(absent) = self.absence_of(left, value) {
+            keep = self.new_block();
+            self.branch_empty(absent, fallback, keep);
+        }
+        self.lower_value_arms(
+            id,
+            None,
+            (keep, Branch::Present(value)),
+            (fallback, Branch::Expression(right)),
+        )
+    }
+
+    fn chain_to_absent_target(
         &mut self,
         id: NodeId,
         links: &[NodeId],
         join: BlockId,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<ValueId, Diagnostic> {
         let Some((&link, rest)) = links.split_first() else {
-            self.lower_expression(id)?;
-            if !self.is_terminated() {
-                self.terminate(Terminator::Jump {
-                    target: join,
-                    args: Vec::new(),
-                });
-            }
-            return Ok(());
+            return self.lower_expression(id);
         };
         if self.is_optional_call(link) {
             return Err(self.unsupported(link, "an optional call `f?.()` inside a longer chain"));
@@ -253,7 +314,15 @@ impl FuncBuilder<'_> {
         let Some(&object) = self.children(link).first() else {
             return Err(self.unsupported(link, "an optional link with no receiver"));
         };
-        let receiver = self.lower_expression(object)?;
+        let receiver = if let Some(read) = self.begin_tested_index(object) {
+            let read = read?;
+            let present = self.new_block();
+            self.branch_empty(read.present, present, join);
+            self.switch_to(present);
+            self.load_tested_index(read)?
+        } else {
+            self.lower_expression(object)?
+        };
         let receiver = match self.absence_of(object, receiver) {
             None => receiver,
             Some(absent) => {
@@ -277,7 +346,7 @@ impl FuncBuilder<'_> {
             }
         };
         self.chain_present.insert(link, receiver);
-        let result = self.chain_effect_step(id, rest, join);
+        let result = self.chain_to_absent_target(id, rest, join);
         self.chain_present.remove(&link);
         result
     }
@@ -374,6 +443,9 @@ impl FuncBuilder<'_> {
         }
         if self.pending_chain(object) {
             return self.lower_chain(id);
+        }
+        if self.has_tested_indexed_chain(id) && self.chain_result_can_hold_missing(id) {
+            return self.indexed_chain_value(id);
         }
         let receiver = self.lower_expression(object)?;
         let Some(absent) = self.absence_of(object, receiver) else {

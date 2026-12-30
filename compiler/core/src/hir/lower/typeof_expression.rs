@@ -191,6 +191,17 @@ impl FuncBuilder<'_> {
         op.ty == HirType::Erased && matches!(op.kind, OpKind::ArrayGet { .. })
     }
 
+    fn typeof_array_slot(&mut self, id: NodeId, value: ValueId) -> Option<ValueId> {
+        (self.reads_a_narrow_slot(value) || self.reads_a_tagged_slot(value)).then(|| {
+            self.runtime_call(
+                crate::hir::widened_arrays::TYPEOF,
+                vec![value],
+                HirType::Managed(ManagedType::String),
+                self.origin(id),
+            )
+        })
+    }
+
     /// The array [`Self::reads_a_narrow_slot`] reads.
     pub(super) fn narrow_slot_of(&self, value: ValueId) -> Option<ValueId> {
         let op = &self.values[value.0 as usize];
@@ -497,11 +508,8 @@ impl FuncBuilder<'_> {
         }
         let origin = self.origin(id);
         let text = HirType::Managed(ManagedType::String);
-        if let Some(read) = evaluated
-            .filter(|read| self.reads_a_narrow_slot(*read) || self.reads_a_tagged_slot(*read))
-        {
-            let mark = crate::hir::widened_arrays::TYPEOF;
-            return Ok(self.runtime_call(mark, vec![read], text, origin));
+        if let Some(answer) = evaluated.and_then(|read| self.typeof_array_slot(id, read)) {
+            return Ok(answer);
         }
         Ok(self.push(OpKind::ConstString(answer.to_owned().into()), text, origin))
     }
@@ -516,6 +524,9 @@ impl FuncBuilder<'_> {
         }
         if let Some(answered) = self.typeof_before_the_type(id, operand) {
             return answered;
+        }
+        if let Some(read) = self.begin_tested_index(operand) {
+            return self.indexed_observation(id, read?, super::indexed_reads::IndexUse::TypeOf);
         }
         // A read the checker calls a number -- a string record's entry, a
         // `!` -- is `undefined` where nothing is there: it arrives erased, and
@@ -550,76 +561,9 @@ impl FuncBuilder<'_> {
         // with `TagOf == constant` -- and it is deliberately not here: it is an
         // optimization over correct code rather than a special case inside the
         // lowering, and doing it here would put the tag table in two places.
-        if answer.is_err() {
-            let value = self.lower_expression(operand)?;
-            if let Some(tag) = self.typeof_claim(id, value) {
-                return Ok(tag);
-            }
-            // A representation `typeof` can answer from, with no tag to read.
-            //
-            // A class instance is `"object"`, a closure is `"function"`, an
-            // array is `"object"` -- the *representation* says which, and it
-            // says so at compile time. This used to refuse anything the checker
-            // did not call a single primitive, which meant refusing `typeof obj
-            // === "object"` on an object.
-            //
-            // Only where the type admits no absence. A `T | undefined` is one
-            // pointer whose answer differs by what it holds -- `"object"` or
-            // `"undefined"` -- and that is a runtime question this cannot fold.
-            if self.values[value.0 as usize].ty != HirType::Erased
-                && self
-                    .absences_of(operand)
-                    .is_some_and(|absent| absent.is_empty())
-                && let Some(spelling) = self.spelling_for(&self.values[value.0 as usize].ty)
-            {
-                let origin = self.origin(id);
-                return Ok(self.push(
-                    OpKind::ConstString(spelling.to_owned().into()),
-                    HirType::Managed(ManagedType::String),
-                    origin,
-                ));
-            }
-            // One absence and a pointer: two answers, chosen by whether the
-            // pointer is there. `typeof callback` on a `Callback | undefined`
-            // is "undefined" or "function", and the profile asks it that way
-            // twenty-odd times -- `if (typeof callback === "function")` is how
-            // an optional callback is checked.
-            //
-            // A branch rather than a tag, because a pointer has no tag. Where
-            // there are *two* absences the type is erased and the tag path
-            // below answers it.
-            if let Some(absent) = self.absences_of(operand)
-                && let [only] = absent.as_slice()
-                && let Some(present) = self.spelling_for(&self.values[value.0 as usize].ty)
-                && self.values[value.0 as usize].ty != HirType::Erased
-            {
-                let missing = if *only == crate::hir::tags::NULL {
-                    "object"
-                } else {
-                    "undefined"
-                };
-                let text = HirType::Managed(ManagedType::String);
-                let origin = self.origin(id);
-                let when_absent = self.push(
-                    OpKind::ConstString(missing.to_owned().into()),
-                    text.clone(),
-                    origin.clone(),
-                );
-                let when_present =
-                    self.push(OpKind::ConstString(present.to_owned().into()), text, origin);
-                let Some(condition) = self.absence_of(id, value) else {
-                    return Err(self.unsupported(id, "`typeof` on a value with no absence to test"));
-                };
-                return self.lower_branching_value(
-                    id,
-                    condition,
-                    Branch::Value(when_absent),
-                    Branch::Value(when_present),
-                );
-            }
-            if self.values[value.0 as usize].ty == HirType::Erased {
-                return Ok(self.typeof_erased(id, value));
-            }
+        let value = self.lower_expression(operand)?;
+        if let Some(result) = self.typeof_evaluated(id, operand, value) {
+            return result;
         }
         let answer = answer?;
         let origin = self.origin(id);
@@ -628,6 +572,100 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::String),
             origin,
         ))
+    }
+
+    pub(super) fn typeof_loaded(
+        &mut self,
+        id: NodeId,
+        operand: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        self.typeof_evaluated(id, operand, value)
+            .unwrap_or_else(|| {
+                Err(self.unsupported(id, "`typeof` on an indexed element with no runtime type"))
+            })
+    }
+
+    fn typeof_evaluated(
+        &mut self,
+        id: NodeId,
+        operand: NodeId,
+        value: ValueId,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        if let Some(tag) = self
+            .typeof_claim(id, value)
+            .or_else(|| self.typeof_array_slot(id, value))
+        {
+            return Some(Ok(tag));
+        }
+        // A representation `typeof` can answer from, with no tag to read.
+        //
+        // A class instance is `"object"`, a closure is `"function"`, an
+        // array is `"object"` -- the *representation* says which, and it
+        // says so at compile time. This used to refuse anything the checker
+        // did not call a single primitive, which meant refusing `typeof obj
+        // === "object"` on an object.
+        //
+        // Only where the type admits no absence. A `T | undefined` is one
+        // pointer whose answer differs by what it holds -- `"object"` or
+        // `"undefined"` -- and that is a runtime question this cannot fold.
+        if self.values[value.0 as usize].ty != HirType::Erased
+            && self
+                .absences_of(operand)
+                .is_some_and(|absent| absent.is_empty())
+            && let Some(spelling) = self.spelling_for(&self.values[value.0 as usize].ty)
+        {
+            let origin = self.origin(id);
+            return Some(Ok(self.push(
+                OpKind::ConstString(spelling.to_owned().into()),
+                HirType::Managed(ManagedType::String),
+                origin,
+            )));
+        }
+        // One absence and a pointer: two answers, chosen by whether the
+        // pointer is there. `typeof callback` on a `Callback | undefined`
+        // is "undefined" or "function", and the profile asks it that way
+        // twenty-odd times -- `if (typeof callback === "function")` is how
+        // an optional callback is checked.
+        //
+        // A branch rather than a tag, because a pointer has no tag. Where
+        // there are *two* absences the type is erased and the tag path
+        // below answers it.
+        if let Some(absent) = self.absences_of(operand)
+            && let [only] = absent.as_slice()
+            && let Some(present) = self.spelling_for(&self.values[value.0 as usize].ty)
+            && self.values[value.0 as usize].ty != HirType::Erased
+        {
+            let missing = if *only == crate::hir::tags::NULL {
+                "object"
+            } else {
+                "undefined"
+            };
+            let text = HirType::Managed(ManagedType::String);
+            let origin = self.origin(id);
+            let when_absent = self.push(
+                OpKind::ConstString(missing.to_owned().into()),
+                text.clone(),
+                origin.clone(),
+            );
+            let when_present =
+                self.push(OpKind::ConstString(present.to_owned().into()), text, origin);
+            let Some(condition) = self.absence_of(id, value) else {
+                return Some(Err(
+                    self.unsupported(id, "`typeof` on a value with no absence to test")
+                ));
+            };
+            return Some(self.lower_branching_value(
+                id,
+                condition,
+                Branch::Value(when_absent),
+                Branch::Value(when_present),
+            ));
+        }
+        if self.values[value.0 as usize].ty == HirType::Erased {
+            return Some(Ok(self.typeof_erased(id, value)));
+        }
+        None
     }
 
     /// `ArrayBuffer.isView(x)`: any typed array or a `DataView`.

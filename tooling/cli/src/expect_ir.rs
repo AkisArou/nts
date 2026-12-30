@@ -306,6 +306,7 @@ pub(crate) fn op_word(kind: &OpKind) -> &'static str {
         OpKind::Suspend { .. } => "suspend",
         OpKind::PromiseSubscribe { .. } => "promise.subscribe",
         OpKind::RegExpMatcher(_) => "regexp.matcher",
+        OpKind::IndexPresent { .. } => "index.present",
     }
 }
 

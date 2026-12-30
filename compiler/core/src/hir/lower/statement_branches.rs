@@ -68,6 +68,11 @@ pub(super) enum Branch {
     CallableProjection(callable_fields::Projection),
     CallableSupplier(callable_fields::Projection),
     Expression(NodeId),
+    Truth(NodeId),
+    Indexed(
+        super::indexed_reads::IndexedRead,
+        super::indexed_reads::IndexUse,
+    ),
     Value(ValueId),
     /// A supplied parameter payload, read only in the arm whose undefined
     /// test established that its default is not needed.
@@ -102,6 +107,7 @@ pub(super) enum Branch {
     /// What `a?.b` produces when `a` is absent -- and it is the *expression's*
     /// type rather than the member's, because the member is not read at all.
     Absent,
+    AbsentAt(HirType),
     /// An optional property requirement's getter, sent to a receiver that
     /// answered `respondsToSelector:` for it: inside the arm, so an object
     /// that does not implement it is never sent it.
@@ -726,11 +732,24 @@ impl FuncBuilder<'_> {
             )?;
             return Ok((then_block, else_block, preallocated, tests));
         }
-        let cond = self.lower_expression(condition)?;
-        // `if (x)` takes any value, not just a boolean, and JavaScript decides
-        // which are false. An empty string and a NaN are, which is why this
-        // cannot be left to C's own idea of a condition.
-        let cond = self.truthy(condition, cond);
+        if self
+            .tested_index(self.through_parentheses(condition))
+            .is_some()
+        {
+            let then_block = self.new_block();
+            let (else_block, preallocated) = else_target(self);
+            let mut tests = Vec::new();
+            let result = self
+                .jump_on_tested_index(
+                    condition,
+                    ((then_block, &[]), (else_block, &[])),
+                    &mut tests,
+                )
+                .expect("a tested index");
+            result?;
+            return Ok((then_block, else_block, preallocated, tests));
+        }
+        let cond = self.lower_truth(condition, condition)?;
         let then_block = self.new_block();
         let (else_block, preallocated) = else_target(self);
         let branch_block = self.current;
@@ -774,8 +793,12 @@ impl FuncBuilder<'_> {
                 self.lower_jumps(operand, (when_false, when_true), tests)
             }
             None => {
-                let value = self.lower_expression(condition)?;
-                let cond = self.truthy(condition, value);
+                if let Some(result) =
+                    self.jump_on_tested_index(condition, (when_true, when_false), tests)
+                {
+                    return result;
+                }
+                let cond = self.lower_truth(condition, condition)?;
                 if !self.is_terminated() {
                     tests.push(self.current);
                     self.terminate(Terminator::Branch {
@@ -844,6 +867,14 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn lower_if(&mut self, id: NodeId) -> Result<(), Diagnostic> {
+        self.lower_if_with_index(id, None)
+    }
+
+    pub(super) fn lower_if_with_index(
+        &mut self,
+        id: NodeId,
+        indexed: Option<&super::indexed_reads::locals::IndexedIf>,
+    ) -> Result<(), Diagnostic> {
         let children = self.children(id);
         let (condition, then_branch, else_branch) = match children.as_slice() {
             [condition, then_branch] => (*condition, *then_branch, None),
@@ -851,15 +882,32 @@ impl FuncBuilder<'_> {
             _ => return Err(self.unsupported(id, "an `if` of unexpected shape")),
         };
 
-        if self.folded_branch(condition, then_branch, else_branch)? {
+        if indexed.is_none() && self.folded_branch(condition, then_branch, else_branch)? {
             return Ok(());
         }
 
         let origin = self.origin(id);
         // Remembered because the false edges' arguments are not known until the
         // merge has parameters, which is after both arms are lowered.
-        let (then_block, else_block, preallocated, tests) =
-            self.lower_if_test(condition, else_branch)?;
+        let (then_block, else_block, preallocated, tests) = if let Some(indexed) = indexed {
+            (
+                indexed.then_block,
+                indexed.else_block,
+                else_branch.is_none().then_some(indexed.else_block),
+                indexed.tests.to_vec(),
+            )
+        } else {
+            self.lower_if_test(condition, else_branch)?
+        };
+        let arm = |this: &mut Self, at, when| {
+            if let Some(indexed) = indexed {
+                indexed.lower_arm(this, when, |this| {
+                    this.lower_narrowed_arm(condition, at, when)
+                })
+            } else {
+                this.lower_narrowed_arm(condition, at, when)
+            }
+        };
 
         // What each name held on entry, also carried by the false edge when
         // there is no `else`.
@@ -873,13 +921,13 @@ impl FuncBuilder<'_> {
         // the block it started in. Terminating `then_block` instead would leave
         // the real tail without a terminator.
         let (then_tail, then_open, then_bindings) =
-            self.lower_arm(|this| this.lower_narrowed_arm(condition, then_branch, true))?;
+            self.lower_arm(|this| arm(this, then_branch, true))?;
         paths.arm(&mut self.this, then_open);
 
         let (else_tail, else_open, else_bindings) = match else_branch {
             Some(else_branch) => {
                 self.switch_to(else_block);
-                self.lower_arm(|this| this.lower_narrowed_arm(condition, else_branch, false))?
+                self.lower_arm(|this| arm(this, else_branch, false))?
             }
             // The false edge is the merge, which is open by construction and
             // changes nothing.

@@ -38,6 +38,13 @@ pub(super) fn emit_op(
     let op = func.value(value);
     let name = value_name(value);
     let text = match &op.kind {
+        OpKind::IndexPresent { .. } => {
+            return Err(Diagnostic::error(
+                "NTS2007",
+                "an unexpanded indexed presence test reached code generation",
+                op.origin.location,
+            ));
+        }
         OpKind::Validation(_) => {
             return Err(Diagnostic::error(
                 "NTS2007",

@@ -31,7 +31,8 @@ use super::facts::Facts;
 use super::flow::Analysis;
 use super::stale_lengths::StaleLengths;
 use super::{
-    Absent, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Origin, Program, ValueId,
+    Absent, BinOp, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Origin, Program, UnOp,
+    ValueId,
 };
 use rustc_hash::FxHashMap;
 
@@ -136,6 +137,10 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
                 *checked = false;
                 removed += 1;
             }
+            kind @ OpKind::IndexPresent { .. } => {
+                *kind = OpKind::ConstBool(true);
+                removed += 1;
+            }
             // A code unit is retyped where it stops being able to be NaN.
             //
             // `charCodeAt` is `f64` because out of range it answers NaN, and
@@ -218,6 +223,10 @@ fn checked_accesses(func: &Func, growable: bool, reads: &Reads) -> Vec<Access> {
                 string: array,
                 index: index_value,
                 checked: true,
+            }
+            | OpKind::IndexPresent {
+                array,
+                index: index_value,
             }) = func.values[value.0 as usize].kind
             else {
                 continue;
@@ -240,6 +249,93 @@ fn checked_accesses(func: &Func, growable: bool, reads: &Reads) -> Vec<Access> {
         }
     }
     accesses
+}
+
+/// Express the remaining tests in ordinary HIR before ownership and codegen.
+/// The length is read after the receiver and key have both been evaluated.
+pub(super) fn expand_presence_tests(func: &mut Func) {
+    if !func
+        .values
+        .iter()
+        .any(|op| matches!(op.kind, OpKind::IndexPresent { .. }))
+    {
+        return;
+    }
+    for block in 0..func.blocks.len() {
+        if !func.blocks[block]
+            .ops
+            .iter()
+            .any(|&id| matches!(func.value(id).kind, OpKind::IndexPresent { .. }))
+        {
+            continue;
+        }
+        let old = std::mem::take(&mut func.blocks[block].ops);
+        let mut ops = Vec::with_capacity(old.len());
+        for id in old {
+            if let OpKind::IndexPresent { array, index } = func.value(id).kind {
+                expand_presence_test(func, &mut ops, id, array, index);
+            }
+            ops.push(id);
+        }
+        func.blocks[block].ops = ops;
+    }
+}
+
+fn expand_presence_test(
+    func: &mut Func,
+    ops: &mut Vec<ValueId>,
+    test: ValueId,
+    array: ValueId,
+    index: ValueId,
+) {
+    let origin = func.value(test).origin.clone();
+    let integral = matches!(func.value(index).ty, HirType::Int { .. });
+    let domain = if integral {
+        HirType::Int {
+            bits: 64,
+            signed: false,
+        }
+    } else {
+        HirType::NUMBER
+    };
+    let convert = func.value(index).ty != domain;
+    let mut push = |kind, ty| {
+        let id = ValueId(u32::try_from(func.values.len()).expect("HIR value count"));
+        func.values.push(Op {
+            kind,
+            ty,
+            origin: origin.clone(),
+        });
+        ops.push(id);
+        id
+    };
+    let index = if convert {
+        push(OpKind::Convert(index), domain.clone())
+    } else {
+        index
+    };
+    let length = push(OpKind::Length(array), domain.clone());
+    let binary = |op, lhs, rhs| OpKind::Binary { op, lhs, rhs };
+    let check = if integral {
+        // A negative integer becomes larger than any container length when
+        // read in the unsigned domain.
+        binary(BinOp::Lt, index, length)
+    } else {
+        let upper = push(binary(BinOp::Lt, index, length), HirType::Bool);
+        let zero = push(OpKind::ConstFloat(0.0), domain.clone());
+        let nonnegative = push(binary(BinOp::Ge, index, zero), HirType::Bool);
+        let truncated = push(
+            OpKind::Unary {
+                op: UnOp::Trunc,
+                operand: index,
+            },
+            domain,
+        );
+        let whole = push(binary(BinOp::Eq, index, truncated), HirType::Bool);
+        let canonical = push(binary(BinOp::BitAnd, nonnegative, whole), HirType::Bool);
+        binary(BinOp::BitAnd, canonical, upper)
+    };
+    func.values[test.0 as usize].kind = check;
 }
 
 /// The slots `(array, index)` a checked element read has proven on every path
@@ -303,13 +399,34 @@ fn read_slots(func: &Func) -> Vec<Option<Vec<(ValueId, ValueId)>>> {
                 stopping_read(func, *value, &mut slots);
             }
         }
-        edges.extend(
-            block
-                .terminator
-                .successors()
-                .into_iter()
-                .map(|target| (target, slots.clone())),
-        );
+        if let super::Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+            ..
+        } = block.terminator
+            && let OpKind::IndexPresent { array, index } = func.value(cond).kind
+            && block
+                .ops
+                .iter()
+                .rev()
+                .find(|&&id| id == cond || may_move_a_length(&func.value(id).kind))
+                == Some(&cond)
+        {
+            edges.push((else_target, slots.clone()));
+            if !slots.contains(&(array, index)) {
+                slots.push((array, index));
+            }
+            edges.push((then_target, slots));
+        } else {
+            edges.extend(
+                block
+                    .terminator
+                    .successors()
+                    .into_iter()
+                    .map(|target| (target, slots.clone())),
+            );
+        }
         for (target, incoming) in edges {
             let Some(held) = entry.get_mut(target.0 as usize) else {
                 continue;
@@ -675,6 +792,7 @@ pub(super) fn may_move_a_length(kind: &OpKind) -> bool {
         | OpKind::Return(..)
         | OpKind::ArrayNew { .. }
         | OpKind::Length(..)
+        | OpKind::IndexPresent { .. }
         | OpKind::ArrayGet { .. }
         | OpKind::ArraySet { .. }
         | OpKind::Retain(..)

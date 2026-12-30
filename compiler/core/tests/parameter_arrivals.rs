@@ -64,7 +64,7 @@ fn exported_literal_claims_are_unknown_but_actual_literal_callers_still_fold() {
 
 #[test]
 fn literal_union_indices_need_actual_arrival_proofs() {
-    for (fixture, checked) in [
+    for (fixture, needs_test) in [
         ("outcomes/a-literal-union-index-is-not-a-bounds-proof", true),
         (
             "outcomes/a-local-array-index-trusted-from-a-literal-union",
@@ -106,8 +106,18 @@ fn literal_union_indices_need_actual_arrival_proofs() {
                 _ => None,
             })
             .collect();
-        assert_eq!(checks, [checked], "{fixture}: {pick:?}");
-        if checked {
+        assert_eq!(checks, [false], "{fixture}: {pick:?}");
+        let guarded_load = pick.blocks.iter().any(|block| {
+            let Terminator::Branch { then_target, .. } = block.terminator else {
+                return false;
+            };
+            pick.blocks[then_target.0 as usize]
+                .ops
+                .iter()
+                .any(|&value| matches!(pick.value(value).kind, OpKind::ArrayGet { .. }))
+        });
+        assert_eq!(guarded_load, needs_test, "{fixture}: {pick:?}");
+        if needs_test {
             assert_eq!(
                 pick.params[0].ty,
                 hir::HirType::NUMBER,
