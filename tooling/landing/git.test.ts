@@ -11,6 +11,8 @@ import {recordsMessage} from '../full-check/records.ts';
 import {GENERATOR,recordPath,SCOPED_RECORD} from '../differential/oracle-record-paths.ts';
 
 const DECISIONS_LOG = "docs/records/notebooks/decisions-log.md";
+/** One independent row per line, so two added rows both stay. */
+const JVM_VERIFY_LIST = "tooling/conformance/jvm-verify-programs.ts";
 const ATTRIBUTES = readFileSync(new URL("../../.gitattributes", import.meta.url), "utf8");
 
 test('oracle replay drops changed fixture, declaration and generator measurements, preserving other records and the base shard',t=>{
@@ -116,11 +118,23 @@ function concurrentAppends(t: TestContext, union: boolean, path = DECISIONS_LOG)
   return {s,git,base,first,second,main,change};
 }
 
-test("only the decisions log selects Git's built-in union driver",t=>{
-  assert.equal(ATTRIBUTES,DECISIONS_LOG+" merge=union\n");
+test("only the decisions log and the JVM verify list select Git's built-in union driver",t=>{
+  assert.equal(ATTRIBUTES,`${DECISIONS_LOG} merge=union\n${JVM_VERIFY_LIST} merge=union\n`);
   const s=scratchRepo(t,"landing-attributes");s.commit({".gitattributes":ATTRIBUTES},"merge policy");
-  assert.equal(s.git(["check-attr","merge","--",DECISIONS_LOG,"docs/workflow.md","README.md"]),
-    `${DECISIONS_LOG}: merge: union\ndocs/workflow.md: merge: unspecified\nREADME.md: merge: unspecified`);
+  assert.equal(s.git(["check-attr","merge","--",DECISIONS_LOG,JVM_VERIFY_LIST,"docs/workflow.md","README.md"]),
+    `${DECISIONS_LOG}: merge: union\n${JVM_VERIFY_LIST}: merge: union\ndocs/workflow.md: merge: unspecified\nREADME.md: merge: unspecified`);
+});
+
+test("landing replay keeps both rows two changes add to the JVM verify list",t=>{
+  const s=scratchRepo(t,"landing-rows"),git:Git={root:s.root,env:s.env};
+  const list=(...rows:string[])=>`export const LIST = [\n${["base",...rows].map(row=>`  "${row}",\n`).join("")}];\n`;
+  s.commit({".gitattributes":ATTRIBUTES,[JVM_VERIFY_LIST]:list()},"list");
+  s.git(["switch","-q","-c","second-task"]);
+  const change=s.commit({[JVM_VERIFY_LIST]:list("second")},"second task");
+  s.git(["switch","-q","main"]);
+  const main=s.commit({[JVM_VERIFY_LIST]:list("first")},"first task lands");
+  const rebased=rebaseOnto(git,main,change);assert.ok("tip" in rebased,JSON.stringify(rebased));
+  assert.equal(s.git(["show",`${rebased.tip}:${JVM_VERIFY_LIST}`])+"\n",list("first","second"));
 });
 
 test("landing replay keeps concurrent decisions-log appends in landing order",t=>{

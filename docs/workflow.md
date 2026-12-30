@@ -219,7 +219,9 @@ tests its row gives, and neither ever moves to the full check.
 The decisions log is append-only: dated entries go at its end, and a correction
 or superseding decision adds a new entry referencing the old one. Its exact
 `.gitattributes` rule uses Git's built-in union merge driver, so concurrent
-appends keep both entries in landing order. Other documents use normal merges.
+appends keep both entries in landing order. The list of programs the JVM
+verifies (`tooling/conformance/jvm-verify-programs.ts`), one row per line,
+merges the same way. Every other file uses normal merges.
 
 **Declared inputs serve fixtures and identities, never the selection.** A
 fixture that stages real modules and the oracle's dependency identity both
