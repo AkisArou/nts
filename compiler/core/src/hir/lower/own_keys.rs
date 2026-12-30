@@ -22,7 +22,7 @@ pub(super) struct OwnKey {
     pub(super) name: String,
     /// The presence bit that says whether the object has it, for a key whose
     /// type does not.
-    bit: Option<u32>,
+    pub(super) bit: Option<u32>,
 }
 
 /// The own enumerable keys of an object, and the type it is laid out as.
@@ -84,6 +84,35 @@ pub(super) fn enumerated_optional_keys(
 }
 
 impl FuncBuilder<'_> {
+    /// A single field walk needs the same own keys on every arrival. Reads
+    /// additionally need matching storage, even where names and order agree.
+    pub(super) fn fixed_own_keys(
+        &mut self,
+        id: NodeId,
+        argument: NodeId,
+        object: ValueId,
+        reads_values: bool,
+    ) -> Option<OwnKeys> {
+        let own = self.own_keys(id, argument, object).ok()?;
+        if !self.held_with_other_keys(id, object, &own).ok()?.is_empty() {
+            return None;
+        }
+        if reads_values && self.known_allocation(object).is_none() {
+            for other in self.held_as(own.owner) {
+                let Ok(layout) = self.layout_of(id, other) else {
+                    continue;
+                };
+                if !own
+                    .layout
+                    .same_shape(&layout.fields, &layout.methods, layout.base)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(own)
+    }
+
     /// What `read` makes of the own enumerable keys of `object`, the value of
     /// `argument`, whichever object it is.
     ///
@@ -335,15 +364,8 @@ impl FuncBuilder<'_> {
         // Every key's presence is read before the first element is made: a
         // getter among them may add or remove one, and the list is of the keys
         // there were.
-        let mut present = Vec::with_capacity(keys.len());
-        for key in &keys {
-            present.push(key.bit.map(|bit| self.has_bit(object, bit, origin)));
-        }
-        let always = present.iter().filter(|held| held.is_none()).count();
-        let mut length = self.count_constant(always, origin);
-        for held in present.iter().flatten() {
-            length = self.one_more_if(length, *held, origin);
-        }
+        let present = self.own_key_presence(object, &keys, origin);
+        let length = self.count_present_keys(&present, origin);
         let array = self.push(
             OpKind::ArrayNew {
                 length,
@@ -403,6 +425,30 @@ impl FuncBuilder<'_> {
             };
         }
         Ok(array)
+    }
+
+    pub(super) fn own_key_presence(
+        &mut self,
+        object: ValueId,
+        keys: &[OwnKey],
+        origin: &Origin,
+    ) -> Vec<Option<ValueId>> {
+        keys.iter()
+            .map(|key| key.bit.map(|bit| self.has_bit(object, bit, origin)))
+            .collect()
+    }
+
+    pub(super) fn count_present_keys(
+        &mut self,
+        present: &[Option<ValueId>],
+        origin: &Origin,
+    ) -> ValueId {
+        let always = present.iter().filter(|held| held.is_none()).count();
+        let mut length = self.count_constant(always, origin);
+        for held in present.iter().flatten() {
+            length = self.one_more_if(length, *held, origin);
+        }
+        length
     }
 
     fn count_constant(&mut self, count: usize, origin: &Origin) -> ValueId {

@@ -139,6 +139,16 @@ impl FuncBuilder<'_> {
         // Lowered for its effects before anything else, exactly as
         // `Object.keys` does: `Object.values(f())` calls `f`.
         let object = self.lower_expression(argument)?;
+        self.object_columns_value(id, argument, object, pairs)
+    }
+
+    pub(super) fn object_columns_value(
+        &mut self,
+        id: NodeId,
+        argument: NodeId,
+        object: ValueId,
+        pairs: bool,
+    ) -> Result<ValueId, Diagnostic> {
         let what = if pairs {
             "`Object.entries`"
         } else {
@@ -183,7 +193,7 @@ impl FuncBuilder<'_> {
     }
 
     /// The value `object`, laid out as `owner`, holds at its own key `name`.
-    fn own_value(
+    pub(super) fn own_value(
         &mut self,
         (id, argument): (NodeId, NodeId),
         object: ValueId,
@@ -959,6 +969,15 @@ impl FuncBuilder<'_> {
         // Lowered for its effects even though the answer does not depend on it:
         // `Object.keys(f())` calls `f`.
         let table = self.lower_expression(argument)?;
+        self.object_keys_value(id, argument, table)
+    }
+
+    pub(super) fn object_keys_value(
+        &mut self,
+        id: NodeId,
+        argument: NodeId,
+        table: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
         if matches!(
             self.values[table.0 as usize].ty,
             HirType::Managed(ManagedType::Table(_, _))

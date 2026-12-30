@@ -1510,7 +1510,7 @@ impl FuncBuilder<'_> {
         }
     }
 
-    fn bind_head(
+    pub(super) fn bind_head(
         &mut self,
         id: NodeId,
         head: &Head,
@@ -1763,7 +1763,7 @@ impl FuncBuilder<'_> {
     }
 
     /// The symbol of each name a head binds in order, a hole's `None`.
-    fn in_order_symbols(&self, head: &Head) -> Result<Vec<Option<u32>>, Diagnostic> {
+    pub(super) fn in_order_symbols(&self, head: &Head) -> Result<Vec<Option<u32>>, Diagnostic> {
         let Head::InOrder(names) = head else {
             return Ok(Vec::new());
         };
@@ -1801,7 +1801,7 @@ impl FuncBuilder<'_> {
     }
 
     /// State carried between steps, excluding bindings declared within the walk.
-    fn carried_by_walk(
+    pub(super) fn carried_by_walk(
         &self,
         id: NodeId,
         body: NodeId,
@@ -1886,20 +1886,50 @@ impl FuncBuilder<'_> {
             Over::Elements => self.sequence_source(sequence),
             Over::Keys => (sequence, None),
         };
-        let sequence_value = match over {
-            Over::Elements => self.lower_for_of_sequence(initializer, sequence)?,
-            // Named for the loop the source wrote rather than for the helper
-            // this shares. `decide_object_keys` refuses an array as "an
-            // `Object` static over something that is not an object", which is a
-            // true sentence about a call the program did not make.
-            //
-            // An array is the case it refuses, and `for...in` over one is a
-            // real thing: node answers its indices **as strings**, `"0"` and
-            // `"1"`. That is a different list from the layout's field names and
-            // is not built here, so it is refused rather than answered with the
-            // wrong list.
-            Over::Keys => self.enumerated_keys(id, sequence)?,
+        let direct = if awaiting || forced.is_some() {
+            None
+        } else {
+            match self.lower_own_key_walk(id, [initializer, sequence, body], over, &head)? {
+                super::own_key_walks::WalkSource::Lowered => return Ok(()),
+                super::own_key_walks::WalkSource::Array(array) => Some(array),
+                super::own_key_walks::WalkSource::Ordinary => None,
+            }
         };
+        let sequence_value = if let Some(array) = direct {
+            array
+        } else {
+            match over {
+                Over::Elements => self.lower_for_of_sequence(initializer, sequence)?,
+                // Named for the loop the source wrote rather than for the helper
+                // this shares. `decide_object_keys` refuses an array as "an
+                // `Object` static over something that is not an object", which is a
+                // true sentence about a call the program did not make.
+                //
+                // An array is the case it refuses, and `for...in` over one is a
+                // real thing: node answers its indices **as strings**, `"0"` and
+                // `"1"`. That is a different list from the layout's field names and
+                // is not built here, so it is refused rather than answered with the
+                // wrong list.
+                Over::Keys => self.enumerated_keys(id, sequence)?,
+            }
+        };
+        self.lower_sequence_walk(
+            id,
+            [initializer, sequence, body],
+            (sequence_value, forced),
+            head,
+            awaiting,
+        )
+    }
+
+    fn lower_sequence_walk(
+        &mut self,
+        id: NodeId,
+        [initializer, sequence, body]: [NodeId; 3],
+        (sequence_value, forced): (ValueId, Option<&'static str>),
+        head: Head,
+        awaiting: bool,
+    ) -> Result<(), Diagnostic> {
         let head = self.head_for_the_sequence(head, initializer, sequence_value, forced);
         let element_symbols = self.in_order_symbols(&head)?;
         // A pattern reads one value and takes it apart; the names in it are not

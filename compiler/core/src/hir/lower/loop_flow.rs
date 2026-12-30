@@ -858,6 +858,115 @@ impl FuncBuilder<'_> {
         carried.iter().map(|symbol| self.bindings[symbol]).collect()
     }
 
+    /// Walk a bounded sequence of distinct values. Each body's continue
+    /// goes to its successor, and every break goes to the same exit.
+    pub(super) fn lower_fixed_walk<T>(
+        &mut self,
+        id: NodeId,
+        carried: &[u32],
+        steps: impl IntoIterator<Item = (Option<ValueId>, T)>,
+        mut each: impl FnMut(&mut Self, T) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        let carried =
+            self.carried_locals(id, carried, "a loop assigning a name declared outside it")?;
+        let exit_types = carried
+            .iter()
+            .map(|&symbol| {
+                let ty = self.values[self.bindings[&symbol].0 as usize].ty.clone();
+                self.carried_type(id, symbol, ty)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let depth = self.breakables.len();
+        let origin = self.origin(id);
+        self.breakables.push(Breakable {
+            exit: None,
+            exit_types,
+            origin,
+            latch: None,
+            carried,
+            label: self.pending_label.take(),
+            exits_at: self.exits.len(),
+            continues_at: self.exits.len(),
+        });
+        let mut joins = Vec::new();
+        for (present, values) in steps {
+            let Some(next) = self.fixed_walk_step(depth, present, |this| each(this, values))?
+            else {
+                break;
+            };
+            joins.push(next);
+        }
+        let carried = self.breakables[depth].carried.clone();
+        if !self.is_terminated() {
+            let (exit, _) = self.exit_of(depth);
+            self.terminate(Terminator::Jump {
+                target: exit,
+                args: self.carried_now(&carried),
+            });
+        }
+        if let Some((exit, params)) = self.breakables.pop().and_then(|item| item.exit) {
+            joins.push(exit);
+            self.switch_to(exit);
+            self.bindings.extend(carried.iter().copied().zip(params));
+        }
+        self.refuse_disagreeing_edges(id, &carried, &joins)
+    }
+
+    fn fixed_walk_step(
+        &mut self,
+        depth: usize,
+        present: Option<ValueId>,
+        each: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
+    ) -> Result<Option<BlockId>, Diagnostic> {
+        let start = self.current;
+        let next = self.new_block();
+        let construct = self.breakables[depth].clone();
+        self.breakables[depth].latch = Some(next);
+        if let Some(cond) = present {
+            let body = self.new_block();
+            self.terminate(Terminator::Branch {
+                cond,
+                then_target: body,
+                then_args: Vec::new(),
+                else_target: next,
+                else_args: self.carried_now(&construct.carried),
+            });
+            self.switch_to(body);
+        }
+        let before = self.bindings.clone();
+        let narrowed = self.narrowed_past_an_if.len();
+        each(self)?;
+        for (symbol, held, narrow) in self.narrowed_past_an_if.drain(narrowed..).rev() {
+            if self.bindings.get(&symbol) == Some(&narrow) {
+                self.bindings.insert(symbol, held);
+            }
+        }
+        if !self.is_terminated() {
+            self.terminate(Terminator::Jump {
+                target: next,
+                args: self.carried_now(&construct.carried),
+            });
+        }
+        self.bindings = before;
+        let reaches_next = |block: &super::PartialBlock| {
+            block
+                .terminator
+                .as_ref()
+                .is_some_and(|term| term.successors().contains(&next))
+        };
+        if !reaches_next(&self.blocks[start.0 as usize])
+            && !self.blocks[next.0 as usize..].iter().any(reaches_next)
+        {
+            return Ok(None);
+        }
+        self.switch_to(next);
+        for (symbol, ty) in construct.carried.into_iter().zip(construct.exit_types) {
+            let param = self.push_block_param(next, ty, construct.origin.clone());
+            self.bindings.insert(symbol, param);
+        }
+        Ok(Some(next))
+    }
+
     /// `break` — leave the innermost loop or switch, carrying what has been
     /// reached.
     pub(super) fn lower_break(&mut self, id: NodeId) -> Result<(), Diagnostic> {

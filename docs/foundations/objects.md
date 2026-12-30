@@ -98,6 +98,13 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   that has not the keys, in the order, that JavaScript's has: of an object with
   more keys than its type names, or written in another order
   (`hir/lower/copied_keys.rs`).
+- A direct loop over a bounded own-key list uses that same order and presence
+  information. With a proved layout it passes constant keys and data-slot
+  values into the body without building the result array or entry pairs.
+  Values for `Object.entries` and `Object.values` are read before the body runs.
+  A use that needs the array itself, or a walk whose shape or key mutations
+  require a materialized snapshot, uses the array path. `Object.keys(o).length`
+  counts the present keys directly.
 - **An error's own keys** are its classes' fields. `message`, `cause`, `errors`
   and `stack` are its own and not enumerable. `name` is inherited, and is a key
   where a class declares it, at the field's place, or where a constructor always

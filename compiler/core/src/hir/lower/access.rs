@@ -728,6 +728,12 @@ impl FuncBuilder<'_> {
         if let Some(read) = self.probe_host_global_read(id, *object) {
             return read;
         }
+        if member_name == "length"
+            && self.kind_of(id) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
+            && let Some(read) = self.lower_own_key_length(*object)
+        {
+            return read;
+        }
         let (value, guard) = access::receiver(self, *object)?;
         let key = access::named_key(self, id, *member, member_name.clone(), guard.is_some())?;
         if let Some(guard) = guard {

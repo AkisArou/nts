@@ -2881,6 +2881,7 @@ mod object_layouts;
 mod object_literals;
 mod operators;
 mod optional_chains;
+mod own_key_walks;
 mod own_keys;
 mod parameter_entries;
 mod parameters;
