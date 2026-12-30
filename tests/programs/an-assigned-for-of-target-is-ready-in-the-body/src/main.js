@@ -1,15 +1,11 @@
-var using, of = [[9], [8], [7]], assigned = [], declared = [];
-const wasUndefined = typeof using === "undefined";
-
+var using, of = [[9], [8], [7]], assigned = [];
 for (using of of [0, 1, 2]) {
   assigned.push(using);
 }
+console.log(assigned.length, assigned[0]);
 
+const declared = [];
 for (const value of of [0, 1, 2]) {
   declared.push(value);
 }
-
-/** @returns {number} */
-export function results() {
-  return 100 * Number(wasUndefined) + 10 * Number(assigned[0] === 7) + Number(declared[0] === 7);
-}
+console.log(declared.length, declared[0]);
