@@ -23,8 +23,8 @@ use super::iterable_walks::{Head, Walk};
 use super::iterator_close::{Action, Selection};
 use super::loop_flow::Loop;
 use super::{
-    Absent, ClassTest, Diagnostic, FuncBuilder, GeneratorKind, HirType, ManagedType, NodeId,
-    OpKind, Origin, Step, Terminator, TypeId, ValueId, syntax,
+    ClassTest, Diagnostic, FuncBuilder, GeneratorKind, HirType, ManagedType, NodeId, OpKind,
+    Origin, Step, Terminator, TypeId, ValueId, syntax,
 };
 
 /// A synchronous sequence a `for await` walks, and what a way out of the loop
@@ -193,6 +193,10 @@ impl FuncBuilder<'_> {
         if finished {
             return self.await_iterator_field(at, result, &layout, completed, &origin);
         }
+        self.check_iterator_close_value(at, &layout, yielded)?;
+        if completed != yielded {
+            self.check_iterator_close_value(at, &layout, completed)?;
+        }
         let Some(done) = self.read_iterator_done(result, &layout, &origin) else {
             return self.await_iterator_field(at, result, &layout, yielded, &origin);
         };
@@ -228,7 +232,6 @@ impl FuncBuilder<'_> {
         let layouts = self.plain_iterator_return_layouts(at, layouts)?;
         let origin = self.origin(at);
         let join = self.new_block();
-        let value = self.push_block_param(join, HirType::Erased, origin.clone());
         for (ty, layout) in layouts {
             let matches = self.push(
                 OpKind::InstanceOf {
@@ -241,31 +244,20 @@ impl FuncBuilder<'_> {
             );
             let (yes, no) = self.split_on(matches);
             self.switch_to(yes);
-            let object = self.push(
-                OpKind::unerase(result),
-                HirType::Managed(ManagedType::Object(ty)),
-                origin.clone(),
-            );
-            self.read_iterator_done(object, &layout, &origin);
-            let read = if let Some(field) = layout.index_of("value") {
-                let read = self.push(
-                    OpKind::FieldGet { object, field },
-                    layout.fields[field as usize].ty.clone(),
+            self.lower_arm(|this| {
+                let object = this.push(
+                    OpKind::unerase(result),
+                    HirType::Managed(ManagedType::Object(ty)),
                     origin.clone(),
                 );
-                let absent = self
-                    .declared_type_of(ty, &"value".into())
-                    .map_or(Absent::Impossible, |ty| {
-                        super::absent_of_result(self.snapshot, ty)
-                    });
-                self.erased(read, absent, &origin)
-            } else {
-                self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone())
-            };
-            self.terminate(Terminator::Jump {
-                target: join,
-                args: vec![read],
-            });
+                this.read_iterator_done(object, &layout, &origin);
+                this.await_iterator_field(at, object, &layout, layout.index_of("value"), &origin)?;
+                this.terminate(Terminator::Jump {
+                    target: join,
+                    args: Vec::new(),
+                });
+                Ok(())
+            })?;
             self.switch_to(no);
         }
         let reason = self.push(
@@ -278,7 +270,6 @@ impl FuncBuilder<'_> {
         self.runtime_call("nts_refused", vec![reason], HirType::Void, origin.clone());
         self.terminate(Terminator::Unreachable);
         self.switch_to(join);
-        self.await_operand(at, value, &HirType::Erased)?;
         Ok(())
     }
 
@@ -319,9 +310,38 @@ impl FuncBuilder<'_> {
                 if self.is_a_provided_iterator_result(&layout) {
                     return Err(self.unknown_iterator_result(at));
                 }
+                self.check_iterator_close_value(at, &layout, layout.index_of("value"))?;
                 Ok((ty, layout))
             })
             .collect()
+    }
+
+    fn check_iterator_close_value(
+        &self,
+        at: NodeId,
+        layout: &super::Layout,
+        field: Option<u32>,
+    ) -> Result<(), Diagnostic> {
+        let Some(field) = field else { return Ok(()) };
+        let ty = &layout.fields[field as usize].ty;
+        let thenable = match ty {
+            HirType::Managed(ManagedType::Object(object)) => {
+                self.member_property(*object, &"then".into()).is_some()
+                    || !self.thenable_candidates(ty).is_empty()
+            }
+            HirType::Erased => self.snapshot.types.iter().any(|record| {
+                matches!(&record.kind, nts_semantic_schema::TypeKind::Object { properties }
+                    if properties.iter().any(|member| member.name.is_name("then")))
+            }),
+            _ => false,
+        };
+        if thenable {
+            return Err(self.unsupported(
+                at,
+                "a synchronous iterator close whose `value` may be a non-Promise thenable",
+            ));
+        }
+        Ok(())
     }
 
     fn read_iterator_done(
