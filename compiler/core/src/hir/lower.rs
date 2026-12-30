@@ -23,7 +23,7 @@ use self::capture_discovery::{
     Capture, ClosureInfo, ClosureSource, boxed_symbols, class_closure_variants, closure_index,
     closure_variants, collect_closures, const_alias_of, const_function_aliases, default_setter,
     function_behind_const, functions_used_as_values, guarded_symbols, not_a_plain_function,
-    opaque_handle, taken_as_a_closure, widest_closure,
+    opaque_handle, widest_closure,
 };
 #[cfg(test)]
 use self::class_members::ConstructorTargets;
@@ -1109,6 +1109,7 @@ fn hierarchy_and_naming(
         &structural,
         &planned_closures,
     );
+    layout_slots::freeze(&mut hierarchy);
     hierarchy.field_aliases = std::sync::Arc::new(field_aliases(
         snapshot, foreign, closures, &hierarchy, &naming,
     ));
@@ -2802,6 +2803,7 @@ mod iterator_close;
 mod json;
 mod json_parse;
 mod layout_collection;
+mod layout_slots;
 mod literal_context;
 mod literal_environments;
 mod literal_methods;

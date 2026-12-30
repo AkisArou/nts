@@ -10,6 +10,7 @@ use super::{ClosureInfo, HirType, LoweringSnapshot};
 #[derive(Debug, Default)]
 struct Context {
     closures: Vec<ClosureInfo>,
+    capturing: FxHashSet<NodeId>,
     boxed: Rc<[u32]>,
     guarded: Rc<[u32]>,
     parameter_entries: Rc<FxHashSet<NodeId>>,
@@ -29,13 +30,7 @@ pub(super) struct SharedClosures(Rc<Context>);
 
 impl From<Vec<ClosureInfo>> for SharedClosures {
     fn from(closures: Vec<ClosureInfo>) -> Self {
-        Self(Rc::new(Context {
-            boxed: super::boxed_symbols(&closures).into(),
-            guarded: super::guarded_symbols(&closures).into(),
-            parameter_entries: Rc::default(),
-            cell_shapes: RefCell::default(),
-            closures,
-        }))
+        Self::with_entries(closures, Rc::default())
     }
 }
 
@@ -56,6 +51,7 @@ impl SharedClosures {
         Self(Rc::new(Context {
             boxed: super::boxed_symbols(&closures).into(),
             guarded: super::guarded_symbols(&closures).into(),
+            capturing: super::capture_discovery::capturing_nodes(&closures),
             closures,
             parameter_entries,
             cell_shapes: RefCell::default(),
@@ -68,6 +64,12 @@ impl SharedClosures {
 
     pub(super) fn needs_parameter_entry(&self, callable: NodeId) -> bool {
         self.0.parameter_entries.contains(&callable)
+    }
+
+    pub(super) fn taken_as_a_closure(&self, node: NodeId) -> bool {
+        #[cfg(test)]
+        super::collection_tests::note(|counts| counts.capture_membership_work += 1);
+        self.0.capturing.contains(&node)
     }
 
     /// The first layout uses the cell's source index. A generic copy with a

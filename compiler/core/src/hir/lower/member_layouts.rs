@@ -965,7 +965,10 @@ impl FuncBuilder<'_> {
     ) -> crate::hir::DispatchMethods {
         let mut methods = crate::hir::DispatchMethods::new();
         let mut reserved = Vec::new();
-        for ((root, member, raising), slot) in &self.hierarchy.slots {
+        let class = class_symbol(self.snapshot, ty).is_some();
+        for ((root, member, raising), slot) in
+            super::layout_slots::candidates(self.hierarchy, ty, class)
+        {
             if let Some((family, writes)) = self.hierarchy.access_families.for_key(*root, member) {
                 let direct = family.supplies.iter().find(|supply| supply.owner == ty);
                 let supply = direct.or_else(|| self.field_reservation(ty, fields, family));

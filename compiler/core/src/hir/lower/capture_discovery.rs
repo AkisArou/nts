@@ -5,9 +5,9 @@ use super::collection_tests;
 use super::snapshot_queries::{binding_parents, names_a_member};
 use super::{
     A_GENERIC_DECLARATION_READING_THIS, ClassCopy, FuncBuilder, HirType, LoweringSnapshot, NodeId,
-    NodeKind, Retyped, SemanticSnapshot, Structural, SymbolFlags, SymbolId, SymbolRecord,
-    THIS_CAPTURE, Then, TypeId, binds_its_own_this, declaration_initializer, executor_parameters,
-    initialization, is_generic_function, is_static_member, names_a_body,
+    NodeKind, Retyped, SemanticSnapshot, SharedClosures, Structural, SymbolFlags, SymbolId,
+    SymbolRecord, THIS_CAPTURE, Then, TypeId, binds_its_own_this, declaration_initializer,
+    executor_parameters, initialization, is_generic_function, is_static_member, names_a_body,
     names_only_a_type_parameter, parameter_entries, reads_a_name, retyped_symbols_of,
     signature_key, syntax, the_function_of,
 };
@@ -632,14 +632,18 @@ enum Rebinding {
 /// and the top-level one is the one that cannot work, its body reading a local
 /// of its enclosing function with nowhere to read it from. That refusal,
 /// `a name from an enclosing scope`, is what this change is about.
-pub(super) fn not_a_plain_function(kind: NodeKind, closures: &[ClosureInfo], id: NodeId) -> bool {
-    kind != NodeKind::Syntax(syntax::FUNCTION_DECLARATION) || taken_as_a_closure(closures, id)
+pub(super) fn not_a_plain_function(kind: NodeKind, closures: &SharedClosures, id: NodeId) -> bool {
+    kind != NodeKind::Syntax(syntax::FUNCTION_DECLARATION) || closures.taken_as_a_closure(id)
 }
 
-pub(super) fn taken_as_a_closure(closures: &[ClosureInfo], id: NodeId) -> bool {
+pub(super) fn capturing_nodes(closures: &[ClosureInfo]) -> rustc_hash::FxHashSet<NodeId> {
+    #[cfg(test)]
+    collection_tests::note(|counts| counts.capture_membership_work += closures.len());
     closures
         .iter()
-        .any(|closure| closure.node == id && !closure.captures.is_empty())
+        .filter(|closure| !closure.captures.is_empty())
+        .map(|closure| closure.node)
+        .collect()
 }
 
 /// Every symbol something assigns to, anywhere in the program.
@@ -1033,6 +1037,7 @@ fn collect_function_values(
     probe: &FuncBuilder,
     closures: &mut Vec<ClosureInfo>,
 ) {
+    let captured = capturing_nodes(closures);
     // One per declaration rather than one per use, which is what makes a single
     // static instance meaningful: two mentions of `finish` are the same object,
     // as they are in JavaScript.
@@ -1130,7 +1135,7 @@ fn collect_function_values(
             // binding holds the closure and the wrapper was never reached; read
             // before it, the wrapper was reached and was wrong. Now neither
             // exists, and a read before the declaration refuses by name.
-            if taken_as_a_closure(closures, *declaration) {
+            if captured.contains(declaration) {
                 continue;
             }
             if !wrapped.contains(declaration) {

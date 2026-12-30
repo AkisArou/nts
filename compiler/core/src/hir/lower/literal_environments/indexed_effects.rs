@@ -15,6 +15,9 @@ use crate::hir::{
 };
 use nts_semantic_schema::NodeKind;
 
+mod owner_positions;
+use owner_positions::{Cut, OwnerPositions};
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Effect {
     ArrayExtent,
@@ -70,25 +73,19 @@ impl Body {
     }
 
     fn precedes(&self, func: &Func, store: ValueId, read: ValueId) -> bool {
-        let Some((store, read)) =
-            self.positions[store.0 as usize].zip(self.positions[read.0 as usize])
-        else {
-            return false;
-        };
-        if store.block == read.block {
-            return store.offset < read.offset;
-        }
-        let dominators = self.dominators.get_or_init(|| {
+        self.positions[read.0 as usize]
+            .is_some_and(|read| self.precedes_cut(func, store, Cut::from(read)))
+    }
+
+    fn dominators(&self, func: &Func) -> &[Option<BlockId>] {
+        self.dominators.get_or_init(|| {
             crate::hir::verify::dominators(func, &crate::hir::verify::reachable_blocks(func))
-        });
-        let mut block = read.block;
-        while let Some(parent) = dominators[block.0 as usize] {
-            if parent == store.block {
-                return true;
-            }
-            block = parent;
-        }
-        false
+        })
+    }
+
+    fn precedes_cut(&self, func: &Func, store: ValueId, cut: Cut) -> bool {
+        self.positions[store.0 as usize]
+            .is_some_and(|store| cut.admits(store, || self.dominators(func)))
     }
 }
 
@@ -284,41 +281,19 @@ impl<'a> Walk<'_, 'a> {
         }
         let (store, value) = store?;
         let facts = self.boundary.body(owner);
-        self.owner_sites(function, owner, at)?
-            .into_iter()
-            .all(|read| facts.precedes(body, store, read))
-            .then_some((owner, value))
-    }
-
-    /// The positions in `owner` from which control reaches `at` in
-    /// `function`: `at` itself in the owner, or each call site in it on a
-    /// route up from `function`. A recursive owner has activations on both
-    /// sides of its own calls, so every route through it is followed.
-    fn owner_sites(&self, function: usize, owner: usize, at: ValueId) -> Option<Vec<ValueId>> {
-        let recursive = self.boundary.recursive(owner);
-        let mut reads = Vec::new();
-        if function == owner {
-            reads.push(at);
-            if !recursive {
-                return Some(reads);
-            }
+        let local = function == owner;
+        if local && !facts.precedes(body, store, at) {
+            return None;
         }
-        let mut pending = vec![function];
-        let mut seen = FxHashSet::from_iter([function]);
-        while let Some(current) = pending.pop() {
-            for edge in self.boundary.callers_of(current) {
-                if edge.caller == owner {
-                    reads.push(edge.site.value);
-                    if !recursive {
-                        continue;
-                    }
-                }
-                if seen.insert(edge.caller) {
-                    pending.push(edge.caller);
-                }
-            }
-        }
-        (!reads.is_empty()).then_some(reads)
+        let before_calls = if local && !self.boundary.recursive(owner) {
+            true
+        } else {
+            self.boundary
+                .owner_positions
+                .cut(self.boundary, owner, function)
+                .map_or(local, |cut| facts.precedes_cut(body, store, cut))
+        };
+        before_calls.then_some((owner, value))
     }
 
     fn reads_field(
@@ -599,6 +574,7 @@ struct Boundary<'a> {
     /// Every call site that can enter a function.
     callers_at: Vec<OnceCell<Vec<Edge>>>,
     bodies: Vec<OnceCell<Body>>,
+    owner_positions: OwnerPositions,
     reads: Vec<FxHashSet<ValueId>>,
     reaches_read: FxHashSet<usize>,
     /// The search budget for one member, in proportion to the program.
@@ -660,6 +636,7 @@ impl<'a> Boundary<'a> {
             mutates: Vec::new(),
             callers_at: (0..funcs.len()).map(|_| OnceCell::new()).collect(),
             bodies: (0..funcs.len()).map(|_| OnceCell::new()).collect(),
+            owner_positions: OwnerPositions::new(funcs.len()),
             reads,
             reaches_read,
             budget: VISITS_PER_UNIT * size,

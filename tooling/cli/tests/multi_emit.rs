@@ -197,6 +197,30 @@ fn sharing_avoids_two_actual_raw_lowerings() {
 }
 
 #[test]
+fn raw_hir_reuses_its_lowering_for_verification() {
+    let fixture = Fixture::new("export function answer(): number { return 42; }\n");
+    let config = fixture.0.join("tsconfig.json");
+    let trace = fixture.0.join("lowerings");
+    for flags in [&[][..], &["--prepared"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nts"))
+            .arg("hir")
+            .args(flags)
+            .arg(&config)
+            .env("NTS_TRACE_LOWERING", &trace)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().count(), 1);
+        let listing = String::from_utf8(output.stdout).unwrap();
+        assert!(listing.contains("export func answer("));
+        if flags.is_empty() {
+            assert!(listing.contains("all of it verifies (1 after pruning unreachable functions)"));
+        }
+        std::fs::remove_file(&trace).unwrap();
+    }
+}
+
+#[test]
 fn a_frontend_error_blocks_every_backend_with_the_original_diagnostic() {
     let fixture = Fixture::new("export const wrong: string = 1;\n");
     let out = fixture.0.join("type-error");

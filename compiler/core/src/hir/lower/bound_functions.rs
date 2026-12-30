@@ -6,7 +6,7 @@ use super::{
     RAISING_SUFFIX, SymbolFlags, SymbolId, Terminator, TypeId, TypeKind, UniformArguments, ValueId,
     closure_body_name, closure_index, closure_names, closure_type, instance_type_of,
     literal_methods, member_dispatch_key, names_a_raising_copy, parameters_of,
-    receiving_function_name, syntax, taken_as_a_closure, the_function_of,
+    receiving_function_name, syntax, the_function_of,
 };
 
 /// One job per module an `import()` names: see [`ClosureSource::ModuleJob`].
@@ -556,7 +556,7 @@ impl FuncBuilder<'_> {
             .copied()
             .find(|node| self.kind_of(*node) == Some(syntax::FUNCTION_DECLARATION))
         {
-            Some(declaration) if taken_as_a_closure(&self.closures, declaration) => declaration,
+            Some(declaration) if self.closures.taken_as_a_closure(declaration) => declaration,
             // A nested declaration that captures nothing is an ordinary function
             // reached by name, and has no closure to be typed at.
             Some(_) => return None,

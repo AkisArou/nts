@@ -10,6 +10,7 @@ use super::{ClosureInfo, ClosureSource, Field, HirType, Layout, NodeId, Program,
 pub(super) struct Counts {
     pub closure_copies: usize,
     pub derived_elements: usize,
+    pub capture_membership_work: usize,
     pub layout_candidates: usize,
     pub name_candidates: usize,
     pub full_rebuilds: usize,
@@ -18,7 +19,7 @@ pub(super) struct Counts {
 
 thread_local! {
     static COUNTS: Cell<Counts> = const { Cell::new(Counts {
-        closure_copies: 0, derived_elements: 0,
+        closure_copies: 0, derived_elements: 0, capture_membership_work: 0,
         layout_candidates: 0, name_candidates: 0,
         full_rebuilds: 0, adapter_contracts: 0,
     }) };
@@ -388,6 +389,20 @@ fn builders_derive_capture_views_once() {
             visited <= 2 * usize::try_from(n).unwrap(),
             "N={n}: {visited} derived elements"
         );
+    }
+}
+
+#[test]
+fn capture_membership_work_is_linear_in_closures_and_queries() {
+    for n in [64_u32, 128, 256] {
+        reset();
+        let shared = shared(n);
+        for node in 0..2 * n {
+            assert_eq!(shared.closures.taken_as_a_closure(NodeId(node)), node < n);
+        }
+        let work = counts().capture_membership_work;
+        println!("COLLECTION N={n} capture_membership_work={work}");
+        assert_eq!(work, 3 * n as usize);
     }
 }
 

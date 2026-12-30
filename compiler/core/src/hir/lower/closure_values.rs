@@ -3,7 +3,7 @@
 use super::{
     AsyncResult, Capture, ClosureInfo, Diagnostic, Field, FuncBuilder, HirType, Layout,
     ManagedType, NodeId, OpKind, Origin, Settler, TypeId, ValueId, closure_names, closure_type,
-    erased_call_name, in_a_slot, syntax, taken_as_a_closure,
+    erased_call_name, in_a_slot, syntax,
 };
 
 /// The symbol a captured `this` is filed under.
@@ -723,7 +723,7 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn bind_nested_function(&mut self, id: NodeId) -> Result<(), Diagnostic> {
-        if !taken_as_a_closure(&self.closures, id) {
+        if !self.closures.taken_as_a_closure(id) {
             return Ok(());
         }
         // **The name child's symbol, not the declaration's.** A
@@ -815,7 +815,7 @@ impl FuncBuilder<'_> {
             let built = self.bind_later_siblings(sibling, at, visiting);
             visiting.pop();
             built?;
-            if !self.bindings.contains_key(&symbol) && taken_as_a_closure(&self.closures, sibling) {
+            if !self.bindings.contains_key(&symbol) && self.closures.taken_as_a_closure(sibling) {
                 let value = self.lower_arrow(sibling)?;
                 // A name a closure above captured is a cell: the capture
                 // analysis boxed it for being read before its declaration.

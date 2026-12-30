@@ -7,7 +7,7 @@ use super::{
     an_inlined_construction, calls_in_the_body_of, children_in_the_body_of, children_that_run,
     class_symbol, const_function_aliases, copyable_symbols, declared_base_class, declares_a_class,
     instance_type_of, iterator_close, parameters_of, parse_bigint, raising_callees_of, syntax,
-    taken_as_a_closure, the_constructor_declared_by,
+    the_constructor_declared_by,
 };
 
 /// Every symbol whose function can raise a `throw`.
@@ -1387,7 +1387,7 @@ pub(super) fn a_value_held_callee(
     };
     snapshot.symbols.get(symbol as usize).is_some_and(|record| {
         record.declarations.iter().any(|at| {
-            taken_as_a_closure(&probe.closures, *at)
+            probe.closures.taken_as_a_closure(*at)
                 || matches!(
                     probe.kind_of(*at),
                     Some(

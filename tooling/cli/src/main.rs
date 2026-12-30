@@ -3542,7 +3542,7 @@ fn dump_hir(tsconfig: &CompilationProject) -> Result<()> {
     // where every pass's output can be read at once; `--rc` adds the counting.
     // Raw lowering stays the default because it is what maps onto the source.
     let want_passes = std::env::args().any(|arg| arg == "--prepared" || arg == "--rc");
-    let (program, diagnostics) = if want_passes {
+    if want_passes {
         let (header, prepared, invalid) = prepare_for_listing(tsconfig, &snapshot)?;
         println!("{header}");
         println!(
@@ -3587,15 +3587,22 @@ fn dump_hir(tsconfig: &CompilationProject) -> Result<()> {
         if let Some(invalid) = invalid {
             eprintln!("{invalid}");
         }
-        (prepared.program, prepared.diagnostics)
+        print_hir(&prepared.program, &prepared.diagnostics, &mut locations);
     } else {
-        let mut lowered = hir::lower::lower(&snapshot);
-        lowered.diagnostics.extend(lowered.rejected);
-        (lowered.program, lowered.diagnostics)
-    };
-    print_program(&program, &mut locations);
+        print_raw_hir(&snapshot, &mut locations)?;
+    }
+    Ok(())
+}
 
-    for diagnostic in &diagnostics {
+fn print_hir<'a>(
+    program: &hir::Program,
+    diagnostics: impl IntoIterator<Item = &'a nts_diagnostics::Diagnostic>,
+    locations: &mut SourceLocations<'_>,
+) {
+    print_program(program, locations);
+    let mut count = 0;
+    for diagnostic in diagnostics {
+        count += 1;
         // With its location. A refusal without one is a scavenger hunt, and
         // `where_it_is` already existed for the other subcommands.
         println!(
@@ -3617,39 +3624,38 @@ fn dump_hir(tsconfig: &CompilationProject) -> Result<()> {
     println!(
         "\n{} function(s), {}",
         program.funcs.len(),
-        if diagnostics.is_empty() {
+        if count == 0 {
             "nothing refused".to_owned()
         } else {
-            format!("{} construct(s) refused", diagnostics.len())
+            format!("{count} construct(s) refused")
         },
     );
-    // And whether that number means anything. Lowering is not emitting: a
-    // function can lower with no diagnostic and still be rejected before the
-    // backend, and a count of the first read as a count of the second for as
-    // long as nobody asked.
-    //
-    // The *prepared* program, not this one. Verifying the raw lowering reports
-    // 280 problems in the node profile and almost none of them are real --
-    // reachability pruning drops the functions with missing callees and `dce`
-    // drops the dead blocks, so what matters is what survives the passes.
-    if !want_passes {
-        match hir::prepare(
-            &snapshot,
-            hir_preparation()?.0,
-            Shape::from_flags().entry_unwind(),
-        ) {
-            // The count is what *reachability pruning* left, which is a
-            // different question from how much lowered -- so it is labelled as
-            // one rather than offered as a second headline.
-            Ok(prepared) => println!(
-                "  all of it verifies ({} after pruning unreachable functions)",
-                prepared.program.funcs.len()
-            ),
-            Err(unprepared) => {
-                println!("  the prepared program is refused:");
-                for line in unprepared.render(&snapshot.sources).lines().take(10) {
-                    println!("    {line}");
-                }
+}
+
+fn print_raw_hir(
+    snapshot: &nts_semantic_schema::SemanticSnapshot,
+    locations: &mut SourceLocations<'_>,
+) -> Result<()> {
+    let raw = hir::RawProgram::lower(snapshot, &[], &hir::runtime::ForeignTable::default());
+    let lowered = raw.lowered();
+    print_hir(
+        &lowered.program,
+        lowered.diagnostics.iter().chain(&lowered.rejected),
+        locations,
+    );
+    // Verify what survives preparation. Unreachable raw bodies can still
+    // contain calls to refused functions.
+    let options =
+        hir::PreparationOptions::new(hir_preparation()?.0, Shape::from_flags().entry_unwind());
+    match raw.into_prepared(&options) {
+        Ok(prepared) => println!(
+            "  all of it verifies ({} after pruning unreachable functions)",
+            prepared.program.funcs.len()
+        ),
+        Err(unprepared) => {
+            println!("  the prepared program is refused:");
+            for line in unprepared.render(&snapshot.sources).lines().take(10) {
+                println!("    {line}");
             }
         }
     }

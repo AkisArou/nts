@@ -7096,6 +7096,12 @@ impl<'snapshot> RawProgram<'snapshot> {
         &self.lowered.program.native_packages
     }
 
+    /// Inspect raw lowering before transferring it to preparation.
+    #[must_use]
+    pub fn lowered(&self) -> &lower::Lowered {
+        &self.lowered
+    }
+
     /// Prepare an independent copy, leaving the raw program pristine.
     ///
     /// # Errors

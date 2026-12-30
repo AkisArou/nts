@@ -19,7 +19,7 @@
 //! A call joins the summary once any implementation of its slot is saturated,
 //! so it also reaches implementations that saturate after it. That is a sound
 //! over-approximation, and only past the bound. The memory report reads the
-//! exact caller relation through [`Builder::dispatch_summary_calls`].
+//! exact caller relation after charging for its projection.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -48,6 +48,32 @@ impl Dispatch {
             summary_calls: vec![0; functions],
         }
     }
+
+    fn call_rows(&self) -> impl Iterator<Item = (usize, usize, ValueId)> + '_ {
+        self.slots.values().flat_map(|summary| {
+            summary.members.iter().flat_map(|&(context, call)| {
+                summary
+                    .fallbacks
+                    .iter()
+                    .map(move |&FallbackContext(child)| {
+                        #[cfg(test)]
+                        PROJECTED_CALLS.set(PROJECTED_CALLS.get() + 1);
+                        (context, child, call)
+                    })
+            })
+        })
+    }
+
+    fn call_row_count(&self) -> usize {
+        self.slots.values().fold(0, |count, summary| {
+            count.saturating_add(
+                summary
+                    .members
+                    .len()
+                    .saturating_mul(summary.fallbacks.len()),
+            )
+        })
+    }
 }
 
 struct DispatchSummary {
@@ -75,6 +101,7 @@ struct FallbackContext(usize);
 #[cfg(test)]
 thread_local! {
     static FALLBACK_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+    static PROJECTED_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -126,46 +153,35 @@ impl Builder<'_> {
             .expect("a summarized implementation has its summary")
     }
 
-    /// The caller relation the dispatch summaries stand for: every member
-    /// call reaches every merged context its summary reaches.
-    pub(super) fn dispatch_summary_calls(&self) -> Vec<(usize, usize, ValueId)> {
-        let mut calls = Vec::new();
-        for summary in self.dispatch.slots.values() {
-            for &(context, call) in &summary.members {
-                for &FallbackContext(child) in &summary.fallbacks {
-                    calls.push((context, child, call));
-                }
-            }
-        }
-        calls
-    }
-
     /// The memory report reads callers and effects per call: give it the
     /// relation the summaries stand for, after the graph is solved.
     pub(super) fn settle_dispatch_summaries(&mut self) {
-        let calls = self.dispatch_summary_calls();
-        if !self.graph.charge_many(calls.len()) {
+        let rows = self.dispatch.call_row_count();
+        if !self.graph.charge_many(rows) {
             return;
         }
-        self.calls.extend(calls);
-        let writes: Vec<_> = self
+        self.calls.reserve(rows);
+        self.calls.extend(self.dispatch.call_rows());
+        for summary in self
             .dispatch
             .slots
             .values()
-            .flat_map(|summary| {
-                summary
-                    .members
-                    .iter()
-                    .map(move |&(context, _)| (context, &summary.writes))
-            })
-            .filter(|(_, writes)| !writes.is_empty())
-            .map(|(context, writes)| (context, writes.clone()))
-            .collect();
-        for (context, fields) in writes {
-            if !self.graph.charge_many(fields.len()) {
-                return;
+            .filter(|summary| !summary.writes.is_empty())
+        {
+            let mut applied = rustc_hash::FxHashSet::default();
+            for &(context, _) in &summary.members {
+                // Charge the same prefix of call effects if the budget runs
+                // out. Several calls by this activation have the same writes.
+                if !self.graph.charge_many(summary.writes.len()) {
+                    return;
+                }
+                if applied.insert(context) {
+                    self.contexts[context]
+                        .effects
+                        .writes
+                        .extend(summary.writes.iter().cloned());
+                }
             }
-            self.contexts[context].effects.writes.extend(fields);
         }
     }
 
@@ -411,7 +427,7 @@ mod tests {
 
     use super::super::tests::{function, origin};
     use super::super::{Builder, Limits, Purpose, solved};
-    use super::FALLBACK_COMPARISONS;
+    use super::{FALLBACK_COMPARISONS, FallbackContext, PROJECTED_CALLS};
     use crate::hir::facts::Facts;
     use crate::hir::{
         Block, BlockId, Callee, HirType, Layout, ManagedType, OpKind, Param, ParamShape, Program,
@@ -539,7 +555,7 @@ mod tests {
                     // row per call past the bound and merged context: that is
                     // the size of its output, paid only by the census.
                     let expanded = if purpose == Purpose::MemoryReport {
-                        build.dispatch_summary_calls().len()
+                        build.dispatch.call_row_count()
                     } else {
                         0
                     };
@@ -628,7 +644,7 @@ mod tests {
             .map(|target| build.fallback_contexts[target].expect("saturated implementation"))
             .collect();
         assert!(fallbacks.iter().map(|fallback| fallback.0).eq(expected));
-        let expanded = build.dispatch_summary_calls();
+        let expanded: Vec<_> = build.dispatch.call_rows().collect();
         assert_eq!(expanded.len(), (calls - bound) * implementations);
         for target in 1..=implementations {
             let merged = build.fallback_contexts[target].expect("saturated implementation");
@@ -647,6 +663,40 @@ mod tests {
                     "call {at}'s argument reaches the merged context only past the bound"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dispatch_rejects_an_unaffordable_product_before_visiting_any_row() {
+        for n in [64_u32, 128, 256] {
+            let program = program(1, 1, false, false);
+            let mut build = Builder::new(&program, Limits::default(), Purpose::MemoryReport);
+            build.open_dispatch_summary((0, 1));
+            let summary = build.dispatch.slots.get_mut(&(0, 1)).expect("open slot");
+            summary
+                .members
+                .extend((0..n).map(|call| (0, ValueId(call))));
+            summary
+                .fallbacks
+                .extend((0..n as usize).map(FallbackContext));
+            let rows = n as usize * n as usize;
+            build.graph.work_limit = build.graph.work + rows - 1;
+            PROJECTED_CALLS.set(0);
+            build.settle_dispatch_summaries();
+            assert!(build.graph.failure.is_some());
+            assert_eq!(
+                PROJECTED_CALLS.get(),
+                0,
+                "N={n} projected rows before charge"
+            );
+            assert_eq!(build.calls, []);
+
+            build.graph.failure = None;
+            build.graph.work_limit += 1;
+            build.settle_dispatch_summaries();
+            assert!(build.graph.failure.is_none());
+            assert_eq!(PROJECTED_CALLS.get(), rows, "N={n} admitted rows");
+            assert_eq!(build.calls.len(), rows);
         }
     }
 }

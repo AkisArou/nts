@@ -165,6 +165,7 @@ pub(super) struct Hierarchy {
     /// `Square*` both look up `area` at the same index, which is the whole
     /// mechanism.
     pub(super) slots: rustc_hash::FxHashMap<(TypeId, crate::hir::member_key::MemberKey, bool), u32>,
+    pub(super) layout_slots: Option<Box<super::layout_slots::LayoutSlots>>,
     /// The classes that declare a constructor.
     ///
     /// A class without one has nothing to run at `new`: the allocation is
@@ -523,6 +524,10 @@ impl Hierarchy {
     /// read one getter through another's entry
     /// (`tests/programs/a-merged-face-getter-keeps-its-own-slot`).
     pub(super) fn slot(&mut self, key: (TypeId, MemberKey, bool)) -> u32 {
+        debug_assert!(
+            self.layout_slots.is_none(),
+            "number slots before indexing layouts"
+        );
         let next = self.next_slot();
         *self.slots.entry(key).or_insert(next)
     }
@@ -748,7 +753,7 @@ impl Hierarchy {
     /// All possible ancestors in `descends_from`, including provided-error
     /// identities. This walks upward from each supplier, never all classes at
     /// each call site.
-    fn override_ancestors(&self, ty: TypeId) -> rustc_hash::FxHashSet<TypeId> {
+    pub(super) fn override_ancestors(&self, ty: TypeId) -> rustc_hash::FxHashSet<TypeId> {
         let mut above = rustc_hash::FxHashSet::default();
         for here in self.ancestors(ty) {
             above.insert(here);
