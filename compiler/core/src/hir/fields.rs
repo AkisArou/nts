@@ -97,6 +97,7 @@ pub(super) fn initial(program: &Program, exposed: &FxHashSet<(usize, u32)>) -> F
 }
 
 #[must_use]
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 pub(super) fn analyze(
     storage: &StorageGroups<'_>,
     analyses: &[Analysis],
@@ -437,6 +438,7 @@ type FieldTypes = FxHashMap<(super::TypeId, u32), HirType>;
 /// Only what is *allocated* counts. A null contributes no length, for the same
 /// reason it contributes none to a field: reading through it faults, and so
 /// would the bounds check that read its length.
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 pub(super) fn parameter_lengths(
     program: &Program,
     analyses: &[Analysis],

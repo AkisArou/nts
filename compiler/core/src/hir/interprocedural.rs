@@ -51,9 +51,11 @@ mod worklist;
 
 use rustc_hash::FxHashMap;
 
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
+use super::Callee;
 use super::facts::{self, Facts};
 use super::flow::{self, Analysis, Context};
-use super::{Callee, Func, OpKind, Program, ValueId};
+use super::{Func, OpKind, Program, ValueId};
 
 /// A bound on the call-graph iteration, in case a lattice mistake keeps some
 /// parameter growing. Convergence is normally a handful of rounds; reaching
@@ -448,6 +450,7 @@ fn seed(program: &Program, outward: &rustc_hash::FxHashSet<&str>) -> Vec<Vec<Fac
 /// with no *visible* caller has parameters at BOTTOM, which folds its body to a
 /// constant — so a closure reached only through its slot compiled to
 /// `return 0`.
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
 pub(super) fn targets_of(
     callee: &Callee,
     by_name: &FxHashMap<&str, usize>,
