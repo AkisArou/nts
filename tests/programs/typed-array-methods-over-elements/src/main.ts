@@ -152,7 +152,9 @@ export function iterators(seed: number): string {
 class Bytes extends Uint8Array {}
 
 class UnusedSpecies extends Uint8Array {
-  static get [Symbol.species]() { return Uint16Array; }
+  constructor(length: number) {
+    super(length);
+  }
 }
 
 // `map` and `filter` answer the receiver's own class; the copies in another
