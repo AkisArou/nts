@@ -15,6 +15,7 @@ import {hostObservations,HOST_OBSERVATIONS,HOST_OBSERVATION_ENVIRONMENT} from '.
 import {startNodeResolutionSession,closeNodeResolutionSession} from '../differential/oracle-resolution.ts';
 import {assertSealedOracleRun,refuseDeclinedOracle} from '../differential/oracle-seal/main.ts';
 import {exitCommand,isCommandExit,registerCommandCloser,runAsCommand} from '../differential/command-entry/main.ts';
+import {TreeOwnershipUnavailable} from '../landing/tree-users.ts';
 import type {NodeResolutionSession} from '../differential/oracle-runtime.ts';
 import type {JobRequest} from './job-admission.ts';
 import {JOB_ENV,lineDir,parentClaim} from './live-admission.ts';
@@ -372,6 +373,26 @@ export async function closeOracleEntry(setupClosed:Promise<void>,fx:{
   finally{try{await fx.admission();}finally{fx.remove();}}
 }
 
+type OracleEntryRun={path:string;dev:number;ino:number;uid:number};
+
+/** A completed command can leave an unreadable root for guarded upkeep. */
+export function removeOracleEntryRun(run:OracleEntryRun,planned:GateEnvironment|undefined,reportKept?:(line:string)=>void):void{
+  const same=()=>{
+    const actual=lstatSync(run.path);
+    if(!actual.isDirectory()||actual.isSymbolicLink()||actual.dev!==run.dev||actual.ino!==run.ino||actual.uid!==run.uid)
+      throw new ToolingInstrumentError('tooling-cleanup','oracle entry run directory changed: '+run.path);
+  };
+  same();
+  if(planned)try{discardRunTemporary(planned.temporary,planned.env.HOME!,planned.observations);}
+  catch(error){
+    if(isCommandExit(error))throw error;
+    if(!reportKept||!(error instanceof TreeOwnershipUnavailable))throw error;
+    reportKept(`gate tmp: kept oracle entry ${run.path} for upkeep: ${error.message}`.replace(/[\r\n]+/g,' '));
+    return;
+  }
+  same();removable(run.path);rmSync(run.path,{recursive:true});
+}
+
 /** Standalone commands acquire the same services as the gate parent. Library
  * consumers never prepare. Ambient entries re-enter once so every import and
  * descendant sees the exact sealed environment, without rewriting process.env.
@@ -414,17 +435,13 @@ export async function withPreparedOracle(
     const admission=await admitJob(options.admission??{key,what:'standalone oracle entry '+options.entry},{env:{...base},signal:abort.signal});
     const closeAdmission=async()=>{try{admission.release();}finally{await admission.closed;}};
     let planned:GateEnvironment|undefined,session:NodeResolutionSession|undefined,sessionClosed:Promise<void>|undefined,childClosed:Promise<void>|undefined;
-    let run:{path:string;dev:number;ino:number;uid:number}|undefined;
-    registerCommandCloser('standalone oracle entry '+options.entry,{cancel:()=>abort.abort(),close:()=>closeOracleEntry(setupClosed,{
+    let run:OracleEntryRun|undefined;
+    registerCommandCloser('standalone oracle entry '+options.entry,{cancel:()=>abort.abort(),close:({reason})=>closeOracleEntry(setupClosed,{
       child:()=>childClosed,
       session:async()=>{if(session){await closeNodeResolutionSession(session);await sessionClosed;}},
       admission:closeAdmission,
       remove:()=>{
-        if(run){
-          const same=()=>{const actual=lstatSync(run!.path);if(!actual.isDirectory()||actual.isSymbolicLink()||actual.dev!==run!.dev||actual.ino!==run!.ino||actual.uid!==run!.uid)throw new ToolingInstrumentError('tooling-cleanup','oracle entry run directory changed: '+run!.path);};
-          same();if(planned)discardRunTemporary(planned.temporary,planned.env.HOME!,planned.observations);same();
-          removable(run.path);rmSync(run.path,{recursive:true});
-        }
+        if(run)removeOracleEntryRun(run,planned,reason.kind==='completion'?line=>process.stderr.write(line+'\n'):undefined);
       },
     })});
     unbindWaiting();

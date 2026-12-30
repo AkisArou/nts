@@ -1,20 +1,24 @@
 import {gitArguments} from "./git-arguments/main.ts";
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
-import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {spawn,spawnSync} from 'node:child_process';
+import {once} from 'node:events';
+import {chmodSync,existsSync,lstatSync,mkdirSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {userInfo} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {gateEnvironment} from './canonical-environment.ts';
+import {gateEnvironment,removeOracleEntryRun} from './canonical-environment.ts';
+import {createRunOracleImage} from './run-temporary.ts';
 import {ownedCacheEnvironment} from './host-environment.ts';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
+import {CommandLifetime} from '../differential/command-entry/main.ts';
 import {ownMemory,ownMemoryEnv} from './test-memory.ts';
 import {fixtureEnvironment,testEnvironment,testEnvironmentHandoff} from './test-environment.ts';
 import {CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT,cacheLocation,contentCacheEnvironment} from './cache-environment.ts';
 import {testScratch} from './test-scratch.ts';
 import {fixtureToolingSlice} from './tooling-slice-fixture.ts';
-import {assertNoProcessUsers} from '../landing/tree-users.ts';
-import {hostObservations,HostObservationError} from './host-observations.ts';
+import {assertNoProcessUsers,type TreeProcessOptions} from '../landing/tree-users.ts';
+import {treeProcessFixture} from '../landing/tree-users-fixture.ts';
+import {hostObservations,HostObservationError,type HostObservations} from './host-observations.ts';
 import {MemoryRun} from '../census/worker-memory.ts';
 
 test('a new fixture packet declares only its creator; forwarding and later acquisition invent no rows',async t=>{
@@ -70,7 +74,11 @@ test('fixture environments leave Rust toolchain discovery to each child working 
   }
 });
 
-test('fixture commit storms launch no detached automatic Git maintenance',t=>{
+function assertNoGitMaintenanceUsers(repo:string,host:Pick<HostObservations,'ownCgroup'|'cgroupMembers'>,options:Pick<TreeProcessOptions,'proc'|'self'>={}):void{
+  assertNoProcessUsers([repo],{self:process.pid,...options,pids:host.cgroupMembers(host.ownCgroup())});
+}
+
+test('fixture commit storms launch no detached automatic Git maintenance',async t=>{
   const root=testScratch(t,'environment-git'),repo=join(root,'repo'),trace=join(root,'git-events.jsonl');mkdirSync(repo);
   const env=fixtureEnvironment(t,{GIT_TRACE2_EVENT:trace});
   const git=(...args:string[])=>{const result=spawnSync('git',gitArguments(args),{cwd:repo,env,encoding:'utf8'});assert.equal(result.status,0,result.stderr);return result.stdout.trim();};
@@ -82,7 +90,72 @@ test('fixture commit storms launch no detached automatic Git maintenance',t=>{
   assert.ok(events.some(row=>row.event==='start'&&row.argv?.includes('commit')),'the trace observed the real commits');
   assert.deepEqual(events.filter(row=>row.event==='child_start'&&row.argv?.some(arg=>arg==='maintenance'||arg==='gc')),[]);
   assert.equal(existsSync(join(repo,'.git/objects/maintenance.lock')),false);assert.equal(existsSync(join(repo,'.git/gc.pid')),false);
-  assertNoProcessUsers([repo],{self:process.pid});
+  // Kernel wiring for the tooling worker's own unit. A detached Git child
+  // still belongs to this cgroup, even after its parent exits.
+  const host=hostObservations({});
+  assertNoGitMaintenanceUsers(repo,host);
+  const holder=spawn('cat',[],{cwd:repo,env,stdio:['pipe','ignore','ignore']});
+  const closed=once(holder,'close');
+  try{
+    await once(holder,'spawn');
+    assert.throws(()=>assertNoGitMaintenanceUsers(repo,host),{message:`process ${holder.pid} owns cwd in ${repo}`});
+  }finally{holder.stdin!.end();await closed;}
+  assertNoGitMaintenanceUsers(repo,host);
+});
+
+test('Git maintenance ownership reads only PIDs from the test cgroup',t=>{
+  const f=treeProcessFixture(t),group='/fixture-runner',other='/user.slice/nts-agent-private.service';
+  const members:Record<string,number[]>={[group]:[],[other]:[42]};
+  const host={ownCgroup:()=>group,cgroupMembers:(path:string)=>members[path]!};
+  const options={...f.options,self:0},check=()=>assertNoGitMaintenanceUsers(f.tree,host,options);
+  const fd=join(f.task,'fd');
+  chmodSync(fd,0);
+  try{
+    assert.doesNotThrow(check);
+    members[group]=[42];members[other]=[];
+    assert.throws(check,/unreadable process 42.*EACCES/);
+  }finally{chmodSync(fd,0o700);}
+  rmSync(join(f.task,'status'));
+  assert.throws(check,/unreadable process ownership .*42/);
+  members[group]=[];members[other]=[42];
+  assert.doesNotThrow(check);
+});
+
+test('completed oracle entries keep an unreadable root and preserve their status',async t=>{
+  const f=treeProcessFixture(t),path=join(f.root,'entry'),fd=join(f.task,'fd');
+  const owned=ownMemory(join(f.root,'observations'),{processUsers:{kind:'proc',root:f.proc}});
+  const planned=gateEnvironment(fixtureEnvironment(t),{run:path,owned});
+  const {dev,ino,uid}=lstatSync(path),run={path,dev,ino,uid};
+  const parent=join(planned.temporary.path,'capture');mkdirSync(parent);
+  const image=createRunOracleImage(planned.temporary,planned.env.HOME!,join(parent,'tree'));
+  const drain=(status:number,lines:string[])=>{
+    const lifetime=new CommandLifetime({arm:()=>()=>{},report:line=>lines.push(line),exit:code=>assert.fail(`unexpected exit ${code}`)});
+    lifetime.register('oracle entry',{close:()=>removeOracleEntryRun(run,planned,line=>lines.push(line))});
+    return lifetime.close(status);
+  };
+  chmodSync(fd,0);
+  try{
+    for(const status of [0,7]){
+      const lines:string[]=[];
+      assert.equal(await drain(status,lines),status);
+      assert.equal(lines.length,1);
+      const line=lines[0]!;
+      assert.ok(line.startsWith(`gate tmp: kept oracle entry ${path} for upkeep`),line);
+      assert.match(line,/unreadable process 42.*EACCES/);
+      assert.ok(existsSync(image));
+    }
+    assert.throws(()=>removeOracleEntryRun(run,planned),/unreadable process 42/);
+    rmSync(join(f.task,'cwd'));symlinkSync(image,join(f.task,'cwd'));
+    const lines:string[]=[];
+    assert.equal(await drain(0,lines),2);
+    assert.deepEqual(lines,[`INSTRUMENT: command cleanup oracle entry: TreeOwned: process 42 owns cwd in ${image}`]);
+    assert.ok(existsSync(image));
+  }finally{chmodSync(fd,0o700);}
+  rmSync(join(f.task,'cwd'));symlinkSync('/outside',join(f.task,'cwd'));
+  const lines:string[]=[];
+  assert.equal(await drain(0,lines),0);
+  assert.deepEqual(lines,[]);
+  assert.equal(existsSync(path),false);
 });
 
 test('mutable state has one fixture lifetime and shared caches are named capabilities',()=>{
