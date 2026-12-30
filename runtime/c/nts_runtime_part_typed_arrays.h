@@ -360,13 +360,7 @@ double nts_view_byte_length(const NtsView *view) {
 }
 
 double nts_view_byte_offset(const NtsView *view) {
-  /* Zero once detached, the way a detached buffer reports zero length: the
-     specification answers rather than throwing, and `detached` is the question
-     with the answer. */
-  if (!view || !view->buffer || !view->buffer->bytes) {
-    return 0;
-  }
-  return (double)view->byte_offset;
+  return nts_view_out_of_bounds(view) ? 0.0 : (double)view->byte_offset;
 }
 
 NtsBuffer *nts_view_buffer(const NtsView *view) {

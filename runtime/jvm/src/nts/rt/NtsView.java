@@ -285,7 +285,11 @@ public abstract class NtsView extends NtsAnyView {
     }
 
     public static NtsBuffer buffer(NtsView view) { return view.buffer; }
-    public static double byteOffset(NtsView view) { return view.offset; }
+    public static double byteOffset(NtsView view) {
+        return outOfBounds(view) ? 0.0 : view.offset;
+    }
+
+    @Override public double byteOffset() { return byteOffset(this); }
 
     /** {@link NtsAnyView#byteLength()}, delegating to the static below. */
     @Override public double byteLength() { return byteLength(this); }

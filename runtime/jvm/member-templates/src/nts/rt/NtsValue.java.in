@@ -891,6 +891,10 @@ public final class NtsValue {
             Object[] xs = (Object[]) ref;
             return at < xs.length ? held(xs[at], nullSlot) : UNDEFINED_VALUE;
         }
+        if (ref instanceof NtsView) {
+            NtsView view = (NtsView) ref;
+            return at < NtsView.length(view) ? ofNumber(NtsView.getElement(view, at)) : UNDEFINED_VALUE;
+        }
         throw new NtsRefusal(
             "an indexed read of an erased array held as "
                 + ref.getClass().getName()

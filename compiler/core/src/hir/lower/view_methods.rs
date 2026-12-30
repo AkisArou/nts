@@ -11,7 +11,7 @@
 use super::iteration_callbacks::{Iteration, IterationCallback, iteration_method};
 use super::{
     Absent, ArrayFill, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId,
-    OpKind, Origin, Place, PropertyKey, Terminator, UnOp, ValueId, syntax,
+    OpKind, Origin, Place, PropertyKey, Terminator, ValueId, syntax,
 };
 use crate::hir::array_helpers::ArrayOp;
 
@@ -178,50 +178,178 @@ impl FuncBuilder<'_> {
         self.push(OpKind::Convert(read), HirType::NUMBER, origin.clone())
     }
 
-    /// `view[at]`, or `undefined` for an invalid integer index.
+    /// Like an erased array read: the bounds pass keeps a proved load and
+    /// routes a remaining checked read through the shared indexed read.
     pub(super) fn view_read_or_undefined(
         &mut self,
         view: ValueId,
         at: ValueId,
-        whole: bool,
         origin: &Origin,
     ) -> ValueId {
-        let zero = self.range_number(0.0, origin);
-        let length = self.push(OpKind::Length(view), HirType::NUMBER, origin.clone());
-        let (above, present, done) = (self.new_block(), self.new_block(), self.new_block());
-        let answer = self.push_block_param(done, HirType::Erased, origin.clone());
-        let undefined = self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
-        let begins = self.range_test(BinOp::Ge, at, zero, origin);
-        self.range_branch(begins, (above, Vec::new()), (done, vec![undefined]));
-        self.switch_to(above);
-        let ends = self.range_test(BinOp::Lt, at, length, origin);
-        self.range_branch(ends, (present, Vec::new()), (done, vec![undefined]));
-        self.switch_to(present);
-        if !whole {
-            let read = self.new_block();
-            let truncated = self.push(
-                OpKind::Unary {
-                    op: UnOp::Trunc,
-                    operand: at,
-                },
+        self.push(
+            OpKind::ArrayGet {
+                array: view,
+                index: at,
+                checked: true,
+            },
+            HirType::Erased,
+            origin.clone(),
+        )
+    }
+
+    pub(super) fn is_erased_view_read(&self, value: ValueId) -> bool {
+        let read = &self.values[value.0 as usize];
+        read.ty == HirType::Erased
+            && matches!(read.kind, OpKind::ArrayGet { array, .. } if self.view_element(array).is_some())
+    }
+
+    /// The numeric result slot converts absence the same way a typed-array
+    /// store converts an ordinary number.
+    pub(super) fn view_callback_number(
+        &mut self,
+        id: NodeId,
+        value: ValueId,
+        origin: &Origin,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.is_erased_view_read(value) {
+            return Ok(self.call_runtime(
+                "nts_value_to_number",
+                vec![value],
                 HirType::NUMBER,
-                origin.clone(),
-            );
-            let integral = self.range_test(BinOp::Eq, at, truncated, origin);
-            self.range_branch(integral, (read, Vec::new()), (done, vec![undefined]));
-            self.switch_to(read);
+                origin,
+            ));
         }
-        let value = self.view_read(view, at, origin);
-        let value = self.erase_number(value, origin);
-        self.terminate(Terminator::Jump {
-            target: done,
-            args: vec![value],
-        });
-        self.switch_to(done);
-        answer
+        if self.values[value.0 as usize].ty == HirType::Erased {
+            return self.coerce_to_number(id, id, value);
+        }
+        Ok(value)
+    }
+
+    /// A binding may hold a missing view element even where the checker types
+    /// a use as `number`. Use the same storage for writes and both ends of a
+    /// capture.
+    pub(super) fn view_binding_storage(&self, symbol: u32) -> Option<HirType> {
+        let [declaration] = self
+            .snapshot
+            .symbols
+            .get(symbol as usize)?
+            .declarations
+            .as_slice()
+        else {
+            return None;
+        };
+        if self.kind_of(*declaration) == Some(syntax::PARAMETER) {
+            return self.view_walk_parameter_storage(*declaration);
+        }
+        if self.kind_of(*declaration) != Some(syntax::VARIABLE_DECLARATION) {
+            return None;
+        }
+        let [_, _, Some(annotation), initializer] = self.child_slots::<4>(*declaration)? else {
+            return None;
+        };
+        if !self.admits_undefined(Some(*self.snapshot.node_types.get(&annotation)?)) {
+            return None;
+        }
+        (initializer.is_some_and(|value| self.reads_numeric_view(value))
+            || self
+                .snapshot
+                .mentions_of(nts_semantic_schema::SymbolId(symbol))
+                .iter()
+                .any(|&at| {
+                    self.assigned_value(at)
+                        .is_some_and(|value| self.reads_numeric_view(value))
+                }))
+        .then_some(HirType::Erased)
+    }
+
+    /// The callback's element comes from the walk's binding, including its
+    /// `undefined` tag when the callback can invalidate the view.
+    fn view_walk_parameter_storage(&self, parameter: NodeId) -> Option<HirType> {
+        let callback = self.syntactic_parent(parameter)?;
+        if self.kind_of(callback) != Some(syntax::ARROW_FUNCTION) {
+            return None;
+        }
+        let site = self.call_site(self.syntactic_parent(callback)?)?;
+        let member = site.method_member(self)?;
+        let receiver = self.type_of(member.receiver)?;
+        let present = if member.optional {
+            self.present_payload_type(member.receiver, &receiver)
+        } else {
+            None
+        };
+        super::typed_arrays::numeric_view_element(present.as_ref().unwrap_or(&receiver))?;
+        if self
+            .view_member_owner(member.receiver, member.key)
+            .is_some()
+        {
+            return None;
+        }
+        let name = self.literal_name(member.key)?;
+        let walk = iteration_method(&name)?;
+        let (written, _) = self
+            .iteration_arguments(site.id, &name, walk, &site.arguments(self))
+            .ok()?;
+        let element = self
+            .children(callback)
+            .into_iter()
+            .filter(|&node| self.kind_of(node) == Some(syntax::PARAMETER))
+            .nth(walk.element_parameter())?;
+        (written == callback && element == parameter && self.view_walk_may_lose_elements(callback))
+            .then_some(HirType::Erased)
+    }
+
+    pub(super) fn reads_numeric_view(&self, value: NodeId) -> bool {
+        let read = self.through_parentheses(value);
+        if self.kind_of(read) != Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
+            return false;
+        }
+        let children = self.children(read);
+        let [receiver, index] = children.as_slice() else {
+            return false;
+        };
+        matches!(
+            self.type_of(*index),
+            Some(HirType::Int { .. } | HirType::Float { .. })
+        ) && self
+            .type_of(*receiver)
+            .is_some_and(|ty| super::typed_arrays::numeric_view_element(&ty).is_some())
+    }
+
+    /// Calls in a callback may resize or detach the view between iterations,
+    /// including calls to a local helper. Only closed function bodies can
+    /// prove there is no such effect.
+    pub(super) fn view_walk_may_lose_elements(&self, callback: NodeId) -> bool {
+        let mut pending = vec![callback];
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(body) = pending.pop() {
+            if !seen.insert(body) {
+                continue;
+            }
+            for call in super::structural_copies::calls_in_the_body_of(self, body) {
+                let Some(callee) = self
+                    .snapshot
+                    .call_targets
+                    .get(&call)
+                    .and_then(|target| target.callee)
+                    .filter(|&callee| self.kind_of(callee) == Some(syntax::FUNCTION_DECLARATION))
+                    .filter(|&callee| {
+                        self.children(callee)
+                            .last()
+                            .is_some_and(|&body| self.kind_of(body) == Some(syntax::BLOCK))
+                    })
+                else {
+                    return true;
+                };
+                pending.push(callee);
+            }
+        }
+        false
     }
 
     pub(super) fn erase_number(&mut self, value: ValueId, origin: &Origin) -> ValueId {
+        if self.values[value.0 as usize].ty == HirType::Erased {
+            return value;
+        }
         self.push(
             OpKind::Erase {
                 value,
@@ -261,6 +389,7 @@ impl FuncBuilder<'_> {
         let counted = self.push_block_param(rest, HirType::NUMBER, origin.clone());
         self.range_branch(cond, (keeping, Vec::new()), (rest, vec![kept]));
         self.switch_to(keeping);
+        let element = self.view_callback_number(id, element, &origin)?;
         self.write_place(
             id,
             &Place::Element {
@@ -337,7 +466,7 @@ impl FuncBuilder<'_> {
         let index = self.view_index_argument(id, arguments.first())?;
         self.validate_view(id, view, "at")?;
         let at = self.view_position(id, view, index);
-        Ok(self.view_read_or_undefined(view, at, true, &origin))
+        Ok(self.view_read_or_undefined(view, at, &origin))
     }
 
     /// `view.with(index, value)`: a copy with one element replaced. The value

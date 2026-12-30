@@ -754,6 +754,10 @@ impl FuncBuilder<'_> {
                     HirType::Bool,
                     origin.clone(),
                 );
+                // A numeric view read can only yield a number or undefined.
+                if self.is_erased_view_read(value) {
+                    return Some(is_undefined);
+                }
                 let null = self.push(
                     OpKind::ConstInt(i128::from(crate::hir::tags::NULL)),
                     unsigned,
@@ -1013,7 +1017,11 @@ impl FuncBuilder<'_> {
         // A number read out of an array a wider name may have written to: the
         // element answers, once the whole program says what its slots hold. So
         // does an element with a tag, which may be past the end.
-        if !equal && self.reads_a_narrow_slot(lowered) || self.reads_a_tagged_slot(lowered) {
+        if (!equal
+            && (self.reads_a_narrow_slot(lowered)
+                || self.values[lowered.0 as usize].ty == HirType::Erased))
+            || self.reads_a_tagged_slot(lowered)
+        {
             let mark = crate::hir::widened_arrays::AbsenceTest::mark(
                 !strict_operator(operator),
                 written,

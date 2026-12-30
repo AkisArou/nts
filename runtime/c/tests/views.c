@@ -207,14 +207,25 @@ static void a_view_is_a_window_and_a_slice_is_not(void) {
 
 static void a_tracking_length_follows_its_buffer(void) {
   NtsBuffer *buffer = nts_buffer_new_resizable(8, 16);
-  NtsView *tracking = nts_view_new(buffer, 0, 0, NTS_ELEMENT_U8, true);
+  NtsView *tracking = nts_view_new(buffer, 2, 0, NTS_ELEMENT_U8, true);
   NtsView *cut = nts_view_subarray(tracking, 0, 4);
-  check(nts_view_length(tracking) == 8,
-        "a tracking view starts at its buffer's length");
+  check(nts_view_length(tracking) == 6,
+        "a tracking view starts with the bytes remaining after its offset");
   nts_buffer_resize(buffer, 16);
-  check(nts_view_length(tracking) == 16, "and follows a resize");
+  check(nts_view_length(tracking) == 14, "and follows a resize");
   check(nts_view_length(cut) == 4,
         "while a subarray keeps the length it was cut to");
+  nts_buffer_resize(buffer, 4);
+  check(nts_view_byte_offset(tracking) == 2,
+        "the tracking view keeps its offset while it still fits");
+  check(nts_view_byte_offset(cut) == 0,
+        "the fixed view reports zero when its full extent no longer fits");
+  nts_buffer_resize(buffer, 1);
+  check(nts_view_byte_offset(tracking) == 0,
+        "the tracking view reports zero when its start no longer fits");
+  nts_buffer_resize(buffer, 16);
+  check(nts_view_byte_offset(tracking) == 2 && nts_view_byte_offset(cut) == 2,
+        "both report their original offset when the buffer grows again");
 
   /* Detachment, which every accessor has to survive. */
   NtsBuffer *moved = nts_buffer_transfer(buffer, 16, true);

@@ -977,7 +977,8 @@ impl FuncBuilder<'_> {
         // reference rather than an absence of nothing, and coerced to it, so a
         // merge or a loop header meets one type on every edge.
         let ty = self
-            .type_of(target)
+            .view_binding_storage(symbol.0)
+            .or_else(|| self.type_of(target))
             .or_else(|| self.evolving_storage(symbol.0));
         Ok(Place::Binding {
             at: target,

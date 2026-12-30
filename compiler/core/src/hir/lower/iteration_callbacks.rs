@@ -72,6 +72,13 @@ pub(super) struct Walked {
     method: &'static str,
 }
 
+impl Walked {
+    /// `reduce` takes the accumulator before the current element.
+    pub(super) fn element_parameter(self) -> usize {
+        usize::from(self.kind == Iteration::Reduce)
+    }
+}
+
 pub(super) fn iteration_method(name: &str) -> Option<Walked> {
     let (kind, direction, method) = match name {
         "forEach" => (Iteration::ForEach, Direction::Forward, "forEach"),
@@ -427,10 +434,18 @@ impl FuncBuilder<'_> {
         receiver: ValueId,
         element_ty: &HirType,
         names: StepNames,
+        callback: IterationCallback,
         origin: &Origin,
     ) -> ValueId {
         let at = self.bindings[&names.index];
-        let value = self.walked_element(receiver, at, element_ty, origin);
+        let value = if self.view_element(receiver).is_some()
+            && let IterationCallback::Written(written) = callback
+            && self.view_walk_may_lose_elements(written)
+        {
+            self.view_read_or_undefined(receiver, at, origin)
+        } else {
+            self.walked_element(receiver, at, element_ty, origin)
+        };
         self.bindings.insert(names.element, value);
         if let Some(position) = names.position {
             self.bindings.insert(position, at);
@@ -590,7 +605,7 @@ impl FuncBuilder<'_> {
         // follow it. `reduce` takes the accumulator first, everything else
         // takes the element first, and the index -- when the callback asks for
         // one -- is always after both.
-        let element_at = usize::from(matches!(kind, Iteration::Reduce));
+        let element_at = walked.element_parameter();
         let element_symbol = match parameters.get(element_at) {
             Some(symbol) => *symbol,
             None => self.synthetic_symbol(),
@@ -663,7 +678,7 @@ impl FuncBuilder<'_> {
         if self.may_miss_values(receiver, element_ty) {
             self.pass_over_a_value_hole(kind, (receiver, at), produced, &record);
         }
-        let value = self.bind_step(receiver, element_ty, step_names, &origin);
+        let value = self.bind_step(receiver, element_ty, step_names, callback, &origin);
         if kind.skips_reference_holes(from_first) {
             self.pass_over_a_reference_hole(&record, value, element_ty, &origin);
         }
@@ -993,6 +1008,31 @@ impl FuncBuilder<'_> {
         Ok(Some(made))
     }
 
+    /// An inlined callback delivers its whole value to the walk. Its consumer
+    /// is the walk's truth test or typed-array store.
+    pub(super) fn view_callback_accepts_undefined(&self, id: NodeId) -> bool {
+        let Some(callback) = self.callback_returns.last() else {
+            return false;
+        };
+        let accepts = match callback.result {
+            CallbackResult::Store { array, .. } => self.view_element(array).is_some(),
+            CallbackResult::Discard
+            | CallbackResult::Decide { .. }
+            | CallbackResult::Locate { .. }
+            | CallbackResult::Take { .. }
+            | CallbackResult::Keep { .. }
+            | CallbackResult::KeepInView { .. } => true,
+            _ => false,
+        };
+        accepts
+            && self.operand_parent(id).is_some_and(|parent| {
+                matches!(
+                    self.kind_of(parent),
+                    Some(syntax::RETURN_STATEMENT | syntax::ARROW_FUNCTION)
+                )
+            })
+    }
+
     /// What the callback produces, put where this method wants it.
     ///
     /// Called from two places that must agree: the end of a concise body, and
@@ -1088,6 +1128,7 @@ impl FuncBuilder<'_> {
                 let origin = self.origin(id);
                 let at = self.bindings[index];
                 if self.view_element(*array).is_some() {
+                    let value = self.view_callback_number(id, value, &origin)?;
                     let place = Place::Element {
                         array: *array,
                         index: at,

@@ -114,13 +114,36 @@ void nts_array_mark_null_slots(NtsArray *array) {
   }
 }
 
-/* `xs[i]` where the compiler knows `xs` is an array and not what it holds.
+/* A view needs a dynamic length only on the path for an erased view read. */
+static NTS_NOINLINE __attribute__((cold)) NtsValue
+nts_array_element_non_array(NtsValue array, double index) {
+  const NtsHeader *header = NTS_TAG_IS_MANAGED(nts_value_tag(array))
+                                ? nts_value_reference(array)
+                                : NULL;
+  if (header && header->descriptor &&
+      header->descriptor->kind == NTS_KIND_VIEW) {
+    const NtsView *view = (const NtsView *)header;
+    return (index >= 0.0 && index < nts_view_length(view) &&
+            index == trunc(index))
+               ? nts_value_of_number(nts_view_get(view, index))
+               : nts_value_of_undefined();
+  }
+  /* The lowering proved the receiver has indexed storage. */
+  fprintf(stderr,
+          NTS_REFUSED "element of a %s, which the lowering proved was an "
+                      "array\n",
+          nts_value_tag(array) == NTS_TAG_UNDEFINED ? "undefined"
+                                                    : "non-array");
+  abort();
+}
+
+/* `xs[i]` where the compiler needs a runtime element tag.
  *
  * A guard is what produces this: `Array.isArray(xs)` proves the value is an
  * array without saying anything about its elements, so the read has a
  * descriptor at run time and no element type at compile time. Every static
- * element read is a load at a known width into a known C type; this is the one
- * that has to ask.
+ * element read is a load at a known width into a known C type. A read of a
+ * numeric view also comes here when its use can observe a missing element.
  *
  * `size` alone cannot answer. Eight bytes is a `double` or an `int64_t`, and
  * both are emitted -- element narrowing picks a signed 64-bit width for an
@@ -139,14 +162,7 @@ void nts_array_mark_null_slots(NtsArray *array) {
  * double-frees. */
 NtsValue nts_array_element(NtsValue array, double index, uint32_t null_slot) {
   if (!nts_is_array(array)) {
-    /* The lowering emits this only under a proof that the value is an array,
-     * so reaching it means the proof was wrong rather than the program was. */
-    fprintf(stderr,
-            NTS_REFUSED "element of a %s, which the lowering proved was an "
-                        "array\n",
-            nts_value_tag(array) == NTS_TAG_UNDEFINED ? "undefined"
-                                                      : "non-array");
-    abort();
+    return nts_array_element_non_array(array, index);
   }
   const NtsArray *object = (const NtsArray *)nts_value_reference(array);
   const NtsDescriptor *descriptor = object->header.descriptor;

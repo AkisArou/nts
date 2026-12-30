@@ -460,8 +460,14 @@ a host reads, stops by name at the missing element.
 
 - **Views alias:** every view of one buffer reads the same bytes. `subarray`
   shares the buffer; `slice` copies into a new one. A view made without a
-  length follows its buffer through a resize, and a detached view has length
-  0, so every index is out of range.
+  length follows its buffer through a resize. A typed array outside its
+  buffer's current bounds or over a detached buffer reports length and
+  byte offset 0.
+  A numeric index read that can observe absence shares the erased array read:
+  an invalid index or an index past the current length yields `undefined`.
+  Proved indices still load at the element's width. Callback methods walk
+  the length they started with and visit later indices removed by the
+  callback as `undefined`.
 - **A class extending a typed array** (`class Bytes extends Uint8Array {}`)
   is a view with a class of its own. Its constructor runs, and its
   `super(...)` call makes the view, so `new Bytes(8)` answers `true` to both

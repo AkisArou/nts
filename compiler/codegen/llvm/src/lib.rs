@@ -6011,7 +6011,19 @@ fn operation(
             // tell a definition from a use and it currently cannot. The
             // optimizer folds this away at -O1, so it costs spelling rather
             // than speed.
-            format!("{out} = fsub double {}, 0.0", float_literal(*number))
+            let (ty, number) = if op.ty == (HirType::Float { bits: 32 }) {
+                // LLVM spells a hexadecimal float as the double encoding of
+                // the already rounded float value.
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "an IEEE binary32 constant rounds to binary32"
+                )]
+                let rounded = *number as f32;
+                ("float", f64::from(rounded))
+            } else {
+                ("double", *number)
+            };
+            format!("{out} = fsub {ty} {}, 0.0", float_literal(number))
         }
         OpKind::DispatchSlot(slot) => dispatch_constant(program, *slot, op.origin.location, &out)?,
         // The cached, required lookup a class send makes (`objc::module`).

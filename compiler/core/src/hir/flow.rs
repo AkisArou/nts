@@ -2453,7 +2453,8 @@ fn transfer_op(
             // was computed unsigned
             // (`tests/outcomes/a-negative-int32-element-read-as-unsigned`).
             super::HirType::Managed(super::ManagedType::View(element))
-                if matches!(**element, super::HirType::Int { .. }) =>
+                if op.ty != super::HirType::Erased
+                    && matches!(**element, super::HirType::Int { .. }) =>
             {
                 match held_by(element) {
                     Some(width) => Facts::TOP.narrow(width),

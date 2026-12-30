@@ -463,6 +463,12 @@ fn classify_use(builder: &FuncBuilder<'_>, node: NodeId, numeric_types: bool) ->
         Some(syntax::CALL_EXPRESSION) if builder.is_intrinsic_receiver_argument(parent, at) => {
             Use::Asks
         }
+        // A tagged template passes its substitution to the tag as an argument.
+        Some(syntax::TEMPLATE_SPAN)
+            if parts.first() == Some(&at) && builder.operand_parent(at) == Some(parent) =>
+        {
+            Use::Text
+        }
         // Held as it came, for the name's own uses to take.
         Some(syntax::VARIABLE_DECLARATION) if holds_a_claim(builder, parent) => Use::Asks,
         // The condition, which is tested for truthiness and nothing else.

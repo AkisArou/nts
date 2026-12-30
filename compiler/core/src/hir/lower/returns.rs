@@ -268,6 +268,9 @@ impl FuncBuilder<'_> {
             if generic_values::is_canonical(self.snapshot, info) {
                 return Some(HirType::Erased);
             }
+            if let Some(result) = self.contextual_view_result(info.node) {
+                return Some(result);
+            }
             let declared = *self.snapshot.node_types.get(&info.node)?;
             return self.represent_result(signature_key(self.snapshot, declared)?.1);
         }
@@ -401,7 +404,46 @@ impl FuncBuilder<'_> {
         )
     }
 
+    /// The contextual callable can carry the undefined of an indexed view read
+    /// even when the inferred arrow signature says only number. The emitted
+    /// body and direct calls through its closure class agree on that result.
+    fn contextual_view_result(&self, arrow: NodeId) -> Option<HirType> {
+        if self.kind_of(arrow) != Some(syntax::ARROW_FUNCTION) {
+            return None;
+        }
+        let result = self
+            .contextual_return(arrow)
+            .filter(|result| *result == HirType::Erased)?;
+        let children = self.children(arrow);
+        let (&body, head) = children.split_last()?;
+        if head
+            .iter()
+            .any(|&node| self.kind_of(node).is_some_and(syntax::is_type_node))
+        {
+            return None;
+        }
+        if self.kind_of(body) != Some(syntax::BLOCK) {
+            return self.reads_numeric_view(body).then_some(result);
+        }
+        let mut nodes = Vec::new();
+        self.subtree(body, &mut nodes);
+        nodes
+            .into_iter()
+            .any(|node| {
+                self.kind_of(node) == Some(syntax::RETURN_STATEMENT)
+                    && super::closed_calls::enclosing_function(self, node) == Some(arrow)
+                    && self
+                        .children(node)
+                        .first()
+                        .is_some_and(|&value| self.reads_numeric_view(value))
+            })
+            .then_some(result)
+    }
+
     pub(super) fn declared_return(&self, id: NodeId) -> Option<HirType> {
+        if let Some(result) = self.contextual_view_result(id) {
+            return Some(result);
+        }
         // A getter's node type is the property it defines, including when
         // that property type is inferred.
         if self.kind_of(id) == Some(syntax::GET_ACCESSOR) {

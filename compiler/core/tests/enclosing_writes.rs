@@ -125,7 +125,14 @@ fn an_indexed_read_after_a_captured_shrink_refuses_at_the_member() {
             projections.diagnostics,
         );
     }
-    assert_eq!(refused.len(), 16, "{:?}", projections.diagnostics);
+    assert_eq!(refused.len(), 15, "{:?}", projections.diagnostics);
+    assert!(projections.program.funcs.iter().any(|func| {
+        func.name == "throughSharedBuffer"
+            && func.values.iter().any(|value| {
+                value.ty == hir::HirType::Erased
+                    && matches!(value.kind, hir::OpKind::ArrayGet { .. })
+            })
+    }));
 
     let control = self::lowered("programs", "a-literal-accessor-reads-current-bounds");
     assert!(control.diagnostics.is_empty(), "{:?}", control.diagnostics);

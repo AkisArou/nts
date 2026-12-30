@@ -128,6 +128,7 @@ impl FuncBuilder<'_> {
         let at = unassigned.unwrap_or(at);
         let held = self
             .closure_bound_to(symbol)
+            .or_else(|| self.view_binding_storage(symbol))
             .or_else(|| self.evolving_storage(symbol))
             .or_else(|| {
                 (!self.is_evolving(symbol))
@@ -1164,6 +1165,12 @@ impl FuncBuilder<'_> {
             return Ok((value, have));
         }
         let held = self.captured_as(info, capture)?;
+        if have == HirType::Erased
+            && held == HirType::Erased
+            && self.view_binding_storage(capture.symbol).is_some()
+        {
+            return Ok((value, held));
+        }
         // **Read it as a direct use reads it**, before asking whether it fits the
         // field.
         //

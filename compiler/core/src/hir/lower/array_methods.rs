@@ -359,25 +359,15 @@ impl FuncBuilder<'_> {
             .node(id)
             .parent
             .is_some_and(|parent| self.kind_of(parent) == Some(syntax::NON_NULL_EXPRESSION));
-        // A direct erased return can carry the absence even when the checker
-        // calls the read a number. An erased annotation on an intermediate
-        // binding is insufficient: the checker's later reads of that binding
-        // can still narrow it to a number based on this assignment.
-        let returns_absence = self.expecting == Some(HirType::Erased)
-            && self
-                .operand_parent(id)
-                .is_some_and(|parent| self.kind_of(parent) == Some(syntax::RETURN_STATEMENT));
         if !asserted
             && self.view_element(array).is_some()
-            && (self.type_of(id) == Some(HirType::Erased) || returns_absence)
             && matches!(
                 self.values[index.0 as usize].ty,
                 HirType::Int { .. } | HirType::Float { .. }
             )
+            && self.view_read_admits_undefined(id)
         {
-            let origin = self.origin(id);
-            let index = self.coerce(index, &HirType::NUMBER, id)?;
-            return Ok(self.view_read_or_undefined(array, index, false, &origin));
+            return Ok(self.view_read_or_undefined(array, index, &self.origin(id)));
         }
         // **And only where the slot itself cannot hold the absence.**
         //
@@ -521,6 +511,28 @@ impl FuncBuilder<'_> {
             return Ok(self.push(OpKind::Convert(read), declared, origin));
         }
         Ok(read)
+    }
+
+    /// Keep a numeric read in its slot representation unless its consumer
+    /// observes absence or accepts it at a destination.
+    fn view_read_admits_undefined(&self, id: NodeId) -> bool {
+        use crate::hir::claims::Use;
+        match claimed_reads::use_of(self, id) {
+            Use::Asks | Use::Text => true,
+            Use::Numeric | Use::Equal => false,
+            Use::Other => {
+                self.type_of(id) == Some(HirType::Erased)
+                    || self.destination_admits_undefined(id)
+                    || (self.expecting_at == Some(self.through_parentheses(id))
+                        && self.expecting == Some(HirType::Erased)
+                        && self.operand_parent(id).is_some_and(|parent| {
+                            matches!(
+                                self.kind_of(parent),
+                                Some(syntax::RETURN_STATEMENT | syntax::ARROW_FUNCTION)
+                            )
+                        }))
+            }
+        }
     }
 
     /// A read of an array of references whose type admits `undefined`, marked

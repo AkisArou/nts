@@ -30,7 +30,10 @@
 use super::facts::Facts;
 use super::flow::Analysis;
 use super::stale_lengths::StaleLengths;
-use super::{BlockId, Callee, Func, HirType, OpKind, Program, ValueId};
+use super::{
+    Absent, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Origin, Program, ValueId,
+};
+use rustc_hash::FxHashMap;
 
 /// What the whole program says about lengths that one function cannot see for
 /// itself: how long the arrays its fields point at are, and whether a typed
@@ -84,6 +87,7 @@ fn buffers_can_move(program: &Program) -> bool {
 /// Turn off the checks that cannot fail, and report how many.
 pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramLengths) -> usize {
     let mut removed = 0;
+    let mut proved_view_read = false;
     let least = super::loops::least_lengths(func, analysis);
     // Read once. Clearing a `checked` flag below changes no value's operands,
     // and each question reads the readers' kinds as they are then.
@@ -116,6 +120,17 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
         {
             continue;
         }
+        proved_view_read |= matches!(
+            (&func.value(array).ty, func.value(value)),
+            (
+                HirType::Managed(ManagedType::View(_)),
+                Op {
+                    kind: OpKind::ArrayGet { .. },
+                    ty: HirType::Erased,
+                    ..
+                }
+            )
+        );
         match &mut func.values[value.0 as usize].kind {
             OpKind::ArrayGet { checked, .. } | OpKind::ArraySet { checked, .. } => {
                 *checked = false;
@@ -147,6 +162,11 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
             }
             _ => {}
         }
+    }
+    if proved_view_read {
+        // Expose the number's known tag before specialization and simplification.
+        // The absence test on a guarded read can disappear along with the check.
+        rewrite_erased_reads(func, false);
     }
     removed
 }
@@ -322,7 +342,7 @@ fn stopping_read(func: &Func, value: ValueId, slots: &mut Vec<(ValueId, ValueId)
     let op = &func.values[value.0 as usize];
     if let OpKind::ArrayGet { array, index, .. } = op.kind
         && super::may_stop(op)
-        && !answers_undefined_out_of_range(func, array)
+        && !answers_undefined_out_of_range(func, array, &op.ty)
         && !slots.contains(&(array, index))
     {
         slots.push((array, index));
@@ -330,13 +350,14 @@ fn stopping_read(func: &Func, value: ValueId, slots: &mut Vec<(ValueId, ValueId)
 }
 
 /// Whether a checked read of this array answers `undefined` out of range
-/// rather than stopping: an erased slot has room for it. The one condition
-/// [`answer_erased_reads`] rewrites under and [`stopping_read`] refuses.
-fn answers_undefined_out_of_range(func: &Func, array: ValueId) -> bool {
-    matches!(
-        &func.value(array).ty,
-        HirType::Managed(super::ManagedType::Array(element)) if **element == HirType::Erased
-    )
+/// rather than stopping. Erased storage always carries the result. A typed
+/// view requests it only at reads whose use can observe it.
+fn answers_undefined_out_of_range(func: &Func, array: ValueId, result: &HirType) -> bool {
+    match &func.value(array).ty {
+        HirType::Managed(ManagedType::Array(element)) => **element == HirType::Erased,
+        HirType::Managed(ManagedType::View(_)) => *result == HirType::Erased,
+        _ => false,
+    }
 }
 
 /// A checked store can use dense storage only when the index has a current
@@ -897,8 +918,12 @@ fn length_facts(
 /// and `rc::insert`, because `nts_array_element` answers an owned value where
 /// an `ArrayGet` borrows, and both passes have to see the call.
 pub fn answer_erased_reads(func: &mut Func) -> usize {
-    use super::{Absent, Callee, Op};
+    rewrite_erased_reads(func, true)
+}
+
+fn rewrite_erased_reads(func: &mut Func, answer_checked: bool) -> usize {
     let mut answered = 0;
+    let mut proved_views = FxHashMap::default();
     for block in 0..func.blocks.len() {
         let old = std::mem::take(&mut func.blocks[block].ops);
         let mut ops = Vec::with_capacity(old.len());
@@ -906,57 +931,161 @@ pub fn answer_erased_reads(func: &mut Func) -> usize {
             if let OpKind::ArrayGet {
                 array,
                 index,
-                checked: true,
+                checked,
             } = func.value(id).kind
-                && answers_undefined_out_of_range(func, array)
+                && answers_undefined_out_of_range(func, array, &func.value(id).ty)
             {
-                let origin = func.value(id).origin.clone();
-                let push = |func: &mut Func, ops: &mut Vec<ValueId>, kind, ty| {
-                    let value = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
-                    func.values.push(Op {
-                        kind,
-                        ty,
-                        origin: origin.clone(),
-                    });
-                    ops.push(value);
-                    value
-                };
-                let erased = push(
-                    func,
-                    &mut ops,
-                    OpKind::Erase {
-                        value: array,
-                        absent: Absent::Impossible,
-                        slots: Absent::Impossible,
-                    },
-                    HirType::Erased,
-                );
-                let index = if func.value(index).ty == HirType::NUMBER {
-                    index
-                } else {
-                    push(func, &mut ops, OpKind::Convert(index), HirType::NUMBER)
-                };
-                // An erased element is its own tag: there is no reference slot
-                // whose null says nothing, so the absence it names is moot.
-                let null_slot = push(
-                    func,
-                    &mut ops,
-                    OpKind::ConstInt(i128::from(super::tags::UNDEFINED)),
-                    HirType::Int {
-                        bits: 32,
-                        signed: false,
-                    },
-                );
-                func.values[id.0 as usize].kind = OpKind::Call {
-                    callee: Callee::External("nts_array_element".to_owned()),
-                    args: vec![erased, index, null_slot],
-                    frame: None,
-                };
-                answered += 1;
+                if checked {
+                    if answer_checked {
+                        func.values[id.0 as usize].kind =
+                            checked_erased_read(func, &mut ops, id, array, index);
+                        answered += 1;
+                    }
+                } else if let HirType::Managed(ManagedType::View(element)) = &func.value(array).ty {
+                    let number =
+                        proved_view_payload(func, &mut ops, id, array, index, (**element).clone());
+                    func.values[id.0 as usize].kind = erase(number);
+                    proved_views.insert(id, number);
+                }
             }
             ops.push(id);
         }
         func.blocks[block].ops = ops;
     }
+    if !proved_views.is_empty() {
+        narrow_proved_view_text(func, &proved_views);
+    }
     answered
+}
+
+/// A proved element's text uses the same primitive formatter as a numeric
+/// load. Restore it before string planning so concatenation can fuse it.
+fn narrow_proved_view_text(func: &mut Func, proved: &FxHashMap<ValueId, ValueId>) {
+    for block in 0..func.blocks.len() {
+        let old = std::mem::take(&mut func.blocks[block].ops);
+        let mut ops = Vec::with_capacity(old.len());
+        for id in old {
+            if let OpKind::Call {
+                callee: Callee::External(helper),
+                args,
+                frame: None,
+            } = &func.value(id).kind
+                && matches!(
+                    helper.as_str(),
+                    "nts_value_to_string" | "nts_value_to_implicit_string"
+                )
+                && let [erased] = args.as_slice()
+                && let Some(&payload) = proved.get(erased)
+                && matches!(
+                    func.value(payload).ty,
+                    HirType::Float { .. } | HirType::Int { .. }
+                )
+            {
+                let number = if func.value(payload).ty == HirType::NUMBER {
+                    payload
+                } else {
+                    let origin = func.value(id).origin.clone();
+                    append_read_op(
+                        func,
+                        &mut ops,
+                        OpKind::Convert(payload),
+                        HirType::NUMBER,
+                        &origin,
+                    )
+                };
+                func.values[id.0 as usize].kind = OpKind::Call {
+                    callee: Callee::External("nts_number_to_string".to_owned()),
+                    args: vec![number],
+                    frame: None,
+                };
+            }
+            ops.push(id);
+        }
+        func.blocks[block].ops = ops;
+    }
+}
+
+fn proved_view_payload(
+    func: &mut Func,
+    ops: &mut Vec<ValueId>,
+    read: ValueId,
+    array: ValueId,
+    index: ValueId,
+    element: HirType,
+) -> ValueId {
+    let origin = func.value(read).origin.clone();
+    let converts = element == (HirType::Float { bits: 32 });
+    let load = append_read_op(
+        func,
+        ops,
+        OpKind::ArrayGet {
+            array,
+            index,
+            checked: false,
+        },
+        element,
+        &origin,
+    );
+    if converts {
+        append_read_op(func, ops, OpKind::Convert(load), HirType::NUMBER, &origin)
+    } else {
+        load
+    }
+}
+
+fn checked_erased_read(
+    func: &mut Func,
+    ops: &mut Vec<ValueId>,
+    read: ValueId,
+    array: ValueId,
+    index: ValueId,
+) -> OpKind {
+    let origin = func.value(read).origin.clone();
+    let erased = append_read_op(func, ops, erase(array), HirType::Erased, &origin);
+    let index = if func.value(index).ty == HirType::NUMBER {
+        index
+    } else {
+        append_read_op(func, ops, OpKind::Convert(index), HirType::NUMBER, &origin)
+    };
+    // These reads have no reference slot whose null could stand for null.
+    let null_slot = append_read_op(
+        func,
+        ops,
+        OpKind::ConstInt(i128::from(super::tags::UNDEFINED)),
+        HirType::Int {
+            bits: 32,
+            signed: false,
+        },
+        &origin,
+    );
+    OpKind::Call {
+        callee: Callee::External("nts_array_element".to_owned()),
+        args: vec![erased, index, null_slot],
+        frame: None,
+    }
+}
+
+fn append_read_op(
+    func: &mut Func,
+    ops: &mut Vec<ValueId>,
+    kind: OpKind,
+    ty: HirType,
+    origin: &Origin,
+) -> ValueId {
+    let value = ValueId(u32::try_from(func.values.len()).unwrap_or(u32::MAX));
+    func.values.push(Op {
+        kind,
+        ty,
+        origin: origin.clone(),
+    });
+    ops.push(value);
+    value
+}
+
+fn erase(value: ValueId) -> OpKind {
+    OpKind::Erase {
+        value,
+        absent: Absent::Impossible,
+        slots: Absent::Impossible,
+    }
 }

@@ -16,7 +16,7 @@ package nts.rt;
  *
  * <h2>What is here and what is deliberately not</h2>
  *
- * The three fields, and one abstract method. `length` is a typed array's and
+ * The three fields and the accessors that use them. `length` is a typed array's and
  * is measured in elements, so it stays there. `byteLength` differs between the
  * two -- a typed array's is `count * width` and a `DataView`'s is bytes
  * directly -- and this said a base declaring either would be declaring a method
@@ -66,7 +66,10 @@ public abstract class NtsAnyView {
     public static NtsBuffer buffer(NtsAnyView view) { return view.buffer; }
 
     /** Where the window starts, in bytes. */
-    public static double byteOffset(NtsAnyView view) { return view.offset; }
+    public double byteOffset() { return offset; }
+
+    /** The same, as the static shape the emitted call sites use. */
+    public static double byteOffset(NtsAnyView view) { return view.byteOffset(); }
 
     /**
      * How many bytes the window spans, answered by the kind that knows.

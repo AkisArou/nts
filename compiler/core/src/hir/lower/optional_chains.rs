@@ -620,7 +620,17 @@ impl FuncBuilder<'_> {
     /// ordinary answers rather than refusals -- the first needs no unerase and
     /// the second is refused, if at all, by the member read.
     pub(super) fn present_of(&self, object: NodeId, receiver: ValueId) -> Option<HirType> {
-        if self.values[receiver.0 as usize].ty != HirType::Erased {
+        self.present_payload_type(object, &self.values[receiver.0 as usize].ty)
+    }
+
+    /// Also used by storage planning, where the guarded receiver has not
+    /// been lowered in this function.
+    pub(super) fn present_payload_type(
+        &self,
+        object: NodeId,
+        receiver: &HirType,
+    ) -> Option<HirType> {
+        if *receiver != HirType::Erased {
             return None;
         }
         if let Some(payload) = self.unassigned_payload_type(object) {
