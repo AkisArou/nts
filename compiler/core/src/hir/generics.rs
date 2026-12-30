@@ -1616,6 +1616,7 @@ fn suffix_of(
                     let mut spelled = spell(ty);
                     if let Some(source) = sources.get(parameter)
                         && apart.layouts.contains(parameter)
+                        && super::separate_copies::needs_layout_identity(snapshot, ty, *source)
                     {
                         use std::fmt::Write as _;
                         let _ = write!(spelled, "_layout{}", source.0);

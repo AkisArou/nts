@@ -23,6 +23,7 @@ use rustc_hash::FxHashSet;
 use super::generics::{Sources, spell};
 use super::instantiate::{Owner, Templates, arguments, parameters_in};
 use super::lower::{present_parts, provided, representation, tested_parameter};
+use super::{HirType, ManagedType};
 
 /// What a function must know when choosing which calls can share a body.
 #[derive(Debug, Default)]
@@ -33,6 +34,33 @@ pub(super) struct CopyParameters {
     /// The body's own types also distinguish the represented kinds of a
     /// tagged parameter.
     pub kinds: FxHashSet<TypeId>,
+}
+
+/// Whether the machine type's name needs the source identity appended for
+/// a caller-visible layout. The concrete object name already carries its
+/// type id. Each scalar machine name stands for at most one source id without
+/// a suffix, even if a snapshot holds two records of the same primitive kind.
+pub(super) fn needs_layout_identity(
+    snapshot: &SemanticSnapshot,
+    representation: &HirType,
+    source: TypeId,
+) -> bool {
+    if matches!(representation, HirType::Managed(ManagedType::Object(id)) if *id == source) {
+        return false;
+    }
+    let at = source.0 as usize;
+    let Some(kind) = snapshot.types.get(at).map(|ty| &ty.kind) else {
+        return true;
+    };
+    let scalar = matches!(
+        (representation, kind),
+        (HirType::Bool, TypeKind::Boolean)
+            | (HirType::Float { bits: 64 }, TypeKind::Number)
+            | (HirType::BigInt, TypeKind::BigInt)
+            | (HirType::Managed(ManagedType::String), TypeKind::String)
+            | (HirType::Managed(ManagedType::Symbol), TypeKind::Symbol)
+    );
+    !scalar || snapshot.types[..at].iter().any(|ty| &ty.kind == kind)
 }
 
 /// Parameters held inside a layout named at the call boundary. The checker
