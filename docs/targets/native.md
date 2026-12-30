@@ -342,6 +342,18 @@ int main(void) {
   and ThinLTO code generation. The CLI and the native benchmark harness both
   read that policy
   ([log](../records/notebooks/decisions-log.md#one-isa-selection-for-native-thinlto-12-28)).
+- Native x86-64 GNU/Linux executables can pack ELF relative relocations
+  into `DT_RELR`. The built-in driver first links privately and publishes
+  the packed executable only when it carries the glibc ABI marker and
+  already requires glibc 2.36 or later independently of that marker.
+  Packing reduces the file and mapped relocation data of programs with
+  large relocation tables. Decoding the packed table adds work once at
+  startup, and ELF alignment can leave a small file slightly larger.
+  The same policy applies at every table size. A linker without packing
+  support or an executable with an older loader floor uses plain
+  relocations. Android, cross builds, libraries, and caller-supplied link
+  policy use their original link command
+  ([log](../records/notebooks/decisions-log.md#packed-relative-relocations-on-gnu-linux-12-30)).
 - Intl on native uses ICU4C, with a static C++ standard library only in
   programs that use Intl (D3,
   [log](../records/notebooks/decisions-log.md#unicode-10-27)).

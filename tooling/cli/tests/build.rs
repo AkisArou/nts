@@ -2417,6 +2417,157 @@ export default defineConfig({products: {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn artifact_has_relr(artifact: &Path) -> bool {
+    let output = Command::new("readelf")
+        .arg("-dW")
+        .arg(artifact)
+        .output()
+        .expect("reading the dynamic table");
+    assert!(
+        output.status.success(),
+        "{}: {output:?}",
+        artifact.display()
+    );
+    String::from_utf8_lossy(&output.stdout).contains("(RELR)")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn host_supports_relr_and_map(project: &Path) -> bool {
+    let probe_dir = project.join("probe");
+    std::fs::create_dir(&probe_dir).expect("driver capability scratch");
+    std::fs::write(
+        probe_dir.join("probe.c"),
+        "#include <stdlib.h>\nint main(void) { return arc4random() == 0; }\n",
+    )
+    .expect("glibc 2.36 capability source");
+    let probe = Command::new("clang")
+        .current_dir(&probe_dir)
+        .args([
+            "probe.c",
+            "-Wl,-z,pack-relative-relocs,-Map=%",
+            "-o",
+            "probe",
+        ])
+        .output()
+        .expect("probing the host linker");
+    probe.status.success()
+        && probe_dir.join("probe.map").is_file()
+        && artifact_has_relr(&probe_dir.join("probe"))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn write_relr_floor_fixture(project: &Path) {
+    let tsconfig = project.join("tsconfig.json");
+    let mut options: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tsconfig).expect("typescript config"))
+            .expect("parse the fixture project");
+    options["include"] = serde_json::json!(["src", "types"]);
+    std::fs::write(&tsconfig, options.to_string()).expect("include generated bindings");
+    let native = project.join("native");
+    std::fs::create_dir(&native).expect("native sources");
+    std::fs::write(native.join("floor.h"), "void require_glibc_floor(void);\n")
+        .expect("native header");
+    std::fs::write(
+        native.join("floor.c"),
+        "#define _DEFAULT_SOURCE\n#include <stdlib.h>\nvoid require_glibc_floor(void) { (void)arc4random(); }\n",
+    )
+    .expect("giving both link paths an independent hard glibc 2.36 need");
+    std::fs::write(
+        project.join("src/main.ts"),
+        "import { require_glibc_floor } from 'c:floor';\nrequire_glibc_floor();\nconsole.log('ready');\n",
+    )
+    .expect("calling the native floor witness");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn packed_relocations_cover_the_executable_link() {
+    if !available()
+        || !["pkg-config", "readelf"].iter().all(|tool| {
+            Command::new(tool)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        })
+    {
+        skip("node, clang, nm, pkg-config and readelf");
+        return;
+    }
+
+    let config = r#"
+import { defineConfig, app, sources } from "@nts/config";
+export default defineConfig({
+    products: { program: app.cli({ entry: "./src/main.ts" }) },
+    native: [sources({ dir: "native", header: "native/floor.h" })],
+    DEPENDENCY
+});
+"#;
+    let project = fixture("packed-executable-link", &config.replace("DEPENDENCY", ""));
+    if !host_supports_relr_and_map(&project) {
+        skip("glibc 2.36 and a linker supporting RELR and -Map=%");
+        return;
+    }
+
+    write_relr_floor_fixture(&project);
+
+    let pc = project.join("pc");
+    std::fs::create_dir(&pc).expect("pkg-config directory");
+    let policy = project.join("policy.cfg");
+    std::fs::write(&policy, "-Wl,-z,nopack-relative-relocs\n").expect("explicit Clang opt-out");
+    let config_flag = format!("--config={}", policy.display());
+    for (name, compiler, flags, packed, map) in [
+        ("default", "clang", None, true, false),
+        ("map", "clang", Some("-Wl,-Map=%"), false, true),
+        ("config", "clang", Some(config_flag.as_str()), false, false),
+        ("driver-option", "clang -pthread", None, false, false),
+    ] {
+        let dependency = if let Some(flags) = flags {
+            std::fs::write(
+                pc.join("link-policy.pc"),
+                format!("Name: link-policy\nDescription: fixture link arguments\nVersion: 1\nLibs: {flags}\n"),
+            )
+            .expect("dependency flags");
+            r#"dependencies: { "linux-gnu": { from: "pkg-config", packages: ["link-policy"] } },"#
+        } else {
+            ""
+        };
+        std::fs::write(
+            project.join("nts.config.ts"),
+            config.replace("DEPENDENCY", dependency),
+        )
+        .expect("product config");
+        let out = project.join(name);
+        let built = output_of(
+            Command::new(env!("CARGO_BIN_EXE_nts"))
+                .arg("build")
+                .arg(project.join("tsconfig.json"))
+                .arg("--out")
+                .arg(&out)
+                .env("CC", compiler)
+                .env("PKG_CONFIG_PATH", &pc),
+        )
+        .expect("building the executable control");
+        assert!(built.status.success(), "{name}: {built:?}");
+        let product = out.join("program/linux-gnu-x86_64");
+        let artifact = product.join("program");
+        assert_eq!(artifact_has_relr(&artifact), packed, "{name}");
+        let ran = Command::new(&artifact)
+            .output()
+            .expect("starting the linked product");
+        assert!(ran.status.success(), "{name}: {ran:?}");
+        assert_eq!(ran.stdout, b"ready\n", "{name}");
+        let has_map = std::fs::read_dir(&product)
+            .expect("listing link outputs")
+            .any(|entry| {
+                let entry = entry.expect("link output");
+                entry.file_name().to_string_lossy().ends_with("program.map")
+                    && entry.metadata().expect("map metadata").len() > 0
+            });
+        assert_eq!(has_map, map, "{name}: output-relative link map");
+    }
+}
+
 /// A bigint through an erased slot at the top level builds.
 ///
 /// This was the witness that a standalone build whose module initialiser the

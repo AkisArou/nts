@@ -16,6 +16,7 @@ mod bind_winmd;
 mod build_manifest;
 mod checkers;
 mod contents_census;
+mod elf_relocations;
 mod emission;
 mod expect_ir;
 #[cfg(test)]
@@ -8463,10 +8464,27 @@ fn link_c(
             if shared && !addon && format == ObjectFormat::Elf {
                 command.arg("-Wl,--no-undefined");
             }
-            command
-                .arg("-o")
-                .arg(native_paths::relative(&artifact, out)?);
-            run(command, &format!("linking `{name}`"))?;
+            // Only reuse the bundled archive owner's driver validation for
+            // the same driver without extra target or link arguments.
+            let validated_driver = bundled_node.is_some()
+                && tools.leading.is_empty()
+                && tools.link.is_empty()
+                && tools.linker.is_none();
+            if elf_relocations::eligible(
+                &target.id,
+                cfg!(target_arch = "x86_64") && is_host(target),
+                shared,
+                validated_driver,
+                &needs.libs,
+            ) && elf_relocations::uses_builtin_driver_policy(&command, artifact.as_std_path())
+            {
+                elf_relocations::link(&command, artifact.as_std_path())?;
+            } else {
+                command
+                    .arg("-o")
+                    .arg(native_paths::relative(&artifact, out)?);
+                run(command, &format!("linking `{name}`"))?;
+            }
             if addon {
                 refuse_unresolved(name, &artifact)?;
             }

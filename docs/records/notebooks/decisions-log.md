@@ -7141,3 +7141,16 @@ refuses the count step with the counting command.
 Rejected: keeping the pinned-instrument count probes for the controller's
 search, which cost about 170 lines for an answer two counts give.
 [Workflow](../../workflow.md#decisions)
+
+### Packed relative relocations on GNU Linux (12-30)
+
+Native x86-64 GNU/Linux executable links may use packed ELF relative
+relocations when a hard glibc requirement already establishes a loader
+floor of 2.36 or later. The executable carries the loader's
+`GLIBC_ABI_DT_RELR` marker. Plain relocations preserve the existing floor
+when the packed link cannot establish that contract. Custom link policies
+and cross targets keep their driver arguments. The bundled dependency
+scanner reads resolved tool and operand paths and stores scalar switches
+in the invocation identity.
+
+See [Native](../../targets/native.md#decisions).

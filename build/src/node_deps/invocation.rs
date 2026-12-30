@@ -483,6 +483,11 @@ fn tool_inputs(words: &[String]) -> Result<BTreeMap<String, String>> {
         let config = config_next || word.starts_with("--config=");
         config_next = word == "--config";
         let path = Path::new(word.strip_prefix("--config=").unwrap_or(word));
+        // `tool` and `arguments` make actual file inputs absolute. A scalar
+        // such as `-pthread` or the `cc` in `zig cc` is part of argv alone.
+        if !config && !path.is_absolute() {
+            continue;
+        }
         if path.is_file() {
             let bytes = std::fs::read(path)?;
             if config {
