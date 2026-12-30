@@ -557,19 +557,28 @@ impl FuncBuilder<'_> {
         {
             return Ok((lhs, rhs));
         }
+        let convert_erased_primitives =
+            matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
+        self.coerce_numeric_operands(id, [left, right], [lhs, rhs], convert_erased_primitives)
+    }
+
+    fn coerce_numeric_operands(
+        &mut self,
+        id: NodeId,
+        [left, right]: [NodeId; 2],
+        [lhs, rhs]: [ValueId; 2],
+        convert_erased_primitives: bool,
+    ) -> Result<(ValueId, ValueId), Diagnostic> {
         let numeric = |builder: &mut Self, operand: NodeId, value: ValueId| match builder.values
             [value.0 as usize]
             .ty
         {
-            // `-`, `*`, `/` and `%` are `ToNumber` on any operand, so an erased
-            // one whose type admits only primitives converts by its tag:
+            // `-`, `*`, `/`, `%` and `**` convert an erased operand
+            // whose type admits only primitives by its tag:
             // `null` is 0 and `undefined` is NaN. `+` may concatenate and a
             // relational operator may compare strings, so those keep the
             // representation check below.
-            HirType::Erased
-                if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
-                    && builder.only_primitives(operand) =>
-            {
+            HirType::Erased if convert_erased_primitives && builder.only_primitives(operand) => {
                 builder.coerce_to_number(id, operand, value)
             }
             HirType::Erased => builder.coerce(value, &HirType::NUMBER, id),
@@ -1114,7 +1123,7 @@ impl FuncBuilder<'_> {
             (lhs, rhs)
         };
         if token == syntax::ASTERISK_ASTERISK_TOKEN {
-            return self.exponentiate(id, ty, lhs, rhs);
+            return self.lower_power(id, [lhs_node, rhs_node], [lhs, rhs], ty);
         }
 
         if let Some(equal) = self.lower_union_equality(id, [lhs_node, rhs_node], token, [lhs, rhs])
@@ -1143,6 +1152,42 @@ impl FuncBuilder<'_> {
         }
         let origin = self.origin(id);
         Ok(self.push(OpKind::Binary { op, lhs, rhs }, ty, origin))
+    }
+
+    fn lower_power(
+        &mut self,
+        id: NodeId,
+        operands: [NodeId; 2],
+        values: [ValueId; 2],
+        ty: HirType,
+    ) -> Result<ValueId, Diagnostic> {
+        let types = values.map(|value| &self.values[value.0 as usize].ty);
+        if !types.contains(&&HirType::Managed(ManagedType::String)) {
+            return self.exponentiate(id, ty, values[0], values[1]);
+        }
+        if types.contains(&&HirType::BigInt) {
+            return Err(self.unsupported(id, "exponentiation of a string and a bigint"));
+        }
+        // A string base or exponent uses multiplication's Number conversion
+        // before power folding. A string slot carrying undefined needs its
+        // absence distinguished from null, which the string parser cannot do.
+        let number_operands = types
+            .into_iter()
+            .zip(operands)
+            .all(|(ty, source)| match ty {
+                HirType::Managed(ManagedType::String) => self
+                    .absences_of(source)
+                    .is_some_and(|tags| !tags.contains(&crate::hir::tags::UNDEFINED)),
+                HirType::Erased => self.only_primitives(source),
+                HirType::Bool | HirType::Float { .. } | HirType::Int { .. } => true,
+                _ => false,
+            });
+        let (lhs, rhs) = if number_operands {
+            self.coerce_numeric_operands(id, operands, values, true)?
+        } else {
+            (values[0], values[1])
+        };
+        self.exponentiate(id, ty, lhs, rhs)
     }
 
     /// Widen a native integer to the bigint beside it, so both sides are one type.
