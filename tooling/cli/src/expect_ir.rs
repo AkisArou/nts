@@ -41,6 +41,7 @@
 //! | `concat parts in loops of <fn> are viewed` | every string part a copy in a loop reads, made outside every loop, reads through a view made at a loop's entry |
 //! | `elements in loops of <fn> are viewed` | every element read or write of an array in a loop indexes its storage through a view loaded at a loop's entry (`hir::array_storage`) |
 //! | `elements in loops of <fn> are not viewed` | no element read or write of an array in a loop does |
+//! | `count end-relative loops in <fn> <cmp> <n>` | the LLVM emitter uses offsets from the end of the element block for that many loop nests |
 //!
 //! `<op>` is the word `nts hir` prints for the operation (`erase`,
 //! `call.virtual`, `toint32`, `object.new`, ...), plus `object.new.heap` and
@@ -144,6 +145,11 @@ pub(crate) enum Fact {
     ElementsViewed {
         func: String,
         viewed: bool,
+    },
+    EndRelativeLoops {
+        func: String,
+        cmp: Cmp,
+        n: usize,
     },
 }
 
@@ -537,7 +543,7 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
             ))
         }
     };
-    if let Some(fact) = loop_view_fact(&words) {
+    if let Some(fact) = loop_fact(&words, &backends)? {
         return Ok((backends, fact));
     }
     let fact = match words.as_slice() {
@@ -604,10 +610,9 @@ pub(crate) fn parse(text: &str) -> Result<(Vec<Backend>, Fact), String> {
     Ok((backends, fact))
 }
 
-/// A fact about which reads in a function's loops a view made at the loop's
-/// entry serves: string units, concatenation parts, array elements.
-fn loop_view_fact(words: &[&str]) -> Option<Fact> {
-    Some(match words {
+/// A fact about a loop's storage view or its emitted indices.
+fn loop_fact(words: &[&str], backends: &[Backend]) -> Result<Option<Fact>, String> {
+    Ok(Some(match words {
         ["units", "in", "loops", "of", func, "are", "viewed"] => Fact::UnitsViewed {
             func: (*func).to_owned(),
         },
@@ -631,8 +636,19 @@ fn loop_view_fact(words: &[&str]) -> Option<Fact> {
                 viewed: rest.len() == 1,
             }
         }
-        _ => return None,
-    })
+        ["count", "end-relative", "loops", "in", func, cmp, n] => {
+            if backends != [Backend::Llvm] {
+                return Err("end-relative loop facts require the LLVM backend".to_owned());
+            }
+            Fact::EndRelativeLoops {
+                func: (*func).to_owned(),
+                cmp: Cmp::parse(cmp)
+                    .ok_or_else(|| format!("`{cmp}` is not one of == != < <= > >="))?,
+                n: n.parse().map_err(|_| format!("`{n}` is not a count"))?,
+            }
+        }
+        _ => return Ok(None),
+    }))
 }
 
 /// Every `// expect-ir:` line in `text`, parsed, or the first that does not
@@ -743,6 +759,19 @@ pub(crate) fn check(program: &hir::Program, fact: &Fact) -> Verdict {
         }
         Fact::ElementsViewed { func, viewed } => resolve(program, func, Reach::Own)
             .and_then(|funcs| elements_viewed(program, &funcs, func, *viewed)),
+        Fact::EndRelativeLoops { func, cmp, n } => {
+            resolve(program, func, Reach::Own).map(|funcs| {
+                let count = funcs
+                    .iter()
+                    .map(|func| nts_codegen_llvm::end_relative_loop_count(program, func))
+                    .sum();
+                if cmp.holds(count, *n) {
+                    Verdict::Pass
+                } else {
+                    Verdict::Fail(format!("{func} has {count} end-relative loop nests"))
+                }
+            })
+        }
     };
     result.unwrap_or_else(|unresolved| unresolved)
 }

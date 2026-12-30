@@ -50,6 +50,7 @@ mod gobject;
 pub use gobject::SUPPORT_SIGNATURES as GOBJECT_SUPPORT_SIGNATURES;
 mod indirect;
 mod native;
+mod nested_indices;
 mod objc;
 mod optional;
 mod regexp;
@@ -5020,6 +5021,12 @@ fn global_spelling(name: &str) -> String {
     quoted
 }
 
+/// The loop nests whose array accesses emission indexes from the element block's end.
+#[must_use]
+pub fn end_relative_loop_count(program: &Program, func: &Func) -> usize {
+    nested_indices::Plan::new(func, program.array_views.of(func)).count()
+}
+
 #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 fn function(
     program: &Emission<'_>,
@@ -5031,6 +5038,13 @@ fn function(
 ) -> Result<String, Diagnostic> {
     let physical = entry_parameters::physical(program, func);
     let func = physical.as_ref();
+    let nested = if program.census.is_none() {
+        nested_indices::Plan::new(func, program.array_views.of(func))
+    } else {
+        nested_indices::Plan::default()
+    };
+    let rebased = nested.rewrite(func);
+    let func = rebased.as_ref();
     let mut out = String::new();
     let mut returns = return_ty_of(&func.return_type, func)?.to_owned();
     let mut params = Vec::new();
@@ -5160,25 +5174,29 @@ fn function(
         let mut lines = Vec::new();
         let mut suspension_slots = Vec::new();
         for &value in &block.ops {
-            let line = match &func.value(value).kind {
-                OpKind::StringFragment { .. } if cold_copies.moved(value) => continue,
-                OpKind::ConcatParts(parts) if cold => concat::cold_call(
-                    Site::function(func),
-                    platform,
-                    &source,
-                    value,
-                    parts,
-                    &cold_copies,
-                )?,
-                _ => operation(
-                    program,
-                    &small_fixed_arrays,
-                    func,
-                    value,
-                    platform,
-                    templates,
-                    pool,
-                )?,
+            let line = if let Some(line) = nested.operation(func, value) {
+                line?
+            } else {
+                match &func.value(value).kind {
+                    OpKind::StringFragment { .. } if cold_copies.moved(value) => continue,
+                    OpKind::ConcatParts(parts) if cold => concat::cold_call(
+                        Site::function(func),
+                        platform,
+                        &source,
+                        value,
+                        parts,
+                        &cold_copies,
+                    )?,
+                    _ => operation(
+                        program,
+                        &small_fixed_arrays,
+                        func,
+                        value,
+                        platform,
+                        templates,
+                        pool,
+                    )?,
+                }
             };
             if !line.is_empty() {
                 let sites = program
@@ -5214,6 +5232,11 @@ fn function(
                     platform,
                 )?);
             }
+        }
+        if let Some(line) =
+            nested.loop_end(func, BlockId(u32::try_from(index).unwrap_or(u32::MAX)))?
+        {
+            lines.push(line);
         }
         if program.census.is_some()
             && !suspension_slots.is_empty()
