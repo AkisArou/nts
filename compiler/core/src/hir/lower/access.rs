@@ -229,11 +229,10 @@ fn present_receiver(
     // A tagged assertion still supplies the presence test. Member lowering
     // needs the layout of its present receiver to select the field or method.
     let value = if builder.values[value.0 as usize].ty == HirType::Erased
-        && super::assertions::forwarded::carried_value(builder, node).is_some()
-        && let Some(ty) = builder.snapshot.node_types.get(&node)
-        && let Some(want @ HirType::Managed(_)) = builder.represent(*ty)
+        && let Some(want @ HirType::Managed(_)) =
+            super::assertions::forwarded::payload(builder, node)
     {
-        builder.read_narrowed_representation(node, value, want)?
+        super::assertions::read_payload(builder, node, value, want, &[tags::NULL, tags::UNDEFINED])?
     } else {
         value
     };

@@ -534,7 +534,7 @@ impl FuncBuilder<'_> {
             HirType::Erased if convert_erased_primitives && builder.only_primitives(operand) => {
                 builder.coerce_to_number(id, operand, value)
             }
-            HirType::Erased => builder.coerce(value, &HirType::NUMBER, id),
+            HirType::Erased => builder.coerce_from(value, &HirType::NUMBER, id, operand),
             // A scalar source copy can expose a string at an arithmetic
             // operand. Use the same ToNumber as Number() and unary +.
             HirType::Managed(ManagedType::String) => builder.coerce_to_number(id, operand, value),

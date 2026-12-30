@@ -1677,7 +1677,8 @@ impl FuncBuilder<'_> {
         {
             return value;
         }
-        self.lower_expression(sequence)
+        let value = self.lower_expression(sequence)?;
+        super::assertions::present_payload(self, sequence, value)
     }
 
     /// The keys a `for...in` walks, listed before its body runs. An array's

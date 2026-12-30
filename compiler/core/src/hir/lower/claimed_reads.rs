@@ -249,8 +249,7 @@ pub(super) fn stays_erased(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
         };
         read = inner;
     }
-    ((claimed(builder, read)
-        || super::assertions::forwarded::carrier(builder, read) == Some(HirType::Erased))
+    ((claimed(builder, read) || super::assertions::forwarded::parameter(builder, read).is_some())
         && asks(builder, read))
         || builder.asks_an_unassigned_binding(read)
 }

@@ -268,15 +268,8 @@ impl FuncBuilder<'_> {
             if generic_values::is_canonical(self.snapshot, info) {
                 return Some(HirType::Erased);
             }
-            if let Some(carrier) =
-                super::assertions::forwarded::contextual_arrow_carrier(self, info.node)
-            {
-                return Some(carrier);
-            }
             let declared = *self.snapshot.node_types.get(&info.node)?;
-            let result = signature_key(self.snapshot, declared)?.1;
-            return super::assertions::forwarded::inferred_result(self, info.node, result)
-                .or_else(|| self.represent_result(result));
+            return self.represent_result(signature_key(self.snapshot, declared)?.1);
         }
         let record = self.snapshot.types.get(ty.0 as usize)?;
         let nts_semantic_schema::TypeKind::Function(signature) = record.kind else {
@@ -409,9 +402,6 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn declared_return(&self, id: NodeId) -> Option<HirType> {
-        if let Some(carrier) = super::assertions::forwarded::contextual_arrow_carrier(self, id) {
-            return Some(carrier);
-        }
         // A getter's node type is the property it defines, including when
         // that property type is inferred.
         if self.kind_of(id) == Some(syntax::GET_ACCESSOR) {
@@ -422,10 +412,10 @@ impl FuncBuilder<'_> {
                 .copied()
                 .and_then(|ty| self.represent_result(ty));
         }
-        if let Some(returned) = self.declared_result_type(id).and_then(|returned| {
-            super::assertions::forwarded::inferred_result(self, id, returned)
-                .or_else(|| self.represent_result(returned))
-        }) {
+        if let Some(returned) = self
+            .declared_result_type(id)
+            .and_then(|returned| self.represent_result(returned))
+        {
             return Some(returned);
         }
         if let Some(returned) = self.contextual_return(id) {

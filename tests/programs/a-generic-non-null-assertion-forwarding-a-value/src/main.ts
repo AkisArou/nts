@@ -342,3 +342,202 @@ export function twoAbsencesControl(n: number): string {
   return String(yes === null) + " " + (yes === undefined) + " " + (no === undefined) +
     " " + (foldedControl(xs) === null) + " " + (chosenLocalControl(xs, true) === null);
 }
+
+function assigned<T>(xs: T[]): T {
+  let value;
+  value = xs[1]!;
+  return value;
+}
+
+
+function assignedControl<T>(xs: T[]): T {
+  let value;
+  value = (xs[1] as T);
+  return value;
+}
+
+function picked<T>(xs: T[], first: boolean): T {
+  let value;
+  if (first) value = xs[0]!;
+  else value = xs[1]!;
+  return value;
+}
+
+
+function pickedControl<T>(xs: T[], first: boolean): T {
+  let value;
+  if (first) value = (xs[0] as T);
+  else value = (xs[1] as T);
+  return value;
+}
+
+function lastAssigned<T>(xs: T[]): T {
+  let best;
+  best = xs[0]!;
+  for (let i = 1; i < xs.length; i++) best = xs[i]!;
+  return best;
+}
+
+
+function lastAssignedControl<T>(xs: T[]): T {
+  let best;
+  best = (xs[0] as T);
+  for (let i = 1; i < xs.length; i++) best = (xs[i] as T);
+  return best;
+}
+
+function popped<T>(xs: T[]): T {
+  let value = xs[0]!;
+  value = xs.pop()!;
+  return value;
+}
+
+
+function poppedControl<T>(xs: T[]): T {
+  let value = (xs[0] as T);
+  value = (xs.pop() as T);
+  return value;
+}
+
+function shifted<T>(xs: T[]): T {
+  let value = xs[0]!;
+  while (xs.length > 0) value = xs.shift()!;
+  return value;
+}
+
+
+function shiftedControl<T>(xs: T[]): T {
+  let value = (xs[0] as T);
+  while (xs.length > 0) value = (xs.shift() as T);
+  return value;
+}
+
+function assignedFromMap<T>(xs: T[], map: Map<string, T>): T {
+  let value = xs[0]!;
+  value = map.get("key")!;
+  return value;
+}
+
+
+function assignedFromMapControl<T>(xs: T[], map: Map<string, T>): T {
+  let value = (xs[0] as T);
+  value = (map.get("key") as T);
+  return value;
+}
+
+function writtenByClosure<T>(xs: T[]): T {
+  let value = xs[0]!;
+  const set = (index: number): void => { value = xs[index]!; };
+  set(1);
+  return value;
+}
+
+
+function writtenByClosureControl<T>(xs: T[]): T {
+  let value = (xs[0] as T);
+  const set = (index: number): void => { value = (xs[index] as T); };
+  set(1);
+  return value;
+}
+
+interface Holder<T> { value?: T }
+
+function walkAndCopyMap<T extends number[] | null>(map: Map<string, T>): string {
+  let sum = 0;
+  for (const element of map.get("key")!) sum += element;
+  const copy = [...map.get("key")!, 1];
+  return sum + " " + copy.join();
+}
+
+
+function walkAndCopyMapControl<T extends number[] | null>(map: Map<string, T>): string {
+  const value = (map.get("key") as T);
+  if (value === null) return "absent";
+  let sum = 0;
+  for (const element of value) sum += element;
+  const copy = [...value, 1];
+  return sum + " " + copy.join();
+}
+
+function walkAndCopyField<T extends number[] | null>(holder: Holder<T>): string {
+  let sum = 0;
+  for (const element of holder.value!) sum += element;
+  const copy = [...holder.value!, 1];
+  const [head] = holder.value!;
+  return sum + " " + copy.join() + " " + head;
+}
+
+
+function walkAndCopyFieldControl<T extends number[] | null>(holder: Holder<T>): string {
+  const value = (holder.value as T);
+  if (value === null) return "absent";
+  let sum = 0;
+  for (const element of value) sum += element;
+  const copy = [...value, 1];
+  const [head] = value;
+  return sum + " " + copy.join() + " " + head;
+}
+
+export function assignmentsWithoutInitializer(n: number): string {
+  return String(assigned<number | null>([n, null])) + " " +
+    assigned<number | undefined>([n, undefined]) + " " +
+    assigned<boolean | null>([true, null]) + " " +
+    picked<number | null>([n, null], false) + " " + picked<number | null>([n, null], true) + " " +
+    lastAssigned<number | null>([n, 2, null]);
+}
+
+
+export function assignmentsWithoutInitializerControl(n: number): string {
+  return String(assignedControl<number | null>([n, null])) + " " +
+    assignedControl<number | undefined>([n, undefined]) + " " +
+    assignedControl<boolean | null>([true, null]) + " " +
+    pickedControl<number | null>([n, null], false) + " " + pickedControl<number | null>([n, null], true) + " " +
+    lastAssignedControl<number | null>([n, 2, null]);
+}
+
+export function optionalWrites(n: number): string {
+  const map = new Map<string, string | null>();
+  map.set("key", null);
+  return String(popped<string | null>([String(n), null])) + " " +
+    shifted<string | null>([String(n), null]) + " " +
+    assignedFromMap<string | null>([String(n)], map);
+}
+
+
+export function optionalWritesControl(n: number): string {
+  const map = new Map<string, string | null>();
+  map.set("key", null);
+  return String(poppedControl<string | null>([String(n), null])) + " " +
+    shiftedControl<string | null>([String(n), null]) + " " +
+    assignedFromMapControl<string | null>([String(n)], map);
+}
+
+export function capturedWrites(n: number): string {
+  return String(writtenByClosure<number | null>([n, null])) + " " +
+    writtenByClosure<string | null>([String(n), null]) + " " +
+    writtenByClosure<string | undefined>([String(n), undefined]);
+}
+
+
+export function capturedWritesControl(n: number): string {
+  return String(writtenByClosureControl<number | null>([n, null])) + " " +
+    writtenByClosureControl<string | null>([String(n), null]) + " " +
+    writtenByClosureControl<string | undefined>([String(n), undefined]);
+}
+
+export function walksOfOptionalSources(n: number): string {
+  const values = [n, 2];
+  const map = new Map<string, number[] | null>();
+  map.set("key", values);
+  return walkAndCopyMap<number[] | null>(map) + " " +
+    walkAndCopyField<number[] | null>({ value: values });
+}
+
+
+export function walksOfOptionalSourcesControl(n: number): string {
+  const values = [n, 2];
+  const map = new Map<string, number[] | null>();
+  map.set("key", values);
+  return walkAndCopyMapControl<number[] | null>(map) + " " +
+    walkAndCopyFieldControl<number[] | null>({ value: values });
+}

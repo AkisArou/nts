@@ -1427,6 +1427,7 @@ impl FuncBuilder<'_> {
                 }
             };
             let value = if spread {
+                let value = super::assertions::present_payload(self, node, value)?;
                 let HirType::Managed(ManagedType::Array(slot)) =
                     self.values[value.0 as usize].ty.clone()
                 else {
@@ -1509,7 +1510,13 @@ impl FuncBuilder<'_> {
         ty: &HirType,
     ) -> Result<Option<ValueId>, Diagnostic> {
         let (sequence, forced) = self.sequence_source(inner);
-        let collects = match self.type_of(sequence) {
+        let collects = match self.type_of(sequence).and_then(|ty| {
+            if ty == HirType::Erased {
+                super::assertions::forwarded::payload(self, sequence)
+            } else {
+                Some(ty)
+            }
+        }) {
             Some(HirType::Managed(ManagedType::Set(_) | ManagedType::Map(..))) => true,
             Some(HirType::Managed(ManagedType::Array(_) | ManagedType::View(_))) => {
                 forced.is_some()
@@ -1520,6 +1527,7 @@ impl FuncBuilder<'_> {
             return Ok(None);
         }
         let sequence_value = self.lower_expression(sequence)?;
+        let sequence_value = super::assertions::present_payload(self, sequence, sequence_value)?;
         let walk = self.collection_walk(sequence, sequence_value, forced)?;
         self.collect_a_walk(spread, sequence, sequence_value, walk, ty)
             .map(Some)
@@ -1537,6 +1545,7 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
         let source = self.lower_expression(inner)?;
+        let source = super::assertions::present_payload(self, inner, source)?;
         let HirType::Managed(ManagedType::Array(element)) =
             self.values[source.0 as usize].ty.clone()
         else {

@@ -21,6 +21,7 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let receiver = self.lower_expression(callee_node)?;
+        let receiver = super::assertions::present_payload(self, callee_node, receiver)?;
         let this = self
             .read_from
             .get(&self.through_assertions(callee_node))

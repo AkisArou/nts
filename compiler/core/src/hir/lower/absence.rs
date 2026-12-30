@@ -122,6 +122,12 @@ pub(super) fn parts_within(
             if let Some(parameter) = tested_parameter(snapshot, members)
                 .filter(|parameter| copy.is_some_and(|copy| copy.contains_key(parameter)))
             {
+                if members
+                    .iter()
+                    .all(|member| absence_of_member(snapshot, *member).is_none())
+                {
+                    return parts_within(snapshot, parameter, copy);
+                }
                 return parts_after_test(snapshot, members, parameter, copy);
             }
             parts.present.push(ty);
@@ -294,13 +300,6 @@ impl FuncBuilder<'_> {
     ) -> Absent {
         if crate::hir::tags::payload_is_a_reference(have) && self.is_nullable_method_this(id) {
             return Absent::Undefined;
-        }
-        if let Some(value) = super::assertions::forwarded::carried_value(self, id) {
-            return if crate::hir::tags::payload_is_a_reference(have) {
-                pointer_absence(value.parts(self), undefined_is_the_other_arm)
-            } else {
-                Absent::Impossible
-            };
         }
         let Some(&ty) = self.snapshot.node_types.get(&id) else {
             return Absent::Impossible;
@@ -704,16 +703,12 @@ impl FuncBuilder<'_> {
         if let Some(read) = self.actual_field_read(node) {
             return read.absences(self);
         }
-        let parts = if let Some(value) = super::assertions::forwarded::carried_value(self, node) {
-            value.parts(self)
-        } else {
-            let ty = self.read_type(node)?;
-            if self.hierarchy.cast_faces.contains(&ty) {
-                return None;
-            }
-            self.snapshot.types.get(ty.0 as usize)?;
-            self.parts_of(ty)
-        };
+        let ty = self.read_type(node)?;
+        if self.hierarchy.cast_faces.contains(&ty) {
+            return None;
+        }
+        self.snapshot.types.get(ty.0 as usize)?;
+        let parts = self.parts_of(ty);
         // **Which absences, not how many members carry them**: `void` and
         // `undefined` are one value, so `undefined | void` carries one absence.
         // Listed twice, `x?.m() === undefined` for a `void` `m` was taken for a

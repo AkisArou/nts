@@ -903,9 +903,7 @@ impl FuncBuilder<'_> {
             (HirType::Erased, from_then, from_else)
                 if from_then == from_else
                     && *from_then != HirType::Erased
-                    && !(self.kind_of(id) == Some(syntax::CONDITIONAL_EXPRESSION)
-                        && super::assertions::forwarded::carrier(self, id)
-                            == Some(HirType::Erased)) =>
+                    && !self.choice_needs_both_absences(id) =>
             {
                 from_then.clone()
             }
@@ -1178,20 +1176,20 @@ impl FuncBuilder<'_> {
 
     fn lower_decided_arm(&mut self, choice: NodeId, arm: NodeId) -> Result<ValueId, Diagnostic> {
         let value = self.lower_expression(arm)?;
-        let carrier = super::assertions::forwarded::carrier(self, choice).or_else(|| {
-            let ty = *self.snapshot.node_types.get(&choice)?;
-            if self.represent(ty) != Some(HirType::Erased) {
-                return None;
-            }
-            let parts = self.parts_of(ty);
-            // The chosen arm, not the entire choice, knows what its null
-            // pointer means. Preserve the tag before passing on the result.
-            (parts.null && parts.undefined).then_some(HirType::Erased)
-        });
-        match carrier {
-            Some(carrier) => self.coerce_from(value, &carrier, choice, arm),
-            None => Ok(value),
+        if self.choice_needs_both_absences(choice) {
+            // The chosen arm, not the whole choice, knows what its pointer means.
+            self.coerce_from(value, &HirType::Erased, choice, arm)
+        } else {
+            Ok(value)
         }
+    }
+
+    fn choice_needs_both_absences(&self, choice: NodeId) -> bool {
+        self.kind_of(choice) == Some(syntax::CONDITIONAL_EXPRESSION)
+            && self.snapshot.node_types.get(&choice).is_some_and(|&ty| {
+                let parts = self.parts_of(ty);
+                parts.null && parts.undefined && self.represent(ty) == Some(HirType::Erased)
+            })
     }
 
     /// `a ?? b` -- `a` unless `a` is absent.

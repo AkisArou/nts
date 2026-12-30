@@ -1262,6 +1262,7 @@ impl FuncBuilder<'_> {
             .first()
             .ok_or_else(|| self.unsupported(spread, "a spread of nothing"))?;
         let source = self.lower_expression(node)?;
+        let source = super::assertions::present_payload(self, node, source)?;
         let HirType::Managed(ManagedType::Array(slot)) = self.values[source.0 as usize].ty.clone()
         else {
             return Err(self.unsupported(node, "a spread of something that is not an array"));

@@ -164,7 +164,14 @@ pub(super) fn lower(
         return Ok(value);
     }
     let source = builder.children(id).first().copied().unwrap_or(id);
-    if let Some(carrier) = forwarded::carrier(builder, id) {
+    if builder.kind_of(id) == Some(syntax::NON_NULL_EXPRESSION)
+        && let Some(parameter) = forwarded::parameter(builder, id)
+        && let Some(carrier) = builder.represent(parameter)
+    {
+        if builder.values[value.0 as usize].ty == HirType::Erased && carrier != HirType::Erased {
+            let allowed = absence_tags(builder.parts_of(parameter));
+            return read_payload(builder, id, value, carrier, &allowed);
+        }
         return builder.coerce(value, &carrier, source);
     }
     let plan = check(builder, id);
@@ -376,8 +383,15 @@ pub(super) fn disallowed(
     )
 }
 
-/// An optional source may carry more absences than the parameter. Check
-/// only those extra tags when a concrete parameter slot needs its payload.
+fn absence_tags(parts: super::absence::Parts) -> Vec<u32> {
+    [(parts.null, tags::NULL), (parts.undefined, tags::UNDEFINED)]
+        .into_iter()
+        .filter_map(|(present, tag)| present.then_some(tag))
+        .collect()
+}
+
+/// A concrete slot can read the intersection's payload, if its layout is
+/// the payload's layout. A slot of T also accepts T's own absences.
 pub(super) fn read_forwarded_parameter(
     builder: &mut FuncBuilder<'_>,
     id: NodeId,
@@ -385,31 +399,63 @@ pub(super) fn read_forwarded_parameter(
     value: ValueId,
     want: &HirType,
 ) -> Option<Result<ValueId, Diagnostic>> {
-    let forwarded::Carrier::Assertion { source, parameter } =
-        forwarded::carried_value(builder, source)?
-    else {
+    let parameter = forwarded::parameter(builder, source)?;
+    let allowed = if builder.represent(parameter).as_ref() == Some(want) {
+        absence_tags(builder.parts_of(parameter))
+    } else if forwarded::payload(builder, source).as_ref() == Some(want) {
+        Vec::new()
+    } else {
         return None;
     };
-    if source == parameter || builder.represent(parameter).as_ref() != Some(want) {
-        return None;
+    Some(read_payload(builder, id, value, want.clone(), &allowed))
+}
+
+/// The one checked projection of a generic carrier. A receiver may defer its
+/// absence check until its index or arguments have been evaluated.
+pub(super) fn read_payload(
+    builder: &mut FuncBuilder<'_>,
+    id: NodeId,
+    value: ValueId,
+    want: HirType,
+    allowed: &[u32],
+) -> Result<ValueId, Diagnostic> {
+    if builder.values[value.0 as usize].ty == HirType::Erased {
+        let tag = tags::of_representation(&want)
+            .ok_or_else(|| builder.unrepresentable(id, "a generic payload"))?;
+        let matches = tag_matches(builder, id, value, tag);
+        let wrong = disallowed(builder, id, value, matches, allowed);
+        reject_when(
+            builder,
+            id,
+            wrong,
+            "TypeError",
+            "The value has no matching native payload",
+        )?;
+        return builder.read_narrowed_representation(id, value, want);
     }
-    let source = builder.parts_of(source);
-    let target = builder.parts_of(parameter);
-    for (extra, tag) in [
-        (source.null && !target.null, tags::NULL),
-        (source.undefined && !target.undefined, tags::UNDEFINED),
-    ] {
-        if extra {
-            let absent = tag_matches(builder, id, value, tag);
-            decline_when(
-                builder,
-                id,
-                absent,
-                "The native slot cannot hold this absent value",
-            );
-        }
+    if allowed.is_empty()
+        && let Some(absent) = builder.absence_of(id, value)
+    {
+        reject_when(
+            builder,
+            id,
+            absent,
+            "TypeError",
+            "The value has no present payload",
+        )?;
     }
-    Some(builder.read_narrowed_representation(id, value, want.clone()))
+    Ok(value)
+}
+
+pub(super) fn present_payload(
+    builder: &mut FuncBuilder<'_>,
+    id: NodeId,
+    value: ValueId,
+) -> Result<ValueId, Diagnostic> {
+    match forwarded::payload(builder, id) {
+        Some(want) => read_payload(builder, id, value, want, &[]),
+        None => Ok(value),
+    }
 }
 
 fn tag_matches(builder: &mut FuncBuilder<'_>, id: NodeId, value: ValueId, tag: u32) -> ValueId {

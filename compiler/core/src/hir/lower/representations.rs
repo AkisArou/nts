@@ -820,24 +820,6 @@ pub(super) fn representation_of_union(
     union_representation(snapshot, members, &mut Vec::new(), subst)
 }
 
-/// The payload type at an intersection that narrows a type parameter for
-/// absence ([`tested_parameter`]). A non-null assertion that forwards to the
-/// parameter's own storage keeps the carrier in assertion lowering instead.
-fn what_a_test_left(
-    snapshot: &SemanticSnapshot,
-    ty: TypeId,
-    parameter: TypeId,
-    path: &mut Vec<TypeId>,
-    subst: &Representation<'_>,
-) -> Option<HirType> {
-    let held = representation_within(snapshot, parameter, path, subst)?;
-    let left = parts_within(snapshot, ty, Some(subst)).present;
-    if held != HirType::Erased || left.is_empty() || left.contains(&ty) {
-        return Some(held);
-    }
-    union_representation(snapshot, &left, path, subst)
-}
-
 /// A union whose members all share one representation has that
 /// representation. `0 | 1 | 2` is three literal types and one machine
 /// type, and refusing it would reject the most useful thing TypeScript
@@ -1234,7 +1216,7 @@ fn representation_of(
         // `T & {}`, `T & undefined`: no layout to invent.
         TypeKind::Intersection(members) if tested_parameter(snapshot, members).is_some() => {
             let parameter = tested_parameter(snapshot, members)?;
-            what_a_test_left(snapshot, ty, parameter, path, subst)?
+            representation_within(snapshot, parameter, path, subst)?
         }
 
         // Every other `TypeKind::Intersection` falls here, and **that is a

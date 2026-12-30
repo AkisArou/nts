@@ -86,7 +86,8 @@ impl FuncBuilder<'_> {
             Some(syntax::ARRAY_LITERAL_EXPRESSION | syntax::OBJECT_LITERAL_EXPRESSION)
         ) {
             let value = self.lower_expression(source)?;
-            self.assign_pattern(target, value)?;
+            let payload = super::assertions::present_payload(self, source, value)?;
+            self.assign_pattern(target, payload)?;
             return Ok(value);
         }
 
