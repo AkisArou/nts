@@ -4124,11 +4124,9 @@ const SPREAD_WORTH_SAYING: f64 = 1.10;
 /// The case calls the global, as a program does, and comes off this list in
 /// the commit that wires it.
 ///
-/// `clbg-reverse-complement` arrived refused at its 2026-10-28 port:
-/// `tests/refusals/spreading-byte-elements-into-from-char-code` and
-/// `tests/refusals/index-of-on-a-byte-array` record its gaps, with
-/// `tests/programs/clbg-reverse-complement-controls` as the control, and it
-/// comes off this list in the commit that compiles it.
+/// `tests/refusals/spreading-byte-elements-into-from-char-code` pins the
+/// remaining gap in `clbg-reverse-complement`.
+/// `tests/programs/clbg-reverse-complement-controls` holds its control.
 ///
 /// `event-loop-timers` and `event-loop-files` arrived refused with the
 /// `event-loop` group; each case's `refusal.json` records the refusal and the
@@ -4147,9 +4145,8 @@ const REFUSES_TODAY: &[(&str, &str)] = &[
     ),
     (
         "clbg-reverse-complement",
-        "a spread element in `ascii` and `indexOf` on a typed array: \
-         tests/refusals/spreading-byte-elements-into-from-char-code and \
-         tests/refusals/index-of-on-a-byte-array; \
+        "a spread element in `ascii`: \
+         tests/refusals/spreading-byte-elements-into-from-char-code; \
          control: tests/programs/clbg-reverse-complement-controls",
     ),
 ];
