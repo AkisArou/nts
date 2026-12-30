@@ -39,11 +39,75 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Callee, Func, HirType, ManagedType, OpKind, Program, TypeId, ValueId, operands_of,
+    Callee, ClassTest, Func, HirType, ManagedType, OpKind, Program, TypeId, ValueId, operands_of,
     operands_of_terminator,
 };
 
 pub(super) const OUT_OF_BOUNDS: &str = "nts_view_out_of_bounds";
+
+/// A declaration alone cannot make a view. Only keep a species test for a
+/// class that a reachable allocation, or a published constructor, can make.
+pub(super) fn settle_species_tests(program: &mut Program) -> bool {
+    if !program
+        .funcs
+        .iter()
+        .flat_map(|func| &func.values)
+        .any(|op| {
+            matches!(
+                op.kind,
+                OpKind::InstanceOf {
+                    test: ClassTest::ViewSpecies,
+                    ..
+                }
+            )
+        })
+    {
+        return false;
+    }
+    let mut supplied = FxHashSet::default();
+    for class in view_constructions(program) {
+        let mut current = Some(class);
+        while let Some(class) = current.filter(|class| supplied.insert(*class)) {
+            current = program.view_classes.get(class).and_then(|view| view.base);
+        }
+    }
+    for op in program.funcs.iter_mut().flat_map(|func| &mut func.values) {
+        if let OpKind::InstanceOf { classes, test, .. } = &mut op.kind
+            && *test == ClassTest::ViewSpecies
+        {
+            classes.retain(|class| supplied.contains(class));
+            *test = ClassTest::Class;
+            if classes.is_empty() {
+                op.kind = OpKind::ConstBool(false);
+            }
+        }
+    }
+    true
+}
+
+fn view_constructions(program: &Program) -> impl Iterator<Item = TypeId> + '_ {
+    let made = program.funcs.iter().flat_map(|func| {
+        func.blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .filter_map(move |&at| match func.value(at).kind {
+                OpKind::ViewOfClass { class, .. } => Some(class),
+                _ => None,
+            })
+    });
+    let open = super::reachable::host_may_reenter_after_uncaught(program);
+    let published = program
+        .view_classes
+        .iter()
+        .filter(move |view| {
+            open && program
+                .public_api
+                .iter()
+                .any(|(name, _)| *name == view.name)
+        })
+        .map(|view| view.class);
+    made.chain(published)
+}
 
 /// A constructed view starts in bounds. Method entry only has to test that
 /// again where a reachable operation can move a buffer or the host can supply

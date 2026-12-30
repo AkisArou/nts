@@ -151,6 +151,10 @@ export function iterators(seed: number): string {
 
 class Bytes extends Uint8Array {}
 
+class UnusedSpecies extends Uint8Array {
+  static get [Symbol.species]() { return Uint16Array; }
+}
+
 // `map` and `filter` answer the receiver's own class; the copies in another
 // order answer the built-in one.
 export function classes(seed: number): string {
@@ -220,6 +224,7 @@ export function besideAnArrayWithAHole(seed: number): string {
 // expect-ir: all: no array.get.checked in unboxedWalks
 // expect-ir: all: no array.set.checked in unboxedWalks
 // expect-ir: all: no call.extern(nts_view_out_of_bounds) in unboxedWalks
+// expect-ir: all: no instanceof in unboxedWalks
 // expect-ir: c llvm: no erase in hot unboxedWalks
 export function unboxedWalks(n: number): number {
   const signed = new Int32Array(n & 7).map((value, index) => value + index);

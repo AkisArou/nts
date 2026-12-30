@@ -1434,6 +1434,9 @@ impl Digits {
 pub enum ClassTest {
     /// Classes: `x instanceof C`.
     Class,
+    /// Written constructors or species that can reach a typed-array method.
+    /// Preparation drops classes that no reachable expression can make.
+    ViewSpecies,
     /// **Layouts**, not classes: the test a body makes before reading an
     /// object at a type's storage -- a `function`'s `this:` -- which every
     /// object laid out there passes, whatever its identity. Two classes of one
@@ -9608,7 +9611,9 @@ fn prepare_early(
     // analyzed interprocedurally, specialized, proven and emitted, and a
     // function nothing can call should pay for none of that.
     let mut pruned = reachable::prune(&mut program, options.roots);
-    if views::fold_method_validation(&mut program) {
+    let folded_validation = views::fold_method_validation(&mut program);
+    let settled_species = views::settle_species_tests(&mut program);
+    if folded_validation || settled_species {
         fold::decided_branches(&mut program);
         dce::prune_unreachable_blocks(&mut program);
         pruned += reachable::prune(&mut program, options.roots);

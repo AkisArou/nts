@@ -522,7 +522,7 @@ impl FuncBuilder<'_> {
                 OpKind::InstanceOf {
                     value,
                     classes,
-                    test: ClassTest::Class,
+                    test: ClassTest::ViewSpecies,
                 },
                 HirType::Bool,
                 origin.clone(),
