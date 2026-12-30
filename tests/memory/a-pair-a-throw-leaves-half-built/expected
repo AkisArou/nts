@@ -1,0 +1,11 @@
+ideal 28
+allocated 9
+candidates 6
+pair-deaths 0
+
+Every build throws between the two stores. The child names no parent, so no
+pair is ever closed: three parents, three children and three errors all die by
+counting.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

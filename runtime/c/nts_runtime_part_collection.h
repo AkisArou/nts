@@ -70,13 +70,17 @@ static void nts_unbuffer_root(NtsHeader *object) {
 
 /* Destroy an object whose count has reached zero: give up what it holds, then
  * give the memory back. */
-static void nts_destroy(NtsHeader *object) {
+static inline void nts_link_dying(NtsHeader *object) {
   /* Marked before the count word stops being one. Everything that reads a
    * count has to know not to, and the flags word is the only part of the
    * header still saying what this is. */
   object->flags |= NTS_DYING;
   object->reserved = (uintptr_t)nts_env->dying;
   nts_env->dying = object;
+}
+
+static void nts_destroy(NtsHeader *object) {
+  nts_link_dying(object);
   if (nts_env->draining) {
     /* An outer call owns the list and will get to it. */
     return;
@@ -260,6 +264,58 @@ static void nts_possible_root(NtsHeader *object) {
  * there for nothing (`nts_str_append`'s growth). */
 static NTS_NOINLINE void nts_release_counted(NtsHeader *object);
 
+#if defined(NTS_CLOSED_PAIRS) && defined(NTS_PROVIDER_RC)
+/* What the class's generated test finds: the peer of a closed pair with both
+ * edges already cleared, the object itself for a self edge, or null. */
+static inline NtsHeader *nts_closed_peer(NtsHeader *object) {
+  /* Trial counts cannot establish ownership, and the roots vector may be
+   * under a collector walk. A running destruction drain is fine. */
+  if (nts_env->collecting) {
+    return NULL;
+  }
+  const NtsDescriptor *descriptor = object->descriptor;
+  NtsClosedPairProbe probe =
+      descriptor->flags & NTS_DESC_PRIMITIVE
+          ? ((const NtsPrimitiveClosedPairDescriptor *)descriptor)->probe
+          : ((const NtsClosedPairDescriptor *)descriptor)->probe;
+  return probe(object);
+}
+
+/* The release that leaves one count on an object whose class has a test. */
+static NTS_NOINLINE void nts_release_to_one(NtsHeader *object) {
+  object->reserved = 1;
+  NtsHeader *peer = nts_closed_peer(object);
+  if (!peer) {
+    /* A candidate, exactly as without a test. */
+    if (object->flags & NTS_BUFFERED) {
+      nts_paint(object, NTS_PURPLE);
+      return;
+    }
+    nts_possible_root(object);
+    nts_maybe_collect();
+    return;
+  }
+  /* Both incoming counts were consumed by the cleared edges. Remove both
+   * roots and mark both dying before any remaining field is released. */
+  if (object->flags & NTS_BUFFERED) {
+    nts_unbuffer_root(object);
+  }
+  if (peer != object) {
+    if (peer->flags & NTS_BUFFERED) {
+      nts_unbuffer_root(peer);
+    }
+    nts_link_dying(peer);
+  }
+#ifdef NTS_COUNT_OPERATIONS
+  nts_env->pair_deaths += peer == object ? 1u : 2u;
+#endif
+#ifdef NTS_MEMORY_CENSUS
+  census_note_pair_deaths(peer == object ? 1u : 2u);
+#endif
+  nts_destroy(object);
+}
+#endif
+
 void nts_release(NtsHeader *object) {
 #ifdef NTS_COUNT_OPERATIONS
   nts_env->releases++;
@@ -280,6 +336,12 @@ void nts_release(NtsHeader *object) {
       object->reserved = count - 1;
       return;
     }
+#if defined(NTS_CLOSED_PAIRS) && defined(NTS_PROVIDER_RC)
+    if (count == 2 && object->descriptor->cyclic == NTS_CYCLIC_CLOSED_PAIR) {
+      nts_release_to_one(object);
+      return;
+    }
+#endif
     /* Of one a cycle can, already a candidate. All `nts_possible_root` does
      * for it is mark it purple again, and the buffer does not grow, so this
      * cannot be the release that reaches the collection threshold; one that

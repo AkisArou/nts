@@ -12,8 +12,11 @@ use super::types::c_type;
 use nts_codegen_common::CodeWriter;
 use nts_codegen_common::literals::Pool as Literals;
 use nts_codegen_common::publication::{ConstructionEntry, construction_entries, object_type_name};
-use nts_codegen_common::release::{Action, TypedReleases};
+use nts_codegen_common::release::{
+    Action, CLOSED_PAIR_PROBE_PREFIX, CYCLIC_CLOSED_PAIR, TypedReleases,
+};
 use nts_codegen_common::symbols::c_identifier;
+use nts_core::hir::closed_pairs::Test as PairTest;
 use nts_core::hir::{Func, FunctionName, HirType, ManagedType, OpKind, Printed};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::{JsText, Origin};
@@ -140,6 +143,7 @@ pub(super) fn emit_object_descriptors(
     let published = published_class_layouts(program);
     let mut emitted_rows = rustc_hash::FxHashSet::default();
     let mut primitive_adapters = FxHashSet::default();
+    let mut pair_probes = Vec::new();
     for (index, layout) in program.layouts.iter().enumerate() {
         // A layout nothing allocates *and* nothing tests against needs no
         // descriptor. It still needs its struct, because something is declared
@@ -293,7 +297,24 @@ pub(super) fn emit_object_descriptors(
         // Whether an object of this type could be in a reference cycle. The
         // collector reads it to stay away from the programs that have none,
         // which is nearly all of them.
-        let cyclic = u32::from(cyclic_layouts.get(index).copied().unwrap_or(true));
+        let is_cyclic = cyclic_layouts.get(index).copied().unwrap_or(true);
+        let pairs = if is_cyclic {
+            pairs_with_named_peers(program, demand, index)
+        } else {
+            Vec::new()
+        };
+        let probe = if pairs.is_empty() {
+            None
+        } else {
+            let probe = format!("{CLOSED_PAIR_PROBE_PREFIX}{name}");
+            writer.line(origin, format!("static NtsHeader *{probe}(NtsHeader *);"));
+            Some(probe)
+        };
+        let cyclic = if probe.is_some() {
+            CYCLIC_CLOSED_PAIR
+        } else {
+            u32::from(is_cyclic)
+        };
         // A tuple gets its own kind, and only so that `Array.isArray` can
         // answer for one that reached an `unknown`. It manages no storage and
         // behaves as an object at every site that switches on a kind.
@@ -425,7 +446,17 @@ pub(super) fn emit_object_descriptors(
             );
             (fields, methods)
         };
-        emit_layout_descriptors(writer, origin, layout, descriptors, (&shared, &tail));
+        emit_layout_descriptors(
+            writer,
+            origin,
+            layout,
+            descriptors,
+            (&shared, &tail),
+            probe.as_deref(),
+        );
+        if let Some(probe) = probe {
+            pair_probes.push((layout, probe, pairs));
+        }
         uses.layouts.insert(index);
         if published.contains(&index) {
             // One hole per semantic class, even when their storage is shared.
@@ -459,10 +490,86 @@ pub(super) fn emit_object_descriptors(
         }
         writer.blank(origin);
     }
+    for (layout, probe, pairs) in pair_probes {
+        emit_closed_pair_probe(writer, origin, program, layout, &probe, &pairs);
+    }
     emit_view_class_descriptors(writer, origin, program, demand);
     emit_typed_releases(writer, origin, (program, demand), typed);
     emit_typed_array_descriptors(writer, origin, program, typed_arrays);
     uses
+}
+
+fn pairs_with_named_peers(
+    program: &Emission<'_>,
+    demand: &Demand<'_>,
+    index: usize,
+) -> Vec<PairTest> {
+    program
+        .closed_pairs
+        .for_layout(index)
+        .iter()
+        .copied()
+        .filter(|test| match *test {
+            PairTest::SelfEdge(_) => true,
+            PairTest::Pair { peer, .. } => {
+                let layout = &program.layouts[peer];
+                program.identities.at(layout).distinct().is_empty()
+                    && demand.descriptors(program, peer, layout).len() == 1
+            }
+        })
+        .collect()
+}
+
+fn emit_closed_pair_probe(
+    writer: &mut CodeWriter,
+    origin: &Origin,
+    program: &Emission<'_>,
+    layout: &nts_core::hir::Layout,
+    probe: &str,
+    tests: &[PairTest],
+) {
+    let base = object_type_name(layout);
+    writer.line(
+        origin,
+        format!("static NtsHeader *{probe}(NtsHeader *object) {{"),
+    );
+    writer.line(origin, format!("    {base} *self = ({base} *)object;"));
+    for (at, test) in tests.iter().enumerate() {
+        match *test {
+            PairTest::SelfEdge(field) => {
+                let field = c_member_at(layout, field);
+                writer.line(
+                    origin,
+                    format!("    if ((NtsHeader *)self->{field} == object) {{"),
+                );
+                writer.line(origin, format!("        self->{field} = NULL;"));
+                writer.line(origin, "        return object;");
+            }
+            PairTest::Pair { field, peer, back } => {
+                let peer = &program.layouts[peer];
+                let field = c_member_at(layout, field);
+                let back = c_member_at(peer, back);
+                let desc = descriptor_for(program, peer, None);
+                let ty = object_type_name(peer);
+                let other = format!("other_{at}");
+                writer.line(
+                    origin,
+                    format!("    NtsHeader *{other} = (NtsHeader *)self->{field};"),
+                );
+                writer.line(origin, format!(
+                    "    if ({other} && {other} != object && {other}->descriptor == &{desc} &&\n\
+                     \x20       {other}->reserved == 1 && !({other}->flags & NTS_DYING) &&\n\
+                     \x20       (NtsHeader *)(({ty} *){other})->{back} == object) {{"
+                ));
+                writer.line(origin, format!("        self->{field} = NULL;"));
+                writer.line(origin, format!("        (({ty} *){other})->{back} = NULL;"));
+                writer.line(origin, format!("        return {other};"));
+            }
+        }
+        writer.line(origin, "    }");
+    }
+    writer.line(origin, "    return NULL;");
+    writer.line(origin, "}");
 }
 
 /// One descriptor per class extending a typed array that the program makes or
@@ -919,6 +1026,7 @@ pub(super) fn emit_layout_descriptors(
     layout: &nts_core::hir::Layout,
     descriptors: Vec<(String, Option<&nts_core::hir::ClassIdentity>)>,
     body: (&str, DescriptorTail<'_>),
+    probe: Option<&str>,
 ) {
     let (shared, tail) = body;
     // Each class its own tail: it prints as that class does, which two
@@ -927,7 +1035,22 @@ pub(super) fn emit_layout_descriptors(
         let (fields, methods) = tail(class);
         let name = class.map_or(layout.name.as_str(), |class| class.name.as_str());
         let descriptor = format!("{{ {shared}, \"{name}\", {fields} }}");
-        if let Some(methods) = methods {
+        if let Some(probe) = probe {
+            let (ty, base, initializer) = if let Some(methods) = methods {
+                (
+                    "NtsPrimitiveClosedPairDescriptor",
+                    "primitive.base",
+                    format!("{{ {descriptor}, {methods} }}"),
+                )
+            } else {
+                ("NtsClosedPairDescriptor", "base", descriptor)
+            };
+            writer.line(
+                origin,
+                format!("static const {ty} {symbol}_pair = {{ {initializer}, {probe} }};"),
+            );
+            writer.line(origin, format!("#define {symbol} ({symbol}_pair.{base})"));
+        } else if let Some(methods) = methods {
             writer.line(origin, format!(
                 "static const NtsPrimitiveDescriptor {symbol}_primitive = {{ {descriptor}, {methods} }};"
             ));

@@ -148,7 +148,7 @@ pub(in crate::hir) fn materialize(program: &mut Program) -> Vec<EntryDecision> {
 /// | `function_names, member_origins, uncompiled` | Keep observable source identities and refusal causes. |
 /// | `outlined` | Empty here: throw-only regions leave their functions after materialization, at the end of native preparation. |
 /// | `NativeBridge/NativeCallback targets in ops` | Keep borrowed targets; only Direct calls are rewritten. |
-/// | `native_dispatch; inline_strings; string_views; array_views; ownership/bounds/backend name indexes` | Not built yet; rebuilt from final functions. |
+/// | `native_dispatch; inline_strings; string_views; array_views; closed_pairs; ownership/bounds/backend name indexes` | Not built yet; rebuilt from final functions. |
 /// | `can_overflow` | Lowering's verdict on the whole program's cycles; an entry adds none. |
 /// | `string_limit` | The program's, not a function's; unchanged. |
 /// | `remaining Program type/layout/global/module tables` | Not keyed by executable function identity; unchanged. |
@@ -167,6 +167,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         inline_strings,
         string_views,
         array_views,
+        closed_pairs,
         guarded_dispatch,
         constructed_as,
         generators,
@@ -227,6 +228,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
     debug_assert!(inline_strings.is_empty(), "string storage is proved later");
     debug_assert!(string_views.is_empty(), "string views are planned last");
     debug_assert!(array_views.is_empty(), "array views are planned last");
+    debug_assert!(closed_pairs.is_empty(), "RC insertion plans closed pairs");
     for (entry, body) in entries {
         if let Some(owner) = interface_access.storage_bodies.remove(entry) {
             let previous = interface_access.storage_bodies.insert(body.clone(), owner);

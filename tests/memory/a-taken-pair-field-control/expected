@@ -1,0 +1,11 @@
+ideal 9
+allocated 5
+candidates 2
+pair-deaths 4
+
+The slot is never overwritten, so the load borrows and the layout keeps its
+test. The child has two counts at the store, so the first pair is a candidate
+there and dies when the caller lets go of the child. Both pairs die as pairs.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

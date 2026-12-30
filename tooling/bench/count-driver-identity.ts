@@ -64,6 +64,10 @@ const COUNT_ADAPTER_COMPATIBILITY = [
   ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "794cd42dc6c6ff85de8b45315618350651a6185c"],
   // #1889 shares the provider-flag helper and passes the same defines to the instrument.
   ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "641adaedf805d920c25583d524c0a1757ca0f978"],
+  // #1928 links the closed-pair runtime for a program that has a closed-pair test. A program
+  // without one builds from the same files; build.rs changes only a test's initializer.
+  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "b9b087506adf634cd72ce51780bcecf3e83a69f7"],
+  ["tooling/bench/src/build.rs", "acc8a9d756c3a8f4e8ed1936410e6e2287835d62", "3c684d9633572e842c068ebb0f99b168d3832a15"],
 ] as const;
 
 export interface HostTools { clang: string; perf: string }

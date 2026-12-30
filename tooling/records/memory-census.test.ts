@@ -73,6 +73,11 @@ test('runtime measurements join every site and reconcile physical bytes',()=>{
   unattributed:zero,shared_region_reserved_bytes:'1048576',region_resets:'1',sites:[{ordinal:1,counts:region}]};
  const report=joinMeasuredCensus(manifest,runtime,0,'403d000000000000');
  assert.deepEqual(report.sites,[{id,counts:region}]);
+ // Closed pairs are a death of their own, reported by the programs that test for them and by no other.
+ assert.equal('pair_deaths' in report,false);
+ const paired=joinMeasuredCensus(manifest,{...runtime,pair_deaths:'4096'},0,'403d000000000000');
+ assert.deepEqual(paired,{...report,pair_deaths:'4096'});assert.deepEqual(validateMeasuredCensus(paired),paired);
+ assert.throws(()=>joinMeasuredCensus(manifest,{...runtime,pair_deaths:4096},0,'403d000000000000'),/pair deaths/);
  assert.throws(()=>joinMeasuredCensus(manifest,{...runtime,sites:[{ordinal:2,counts:region}]},0,report.checksum),/make:%7:object: runtime ordinal/);
  const invalid=structuredClone(report);
  invalid.sites[0]!.counts.peak_live_bytes='10';

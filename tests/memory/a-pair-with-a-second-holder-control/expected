@@ -1,0 +1,10 @@
+ideal 7
+allocated 7
+candidates 0
+pair-deaths 4
+
+The second array holds an unrelated link. The first pair dies at the store and
+the second with its array.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

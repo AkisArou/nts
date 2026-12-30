@@ -436,6 +436,35 @@ bytes, regions kept alive, heap bytes held through region fields) must not
 grow faster than the counted heap's live bytes. A speedup at one size proves
 nothing about space.
 
+### Closed pairs
+
+A release that leaves one count can reclaim a fixed-layout self edge or a
+pair of reciprocal owned fields. The tested edges must account for the whole
+count of each member. The native emitters generate bounded tests from the
+same physical field plan. RC insertion excludes layouts with fields whose
+references can be taken while the slot still names the previous value, and
+the frames of suspended functions, which the runtime writes. Every operation
+that can store into an object is named in the plan
+(`compiler/core/src/hir/closed_pairs.rs`), so one it does not know leaves the
+program without tests. Foreign ownership and a collection in progress also
+leave the release on the ordinary path.
+
+The tests trust what the cycle collector trusts: each traced field of a live
+object is one count. A candidate release can start a collection, so an
+uncounted pointer that a closed pair could leave dangling is already an error
+at that release. During a destruction drain the collector waits, and a closed
+pair only joins the drain's list.
+
+An owned root keeps a borrow alive through its last read. A slot overwrite
+within that window gives the borrow a count of its own. A live borrow
+therefore has an outside count behind it when a closed pair is tested.
+
+A matching test clears the reciprocal edges before destruction. Both
+members leave the candidate buffer and are marked dying before the drain
+releases their other fields. A self edge clears one slot and queues one
+object. The memory counters record these deaths separately from the cycle
+collector. Programs with no generated test use the ordinary runtime.
+
 ### How small the dynamic part can get
 
 Static analysis cannot remove the run-time checks and the cycle collector for

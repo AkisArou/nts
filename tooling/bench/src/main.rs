@@ -1317,6 +1317,7 @@ fn run_workload_case(
     let selection = Selection::new(lanes, mode);
     let emitted = emit_row(root, case, &tsconfig, provider, selection.as_ref(), builds)?;
     let renderable = emitted.write(&specialized, &plain, &rendered)?;
+    let pair_lanes = PairLanes::of(&emitted);
     let workload = emitted.workload;
     if let Ok(numeric) = workload.numeric() {
         println!("workload: {shown}: {}({})", numeric.callee, numeric.input());
@@ -1330,6 +1331,7 @@ fn run_workload_case(
         renderable,
         initializes: emitted.specialized.contains("void module__init(void)"),
         links: Links::of(&emitted.specialized),
+        pair_lanes,
         refused: emitted.refused.as_deref(),
     };
     let (results, absences, reference) = variants(
@@ -1662,10 +1664,58 @@ struct Emission<'a> {
     initializes: bool,
     /// The optional runtime units the program reaches, linked only then.
     links: Links,
+    pair_lanes: PairLanes,
     /// The entry point lowering refused, if it refused one. `Some` takes all
     /// four of this compiler's lanes rather than one: the refusal is in the
     /// middle end, above every backend.
     refused: Option<&'a str>,
+}
+
+/// Which lanes' programs have a closed-pair test, and so its runtime.
+#[derive(Clone, Copy, Default)]
+struct PairLanes {
+    specialized: bool,
+    plain: bool,
+    llvm: bool,
+}
+
+impl PairLanes {
+    fn of(emitted: &Emissions) -> Self {
+        use nts_codegen_common::release::reaches_closed_pairs;
+        Self {
+            specialized: reaches_closed_pairs(&emitted.specialized),
+            plain: emitted.plain.as_deref().is_some_and(reaches_closed_pairs),
+            llvm: emitted
+                .rendered
+                .as_deref()
+                .is_some_and(reaches_closed_pairs),
+        }
+    }
+
+    fn has(self, generated: Generated) -> bool {
+        match generated {
+            Generated::Specialized => self.specialized,
+            Generated::Unspecialized => self.plain,
+            Generated::Llvm => self.llvm,
+            _ => false,
+        }
+    }
+}
+
+/// The runtime sources of one lane: the closed-pair runtime takes the ordinary
+/// one's place when that lane's program has a test.
+fn lane_runtime(
+    out: &Utf8Path,
+    emission: &Emission<'_>,
+    generated: Generated,
+) -> Result<Vec<Utf8PathBuf>> {
+    let mut sources = runtime_sources(out, emission.links);
+    if emission.pair_lanes.has(generated) {
+        let runtime = out.join(nts_codegen_c::CLOSED_PAIR_RUNTIME_SOURCE_NAME);
+        std::fs::write(&runtime, nts_codegen_c::CLOSED_PAIR_RUNTIME_SOURCE)?;
+        sources[0] = runtime;
+    }
+    Ok(sources)
 }
 
 /// Every variant of one case, built and measured in the order `VARIANTS` gives.
@@ -1754,7 +1804,7 @@ fn variants(
             driver.clone()
         };
         let cpp = vec![front, root.join("benchmarks/common/main.cpp")];
-        let mut c = runtime_sources(out, emission.links);
+        let mut c = lane_runtime(out, &emission, variant.generated)?;
         let jit = counting.map(|counting| counting.jit(reference.clone()));
         let jit = jit.as_ref();
         match variant.generated {

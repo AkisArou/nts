@@ -47,6 +47,11 @@ pub const RUNTIME_SOURCE_NAME: &str = "nts_runtime.c";
 /// wrote the enclosing file -- and that choice decides the answer.
 pub const NATIVE_WITNESS_NAME: &str = "native_witness.c";
 pub const RUNTIME_SOURCE: &str = include_str!("../../../../../runtime/c/nts_runtime.c");
+pub const CLOSED_PAIR_RUNTIME_SOURCE_NAME: &str = "nts_runtime_closed_pairs.c";
+pub const CLOSED_PAIR_RUNTIME_SOURCE: &str = concat!(
+    "#define NTS_CLOSED_PAIRS 1\n",
+    include_str!("../../../../../runtime/c/nts_runtime.c")
+);
 
 /// The libuv host, for a standalone program.
 ///

@@ -4906,7 +4906,8 @@ pub fn stores_nothing(name: &str) -> bool {
 /// Helpers whose operands already have their native representation and whose
 /// execution cannot call an authored function or assign an authored binding.
 /// Allocation writes a fresh object, and the raise helpers write runtime
-/// exception state. Neither write belongs to an authored binding.
+/// exception state. Neither write belongs to an authored binding, or to a
+/// field of an object the program already holds.
 pub(super) fn cannot_write_authored_bindings(name: &str) -> bool {
     stores_nothing(name)
         || matches!(

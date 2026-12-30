@@ -139,6 +139,7 @@ pub(super) fn insert_summarized(
     summaries: &own::Summaries,
 ) -> Result<Report, nts_diagnostics::Diagnostic> {
     let mut report = Report::default();
+    let mut pairs = super::closed_pairs::Inputs::of(program);
     let layouts = program.layouts.clone();
     // The *declared* type of each global, which is not the type of whatever is
     // stored into it -- see `load_slot`.
@@ -161,6 +162,7 @@ pub(super) fn insert_summarized(
                     globals: &globals,
                 },
                 summaries,
+                &mut pairs,
             )
             .map_err(|failure| failure.diagnostic(func))?
         };
@@ -170,6 +172,7 @@ pub(super) fn insert_summarized(
         report.borrows += one.borrows;
         report.move_budget_exhaustions += one.move_budget_exhaustions;
     }
+    program.closed_pairs = pairs.map_or_else(Default::default, |pairs| pairs.finish(&layouts));
     Ok(report)
 }
 
@@ -258,6 +261,7 @@ fn insert_into(
     func: &mut Func,
     declared: Declared<'_>,
     summaries: &own::Summaries,
+    pairs: &mut Option<super::closed_pairs::Inputs>,
 ) -> Result<Report, liveness::Failure> {
     let layouts = declared.layouts;
     let mut report = Report::default();
@@ -271,6 +275,11 @@ fn insert_into(
     let stores = |callee: &super::Callee| summaries.stores_of(callee);
     let mut live = liveness::analyze_with(func, &stores)?;
     let map = own::analyze(func, layouts, summaries, &mut live);
+    if let Some(inputs) = pairs
+        && inputs.takes(func, layouts, &map).is_none()
+    {
+        *pairs = None;
+    }
     let grown = super::appended_results::consumed_left_sides(func);
     let arriving = last_use::arriving(func);
     let frame_names = last_use::frame_names(func, &stores)?;

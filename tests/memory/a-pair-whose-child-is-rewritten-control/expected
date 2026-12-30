@@ -1,0 +1,10 @@
+ideal 5
+allocated 5
+candidates 0
+pair-deaths 4
+
+A number is rewritten instead of the child, so both pairs stay closed and die
+as pairs.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

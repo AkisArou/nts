@@ -102,6 +102,7 @@ mod bridges;
 pub mod cse;
 mod cycles;
 pub use cycles::{ForeignReleases, InertReleases};
+pub mod closed_pairs;
 #[cfg(test)]
 mod cycles_oracle;
 mod dispatch;
@@ -4026,6 +4027,8 @@ pub struct Program {
     /// question the provider does not answer. Without this field the backend
     /// could not tell the two cases apart.
     pub provider: Memory,
+    /// Fixed-layout closed cycles licensed by the completed RC insertion.
+    pub closed_pairs: closed_pairs::Plan,
     /// The backend being prepared for; absent on raw lowering.
     pub backend: Option<backend::Backend>,
     /// The element types whose arrays may hold a hole, as preparation decided

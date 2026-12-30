@@ -201,6 +201,8 @@ if [ "${1-}" = --case ]; then
     # in a case that is about which path its objects die by: `typed N`.
     typed=$(read_num "$elided" typed)
     want_typed=$(grep '^typed ' "$dir/expected" | awk '{print $2}')
+    pairs=$(read_num "$elided" pair-deaths)
+    want_pairs=$(grep '^pair-deaths ' "$dir/expected" | awk '{print $2}')
     # And for the most objects live at once, in a case about *when* a program
     # lets go of something: `peak N`. Every other column balances however late
     # that is.
@@ -210,7 +212,7 @@ if [ "${1-}" = --case ]; then
     # refused by name rather than compared, so a typo cannot pass as "not
     # checked".
     malformed=""
-    for word in typed peak; do
+    for word in typed peak pair-deaths; do
       lines=$(grep -cE "^$word( |\$)" "$dir/expected" || true)
       if [ "$lines" -gt 1 ] ||
          { [ "$lines" -eq 1 ] && ! grep -qE "^$word [0-9]+\$" "$dir/expected"; }; then
@@ -245,6 +247,8 @@ if [ "${1-}" = --case ]; then
         over="${over:+$over, }$cand candidates against $want_cand"
       [ -n "$want_typed" ] && [ "$typed" -ne "$want_typed" ] &&
         over="${over:+$over, }$typed typed deaths against $want_typed"
+      [ -n "$want_pairs" ] && [ "$pairs" -ne "$want_pairs" ] &&
+        over="${over:+$over, }$pairs closed-pair deaths against $want_pairs"
       [ -n "$want_peak" ] && [ "$peak" -ne "$want_peak" ] &&
         over="${over:+$over, }$peak live at once against $want_peak"
       [ -n "$over" ] && { note="$over above"; fail=1; }
@@ -255,7 +259,7 @@ if [ "${1-}" = --case ]; then
     printf '%-20s %-4s %7s %7s %7s %6s %7s %6s %6s   %s\n' \
       "$name" "$backend" "$n" "$a" "$ideal" "$ratio" "$alloc" "$floor" "${want_cand:+$cand}" "$note"
     if [ -n "${NTS_MEMORY_COUNTS:-}" ]; then
-      echo "operations=$a naive=$n allocated=$alloc typed=$typed candidates=$cand peak=$peak" > "$NTS_MEMORY_COUNTS"
+      echo "operations=$a naive=$n allocated=$alloc typed=$typed pair-deaths=$pairs candidates=$cand peak=$peak" > "$NTS_MEMORY_COUNTS"
     fi
   }
   one_case

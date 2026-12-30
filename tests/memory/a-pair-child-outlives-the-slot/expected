@@ -1,0 +1,12 @@
+ideal 9
+allocated 5
+candidates 2
+pair-deaths 4
+
+The child is still held when the store drops its parent, so the parent becomes
+a candidate instead of dying. The read of child.parent takes a reference
+across the test in `!`, so letting go of the child makes it a candidate too,
+and giving the parent back is what closes the pair.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

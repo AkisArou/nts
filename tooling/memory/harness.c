@@ -109,6 +109,10 @@ int main(void) {
   /* Deaths a release specialized by type finished itself
      (`nts_object_reclaim`): which path a case's objects died by. */
   size_t typed = nts_counted_typed_deaths();
+  size_t pairs = 0;
+#ifdef NTS_HAVE_PAIR_DEATHS
+  pairs = nts_counted_pair_deaths();
+#endif
   size_t candidates = nts_cycle_candidates() - candidates_before;
   /* The most this run had live at once, over what was live before it. */
   size_t peak = nts_counted_peak_live() - before;
@@ -117,8 +121,8 @@ int main(void) {
 
   (void)settled;
   printf("retains=%zu releases=%zu allocated=%zu candidates=%zu typed=%zu "
-         "peak=%zu leaked=%zd answer=%.0f\n",
+         "peak=%zu leaked=%zd answer=%.0f pair-deaths=%zu\n",
          retains, releases, allocated, candidates, typed, peak,
-         (ptrdiff_t)after - (ptrdiff_t)before, answer);
+         (ptrdiff_t)after - (ptrdiff_t)before, answer, pairs);
   return 0;
 }

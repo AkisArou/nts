@@ -123,6 +123,13 @@ impl Emitted {
         // holds a boxed record (`nts_gobject_boxed`, `_copy`, `_new`), or asks
         // whether a value is one (`nts_gobject_is_boxed`).
         let text = self.writer.text();
+        if nts_codegen_common::release::reaches_closed_pairs(text)
+            && let Some(runtime) = files
+                .iter_mut()
+                .find(|file| file.name == super::support::RUNTIME_SOURCE_NAME)
+        {
+            runtime.contents = super::support::CLOSED_PAIR_RUNTIME_SOURCE;
+        }
         // Or erases a `GObject` handle into a value (`NTS_TAG_HANDLE_GOBJECT`),
         // which the family's registration in that file is what counts. Or,
         // never-free, keeps a `GObject` a call handed it (`nts_gobject_made`,

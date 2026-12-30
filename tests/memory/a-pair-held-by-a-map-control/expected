@@ -1,0 +1,10 @@
+ideal 11
+allocated 13
+candidates 0
+pair-deaths 8
+
+The maps hold numbers. Each pair dies at the store or with the array, and
+there is no candidate.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

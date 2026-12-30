@@ -41,6 +41,7 @@
 //! *something* for every input is a backend nobody can trust the output of.
 
 mod aggregate;
+mod closed_pair;
 mod com;
 mod concat;
 mod entry_parameters;
@@ -1430,8 +1431,27 @@ fn primitive_descriptors(
     tables
 }
 
-fn descriptor_constant(out: &mut String, spelling: &str, body: &str, methods: Option<&str>) {
-    if let Some(methods) = methods {
+fn descriptor_constant(
+    out: &mut String,
+    spelling: &str,
+    body: &str,
+    methods: Option<&str>,
+    probe: Option<&str>,
+) {
+    if let Some(probe) = probe {
+        let (types, values) = methods.map_or_else(
+            || (String::new(), String::new()),
+            |methods| {
+                let ty = "{ ptr, ptr, ptr, i8 }";
+                (format!(", {ty}"), format!(", {ty} {methods}"))
+            },
+        );
+        let _ = writeln!(
+            out,
+            "@nts_desc_{spelling} = internal constant {{ %NtsDescriptor{types}, ptr }} \
+             {{ %NtsDescriptor {{ {body} }}{values}, ptr @{probe} }}"
+        );
+    } else if let Some(methods) = methods {
         let ty = "{ ptr, ptr, ptr, i8 }";
         let _ = writeln!(
             out,
@@ -1451,9 +1471,9 @@ fn class_descriptors(
     program: &Emission<'_>,
     layout: &nts_core::hir::Layout,
     tag: &str,
-    body: (&str, DescriptorTail<'_>),
+    body: (&str, DescriptorTail<'_>, Option<&str>),
 ) {
-    let (head, tail) = body;
+    let (head, tail, probe) = body;
     let sharing = program.identities.at(layout);
     // Each class its own tail, which carries how it prints.
     for class in sharing.distinct() {
@@ -1461,7 +1481,7 @@ fn class_descriptors(
         name_constant(out, &spelling, &class.name);
         let (fields, methods) = tail(Some(class));
         let body = format!("{head}, ptr @nts_name_{spelling}, {fields}");
-        descriptor_constant(out, &spelling, &body, methods.as_deref());
+        descriptor_constant(out, &spelling, &body, methods.as_deref(), probe);
     }
 }
 
@@ -1682,7 +1702,12 @@ fn descriptors(
             );
         }
         name_constant(&mut out, &tag, &layout.name);
-        let is_cyclic = u32::from(cyclic.get(index).copied().unwrap_or(true));
+        let probe = closed_pair::write(&mut out, program, index);
+        let is_cyclic = if probe.is_some() {
+            nts_codegen_common::release::CYCLIC_CLOSED_PAIR
+        } else {
+            u32::from(cyclic.get(index).copied().unwrap_or(true))
+        };
         // Everything that does not depend on *which* class, so the shape's
         // global and the per-class ones cannot drift apart.
         let head = format!(
@@ -1743,8 +1768,14 @@ fn descriptors(
         };
         let (fields, methods) = tail(None);
         let body = format!("{head}, ptr @nts_name_{tag}, {fields}");
-        descriptor_constant(&mut out, &tag, &body, methods.as_deref());
-        class_descriptors(&mut out, program, layout, &tag, (&head, &tail));
+        descriptor_constant(&mut out, &tag, &body, methods.as_deref(), probe.as_deref());
+        class_descriptors(
+            &mut out,
+            program,
+            layout,
+            &tag,
+            (&head, &tail, probe.as_deref()),
+        );
         let entries = constructions.iter().filter(|entry| entry.layout == index);
         construction_factories(&mut out, program, platform, layout, entries, diagnostics);
     }

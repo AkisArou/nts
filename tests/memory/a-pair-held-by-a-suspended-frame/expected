@@ -1,0 +1,12 @@
+ideal 10
+allocated 7
+candidates 1
+pair-deaths 6
+
+The generator holds only the child while it is suspended. Its parent is
+released before the first yield and becomes a candidate, and stays readable
+through the child after it. The pair dies when the frame does. The two pairs
+the loop makes die in their own iteration.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

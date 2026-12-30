@@ -1,0 +1,11 @@
+ideal 11
+allocated 11
+candidates 3
+pair-deaths 0
+
+The same program with a third link in each cycle. A pair test cannot close it,
+so each of the three parents becomes a candidate and the collector frees all
+nine links, as before.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

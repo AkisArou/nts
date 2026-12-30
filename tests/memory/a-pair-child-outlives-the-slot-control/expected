@@ -1,0 +1,10 @@
+ideal 5
+allocated 5
+candidates 0
+pair-deaths 4
+
+The child's last read is before the store, so nothing outside holds the first
+pair and it dies there. The second dies with the array.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

@@ -32,6 +32,7 @@ export type MeasuredCensus = {
   unattributed: Counter;
   shared_region_reserved_bytes: string;
   region_resets: string;
+  pair_deaths?: string;
   sites: { id: SiteId; counts: Counter }[];
 };
 
@@ -42,6 +43,12 @@ function object(value: unknown, label: string): Record<string, unknown> {
 
 function fields(row: Record<string, unknown>, names: readonly string[], label: string) {
   assert.deepEqual(Object.keys(row).sort(), [...names].sort(), `${label}: unexpected fields`);
+}
+
+function pairDeaths(row: Record<string, unknown>, names: string[], label: string): { pair_deaths?: string } {
+  if (!Object.hasOwn(row, "pair_deaths")) return {};
+  names.push("pair_deaths");
+  return { pair_deaths: decimal(row.pair_deaths, `${label} pair deaths`) };
 }
 
 function decimal(value: unknown, label: string): string {
@@ -95,7 +102,9 @@ function manifestIds(value: unknown): SiteId[] {
 export function validateMeasuredCensus(value: unknown): MeasuredCensus {
   const label = "allocation census measurement";
   const row = object(value, label);
-  fields(row, ["manifest", "seed", "checksum", "total", "unattributed", "shared_region_reserved_bytes", "region_resets", "sites"], label);
+  const names = ["manifest", "seed", "checksum", "total", "unattributed", "shared_region_reserved_bytes", "region_resets", "sites"];
+  const pairs = pairDeaths(row, names, label);
+  fields(row, names, label);
   assert.ok(typeof row.seed === "number" && Number.isFinite(row.seed), `${label}: invalid seed`);
   assert.ok(typeof row.checksum === "string" && /^[0-9a-f]{16}$/.test(row.checksum), `${label}: invalid checksum`);
   const ids = manifestIds(row.manifest);
@@ -137,19 +146,21 @@ export function validateMeasuredCensus(value: unknown): MeasuredCensus {
     assert.equal(sum, BigInt(total[key]), `${key}: sites plus unattributed and shared bytes differ from allocator total`);
   }
   return { manifest: row.manifest, seed: row.seed, checksum: row.checksum, total,
-    unattributed, shared_region_reserved_bytes: shared, region_resets: resets, sites };
+    unattributed, shared_region_reserved_bytes: shared, region_resets: resets, ...pairs, sites };
 }
 
 export function joinMeasuredCensus(manifest: unknown, result: unknown, seed: number, checksum: string): MeasuredCensus {
   const runtime = object(result, "runtime allocation census");
-  fields(runtime, ["schema", "total", "unattributed", "shared_region_reserved_bytes", "region_resets", "sites"], "runtime allocation census");
+  const names = ["schema", "total", "unattributed", "shared_region_reserved_bytes", "region_resets", "sites"];
+  const pairs = pairDeaths(runtime, names, "runtime allocation census");
+  fields(runtime, names, "runtime allocation census");
   assert.equal(runtime.schema, 1, "unknown runtime allocation census schema");
   const ids = manifestIds(manifest);
   const sites = runtime.sites;
   assert.ok(Array.isArray(sites) && sites.length === ids.length, "runtime allocation census did not report every site");
   return validateMeasuredCensus({
     manifest, seed, checksum, total: runtime.total, unattributed: runtime.unattributed,
-    shared_region_reserved_bytes: runtime.shared_region_reserved_bytes, region_resets: runtime.region_resets,
+    shared_region_reserved_bytes: runtime.shared_region_reserved_bytes, region_resets: runtime.region_resets, ...pairs,
     sites: ids.map((id, at) => {
       const name = siteName(id);
       const row = object(sites[at], name);

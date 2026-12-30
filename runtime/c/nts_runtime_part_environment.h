@@ -187,6 +187,10 @@ struct NtsEnvironment {
      of a cycle, so this is a root rather than an edge. */
   NtsHeader *platform;
 
+#if defined(NTS_CLOSED_PAIRS) && defined(NTS_COUNT_OPERATIONS)
+  size_t pair_deaths;
+#endif
+
   /* Symbols cache the hash of their ordinal in this environment. */
   uint64_t next_symbol_identity;
 
@@ -402,6 +406,15 @@ static void nts_note_allocation(void) {
 size_t nts_counted_retains(void) { return NTS_TOTAL(retains); }
 size_t nts_counted_releases(void) { return NTS_TOTAL(releases); }
 size_t nts_counted_typed_deaths(void) { return NTS_TOTAL(typed_deaths); }
+#ifdef NTS_COUNT_OPERATIONS
+size_t nts_counted_pair_deaths(void) {
+#ifdef NTS_CLOSED_PAIRS
+  return NTS_TOTAL(pair_deaths);
+#else
+  return 0;
+#endif
+}
+#endif
 size_t nts_counted_peak_live(void) { return NTS_TOTAL(peak_live); }
 size_t nts_counted_fact_units(void) { return NTS_TOTAL(fact_units); }
 
@@ -423,6 +436,9 @@ void nts_counting_reset(void) {
     e->releases = 0;
     e->allocations = 0;
     e->typed_deaths = 0;
+#if defined(NTS_CLOSED_PAIRS) && defined(NTS_COUNT_OPERATIONS)
+    e->pair_deaths = 0;
+#endif
     e->peak_live = e->allocated - e->reclaimed;
     e->fact_units = 0;
   }

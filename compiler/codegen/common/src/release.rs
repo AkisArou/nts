@@ -5,6 +5,16 @@
 //! visited only when its tag names managed storage; it is not a pointer field.
 use nts_core::hir::{HirType, Layout};
 
+pub const CLOSED_PAIR_PROBE_PREFIX: &str = "__nts_closed_pair_probe_";
+pub const CYCLIC_CLOSED_PAIR: u32 = 2;
+
+/// Whether the rendered program needs the runtime variant that dispatches
+/// closed-pair probes. Both renderers use the same generated symbol prefix.
+#[must_use]
+pub fn reaches_closed_pairs(text: &str) -> bool {
+    text.contains(CLOSED_PAIR_PROBE_PREFIX)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Action {
     Release,

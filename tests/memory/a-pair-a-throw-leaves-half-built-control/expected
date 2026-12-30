@@ -1,0 +1,12 @@
+ideal 13
+allocated 6
+candidates 3
+pair-deaths 6
+
+The same function without the throw. Each child is a candidate from the moment
+build lets go of it, while its parent still holds it. All three pairs are
+complete and die as pairs, and a buffered child leaves the candidate list as
+it dies.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

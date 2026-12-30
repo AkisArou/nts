@@ -217,6 +217,24 @@ fn typed_contents_cleanup_preserves_the_runtime_death_protocol() {
 }
 
 #[test]
+fn a_closed_pair_dies_at_the_release_that_closes_it() {
+    let enabled = [
+        "-DNTS_PROVIDER_RC",
+        "-DNTS_COUNT_OPERATIONS",
+        "-DNTS_CLOSED_PAIRS=1",
+    ];
+    let checked = [
+        "-DNTS_POISON=1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+    ];
+    for flags in [enabled.to_vec(), [&enabled[..], &checked].concat()] {
+        let report = run_suite("closed_pairs", &flags);
+        assert_eq!(checks(&report), 18, "{report}");
+    }
+}
+
+#[test]
 fn reference_arrays_release_their_slots_through_the_shared_callback() {
     // ASan keeps its default main-thread stack: a recursive teardown of the
     // suite's million-deep chain would crash there rather than slow down.

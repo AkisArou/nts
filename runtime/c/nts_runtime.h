@@ -487,6 +487,20 @@ typedef struct NtsPrimitiveDescriptor {
   NtsPrimitiveMethods methods;
 } NtsPrimitiveDescriptor;
 
+/* A generated, callback-free test for a closed self edge or pair. On a
+ * match it clears the one or two owned edges and returns the other object
+ * (the receiver itself for a self edge). On failure it changes nothing. */
+typedef struct NtsHeader *(*NtsClosedPairProbe)(struct NtsHeader *);
+#define NTS_CYCLIC_CLOSED_PAIR 2u
+typedef struct {
+  NtsDescriptor base;
+  NtsClosedPairProbe probe;
+} NtsClosedPairDescriptor;
+typedef struct {
+  NtsPrimitiveDescriptor primitive;
+  NtsClosedPairProbe probe;
+} NtsPrimitiveClosedPairDescriptor;
+
 /* What an array's slots hold.
  *
  * The numeric kinds take their *width* from the descriptor's `size` rather than
@@ -2149,6 +2163,10 @@ void nts_release_inline_string(NtsHeader *string);
 void nts_object_reclaim(NtsHeader *object);
 void nts_count_release(void);
 size_t nts_counted_typed_deaths(void);
+#ifdef NTS_COUNT_OPERATIONS
+#define NTS_HAVE_PAIR_DEATHS 1
+size_t nts_counted_pair_deaths(void);
+#endif
 NTS_ALLOCATES NtsArray *nts_array_new(const NtsDescriptor *descriptor,
                                       double length);
 

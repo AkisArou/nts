@@ -108,6 +108,16 @@ static void census_write_row(FILE *file, const NtsCensusCounter *row) {
           (unsigned long long)row->peak_reserved_bytes);
 }
 
+#ifdef NTS_CLOSED_PAIRS
+static uint64_t census_pair_deaths;
+
+static void census_note_pair_deaths(size_t deaths) {
+  census_lock();
+  census_pair_deaths += deaths;
+  census_unlock();
+}
+#endif
+
 static void census_write(void) {
   const char *path = getenv("NTS_MEMORY_CENSUS_OUTPUT");
   if (!path) {
@@ -123,6 +133,10 @@ static void census_write(void) {
   census_write_row(file, &census_total);
   fputs(",\"unattributed\":", file);
   census_write_row(file, &census_sites[0]);
+#ifdef NTS_CLOSED_PAIRS
+  fprintf(file, ",\"pair_deaths\":\"%llu\"",
+          (unsigned long long)census_pair_deaths);
+#endif
   fprintf(
       file,
       ",\"shared_region_reserved_bytes\":\"%llu\",\"region_resets\":\"%llu\","

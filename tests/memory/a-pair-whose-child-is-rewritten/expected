@@ -1,0 +1,12 @@
+ideal 8
+allocated 6
+candidates 1
+pair-deaths 2
+
+The first child is released by the store that replaces it, which leaves it
+held by nothing: it dies by counting and gives its parent's count back. The
+new child names no parent, so that parent and child also die by counting. Only
+the second pair is closed.
+
+Operations are what this program's counted edges cost today. The case is about
+which way each object dies, not about elision.

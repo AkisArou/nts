@@ -607,6 +607,7 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
                 renderable: false,
                 initializes: false,
                 links: crate::Links::default(),
+                pair_lanes: crate::PairLanes::default(),
                 refused: Some("work"),
             },
             None,
