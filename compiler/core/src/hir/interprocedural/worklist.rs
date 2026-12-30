@@ -317,8 +317,13 @@ impl<'a> Solve<'a> {
     }
 
     fn analyze(&mut self, inputs: &Inputs<'_>, caps: &[FxHashMap<ValueId, Facts>], reverse: bool) {
-        let mut entries = self.queue.drain();
+        #[cfg(not(any(test, feature = "verify-numeric-worklist")))]
+        let _ = reverse;
+        let entries = self.queue.drain();
+        #[cfg(any(test, feature = "verify-numeric-worklist"))]
+        let mut entries = entries;
         let first = self.analyses.is_empty();
+        #[cfg(any(test, feature = "verify-numeric-worklist"))]
         if reverse {
             entries.reverse();
         }
@@ -484,7 +489,7 @@ impl Solve<'_> {
                 ..flow::Whole::default()
             },
         };
-        let mut changes = super::Changes::default();
+        let mut changes = super::rounds::Changes::default();
         for (index, output) in self.plan.outputs.iter().enumerate() {
             output.to.set(&mut raw, Some(self.raw(output)));
             let count = self.counters[index];
@@ -515,11 +520,13 @@ impl Solve<'_> {
         let location = format!("numeric feedback {feedback}, epoch {epoch}, {order}");
         oracle.check_barrier(
             expected,
-            &self.analyses,
-            &raw,
-            &self.crossing,
-            &changes,
-            settled,
+            super::rounds::CheckedEpoch {
+                analyses: &self.analyses,
+                raw: &raw,
+                crossing: &self.crossing,
+                changes: &changes,
+                settled,
+            },
             &location,
         );
     }

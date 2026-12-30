@@ -146,6 +146,8 @@ pub struct Analysis {
     /// every consumer of an analysis already holds one, and threading a
     /// whole-program flag beside it would mean two things to keep in step.
     growable: bool,
+    /// The local round cap was reached, so observations include every field
+    /// in the crossing support and no array growth proof can be exported.
     exhausted: bool,
     /// How long the array each parameter points at can be, per slot.
     param_lengths: Vec<Facts>,
@@ -2426,19 +2428,18 @@ fn transfer_op(
                 .copied()
                 .unwrap_or(Facts::TOP)
         }
-        OpKind::ArrayGet { array, .. } => match &func.values[array.0 as usize].ty {
+        OpKind::ArrayGet { array, .. }
+            if let Some(read) = WholeKey::elements(&func.value(*array).ty) =>
+        {
+            read_whole(context, read)
+        }
+        OpKind::ArrayGet { array, .. } => match &func.value(*array).ty {
             // A view's element carries the same fact for the same reason: the
             // width *is* the range. Missing this left a `Uint8Array` read with
             // no bound, so the arithmetic around it could not specialize and
             // the byte went `u8 -> f64 -> i32` after all -- which the
             // optimisation test asserts against, and which is the only place
             // that would have said so.
-            super::HirType::Managed(super::ManagedType::Array(element))
-                if matches!(**element, super::HirType::Int { .. }) =>
-            {
-                WholeKey::elements(&func.value(*array).ty)
-                    .map_or(Facts::TOP, |read| read_whole(context, read))
-            }
             // **A view's element knows its width and nothing else.** The
             // width *is* a range: a `Uint8Array`'s element is 0 to 255 by
             // construction. What was stored is not a fact about a view at

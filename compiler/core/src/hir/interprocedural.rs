@@ -53,7 +53,7 @@ use rustc_hash::FxHashMap;
 
 use super::facts::{self, Facts};
 use super::flow::{self, Analysis, Context};
-use super::{Callee, Func, HirType, OpKind, Program, Terminator, TypeId, ValueId};
+use super::{Callee, Func, OpKind, Program, ValueId};
 
 /// A bound on the call-graph iteration, in case a lattice mistake keeps some
 /// parameter growing. Convergence is normally a handful of rounds; reaching
@@ -355,20 +355,6 @@ impl Crossing {
     }
 }
 
-/// How many rounds each whole-program fact has changed in. See [`WIDEN_AFTER`].
-#[cfg(any(test, feature = "verify-numeric-worklist"))]
-#[derive(Default)]
-struct Changes {
-    /// By function and parameter slot.
-    params: FxHashMap<(usize, usize), u32>,
-    /// By function and parameter slot.
-    lengths: FxHashMap<(usize, usize), u32>,
-    returns: FxHashMap<String, u32>,
-    fields: FxHashMap<(TypeId, u32), u32>,
-    elements: FxHashMap<HirType, u32>,
-    globals: FxHashMap<u32, u32>,
-}
-
 /// One fact's next round: what this round computed while the fact is still
 /// settling, and once it has changed more than [`WIDEN_AFTER`] times, the
 /// widened join of this round and the last. That can only grow, and grows by
@@ -426,153 +412,6 @@ fn comparison_thresholds(func: &Func) -> Vec<f64> {
     found.sort_by(f64::total_cmp);
     found.dedup();
     found
-}
-
-/// [`widen_one`] over a map of facts, an absent entry being TOP.
-#[cfg(any(test, feature = "verify-numeric-worklist"))]
-fn widened<K: Clone + Eq + std::hash::Hash>(
-    changes: &mut FxHashMap<K, u32>,
-    previous: &FxHashMap<K, Facts>,
-    next: FxHashMap<K, Facts>,
-) -> FxHashMap<K, Facts> {
-    for gone in previous.keys().filter(|key| !next.contains_key(*key)) {
-        *changes.entry(gone.clone()).or_default() += 1;
-    }
-    next.into_iter()
-        .filter_map(|(key, facts)| {
-            let count = changes.entry(key.clone()).or_default();
-            widen_one(count, previous.get(&key).copied(), Some(facts)).map(|facts| (key, facts))
-        })
-        .collect()
-}
-
-/// [`widen_one`] over facts by function and parameter slot.
-///
-/// `only`, where given, names the functions whose slots widen at all; every
-/// other slot takes this round's join as it is. See [`on_a_call_cycle`] for
-/// why that is sound for parameters.
-#[cfg(any(test, feature = "verify-numeric-worklist"))]
-fn widened_slots(
-    changes: &mut FxHashMap<(usize, usize), u32>,
-    previous: &[Vec<Facts>],
-    mut next: Vec<Vec<Facts>>,
-    thresholds: &[Vec<f64>],
-    only: Option<&[bool]>,
-) -> Vec<Vec<Facts>> {
-    for (func, (next, previous)) in next.iter_mut().zip(previous).enumerate() {
-        if only.is_some_and(|widens| !widens.get(func).copied().unwrap_or(true)) {
-            continue;
-        }
-        let toward = thresholds.get(func).map_or(&[][..], Vec::as_slice);
-        for (slot, (next, previous)) in next.iter_mut().zip(previous).enumerate() {
-            let count = changes.entry((func, slot)).or_default();
-            *next =
-                widen_one_toward(count, Some(*previous), Some(*next), toward).unwrap_or(Facts::TOP);
-        }
-    }
-    next
-}
-
-/// Which functions can reach themselves through calls: the only ones whose
-/// parameters need widening.
-///
-/// A parameter's facts are the join of what its callers pass, so a chain of
-/// parameters can feed itself only around a cycle of calls. Every other cycle
-/// in this fixpoint runs through a return, a field, an element or a global,
-/// and each of those widens on its own. So a parameter of a function on no
-/// call cycle follows its callers exactly and settles when they do.
-///
-/// Widening it anyway is what lost `awfy-queens`. `placeQueen(c)` recurses
-/// and settles at `c` in `[0, 7]` once it widens toward 7 -- but it climbs one
-/// step a round to get there, and `getRowColumn(r, c)` and `setRowColumn`,
-/// called with that `c` and comparing against nothing themselves, changed on
-/// the same rounds, widened first, jumped to the `i32` limit and never came
-/// back. Their `c + r` then took an `i64`, and every index made from it kept
-/// its bounds check.
-///
-/// The edges are [`targets_of`]'s from every call in a block, the edges
-/// [`arguments`] carries facts along; the components are
-/// [`super::strongly_connected`]'s.
-#[cfg(any(test, feature = "verify-numeric-worklist"))]
-fn on_a_call_cycle(
-    program: &Program,
-    by_name: &FxHashMap<&str, usize>,
-    in_slot: &FxHashMap<u32, Vec<usize>>,
-) -> Vec<bool> {
-    let edges: Vec<Vec<usize>> = program
-        .funcs
-        .iter()
-        .map(|func| {
-            let mut out: Vec<usize> = func
-                .blocks
-                .iter()
-                .flat_map(|block| &block.ops)
-                .filter_map(|value| match &func.values[value.0 as usize].kind {
-                    OpKind::Call { callee, .. } => Some(targets_of(callee, by_name, in_slot)),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
-            out.sort_unstable();
-            out.dedup();
-            out
-        })
-        .collect();
-    let component = super::strongly_connected(&edges);
-    let mut size: FxHashMap<usize, usize> = FxHashMap::default();
-    for id in &component {
-        *size.entry(*id).or_default() += 1;
-    }
-    (0..edges.len())
-        .map(|func| size[&component[func]] > 1 || edges[func].contains(&func))
-        .collect()
-}
-
-/// What every caller hands each parameter this round: the join over every call
-/// that can reach it, from what the caller knew at the call.
-///
-/// Rebuilt from nothing each round rather than accumulated, so that this is a
-/// Kleene iteration over the whole system and not a monotone drift that can
-/// never take anything back. What keeps it from climbing forever is
-/// [`widened_slots`], not this.
-#[cfg(any(test, feature = "verify-numeric-worklist"))]
-fn arguments(
-    program: &Program,
-    analyses: &[Analysis],
-    by_name: &FxHashMap<&str, usize>,
-    in_slot: &FxHashMap<u32, Vec<usize>>,
-    outward: &rustc_hash::FxHashSet<&str>,
-) -> Vec<Vec<Facts>> {
-    let mut params: Vec<Vec<Facts>> = seed(program, outward);
-
-    for (caller, func) in program.funcs.iter().enumerate() {
-        // By block, because what an argument is worth is what is known
-        // *where the call happens* rather than where the value was defined.
-        // A loop counter is `[0, 8]` at its definition -- the exit value is
-        // one of the things it can be -- and `[0, 7]` inside the body,
-        // which is the only place the call is. Joining the definition's
-        // fact hands the callee a bound one past the end, and an index one
-        // past the end is exactly the one a bounds check cannot remove.
-        for (at, block) in func.blocks.iter().enumerate() {
-            let at = super::BlockId(u32::try_from(at).unwrap_or(0));
-            for value in &block.ops {
-                let OpKind::Call { callee, args, .. } = &func.values[value.0 as usize].kind else {
-                    continue;
-                };
-                for callee in targets_of(callee, by_name, in_slot) {
-                    if outward.contains(program.funcs[callee].name.as_str()) {
-                        continue;
-                    }
-                    for (slot, arg) in args.iter().enumerate() {
-                        if let Some(slot) = params[callee].get_mut(slot) {
-                            *slot = slot.join(analyses[caller].get_at(at, *arg));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    params
 }
 
 /// Where the parameter fixpoint starts.
@@ -638,68 +477,11 @@ fn unproven_params(func: &Func) -> Vec<Facts> {
     vec![Facts::TOP; func.params.len()]
 }
 
-/// What a call through each dispatch slot can return.
-///
-/// The join over every implementation the slot holds. A slot with no
-/// implementations is absent rather than BOTTOM: it means the tables are not
-/// built yet, which is TOP at the use.
-#[cfg(any(test, feature = "verify-numeric-worklist"))]
-fn slot_return_facts(
-    program: &Program,
-    in_slot: &FxHashMap<u32, Vec<usize>>,
-    returns: &FxHashMap<String, Facts>,
-) -> FxHashMap<u32, Facts> {
-    let mut found = FxHashMap::default();
-    for (slot, targets) in in_slot {
-        let mut joined = Facts::BOTTOM;
-        for target in targets {
-            joined = joined.join(
-                returns
-                    .get(&program.funcs[*target].name)
-                    .copied()
-                    .unwrap_or(Facts::TOP),
-            );
-        }
-        found.insert(*slot, joined);
-    }
-    found
-}
-
-/// What each function was proven to return, by name.
-#[cfg(any(test, feature = "verify-numeric-worklist"))]
-fn return_facts(program: &Program, analyses: &[Analysis]) -> FxHashMap<String, Facts> {
-    let mut returns = FxHashMap::default();
-    for (index, func) in program.funcs.iter().enumerate() {
-        let mut result = Facts::BOTTOM;
-        for (at, block) in func.blocks.iter().enumerate() {
-            // A `return` with no value is not a number, and a function that
-            // never returns one has nothing to say here.
-            //
-            // What the value is worth *where it is returned*, as an argument is
-            // worth what is known where the call happens (see [`arguments`]). A
-            // scan returns its position from inside the loop, under the
-            // `at < value.length` that kept it going: the loop counter is
-            // `[from, +inf]` where it is defined and `[from, length - 1]`
-            // there. Joining the definition's fact said a JSON string's first
-            // escape could be anywhere up to infinity, so the position handed
-            // back for the next scan was not provably an `int32`, the scan's
-            // parameter stayed a double, and its loop counted in floating point
-            // -- `json-build-append` spent a fifth of its time there.
-            if let Terminator::Return(Some(value)) = block.terminator {
-                let at = super::BlockId(u32::try_from(at).unwrap_or(0));
-                result = result.join(analyses[index].get_at(at, value));
-            }
-        }
-        returns.insert(func.name.clone(), result);
-    }
-    returns
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::*;
+    use super::{rounds::widened, *};
 
     fn upto(hi: f64) -> Facts {
         Facts::new(0.0, hi, true, false, false)
