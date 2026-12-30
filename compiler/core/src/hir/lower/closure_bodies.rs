@@ -400,11 +400,11 @@ fn lower_method_value_entries(
     wanted: &mut std::collections::BTreeSet<usize>,
 ) {
     for raises in [false, true] {
-        let copy = Copy {
+        let copy = || Copy {
             raises,
             ..Copy::default()
         };
-        let mut builder = shared.builder(snapshot, foreign, copy);
+        let mut builder = shared.builder(snapshot, foreign, copy());
         let member = builder.implementation_of(declaration);
         let Some(class) = builder.enclosing_class(member) else {
             continue;
@@ -418,7 +418,24 @@ fn lower_method_value_entries(
                 func.exported = false;
                 lowered.program.funcs.push(func);
             }
-            Err(diagnostic) => lowered.diagnostics.push(diagnostic),
+            Err(diagnostic) => {
+                let mut naming = shared.builder(snapshot, foreign, copy());
+                if let Ok((_, name)) = naming.emitted_member_name(class, member, None) {
+                    // This entry has its own receiver contract. Its refusal
+                    // belongs to the name that invocation bridges call.
+                    let name = super::bound_functions::method_value_entry_name(&name, raises);
+                    let program = &mut lowered.program;
+                    if !program.funcs.iter().any(|entry| entry.name == name)
+                        && !program.uncompiled.iter().any(|entry| entry.name == name)
+                    {
+                        program.uncompiled.push(crate::hir::Uncompiled::refused(
+                            name,
+                            diagnostic.message.clone(),
+                        ));
+                    }
+                }
+                lowered.diagnostics.push(diagnostic);
+            }
         }
         builder.harvest(wanted, &mut lowered.arrivals);
         layout_collector.collect(&mut lowered.program, builder.layouts.into_layouts());
