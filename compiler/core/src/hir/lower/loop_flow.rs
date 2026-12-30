@@ -1,9 +1,8 @@
 //! Build loop and labelled control edges, carrying the values assigned across iterations and exits.
 
-use super::closure_values::cell_type;
 use super::{
-    BinOp, BlockId, Diagnostic, FuncBuilder, HirType, ManagedType, NodeData, NodeId, OpKind,
-    Origin, Terminator, ValueId, Walk, compound_operator, logical_assignment, syntax,
+    BinOp, BlockId, Diagnostic, FuncBuilder, HirType, NodeData, NodeId, OpKind, Origin, Terminator,
+    ValueId, Walk, compound_operator, logical_assignment, syntax,
 };
 
 /// What a loop does between one iteration and the next.
@@ -1059,7 +1058,7 @@ impl FuncBuilder<'_> {
         else {
             return;
         };
-        let Some(ty) = self.program_layout_field(index) else {
+        let Some(ty) = self.cell_payload_type(cell) else {
             return;
         };
         let origin = self.origin(at);
@@ -1068,17 +1067,26 @@ impl FuncBuilder<'_> {
                 object: cell,
                 field: 0,
             },
-            ty,
+            ty.clone(),
             origin.clone(),
         );
-        let fresh = self.allocate(
-            HirType::Managed(ManagedType::Object(cell_type(index))),
-            &origin,
-        );
+        let fresh = self.allocate(self.values[cell.0 as usize].ty.clone(), &origin);
         self.field_set(fresh, 0, value, &origin);
         if self.is_guarded(index) {
             let ready = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
             self.field_set(fresh, 1, ready, &origin);
+        }
+        if self.has_cell_assignment_flag(index, &ty) {
+            let field = self.cell_assignment_field(index);
+            let assigned = self.push(
+                OpKind::FieldGet {
+                    object: cell,
+                    field,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            self.field_set(fresh, field, assigned, &origin);
         }
         self.bindings.insert(symbol, fresh);
     }

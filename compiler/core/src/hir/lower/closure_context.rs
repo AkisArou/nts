@@ -1,11 +1,11 @@
-//! Immutable closure facts shared by the builders of one program.
+//! Closure facts and cell identities shared by the builders of one program.
 
-use std::{ops::Deref, rc::Rc};
+use std::{cell::RefCell, ops::Deref, rc::Rc};
 
 use nts_semantic_schema::NodeId;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{ClosureInfo, LoweringSnapshot};
+use super::{ClosureInfo, HirType, LoweringSnapshot};
 
 #[derive(Debug, Default)]
 struct Context {
@@ -13,6 +13,13 @@ struct Context {
     boxed: Rc<[u32]>,
     guarded: Rc<[u32]>,
     parameter_entries: Rc<FxHashSet<NodeId>>,
+    cell_shapes: RefCell<CellShapes>,
+}
+
+#[derive(Debug, Default)]
+struct CellShapes {
+    by_source: FxHashMap<usize, Vec<(HirType, bool, usize)>>,
+    extra: usize,
 }
 
 /// Source parameter membership precedes initialization and raising analysis.
@@ -26,6 +33,7 @@ impl From<Vec<ClosureInfo>> for SharedClosures {
             boxed: super::boxed_symbols(&closures).into(),
             guarded: super::guarded_symbols(&closures).into(),
             parameter_entries: Rc::default(),
+            cell_shapes: RefCell::default(),
             closures,
         }))
     }
@@ -50,6 +58,7 @@ impl SharedClosures {
             guarded: super::guarded_symbols(&closures).into(),
             closures,
             parameter_entries,
+            cell_shapes: RefCell::default(),
         }))
     }
 
@@ -59,6 +68,38 @@ impl SharedClosures {
 
     pub(super) fn needs_parameter_entry(&self, callable: NodeId) -> bool {
         self.0.parameter_entries.contains(&callable)
+    }
+
+    /// The first layout uses the cell's source index. A generic copy with a
+    /// different payload or flag gets its own identity within the cell range.
+    pub(super) fn cell_index(&self, source: usize, ty: &HirType, assignment_flag: bool) -> usize {
+        let mut shapes = self.0.cell_shapes.borrow_mut();
+        let CellShapes { by_source, extra } = &mut *shapes;
+        let variants = by_source.entry(source).or_default();
+        if let Some((_, _, index)) = variants
+            .iter()
+            .find(|(payload, flag, _)| payload == ty && *flag == assignment_flag)
+        {
+            return *index;
+        }
+        let index = if variants.is_empty() {
+            source
+        } else {
+            let index = self.0.boxed.len() + *extra;
+            *extra += 1;
+            index
+        };
+        variants.push((ty.clone(), assignment_flag, index));
+        index
+    }
+
+    pub(super) fn is_cell_copy(&self, source: usize, index: usize) -> bool {
+        self.0
+            .cell_shapes
+            .borrow()
+            .by_source
+            .get(&source)
+            .is_some_and(|variants| variants.iter().any(|(_, _, variant)| *variant == index))
     }
 
     pub(super) fn boxed(&self) -> Rc<[u32]> {

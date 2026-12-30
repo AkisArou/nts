@@ -782,6 +782,10 @@ fn captures_of(
                 Rebinding::CellPerIteration | Rebinding::NotTheLoops => {}
             }
         }
+        // An unwritten local may need its cell to distinguish the initial
+        // undefined from the typed payload, even when nobody writes it.
+        by_reference |= !assigned.contains(&symbol.0)
+            && initialization::local_without_initializer(probe, symbol.0).is_some();
         info.captures.push(Capture {
             symbol: symbol.0,
             readiness_only,

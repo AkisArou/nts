@@ -42,8 +42,8 @@ impl FuncBuilder<'_> {
             };
             let ty = self
                 .cell_of(symbol.0)
-                .filter(|index| self.opened_cell(symbol.0, *index).is_some())
-                .and_then(|index| self.program_layout_field(index))
+                .and_then(|index| self.opened_cell(symbol.0, index))
+                .and_then(|cell| self.cell_payload_type(cell))
                 .unwrap_or_else(|| self.values[bound.0 as usize].ty.clone());
             return self.spelling_for(&ty);
         }

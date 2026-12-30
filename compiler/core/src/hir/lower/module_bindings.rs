@@ -46,7 +46,6 @@ pub(super) type InitializerDisposition = EvaluationDisposition<InitializerTarget
 /// every store sets, the declaration's initializer included.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Unassigned {
-    pub(super) symbol: u32,
     pub(super) flag: Option<u32>,
 }
 
@@ -856,25 +855,16 @@ fn add_assigned_flags(probe: &FuncBuilder, scope: &mut ModuleScope) {
         .unassigned_bindings()
         .filter_map(|(symbol, name)| {
             let global = *scope.variables.get(&symbol)?;
-            let ty = &scope.types[global as usize];
-            let pointer = matches!(ty, HirType::Managed(_) | HirType::NativePointer(_));
-            // A slot of a type with room for `undefined` holds it already.
-            if matches!(ty, HirType::Erased | HirType::PossiblyUndefined(_))
-                || pointer
-                    && probe
-                        .absences_of(name)
-                        .is_some_and(|absent| absent.contains(&crate::hir::tags::UNDEFINED))
-                || !probe.read_unassigned_anywhere(symbol)
-            {
-                return None;
-            }
-            Some((symbol, name, global, !pointer || may_hold_null(probe, name)))
+            let flagged = probe.assignment_state(name, &scope.types[global as usize])?;
+            probe
+                .read_unassigned_anywhere(symbol)
+                .then_some((symbol, name, global, flagged))
         })
         .collect();
     unassigned.sort_unstable_by_key(|(symbol, ..)| *symbol);
     for (symbol, name, global, flagged) in unassigned {
         let flag = flagged.then(|| add_flag(probe, scope, symbol, name, "assigned"));
-        scope.unassigned.insert(global, Unassigned { symbol, flag });
+        scope.unassigned.insert(global, Unassigned { flag });
     }
 }
 
@@ -909,7 +899,7 @@ fn add_flag(
 /// Whether the variable `name` declares may hold `null`, so that a null
 /// pointer in its slot cannot also stand for the `undefined` it starts as. A
 /// type that says nothing about it is answered yes.
-fn may_hold_null(probe: &FuncBuilder, name: NodeId) -> bool {
+pub(super) fn may_hold_null(probe: &FuncBuilder, name: NodeId) -> bool {
     let Some(&ty) = probe.snapshot.node_types.get(&name) else {
         return true;
     };
@@ -920,6 +910,7 @@ fn may_hold_null(probe: &FuncBuilder, name: NodeId) -> bool {
             .get(ty.0 as usize)
             .map(|record| &record.kind)
     };
+    let ty = probe.stated(ty);
     let members = match kind(ty) {
         Some(TypeKind::Union(members)) => members.as_slice(),
         _ => std::slice::from_ref(&ty),

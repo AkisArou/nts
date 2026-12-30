@@ -4,9 +4,8 @@ use super::{
     ClosureInfo, ClosureSource, Diagnostic, Field, FuncBuilder, Hierarchy, HirType, Layout,
     LoweringSnapshot, ManagedType, MemberKey, MemberKind, Naming, NodeId, NodeKind, OpKind, Place,
     PropertyKey, SemanticSnapshot, TypeId, TypeKind, ValueId, absent_of_result, access_families,
-    access_family_functions, cell_type, class_symbol, interfaces, is_an_instantiation,
-    is_anonymous_shape, literal_field_names, literal_methods, may_merge, named, syntax,
-    wire_naming,
+    access_family_functions, class_symbol, interfaces, is_an_instantiation, is_anonymous_shape,
+    literal_field_names, literal_methods, may_merge, named, syntax, wire_naming,
 };
 
 /// How the literals of a type supply one of its methods.
@@ -452,10 +451,13 @@ pub(super) fn one_type_two_orders(
 
 impl FuncBuilder<'_> {
     /// The type a cell holds, from the layout this function already pushed.
-    pub(super) fn program_layout_field(&self, index: usize) -> Option<HirType> {
+    pub(super) fn cell_payload_type(&self, cell: ValueId) -> Option<HirType> {
+        let HirType::Managed(ManagedType::Object(ty)) = self.values[cell.0 as usize].ty else {
+            return None;
+        };
         self.layouts
             .iter()
-            .find(|layout| layout.types.contains(&cell_type(index)))
+            .find(|layout| layout.types.contains(&ty))
             .and_then(|layout| layout.fields.first())
             .map(|field| field.ty.clone())
     }

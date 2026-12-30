@@ -38,7 +38,7 @@ use self::closure_bodies::{
     lower_wanted_closures, names_a_raising_copy, receiving_call_name, receiving_function_name,
 };
 pub use self::closure_bodies::{closure_class, closure_erased_method, closure_method};
-use self::closure_values::{THIS_CAPTURE, cell_type};
+use self::closure_values::THIS_CAPTURE;
 use self::coercion::readable_back;
 pub(super) use self::coercion::same_slot;
 use self::com_class::{ComEntry, register_com_class};

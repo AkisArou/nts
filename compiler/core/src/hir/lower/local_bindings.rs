@@ -920,6 +920,19 @@ impl FuncBuilder<'_> {
         self.narrowed(id, value)
     }
 
+    fn read_local_name(
+        &mut self,
+        id: NodeId,
+        symbol: nts_semantic_schema::SymbolId,
+        bound: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let value = self.read_cell(symbol.0, bound, id)?.unwrap_or(bound);
+        if self.unassigned_read(id).is_some() {
+            return Ok(value);
+        }
+        self.narrowed_name(id, symbol, value)
+    }
+
     pub(super) fn lower_identifier(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         self.check_value_identity(id)?;
         if let Some(symbol) = self.node(id).symbol
@@ -940,8 +953,7 @@ impl FuncBuilder<'_> {
         {
             // A name something captured *and* writes to is bound to its cell,
             // so reading it is a load rather than the binding itself.
-            let value = self.read_cell(symbol.0, value, id)?.unwrap_or(value);
-            return self.narrowed_name(id, symbol, value);
+            return self.read_local_name(id, symbol, value);
         }
         let origin = self.origin(id);
         match self.builtin_binding_at(id) {
@@ -1134,8 +1146,7 @@ impl FuncBuilder<'_> {
     ) -> Result<ValueId, Diagnostic> {
         self.check_value_identity(id)?;
         if let Some(value) = self.lookup_binding(symbol.0) {
-            let value = self.read_cell(symbol.0, value, id)?.unwrap_or(value);
-            return self.narrowed_name(id, symbol, value);
+            return self.read_local_name(id, symbol, value);
         }
         // An imported name, resolved to what it imports. Below the local
         // lookup because an import binds nothing a function body can shadow.

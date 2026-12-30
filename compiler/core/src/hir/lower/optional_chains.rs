@@ -623,8 +623,8 @@ impl FuncBuilder<'_> {
         if self.values[receiver.0 as usize].ty != HirType::Erased {
             return None;
         }
-        if let Some((global, _)) = self.unassigned_read(self.through_parentheses(object)) {
-            return Some(self.module.types[global as usize].clone());
+        if let Some(payload) = self.unassigned_payload_type(object) {
+            return Some(payload);
         }
         let ty = *self.snapshot.node_types.get(&object)?;
         let TypeKind::Union(members) = &self.snapshot.types.get(ty.0 as usize)?.kind else {

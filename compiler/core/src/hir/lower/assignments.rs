@@ -119,11 +119,17 @@ impl FuncBuilder<'_> {
             return Ok(value);
         }
         let place = self.place_of(target)?;
-        if let super::Place::Global(global) = place
-            && let Some(state) = self.unassigned_read(id)
-            && state.0 == global
+        if matches!(
+            place,
+            super::Place::Global(_) | super::Place::Binding { .. }
+        ) && let Some(state) = self.unassigned_read(id)
         {
-            return self.lower_unassigned_self_assignment(id, source, state);
+            return self.lower_unassigned_self_assignment(
+                id,
+                self.through_parentheses(source),
+                &place,
+                state,
+            );
         }
         let value = match self.slot_type(id, &place)? {
             Some(want) => self.lower_expecting(source, &want)?,

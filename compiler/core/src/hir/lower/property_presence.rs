@@ -4,9 +4,9 @@ use super::{
     Absent, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType,
     MemberKind, NodeData, NodeId, Op, OpKind, Origin, PropertyKey, PropertyRecord,
     SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId, access,
-    built_literals::Literals, class_symbol, closure_values::cell_type, compound_operator,
-    copied_keys, error_keys::ErrorWrites, logical_assignment, own_keys::enumerated_optional_keys,
-    property_keys, syntax,
+    built_literals::Literals, class_symbol, compound_operator, copied_keys,
+    error_keys::ErrorWrites, logical_assignment, own_keys::enumerated_optional_keys, property_keys,
+    syntax,
 };
 
 /// The property names a write may add to an object after it was made.
@@ -951,14 +951,14 @@ impl FuncBuilder<'_> {
 
     /// A captured variable's cell, made before the first statement so that it
     /// dominates every use. A cell has no properties to record.
-    pub(super) fn allocate_cell_at_entry(&mut self, index: usize, origin: Origin) -> ValueId {
+    pub(super) fn allocate_cell_at_entry(&mut self, ty: TypeId, origin: Origin) -> ValueId {
         let cell = ValueId(u32::try_from(self.values.len()).unwrap_or(u32::MAX));
         self.values.push(Op {
             kind: OpKind::ObjectNew {
                 frame: false,
                 region: None,
             },
-            ty: HirType::Managed(ManagedType::Object(cell_type(index))),
+            ty: HirType::Managed(ManagedType::Object(ty)),
             origin,
         });
         self.blocks[0].ops.insert(0, cell);

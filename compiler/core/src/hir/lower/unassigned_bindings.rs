@@ -1,15 +1,23 @@
-//! Lower reads of module bindings whose first store may not have run.
+//! Lower reads of bindings whose first store may not have run.
 
-use super::module_bindings::Unassigned;
 use super::{Branch, Diagnostic, FuncBuilder, HirType, NodeId, OpKind, ValueId, syntax};
 
+#[derive(Clone, Copy)]
+enum AssignedFlag {
+    Global(u32),
+    Field { cell: ValueId, field: u32 },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct UnassignedRead {
+    pub(super) symbol: u32,
+    flag: Option<AssignedFlag>,
+}
+
 impl FuncBuilder<'_> {
-    /// The module binding the read `id` can find holding the `undefined` it
-    /// starts as, before anything stored it, with its global: a read module
-    /// evaluation's order puts before every store, or any read of a binding
-    /// it never stores, unless a store earlier in the reading body proves it.
-    pub(super) fn unassigned_read(&self, id: NodeId) -> Option<(u32, Unassigned)> {
-        if self.module.unassigned.is_empty() {
+    /// A slot that may still hold the undefined it started with.
+    pub(super) fn unassigned_read(&self, id: NodeId) -> Option<UnassignedRead> {
+        if !self.has_unassigned_bindings() {
             return None;
         }
         let id = self.through_parentheses(id);
@@ -18,10 +26,57 @@ impl FuncBuilder<'_> {
             return None;
         }
         let symbol = self.denoted_symbol(self.node(id).symbol?).0;
+        if self.initialization.may_read_unassigned_cell(id, symbol) {
+            let index = self.cell_of(symbol)?;
+            let cell = self.opened_cell(symbol, index)?;
+            let name = self.initialization.unassigned_cell(symbol)?;
+            let ty = self
+                .cell_payload_type(cell)
+                .or_else(|| self.cell_holds(symbol, name))?;
+            let flagged = self.assignment_state(name, &ty)?;
+            return Some(UnassignedRead {
+                symbol,
+                flag: flagged.then(|| AssignedFlag::Field {
+                    cell,
+                    field: self.cell_assignment_field(index),
+                }),
+            });
+        }
         let global = *self.module.variables.get(&symbol)?;
-        let unassigned = *self.module.unassigned.get(&global)?;
+        let unassigned = self.module.unassigned.get(&global)?;
         (self.initialization.may_read_unassigned(id, symbol) && !self.stored_before(id, symbol))
-            .then_some((global, unassigned))
+            .then_some(UnassignedRead {
+                symbol,
+                flag: unassigned.flag.map(AssignedFlag::Global),
+            })
+    }
+
+    /// The stored payload type, including where the read had to erase it.
+    pub(super) fn unassigned_payload_type(&self, id: NodeId) -> Option<HirType> {
+        let symbol = self.unassigned_read(id)?.symbol;
+        if let Some(global) = self.module.variables.get(&symbol) {
+            return self.module.types.get(*global as usize).cloned();
+        }
+        self.cell_payload_type(self.opened_cell(symbol, self.cell_of(symbol)?)?)
+    }
+
+    /// Absence carried by the payload needs no extra state. Otherwise a plain
+    /// reference can reserve its null pointer, while the other slots need a flag.
+    pub(super) fn assignment_state(&self, name: NodeId, ty: &HirType) -> Option<bool> {
+        let pointer = matches!(ty, HirType::Managed(_) | HirType::NativePointer(_));
+        if matches!(ty, HirType::Erased | HirType::PossiblyUndefined(_))
+            || pointer
+                && self
+                    .absences_of(name)
+                    .is_some_and(|absent| absent.contains(&crate::hir::tags::UNDEFINED))
+        {
+            return None;
+        }
+        Some(!pointer || super::module_bindings::may_hold_null(self, name))
+    }
+
+    fn has_unassigned_bindings(&self) -> bool {
+        !self.module.unassigned.is_empty() || self.initialization.has_unassigned_cells()
     }
 
     pub(super) fn discards_result(&self, mut at: NodeId) -> bool {
@@ -35,37 +90,62 @@ impl FuncBuilder<'_> {
         false
     }
 
-    /// Writing a binding back to itself leaves its readiness as it was.
-    /// A discarded result needs only the read's lexical initialization check.
+    /// Writing an unassigned binding back to itself preserves its state.
     pub(super) fn lower_unassigned_self_assignment(
         &mut self,
         id: NodeId,
         source: NodeId,
-        (global, unassigned): (u32, Unassigned),
+        place: &super::Place,
+        state: UnassignedRead,
     ) -> Result<ValueId, Diagnostic> {
-        self.check_initialized_place(self.through_parentheses(source), global)?;
+        if let super::Place::Global(global) = *place {
+            self.check_initialized_place(source, global)?;
+            let origin = self.origin(id);
+            if self.discards_result(id) {
+                return Ok(self.push(OpKind::ConstUndefined, HirType::Void, origin));
+            }
+            let ty = self.module.types[global as usize].clone();
+            let value = self.push(OpKind::GlobalGet(global), ty, origin);
+            return self.unassigned_value(id, state, value);
+        }
+        let index = self
+            .cell_of(state.symbol)
+            .expect("an unassigned local has a cell");
+        let cell = self
+            .opened_cell(state.symbol, index)
+            .expect("the place names the cell");
+        self.check_lexical_cell_ready(source, state.symbol, cell)?;
         let origin = self.origin(id);
         if self.discards_result(id) {
             return Ok(self.push(OpKind::ConstUndefined, HirType::Void, origin));
         }
-        let ty = self.module.types[global as usize].clone();
-        let value = self.push(OpKind::GlobalGet(global), ty, origin);
-        self.unassigned_value(id, (global, unassigned), value)
+        let ty = self
+            .cell_payload_type(cell)
+            .ok_or_else(|| self.unrepresentable(source, "a captured binding"))?;
+        let read = self.push(
+            OpKind::FieldGet {
+                object: cell,
+                field: 0,
+            },
+            ty,
+            origin,
+        );
+        self.unassigned_value(id, state, read)
     }
 
-    /// Whether `id` reads a module binding that can still hold the null
+    /// Whether `id` reads a binding that can still hold the null
     /// pointer it starts as, which is its `undefined`
     /// ([`Self::unassigned_read`]): a reference with no flag, whose type the
     /// checker gives without that `undefined`.
     pub(super) fn reads_an_unassigned_reference(&self, id: NodeId) -> bool {
         self.unassigned_read(self.through_parentheses(id))
-            .is_some_and(|(_, unassigned)| unassigned.flag.is_none())
+            .is_some_and(|unassigned| unassigned.flag.is_none())
     }
 
     /// Whether `node` is an optional chain whose `?.` stands right after a
-    /// read of a module binding that might still hold its initial undefined.
+    /// read of a binding that might still hold its initial undefined.
     pub(super) fn reads_through_an_unassigned_link(&self, node: NodeId) -> bool {
-        if self.module.unassigned.is_empty() {
+        if !self.has_unassigned_bindings() {
             return false;
         }
         let mut link = node;
@@ -96,10 +176,10 @@ impl FuncBuilder<'_> {
     }
 
     /// Whether a checked result type leaves out a reachable arm of an optional
-    /// chain or short-circuit expression, because a module read can be undefined.
+    /// chain or short-circuit expression, because a binding read can be undefined.
     /// An inferred local constant keeps the resulting representation.
     pub(super) fn erases_an_unassigned_result(&self, at: NodeId, checked: &HirType) -> bool {
-        if self.module.unassigned.is_empty() {
+        if !self.has_unassigned_bindings() {
             return false;
         }
         let at = self.through_parentheses(at);
@@ -148,13 +228,13 @@ impl FuncBuilder<'_> {
         Some(self.through_parentheses(initializer))
     }
 
-    /// Whether `id` reads a module binding with an assigned flag where it can
+    /// Whether `id` reads a binding with an assigned flag where it can
     /// be unassigned, for a consumer that asks only whether it is there: the
     /// read arrives erased, `undefined` included, as a claimed read does
     /// (`claimed_reads`).
     pub(super) fn asks_an_unassigned_binding(&self, id: NodeId) -> bool {
         self.unassigned_read(id)
-            .is_some_and(|(_, unassigned)| unassigned.flag.is_some())
+            .is_some_and(|unassigned| unassigned.flag.is_some())
             && super::claimed_reads::asks(self, id)
     }
 
@@ -174,7 +254,7 @@ impl FuncBuilder<'_> {
     }
 
     /// Whether `at` is the name a declaration declares, rather than a read.
-    fn declares_its_name(&self, at: NodeId) -> bool {
+    pub(super) fn declares_its_name(&self, at: NodeId) -> bool {
         self.node(at).parent.is_some_and(|parent| {
             matches!(
                 self.kind_of(parent),
@@ -183,7 +263,7 @@ impl FuncBuilder<'_> {
         })
     }
 
-    /// Whether a statement stores the module binding `symbol` on every path
+    /// Whether a statement stores the binding `symbol` on every path
     /// that reaches `read`: `symbol = value;` earlier in a statement list that
     /// holds the read, in the same body. A closure created after the store is
     /// called after it too; a declared function can be called before it.
@@ -217,7 +297,7 @@ impl FuncBuilder<'_> {
         false
     }
 
-    /// The value of a module binding read where it can hold the `undefined`
+    /// The value of a binding read where it can hold the `undefined`
     /// it starts as ([`Self::unassigned_read`]), `read` its slot's.
     ///
     /// A reference with no flag is its slot: the null pointer is that
@@ -230,10 +310,10 @@ impl FuncBuilder<'_> {
     pub(super) fn unassigned_value(
         &mut self,
         id: NodeId,
-        (global, unassigned): (u32, Unassigned),
+        unassigned: UnassignedRead,
         read: ValueId,
     ) -> Result<ValueId, Diagnostic> {
-        let ty = &self.module.types[global as usize];
+        let ty = &self.values[read.0 as usize].ty;
         let number = matches!(ty, HirType::Float { .. } | HirType::Int { .. });
         let use_ = super::claimed_reads::use_of(self, id);
         let accepts_undefined = self.expecting_at == Some(self.through_parentheses(id))
@@ -258,7 +338,14 @@ impl FuncBuilder<'_> {
             }
             return self.narrowed(id, read);
         };
-        let ready = self.push(OpKind::GlobalGet(flag), HirType::Bool, origin);
+        let ready = match flag {
+            AssignedFlag::Global(flag) => OpKind::GlobalGet(flag),
+            AssignedFlag::Field { cell, field } => OpKind::FieldGet {
+                object: cell,
+                field,
+            },
+        };
+        let ready = self.push(ready, HirType::Bool, origin);
         let numeric = number && use_.null_reads_as(crate::hir::tags::NUMBER).is_some();
         if !asks && !numeric {
             self.stop_unless_var_ready(id, unassigned.symbol, ready);

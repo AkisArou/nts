@@ -1491,21 +1491,8 @@ impl FuncBuilder<'_> {
                 }
                 // A cell is storage, so the write is a store rather than a new
                 // binding: the closure holding the same cell has to see it.
-                match self.cell_of(symbol).and(self.lookup_binding(symbol)) {
-                    Some(cell) => {
-                        self.field_set(cell, 0, value, &origin);
-                        // A var's flag means assigned, not that its declaration
-                        // statement ran. `x = 2; var x;` leaves that value intact.
-                        if self.initialization.var_cell(symbol)
-                            && self
-                                .cell_of(symbol)
-                                .is_some_and(|index| self.is_guarded(index))
-                        {
-                            let ready =
-                                self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
-                            self.field_set(cell, 1, ready, &origin);
-                        }
-                    }
+                match self.cell_of(symbol).zip(self.lookup_binding(symbol)) {
+                    Some((index, cell)) => self.store_in_cell(symbol, index, cell, value, id),
                     None => {
                         self.bindings.insert(symbol, value);
                     }

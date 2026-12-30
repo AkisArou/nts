@@ -3,7 +3,7 @@
 use super::{
     AsyncResult, Capture, ClosureInfo, Diagnostic, Field, FuncBuilder, HirType, Layout,
     ManagedType, NodeId, OpKind, Origin, Settler, TypeId, ValueId, closure_names, closure_type,
-    erased_call_name, syntax, taken_as_a_closure,
+    erased_call_name, in_a_slot, syntax, taken_as_a_closure,
 };
 
 /// The symbol a captured `this` is filed under.
@@ -117,14 +117,24 @@ impl FuncBuilder<'_> {
     /// reaches it *there*, which a write in the closure is not among. Without
     /// a storage there is no type the cell could be. Anything else is the
     /// mention's type, which a declared name's every mention shares.
-    fn cell_holds(&self, symbol: u32, at: NodeId) -> Option<HirType> {
-        self.closure_bound_to(symbol)
+    pub(super) fn cell_holds(&self, symbol: u32, at: NodeId) -> Option<HirType> {
+        // Use the declaration in both builders, so narrowing a reference in
+        // the reader cannot change the allocated cell's payload.
+        let unassigned = self.initialization.unassigned_cell(symbol);
+        let at = unassigned.unwrap_or(at);
+        let held = self
+            .closure_bound_to(symbol)
             .or_else(|| self.evolving_storage(symbol))
             .or_else(|| {
                 (!self.is_evolving(symbol))
                     .then(|| self.type_of(at))
                     .flatten()
-            })
+            })?;
+        Some(if unassigned.is_some() {
+            in_a_slot(held)
+        } else {
+            held
+        })
     }
 
     pub(super) fn bind_captures(
@@ -155,8 +165,7 @@ impl FuncBuilder<'_> {
             // function that opened it.
             let ty = match self.cell_of(capture.symbol) {
                 Some(index) => {
-                    self.layouts.push(self.cell_layout(index, held));
-                    HirType::Managed(ManagedType::Object(cell_type(index)))
+                    HirType::Managed(ManagedType::Object(self.declare_cell(index, held)))
                 }
                 None => held,
             };
@@ -239,12 +248,23 @@ impl FuncBuilder<'_> {
         Some(boxed)
     }
 
-    /// The one-field object a captured-and-written variable lives in.
-    fn cell_layout(&self, index: usize, ty: HirType) -> Layout {
+    /// Register the cell that both its allocation and its readers use.
+    fn declare_cell(&mut self, index: usize, ty: HirType) -> TypeId {
         let readiness_only = self
             .boxed
             .get(index)
             .is_some_and(|symbol| self.initialization.class_cell(*symbol));
+        let assignment_flag = self.has_cell_assignment_flag(index, &ty);
+        let unassigned = self
+            .boxed
+            .get(index)
+            .is_some_and(|symbol| self.initialization.unassigned_cell(*symbol).is_some());
+        let variant = if unassigned {
+            self.closures.cell_index(index, &ty, assignment_flag)
+        } else {
+            index
+        };
+        let cell = cell_type(variant);
         let mut fields = if readiness_only {
             Vec::new()
         } else {
@@ -273,22 +293,71 @@ impl FuncBuilder<'_> {
                 written: None,
             });
         }
-        Layout {
-            types: vec![cell_type(index)],
-            name: cell_name(index),
+        if assignment_flag {
+            fields.push(Field {
+                name: "assigned".to_owned().into(),
+                ty: HirType::Bool,
+                readonly: false,
+                declared_by: None,
+                written: None,
+            });
+        }
+        self.layouts.push(Layout {
+            types: vec![cell],
+            name: cell_name(variant),
             interfaces: Vec::new(),
             fields,
             methods: std::collections::BTreeMap::new(),
             // A cell is storage a closure shares, not a class.
             base: None,
-        }
+        });
+        cell
     }
 
     /// Whether the cell at `index` carries a `ready` flag.
     pub(super) fn is_guarded(&self, index: usize) -> bool {
         self.boxed.get(index).is_some_and(|symbol| {
-            self.guarded.contains(symbol) && self.initialization.cell_needs_guard(*symbol)
+            self.guarded.contains(symbol)
+                && self.initialization.cell_needs_guard(*symbol)
+                && !(self.initialization.var_cell(*symbol)
+                    && self.initialization.unassigned_cell(*symbol).is_some())
         })
+    }
+
+    pub(super) fn cell_assignment_field(&self, index: usize) -> u32 {
+        if self.is_guarded(index) { 2 } else { 1 }
+    }
+
+    pub(super) fn has_cell_assignment_flag(&self, index: usize, ty: &HirType) -> bool {
+        self.boxed
+            .get(index)
+            .and_then(|symbol| self.initialization.unassigned_cell(*symbol))
+            .and_then(|name| self.assignment_state(name, ty))
+            == Some(true)
+    }
+
+    /// Write through the cell shared by the declaring body and its closures.
+    pub(super) fn store_in_cell(
+        &mut self,
+        symbol: u32,
+        index: usize,
+        cell: ValueId,
+        value: ValueId,
+        at: NodeId,
+    ) {
+        let origin = self.origin(at);
+        self.field_set(cell, 0, value, &origin);
+        let assignment_flag = if self.initialization.var_cell(symbol) && self.is_guarded(index) {
+            Some(1)
+        } else {
+            self.cell_payload_type(cell)
+                .filter(|ty| self.has_cell_assignment_flag(index, ty))
+                .map(|_| self.cell_assignment_field(index))
+        };
+        if let Some(field) = assignment_flag {
+            let ready = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+            self.field_set(cell, field, ready, &origin);
+        }
     }
 
     /// Move a name into its cell, and bind the name to the cell.
@@ -318,16 +387,23 @@ impl FuncBuilder<'_> {
         // first of those the cell is given, and a call through a cell typed by
         // it ran `Square#area` on whatever a closure had stored since. A
         // closure keeps its own class, which is what `cell_holds` answers.
-        let ty = match self.values[value.0 as usize].ty.clone() {
-            HirType::Managed(ManagedType::Object(held)) if !crate::hir::is_closure_type(held) => {
-                self.declared_object(at, symbol)
-                    .unwrap_or(HirType::Managed(ManagedType::Object(held)))
+        let ty = if let Some(name) = self.initialization.unassigned_cell(symbol)
+            && let Some(held) = self.cell_holds(symbol, name)
+        {
+            held
+        } else {
+            match self.values[value.0 as usize].ty.clone() {
+                HirType::Managed(ManagedType::Object(held))
+                    if !crate::hir::is_closure_type(held) =>
+                {
+                    self.declared_object(at, symbol)
+                        .unwrap_or(HirType::Managed(ManagedType::Object(held)))
+                }
+                held => held,
             }
-            held => held,
         };
         let origin = self.origin(at);
-        let cell_ty = HirType::Managed(ManagedType::Object(cell_type(index)));
-        self.layouts.push(self.cell_layout(index, ty));
+        let cell_ty = HirType::Managed(ManagedType::Object(self.declare_cell(index, ty)));
         let cell = self.allocate(cell_ty, &origin);
         self.field_set(cell, 0, value, &origin);
         // Opened here, by its declaration, so written as it is made: a guarded
@@ -350,8 +426,15 @@ impl FuncBuilder<'_> {
     /// storing into that would write to the wrong place.
     pub(super) fn opened_cell(&self, symbol: u32, index: usize) -> Option<ValueId> {
         let bound = self.bindings.get(&symbol).copied()?;
-        let wanted = HirType::Managed(ManagedType::Object(cell_type(index)));
-        (self.values[bound.0 as usize].ty == wanted).then_some(bound)
+        let HirType::Managed(ManagedType::Object(ty)) = self.values[bound.0 as usize].ty else {
+            return None;
+        };
+        (ty == cell_type(index)
+            || ty
+                .0
+                .checked_sub(crate::hir::SYNTHETIC_CELLS)
+                .is_some_and(|variant| self.closures.is_cell_copy(index, variant as usize)))
+        .then_some(bound)
     }
 
     /// Refuse a `new` whose callee is a **value holding a class** rather than a
@@ -435,8 +518,8 @@ impl FuncBuilder<'_> {
         // the narrow one both times.
         let ty = self.cell_holds(symbol, at)?;
         let origin = self.origin(at);
-        self.layouts.push(self.cell_layout(index, ty));
-        let id = self.allocate_cell_at_entry(index, origin);
+        let ty = self.declare_cell(index, ty);
+        let id = self.allocate_cell_at_entry(ty, origin);
         self.bindings.insert(symbol, id);
         Some(id)
     }
@@ -455,8 +538,8 @@ impl FuncBuilder<'_> {
         let index = self.cell_of(symbol).ok_or_else(|| {
             self.unsupported(at, "a class readiness capture with no cell identity")
         })?;
-        self.layouts.push(self.cell_layout(index, HirType::Bool));
-        let cell = self.allocate_cell_at_entry(index, self.origin(at));
+        let ty = self.declare_cell(index, HirType::Bool);
+        let cell = self.allocate_cell_at_entry(ty, self.origin(at));
         self.class_cells.insert(symbol, cell);
         Ok(cell)
     }
@@ -471,10 +554,7 @@ impl FuncBuilder<'_> {
         let Some(index) = self.cell_of(symbol) else {
             return Ok(None);
         };
-        let Some(ty) = self
-            .program_layout_field(index)
-            .or_else(|| self.type_of(at))
-        else {
+        let Some(ty) = self.cell_payload_type(cell).or_else(|| self.type_of(at)) else {
             return Ok(None);
         };
         let origin = self.origin(at);
@@ -502,14 +582,18 @@ impl FuncBuilder<'_> {
                 );
             }
         }
-        Ok(Some(self.push(
+        let read = self.push(
             OpKind::FieldGet {
                 object: cell,
                 field: 0,
             },
             ty,
             origin,
-        )))
+        );
+        match self.unassigned_read(at) {
+            Some(state) => self.unassigned_value(at, state, read).map(Some),
+            None => Ok(Some(read)),
+        }
     }
 
     /// The class a closure allocates, with its one method in the shared slot.

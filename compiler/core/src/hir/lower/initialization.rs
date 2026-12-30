@@ -206,6 +206,8 @@ pub(super) struct Analysis {
     guarded_expressions: FxHashSet<NodeId>,
     flagged_declarations: FxHashSet<NodeId>,
     cyclic: FxHashSet<usize>,
+    unassigned_cells: FxHashMap<u32, NodeId>,
+    unassigned_cell_reads: FxHashSet<(NodeId, u32)>,
     lexical_cells: FxHashSet<u32>,
     var_cells: FxHashSet<u32>,
     ready_cells: FxHashSet<u32>,
@@ -298,6 +300,18 @@ impl Analysis {
 
     pub(super) fn can_raise_at(&self, at: NodeId) -> bool {
         self.guarded_expressions.contains(&at)
+    }
+
+    pub(super) fn has_unassigned_cells(&self) -> bool {
+        !self.unassigned_cells.is_empty()
+    }
+
+    pub(super) fn unassigned_cell(&self, symbol: u32) -> Option<NodeId> {
+        self.unassigned_cells.get(&symbol).copied()
+    }
+
+    pub(super) fn may_read_unassigned_cell(&self, at: NodeId, symbol: u32) -> bool {
+        self.unassigned_cell_reads.contains(&(at, symbol))
     }
 
     pub(super) fn lexical_cell(&self, symbol: u32) -> bool {
@@ -734,6 +748,85 @@ fn cells_proven_ready(
                 .all(|closure| readers.ready_after(probe, closure.node, *declaration))
         })
         .collect()
+}
+
+/// A local cell whose declarations supply no initial value.
+pub(super) fn local_without_initializer(probe: &FuncBuilder, symbol: u32) -> Option<NodeId> {
+    let (first, rest) = probe
+        .snapshot
+        .symbols
+        .get(symbol as usize)?
+        .declarations
+        .split_first()?;
+    let [Some(name), _, _, None] = probe.child_slots::<4>(*first)? else {
+        return None;
+    };
+    (execution_owner(probe, *first).is_some()
+        && std::iter::once(first).chain(rest).all(|&declaration| {
+            probe.kind_of(declaration) == Some(syntax::VARIABLE_DECLARATION)
+                && matches!(
+                    probe.variable_kind(declaration),
+                    Some(VariableKind::Let | VariableKind::Var)
+                )
+                && matches!(probe.child_slots::<4>(declaration), Some([_, _, _, None]))
+                && !probe
+                    .ancestor(declaration, syntax::VARIABLE_DECLARATION_LIST)
+                    .and_then(|list| probe.syntactic_parent(list))
+                    .is_some_and(|parent| {
+                        matches!(
+                            probe.kind_of(parent),
+                            Some(syntax::FOR_IN_STATEMENT | syntax::FOR_OF_STATEMENT)
+                        )
+                    })
+        }))
+    .then_some(name)
+}
+
+/// A cell's plain slot is enough if the same source-order proof used for
+/// module reads finds a store first, or every invocation of this private
+/// reader is after an unconditional store in the declaring body.
+fn analyze_cell_assignments(
+    probe: &FuncBuilder,
+    analysis: &mut Analysis,
+    readers: &PrivateReaders,
+) {
+    for &symbol in probe.closures.boxed().iter() {
+        let Some(name) = local_without_initializer(probe, symbol) else {
+            continue;
+        };
+        let uses = probe.snapshot.mentions_of(SymbolId(symbol));
+        let owner = execution_owner(probe, name);
+        let stores: Vec<_> = uses
+            .iter()
+            .filter_map(|&at| {
+                probe.assigned_value(at)?;
+                let statement = probe.ancestor(at, syntax::EXPRESSION_STATEMENT)?;
+                (unconditional_owner(probe, statement) == owner
+                    && binding_stored_by(probe, statement) == Some(symbol))
+                .then_some(statement)
+            })
+            .collect();
+
+        for &at in uses {
+            if !reads_a_name(probe, at)
+                || !runtime_reference(probe, at)
+                || probe.assigned_value(at).is_some()
+                || probe.declares_its_name(at)
+                || probe.stored_before(at, symbol)
+            {
+                continue;
+            }
+            if let Some(reader) = execution_owner(probe, at)
+                && stores
+                    .iter()
+                    .any(|&store| readers.ready_after(probe, reader, store))
+            {
+                continue;
+            }
+            analysis.unassigned_cells.insert(symbol, name);
+            analysis.unassigned_cell_reads.insert((at, symbol));
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1499,6 +1592,7 @@ pub(super) fn analyze(
     };
     analysis.captured_cells(probe, closures, readers);
     analysis.direct_lexical_accesses(probe);
+    analyze_cell_assignments(probe, &mut analysis, readers);
     let bindings = analysis.bindings.clone();
     let mut summaries = Summaries {
         probe,
