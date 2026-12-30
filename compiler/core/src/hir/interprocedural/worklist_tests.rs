@@ -16,7 +16,7 @@ fn body(name: String, kind: OpKind) -> Func {
         values: vec![Op {
             kind,
             ty: number,
-            origin,
+            origin: origin.clone(),
         }],
         blocks: vec![Block {
             params: Vec::new(),

@@ -80,6 +80,21 @@ sends whole arguments to the clone and everything else (`NaN`, `1e300`, `1.5`)
 to the original body (`hir::guards`). A function named by a dispatch table
 keeps the table's signature.
 
+**Solving across the program.** Each epoch holds the incoming call and storage
+facts fixed while it analyzes the functions that read changed facts. Their
+latest contributions replace the previous ones at the boundary between
+epochs. A join includes every current writer, including those whose inputs
+did not change this epoch. Dispatch calls join arguments by slot, and slot
+results join the widened results of their implementations. Live field
+observations participate through their shared storage group.
+
+Widening depends on changes in facts. The solver preserves the previous
+epoch's widening thresholds and counters for recursive parameters, returns,
+and storage even when the underlying join holds steady. An exhausted solve
+uses a fresh analysis with unknown crossing facts. Accumulator bounds can
+feed back into a new solve, which rebuilds local analyses against the new
+caps.
+
 **Truncated sums.** `(a + b) | 0` observes only the low 32 bits of
 a sum that is exact when both operands are int32, so it is one wrapping integer
 instruction. Both operands must be proved int32; for an addend read from a
