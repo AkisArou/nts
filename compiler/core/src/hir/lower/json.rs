@@ -15,10 +15,8 @@
 //!
 //! - **A number** is its shortest digits (`Number::toString`, which already
 //!   writes `-0` as `0`), and `null` where it is not finite.
-//! - **A string** is quoted by [`QUOTE`]: the runtime's escape kernel where the
-//!   backend provides one (`nts_json_quote` on C and LLVM), and a generated
-//!   loop over its code units where it does not -- the JVM and Wasm, until
-//!   their kernels exist.
+//! - **A string** is quoted by [`QUOTE`]: the runtime's escape kernel on C,
+//!   LLVM and the JVM, or a generated loop over its code units.
 //! - **A reference that may be `null`** writes `null` for one.
 //! - **Absent or `undefined` members** are omitted from an object; an
 //!   `undefined` array element writes `null`. Optional members keep presence,
@@ -47,9 +45,10 @@
 //! an erased value, and a recursive type, whose cycles it finds. There, what
 //! is refused above stops by name when it is met.
 //!
-//! **One writer per checker type**, not per layout: two types sharing a layout
-//! can differ in what a null pointer in a field means (`string | null` against
-//! `string`), and the writer's null tests come from its own type's properties.
+//! The writer is specialized by checker type. Two types sharing a layout can
+//! give a null pointer different meanings (`string | null` and `string`), so
+//! a writer's null tests come from its type's properties. A fixed numeric gap
+//! can also specialize the writer by depth ([`indent`]).
 //!
 //! **Known gap, shared with `Object.keys`:** a literal with a spread or a
 //! computed key says nothing about its order (`literal_field_names`), so an
@@ -67,6 +66,7 @@ mod quote;
 mod walk;
 
 use crate::hir::tags;
+use indent::{Gap, Indent, Specialization};
 
 use super::{
     Absent, BinOp, Callee, Enumerated, Facts, FuncBuilder, HirType, Layout, LayoutCollector,
@@ -221,6 +221,7 @@ struct Cx {
     origin: Origin,
     /// The walk's state ([`walk`]), where the writer takes it.
     walk: Option<ValueId>,
+    indent: Option<Indent>,
 }
 
 /// A writer some call names: the function, and what it writes.
@@ -230,6 +231,7 @@ pub(super) struct Writer {
     shape: Shape,
     /// The call whose planning asked, for the origin the function carries.
     site: NodeId,
+    specialization: Option<Specialization>,
 }
 
 #[derive(Debug, Clone)]
@@ -282,13 +284,13 @@ impl ArrayWriters {
         }
         let before = self.0.len();
         for func in &lowered.program.funcs {
-            if narrow.contains(&func.name)
+            if let Some(base) = narrow.get(&func.name)
                 && matches!(
                     func.params.get(1).map(|param| &param.ty),
                     Some(HirType::Managed(ManagedType::Array(slot))) if **slot == HirType::Erased
                 )
             {
-                self.0.insert(func.name.clone());
+                self.0.insert(base.as_ref().unwrap_or(&func.name).clone());
             }
         }
         self.0.len() != before
@@ -348,6 +350,7 @@ pub(super) fn lower_writers(
                 name: walk::ANY_OBJECT.to_owned(),
                 shape: Shape::Walk(walk::Part::AnyObject(std::mem::take(arms))),
                 site: *site,
+                specialization: None,
             };
             build_writer(layout_collector, snapshot, shared, lowered, wanted, &writer);
             return;
@@ -381,10 +384,11 @@ fn build_writer(
     if let Shape::Array { have, .. } = &writer.shape
         && crate::hir::widened_arrays::viewable(have, &HirType::Erased)
     {
+        let base = writer.specialization.as_ref().map(|copy| copy.base.clone());
         lowered
             .arrivals
             .json_narrow_array_writers
-            .push(writer.name.clone());
+            .insert(writer.name.clone(), base);
     }
     lowered.program.funcs.push(func);
     builder.harvest(wanted, &mut lowered.arrivals);
@@ -505,19 +509,23 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(id, "`JSON.stringify` with a replacer"));
         }
         let value = self.lower_expression(*argument)?;
-        let gap = match space {
+        let mut gap = match space {
             Some(space) => self.json_gap(space)?,
-            None => None,
+            None => Gap::Compact,
         };
         let have = self.values[value.0 as usize].ty.clone();
         let plan = match self.snapshot.node_types.get(argument).copied() {
-            Some(ty) => self.json_plan(id, &have, ty),
+            Some(ty) => self.json_plan(id, &have, ty, &mut gap),
             None => Err("a value the checker gave no type".to_owned()),
         }
         .map_err(|why| self.unsupported(id, &format!("`JSON.stringify` of {why}")))?;
         let origin = self.origin(id);
         let walk = plan.walks().then(|| self.json_walk_state(&origin));
-        let cx = Cx { origin, walk };
+        let cx = Cx {
+            origin,
+            walk,
+            indent: None,
+        };
         let value = self.json_settled(value, &plan, &cx);
         if plan.omittable() {
             let what = "`JSON.stringify` of a value that is `undefined`, a function or a symbol, \
@@ -535,10 +543,7 @@ impl FuncBuilder<'_> {
         // without reading it (`json_concat`), and the call throws here.
         self.guard_refusal(id, written)?;
         self.throw_walk_failure(id, &cx)?;
-        match gap {
-            Some(gap) => self.json_indented(id, written, gap),
-            None => Ok(written),
-        }
+        self.json_indented(id, written, gap)
     }
 
     /// Append `value`, which is there, written as `how` says, onto `out`: the
@@ -680,25 +685,7 @@ impl FuncBuilder<'_> {
         );
         let field = self.json_settled(field, &member.plan, cx);
         let keyed = |this: &mut Self, out: ValueId, pending: &mut String, wrote: Wrote| {
-            let out = match wrote {
-                Wrote::No => out,
-                Wrote::Yes => {
-                    pending.push(',');
-                    out
-                }
-                Wrote::Flag(flag) => {
-                    let out = this.json_flush(out, pending, cx);
-                    this.json_either(
-                        out,
-                        flag,
-                        cx,
-                        |this, out| this.json_text(out, ",", cx),
-                        |_, out| out,
-                    )
-                }
-            };
-            pending.push_str(&member.key);
-            let out = this.json_flush(out, pending, cx);
+            let out = this.json_key(out, pending, wrote, &member.key, cx);
             if member.plan.nests() {
                 this.json_at_key(&member.name, cx);
             }
@@ -734,6 +721,89 @@ impl FuncBuilder<'_> {
         self.json_jump(join, args);
         self.switch_to(join);
         (joined, flag.map_or(Wrote::Yes, Wrote::Flag))
+    }
+
+    /// Append the next key, joining it to the static punctuation and gap.
+    fn json_key(
+        &mut self,
+        out: ValueId,
+        pending: &mut String,
+        wrote: Wrote,
+        key: &str,
+        cx: &Cx,
+    ) -> ValueId {
+        let mut spaced = String::new();
+        let suffix = if let Some(indent) = cx.indent {
+            indent.item(&mut spaced);
+            if !key.is_empty() {
+                spaced.push_str(key);
+                spaced.push(' ');
+            }
+            spaced.as_str()
+        } else {
+            key
+        };
+        let out = match wrote {
+            Wrote::No => out,
+            Wrote::Yes => {
+                pending.push(',');
+                out
+            }
+            Wrote::Flag(flag) => {
+                let out = self.json_flush(out, pending, cx);
+                if cx.indent.is_some() {
+                    return self.json_either(
+                        out,
+                        flag,
+                        cx,
+                        |this, out| this.json_text(out, &format!(",{suffix}"), cx),
+                        |this, out| this.json_text(out, suffix, cx),
+                    );
+                }
+                self.json_either(
+                    out,
+                    flag,
+                    cx,
+                    |this, out| this.json_text(out, ",", cx),
+                    |_, out| out,
+                )
+            }
+        };
+        pending.push_str(suffix);
+        self.json_flush(out, pending, cx)
+    }
+
+    /// Only a container that wrote at least one entry has a closing line.
+    fn json_close(
+        &mut self,
+        out: ValueId,
+        pending: &mut String,
+        wrote: Wrote,
+        bracket: char,
+        cx: &Cx,
+    ) -> ValueId {
+        if let Some(indent) = cx.indent {
+            match wrote {
+                Wrote::No => {}
+                Wrote::Yes => indent.close(pending),
+                Wrote::Flag(flag) => {
+                    let out = self.json_flush(out, pending, cx);
+                    return self.json_either(
+                        out,
+                        flag,
+                        cx,
+                        |this, out| {
+                            this.json_close(out, &mut String::new(), Wrote::Yes, bracket, cx)
+                        },
+                        |this, out| {
+                            this.json_close(out, &mut String::new(), Wrote::No, bracket, cx)
+                        },
+                    );
+                }
+            }
+        }
+        pending.push(bracket);
+        self.json_flush(out, pending, cx)
     }
 
     /// `value`, held as `plan` says, in the form its tests and its writer
@@ -984,7 +1054,11 @@ impl FuncBuilder<'_> {
             params.push(json_param("walk", &walk::state_type(), &origin));
             self.push(OpKind::Param(2), walk::state_type(), origin.clone())
         });
-        let cx = Cx { origin, walk };
+        let cx = Cx {
+            origin,
+            walk,
+            indent: writer.specialization.as_ref().map(|copy| copy.indent),
+        };
         let written = match &writer.shape {
             Shape::Object {
                 members,
@@ -1039,8 +1113,7 @@ impl FuncBuilder<'_> {
         for member in members {
             (out, wrote) = self.json_member(out, &mut pending, wrote, object, member, cx);
         }
-        pending.push('}');
-        self.json_flush(out, &mut pending, cx)
+        self.json_close(out, &mut pending, wrote, '}', cx)
     }
 
     /// `[`, each position's element, `]`: a tuple, whose length its type fixes.
@@ -1054,10 +1127,8 @@ impl FuncBuilder<'_> {
         let mut out = out;
         let mut pending = String::from("[");
         for (index, member) in members.iter().enumerate() {
-            if index > 0 {
-                pending.push(',');
-            }
-            out = self.json_flush(out, &mut pending, cx);
+            let wrote = if index == 0 { Wrote::No } else { Wrote::Yes };
+            out = self.json_key(out, &mut pending, wrote, "", cx);
             let field = self.push(
                 OpKind::FieldGet {
                     object: tuple,
@@ -1073,8 +1144,12 @@ impl FuncBuilder<'_> {
             }
             out = self.json_write_held(out, field, &member.plan, Undefined::WritesNull, cx);
         }
-        pending.push(']');
-        self.json_flush(out, &mut pending, cx)
+        let wrote = if members.is_empty() {
+            Wrote::No
+        } else {
+            Wrote::Yes
+        };
+        self.json_close(out, &mut pending, wrote, ']', cx)
     }
 
     /// The writer of whichever owner's layout the object has; none matching
@@ -1111,15 +1186,40 @@ impl FuncBuilder<'_> {
         cx: &Cx,
         read: impl FnOnce(&mut Self, ValueId) -> ValueId,
     ) -> ValueId {
-        let opened = self.json_text(out, "[", cx);
+        if cx.indent.is_none() {
+            return self.json_items(out, length, element, cx, read);
+        }
+        let nonempty = self.json_compare(BinOp::Gt, length, 0.0, cx);
+        self.json_either(
+            out,
+            nonempty,
+            cx,
+            |this, out| this.json_items(out, length, element, cx, read),
+            |this, out| this.json_text(out, "[]", cx),
+        )
+    }
+
+    /// An indented nonempty array enters at its first item, with the opening
+    /// bracket and line break fused. Subsequent trips use the comma prefix.
+    fn json_items(
+        &mut self,
+        out: ValueId,
+        length: ValueId,
+        element: &Plan,
+        cx: &Cx,
+        read: impl FnOnce(&mut Self, ValueId) -> ValueId,
+    ) -> ValueId {
+        let mut opening = String::from("[");
+        let mut separator = String::from(",");
+        if let Some(indent) = cx.indent {
+            indent.item(&mut opening);
+            indent.item(&mut separator);
+        }
+        let opened = self.json_text(out, &opening, cx);
         let zero = self.json_number(0.0, cx);
-        let (head, body, comma, item, done) = (
-            self.new_block(),
-            self.new_block(),
-            self.new_block(),
-            self.new_block(),
-            self.new_block(),
-        );
+        let head = self.new_block();
+        let body = cx.indent.is_none().then(|| self.new_block());
+        let (comma, item, done) = (self.new_block(), self.new_block(), self.new_block());
         let string_and_index = |this: &mut Self, block| {
             (
                 this.push_block_param(block, STRING, cx.origin.clone()),
@@ -1127,30 +1227,36 @@ impl FuncBuilder<'_> {
             )
         };
         let (head_out, head_at) = string_and_index(self, head);
-        let (body_out, body_at) = string_and_index(self, body);
+        let body = body.map(|block| (block, string_and_index(self, block)));
         let (comma_out, comma_at) = string_and_index(self, comma);
         let (item_out, item_at) = string_and_index(self, item);
         let done_out = self.push_block_param(done, STRING, cx.origin.clone());
-        self.json_jump(head, vec![opened, zero]);
+        let first = if body.is_some() { head } else { item };
+        self.json_jump(first, vec![opened, zero]);
 
         self.switch_to(head);
         let more = self.json_binary(BinOp::Lt, head_at, length, cx);
         self.json_branch(
             more,
-            (body, vec![head_out, head_at]),
+            (
+                body.map_or(comma, |(block, _)| block),
+                vec![head_out, head_at],
+            ),
             (done, vec![head_out]),
         );
 
-        self.switch_to(body);
-        let first = self.json_compare(BinOp::Eq, body_at, 0.0, cx);
-        self.json_branch(
-            first,
-            (item, vec![body_out, body_at]),
-            (comma, vec![body_out, body_at]),
-        );
+        if let Some((body, (body_out, body_at))) = body {
+            self.switch_to(body);
+            let first = self.json_compare(BinOp::Eq, body_at, 0.0, cx);
+            self.json_branch(
+                first,
+                (item, vec![body_out, body_at]),
+                (comma, vec![body_out, body_at]),
+            );
+        }
 
         self.switch_to(comma);
-        let separated = self.json_text(comma_out, ",", cx);
+        let separated = self.json_text(comma_out, &separator, cx);
         self.json_jump(item, vec![separated, comma_at]);
 
         self.switch_to(item);
@@ -1164,7 +1270,7 @@ impl FuncBuilder<'_> {
         self.json_jump(head, vec![written, next]);
 
         self.switch_to(done);
-        self.json_text(done_out, "]", cx)
+        self.json_close(done_out, &mut String::new(), Wrote::Yes, ']', cx)
     }
 }
 

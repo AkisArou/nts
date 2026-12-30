@@ -11,7 +11,9 @@
 
 use super::{
     Absent, Enumerated, Held, HirType, Layout, ManagedType, Member, Named, Plan, Shape, Value,
-    Writer, quoted, same_members, walk,
+    Writer,
+    indent::{self, Gap},
+    quoted, same_members, walk,
 };
 use crate::hir::lower::{self, FuncBuilder, copied_keys::Lister};
 use nts_semantic_schema::{MemberKind, NodeId, TupleElementKind, TypeId, TypeKind};
@@ -119,6 +121,7 @@ impl FuncBuilder<'_> {
         at: NodeId,
         have: &HirType,
         ty: TypeId,
+        gap: &mut Gap,
     ) -> Result<Plan, String> {
         let mut direct = Planning::new(at, false, FxHashSet::default());
         let planned = self
@@ -126,6 +129,16 @@ impl FuncBuilder<'_> {
             .and_then(|plan| self.json_told_apart(&direct).map(|()| plan));
         match planned {
             Ok(plan) => {
+                if let Gap::Fixed(width) = *gap
+                    && let Some((plan, writers)) =
+                        indent::specialize(&plan, width, &direct.writers, at)
+                {
+                    for writer in writers {
+                        self.request_json_writer(writer);
+                    }
+                    *gap = Gap::Compact;
+                    return Ok(plan);
+                }
                 self.commit_json(at, direct);
                 return Ok(plan);
             }
@@ -172,9 +185,18 @@ impl FuncBuilder<'_> {
 
     fn commit_json(&mut self, site: NodeId, planning: Planning) {
         for (name, shape) in planning.writers {
-            if !self.json_writers.iter().any(|writer| writer.name == name) {
-                self.json_writers.push(Writer { name, shape, site });
-            }
+            self.request_json_writer(Writer {
+                name,
+                shape,
+                site,
+                specialization: None,
+            });
+        }
+    }
+
+    fn request_json_writer(&mut self, writer: Writer) {
+        if !self.json_writers.iter().any(|had| had.name == writer.name) {
+            self.json_writers.push(writer);
         }
     }
 

@@ -366,7 +366,8 @@ pub struct Arrivals {
     /// The writers `JSON.stringify` calls, one per type. See [`json::Writer`].
     json_writers: Vec<json::Writer>,
     /// Generated array writers whose slot type can widen after lowering.
-    json_narrow_array_writers: Vec<String>,
+    /// A specialized symbol also names its original writer.
+    json_narrow_array_writers: rustc_hash::FxHashMap<String, Option<String>>,
     /// The readers a typed `JSON.parse` calls, one per type. See
     /// [`json_parse::Reader`].
     json_readers: Vec<json_parse::Reader>,

@@ -18,7 +18,7 @@
 //! compared with the open ones as it is entered, as V8 does.
 
 use super::{
-    Cx, Held, HirType, Lowered, ManagedType, Named, Plan, STRING, Shape, Undefined, Value,
+    Cx, Held, HirType, Lowered, ManagedType, Named, Plan, STRING, Shape, Undefined, Value, Wrote,
     json_param,
 };
 use crate::hir::lower::{
@@ -413,6 +413,7 @@ impl FuncBuilder<'_> {
         let cx = |walk: ValueId| Cx {
             origin: origin.clone(),
             walk: Some(walk),
+            indent: None,
         };
         match part {
             Part::Any => {
@@ -725,15 +726,10 @@ impl FuncBuilder<'_> {
         );
 
         self.switch_to(written);
-        let separated = self.json_either(
-            head_out,
-            wrote,
-            cx,
-            |this, out| this.json_text(out, ",", cx),
-            |_, out| out,
-        );
+        let separated = self.json_key(head_out, &mut String::new(), Wrote::Flag(wrote), "", cx);
         let quoted = self.json_write(separated, key, &Value::String, cx);
-        let keyed = self.json_text(quoted, ":", cx);
+        let colon = if cx.indent.is_some() { ": " } else { ":" };
+        let keyed = self.json_text(quoted, colon, cx);
         if element.nests() {
             self.json_at(erased_key, cx);
         }
@@ -742,7 +738,7 @@ impl FuncBuilder<'_> {
         self.json_jump(head, vec![after, next, something]);
 
         self.switch_to(done);
-        self.json_text(head_out, "}", cx)
+        self.json_close(head_out, &mut String::new(), Wrote::Flag(wrote), '}', cx)
     }
 
     /// Go to `skipped` where `value`, a table's entry, is one an object omits,

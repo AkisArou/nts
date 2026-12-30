@@ -39,9 +39,12 @@ walk (`json/walk.rs`), which joins the same writers:
 - a value no type asks this of pays nothing: a writer that meets no erased and
   no recursive value takes no such array.
 
-**An indent** (`JSON.stringify(x, null, 2)`) opens up the compact text in one
-runtime pass (`nts_json_indent`): the grammar alone places every line break, so
-the writers know nothing of it.
+**A fixed numeric indent** (`JSON.stringify(x, null, 2)`) specializes the
+typed writers for the gap and the container depth. Their literals carry the
+line breaks, spaces and quoted keys together. Empty containers stay on one
+line, including objects whose members were all omitted. Computed gaps, string
+gaps, values requiring the walk, and types beyond the specialization's depth
+bound use the compact writers and the runtime formatter (`nts_json_indent`).
 
 **Refused by name,** in the program or, where only the value says so, when the
 writer meets it: a replacer, `toJSON` and with it `Date`, a getter, and an
