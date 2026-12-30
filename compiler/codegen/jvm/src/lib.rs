@@ -50,6 +50,7 @@ mod fuse;
 pub mod generated_members;
 mod guarded_members;
 pub mod hierarchy;
+mod literal_data;
 mod member_identity;
 mod member_pairs;
 mod optional;
@@ -343,6 +344,7 @@ fn emit_program(
     let plan = widen::plan(package, program);
     let mut declined: Vec<(&nts_core::hir::Func, Diagnostic)> = Vec::new();
     let mut regexp_matchers = BTreeSet::new();
+    let mut literal_classes = Vec::new();
     // An alias or namespace can publish a function whose own declaration has
     // no export modifier. Preserve those entries using the recorded surface.
 
@@ -371,7 +373,13 @@ fn emit_program(
             templates,
             &mut regexp_matchers,
         ) {
-            Ok((name, signature, rendered)) => {
+            Ok(Rendered {
+                name,
+                signature,
+                body,
+                literals,
+            }) => {
+                literal_classes.extend(literals);
                 // javac cannot reference synthetic methods, while generated
                 // bytecode can. Public free functions keep their source entry;
                 // member_forwarders publishes instance methods on their class.
@@ -395,7 +403,7 @@ fn emit_program(
                     access,
                     &name,
                     &signature,
-                    rendered,
+                    body,
                     &mut pool,
                 ) {
                     // The implementation was published; only its Java entry
@@ -500,6 +508,7 @@ fn emit_program(
         }
     };
     published.extend(matchers);
+    published.extend(literal_classes);
     match member_pairs::attribute(program, published.classes(), &builder) {
         Ok(attribute) => builder
             .attributes
@@ -1928,6 +1937,13 @@ fn object_class(
     })
 }
 
+struct Rendered {
+    name: String,
+    signature: String,
+    body: nts_jvm_emitter::Body,
+    literals: Vec<Class>,
+}
+
 fn render(
     package: &str,
     program: &JvmProgram<'_>,
@@ -1936,14 +1952,20 @@ fn render(
     pool: &mut Pool,
     templates: bool,
     regexp_matchers: &mut BTreeSet<usize>,
-) -> Result<(String, String, nts_jvm_emitter::Body), body::Declined> {
+) -> Result<Rendered, body::Declined> {
     pool.transaction(|pool| {
         let emitter = body::Emitter::new(package, program, func, plan, templates)?;
         let signature = body::signature(package, program, func)
             .ok_or_else(|| body::refuse(func, "a signature with no representation"))?;
-        let (rendered, matchers) = emitter.emit(pool)?;
+        let literals = literal_data::classes(&emitter)?;
+        let (body, matchers) = emitter.emit(pool)?;
         regexp_matchers.extend(matchers);
-        Ok((body::method_name(&func.name), signature, rendered))
+        Ok(Rendered {
+            name: body::method_name(&func.name),
+            signature,
+            body,
+            literals,
+        })
     })
 }
 

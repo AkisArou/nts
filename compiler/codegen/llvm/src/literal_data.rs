@@ -1,0 +1,184 @@
+//! Typed LLVM builders for the shared literal construction plan.
+
+use super::{Emission, Operand, Platform, Site, array_descriptor, array_element, global, ty_of};
+use nts_core::hir::layout::ELEMENTS_OFFSET;
+use nts_core::hir::literal_data::{Array, Item, NumberData, Plan};
+use nts_core::hir::{Func, HirType, ValueId};
+use nts_diagnostics::Diagnostic;
+use std::fmt::Write as _;
+
+pub(super) fn symbol(program: &Emission<'_>, func: &Func, root: ValueId) -> String {
+    global(&format!(
+        "__nts_literal_{}_{}",
+        program.source_symbols.function(&func.name),
+        root.0,
+    ))
+}
+
+pub(super) fn builder(
+    out: &mut String,
+    program: &Emission<'_>,
+    func: &Func,
+    platform: Platform,
+    plan: &Plan,
+) -> Result<(), Diagnostic> {
+    let name = symbol(program, func, plan.root);
+    if !plan.data.is_empty() {
+        let _ = write!(
+            out,
+            "{name}.data = private unnamed_addr constant [{} x i8] c\"",
+            plan.data.len()
+        );
+        for &byte in &plan.data {
+            match byte {
+                b'"' | b'\\' | 0..=31 | 127..=255 => {
+                    let _ = write!(out, "\\{byte:02X}");
+                }
+                _ => out.push(char::from(byte)),
+            }
+        }
+        out.push_str("\"\n");
+    }
+    let _ = writeln!(
+        out,
+        "define internal ptr {name}() noinline nounwind {{\nentry:"
+    );
+    if !plan.data.is_empty() {
+        let _ = writeln!(
+            out,
+            "  %cursor = alloca ptr\n  store ptr {name}.data, ptr %cursor"
+        );
+    }
+    let mut body = Builder {
+        out,
+        program,
+        func,
+        platform,
+    };
+    body.array(&plan.array, "entry")?;
+    let _ = writeln!(body.out, "  ret ptr %a{}\n}}\n", plan.array.sample.0);
+    Ok(())
+}
+
+struct Builder<'a, 'p> {
+    out: &'a mut String,
+    program: &'a Emission<'p>,
+    func: &'a Func,
+    platform: Platform,
+}
+
+impl Builder<'_, '_> {
+    fn array(&mut self, plan: &Array, from: &str) -> Result<String, Diagnostic> {
+        let branch = format!("a{}", plan.sample.0);
+        let array = format!("%{branch}");
+        let length = self.length(plan.fixed_length, &branch);
+        let destination = array_element(self.func, plan.sample)?;
+        let descriptor = array_descriptor(self.program, &self.program.cycle_graph, destination);
+        let allocate = super::runtime_call::call(
+            Site::function(self.func),
+            self.platform,
+            "nts_array_new",
+            &[
+                Operand::new("ptr", descriptor),
+                Operand::new("double", length),
+            ],
+        )?;
+        let _ = writeln!(self.out, "  {array} = {allocate}");
+        let Some(item) = &plan.item else {
+            return Ok(from.to_owned());
+        };
+        let element = ty_of(destination, self.func)?;
+        let _ = writeln!(
+            self.out,
+            "  {array}.slot = getelementptr i8, ptr {array}, i64 {ELEMENTS_OFFSET}\n  \
+             {array}.items = load ptr, ptr {array}.slot\n  \
+             br label %{branch}.head\n{branch}.head:\n  \
+             {array}.i = phi i64 [0, %{from}], [{array}.i.next, %{branch}.next]\n  \
+             {array}.more = icmp ult i64 {array}.i, {}\n  \
+             br i1 {array}.more, label %{branch}.item, label %{branch}.end\n{branch}.item:",
+            plan.fixed_length
+                .map_or_else(|| format!("{array}.count"), |length| length.to_string())
+        );
+        let value = match item {
+            Item::Array(child) => {
+                self.array(child, &format!("{branch}.item"))?;
+                format!("%a{}", child.sample.0)
+            }
+            Item::Number(encoding) => self.number(&branch, destination, *encoding)?,
+        };
+        let _ = writeln!(
+            self.out,
+            "  {array}.at = getelementptr inbounds {element}, ptr {array}.items, i64 {array}.i\n  \
+             store {element} {value}, ptr {array}.at\n  \
+             br label %{branch}.next\n{branch}.next:\n  \
+             {array}.i.next = add nuw i64 {array}.i, 1\n  \
+             br label %{branch}.head\n{branch}.end:"
+        );
+        Ok(format!("{branch}.end"))
+    }
+
+    fn length(&mut self, fixed: Option<u32>, branch: &str) -> String {
+        if let Some(length) = fixed {
+            return format!("{length}.0");
+        }
+        let bits = self.read(&format!("{branch}.length"), 4, "i32");
+        let _ = writeln!(
+            self.out,
+            "  %{branch}.count = zext i32 {bits} to i64\n  \
+             %{branch}.count.f64 = uitofp i32 {bits} to double"
+        );
+        format!("%{branch}.count.f64")
+    }
+
+    fn read(&mut self, id: &str, bytes: u8, ty: &str) -> String {
+        let _ = writeln!(
+            self.out,
+            "  %{id}.read = load ptr, ptr %cursor\n  \
+             %{id}.value = load {ty}, ptr %{id}.read, align 1\n  \
+             %{id}.advance = getelementptr inbounds i8, ptr %{id}.read, i64 {bytes}\n  \
+             store ptr %{id}.advance, ptr %cursor"
+        );
+        format!("%{id}.value")
+    }
+
+    fn number(
+        &mut self,
+        id: &str,
+        destination: &HirType,
+        encoding: NumberData,
+    ) -> Result<String, Diagnostic> {
+        let ty = ty_of(destination, self.func)?;
+        let id = format!("{id}.number");
+        let (raw, value, conversion) = match encoding {
+            NumberData::Float => {
+                let value = self.read(&id, 8, "double");
+                if ty == "double" {
+                    return Ok(value);
+                }
+                ("double".to_owned(), value, "fptrunc")
+            }
+            NumberData::Integer { bytes, signed } => {
+                let bits = bytes * 8;
+                let raw = format!("i{bits}");
+                let value = self.read(&id, bytes, &raw);
+                if raw == ty {
+                    return Ok(value);
+                }
+                (raw, value, integer_conversion(destination, bits, signed))
+            }
+        };
+        let answer = format!("%{id}.cast");
+        let _ = writeln!(self.out, "  {answer} = {conversion} {raw} {value} to {ty}");
+        Ok(answer)
+    }
+}
+
+fn integer_conversion(destination: &HirType, bits: u8, signed: bool) -> &'static str {
+    match destination {
+        HirType::Int { bits: target, .. } if *target < bits => "trunc",
+        HirType::Int { .. } if signed => "sext",
+        HirType::Int { .. } => "zext",
+        HirType::Float { .. } if signed => "sitofp",
+        _ => "uitofp",
+    }
+}

@@ -5,12 +5,13 @@ use super::operations::emit_op;
 #[cfg(doc)]
 use super::program::emit;
 use super::types::{c_type_of, return_c_type};
-use super::{concat, dispatch_abi};
+use super::{concat, dispatch_abi, literal_data};
 use nts_codegen_common::literals::Pool as Literals;
 use nts_codegen_common::publication::object_type_name;
 use nts_codegen_common::release::TypedReleases;
 use nts_codegen_common::string_concat::ColdCopies;
 use nts_codegen_common::{CodeWriter, Copy, block_order, destruct};
+use nts_core::hir::literal_data::Plans;
 use nts_core::hir::native::NativeAbi;
 use nts_core::hir::string_units::FuncViews;
 use nts_core::hir::{BlockId, Func, HirType, OpKind, Terminator, ValueId};
@@ -74,11 +75,15 @@ fn operands_in_c(func: &Func, op: &nts_core::hir::Op) -> Vec<ValueId> {
 fn values_read(
     func: &Func,
     views: Option<&nts_core::hir::array_storage::FuncViews>,
+    literal_data: &Plans,
 ) -> rustc_hash::FxHashSet<ValueId> {
     let mut read = rustc_hash::FxHashSet::default();
     for block in &func.blocks {
         read.extend(nts_core::hir::operands_of_terminator(&block.terminator));
         for &value in &block.ops {
+            if literal_data.omitted(value) || literal_data.root(value).is_some() {
+                continue;
+            }
             let op = &func.values[value.0 as usize];
             let mut operands = operands_in_c(func, op);
             if let OpKind::ArrayGet {
@@ -247,6 +252,11 @@ impl<'e, 'p> BodyEmitter<'e, 'p> {
     ) -> Result<(String, CodeWriter, BodyUses), Diagnostic> {
         let mut body = CodeWriter::new();
         let body_literals = self.literals.for_body(&func.name);
+        let literal_data = if self.program.census.is_none() {
+            Plans::select(func, |_| true)
+        } else {
+            Plans::default()
+        };
         let context = Context {
             program: self.program,
             layouts: &self.layouts,
@@ -254,9 +264,10 @@ impl<'e, 'p> BodyEmitter<'e, 'p> {
             typed: self.typed,
             abi: self.abi,
             literals: &body_literals,
+            literal_data: &literal_data,
             templates: self.templates,
             enters: self.enters,
-            read: values_read(func, array_views),
+            read: values_read(func, array_views, &literal_data),
             string_views,
             array_views,
             retained,
@@ -388,6 +399,7 @@ fn emit_func(
     let signature = signature(context.program, func)?;
     let cold_copies = ColdCopies::new(func);
     concat::emit_wrappers(writer, func, context, &cold_copies);
+    literal_data::builders(writer, func, context)?;
     writer.line(&func.origin, format!("{signature} {{"));
     // A library's export is a host's entry: the host can call it before any
     // constructor of the library or the runtime has run, on any thread.
@@ -448,20 +460,22 @@ fn emit_body(
     // reads in C is not emitted at all (`operands_in_c`), and neither is a load
     // a storage view leaves unread (`values_read`).
     declared.retain(|value| {
-        read.contains(value)
-            || !matches!(
-                func.values[value.0 as usize].kind,
-                OpKind::ClosureStatic
-                    | OpKind::DispatchSlot(_)
-                    | OpKind::FieldGet { .. }
-                    | OpKind::GlobalGet(_)
-                    | OpKind::Call { .. }
-                    | OpKind::NativeMalloc { .. }
-                    | OpKind::ArrayGet { .. }
-                    | OpKind::Convert(_)
-                    | OpKind::NativeStringView { .. }
-                    | OpKind::RefusedString
-            )
+        !context.literal_data.omitted(*value)
+            && (read.contains(value)
+                || (context.literal_data.root(*value).is_none()
+                    && !matches!(
+                        func.values[value.0 as usize].kind,
+                        OpKind::ClosureStatic
+                            | OpKind::DispatchSlot(_)
+                            | OpKind::FieldGet { .. }
+                            | OpKind::GlobalGet(_)
+                            | OpKind::Call { .. }
+                            | OpKind::NativeMalloc { .. }
+                            | OpKind::ArrayGet { .. }
+                            | OpKind::Convert(_)
+                            | OpKind::NativeStringView { .. }
+                            | OpKind::RefusedString
+                    )))
     });
 
     // A parameter nothing reads is an error under -Werror, and constant folding
@@ -697,6 +711,13 @@ fn emit_block(
 
     let mut suspension_slots = FrameSlots::default();
     for &value in &record.ops {
+        if context.literal_data.omitted(value) {
+            continue;
+        }
+        if context.literal_data.root(value).is_some() {
+            literal_data::construct(writer, func, value, context);
+            continue;
+        }
         if cold_copies.moved(value) {
             continue;
         }

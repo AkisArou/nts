@@ -195,7 +195,7 @@ fn elements_of(
     }
 }
 
-fn element_type(
+pub(super) fn element_type(
     program: &Emission<'_>,
     array: &HirType,
     origin: &Origin,

@@ -485,6 +485,7 @@ pub struct Emitter<'a> {
     /// spelling; see [`types::Shape`].
     pub(crate) shape: types::Shape<'a>,
     pub(crate) func: &'a Func,
+    pub(crate) literal_data: nts_core::hir::literal_data::Plans,
     /// Slot per value. `None` for a value nothing reads.
     pub(crate) slots: Vec<Option<u16>>,
     pub(crate) locals: Vec<VType>,
@@ -547,6 +548,9 @@ impl<'a> Emitter<'a> {
         let mut param_flags = Vec::new();
         let mut array_parameter_casts = Vec::new();
         let shape = types::Shape::packaged(program, package);
+        let literal_data = nts_core::hir::literal_data::Plans::select(func, |plan| {
+            crate::literal_data::fits(shape, func, plan)
+        });
 
         // Parameters occupy the first slots, in order, whether or not the body
         // reads them: the JVM places arguments there and a gap would shift
@@ -610,7 +614,13 @@ impl<'a> Emitter<'a> {
         for &block in &order {
             let block = &func.blocks[block.0 as usize];
             wanted.extend(block.params.iter().copied());
-            wanted.extend(block.ops.iter().copied());
+            wanted.extend(
+                block
+                    .ops
+                    .iter()
+                    .copied()
+                    .filter(|&value| !literal_data.omitted(value)),
+            );
         }
         for value in wanted {
             let at = value.0 as usize;
@@ -693,6 +703,9 @@ impl<'a> Emitter<'a> {
             let mut read: Vec<ValueId> = block
                 .ops
                 .iter()
+                .filter(|&&value| {
+                    !literal_data.omitted(value) && literal_data.root(value).is_none()
+                })
                 .flat_map(|&value| nts_core::hir::operands_of(&func.values[value.0 as usize].kind))
                 .collect();
             read.extend(nts_core::hir::operands_of_terminator(&block.terminator));
@@ -718,6 +731,7 @@ impl<'a> Emitter<'a> {
             program,
             shape,
             func,
+            literal_data,
             slots,
             locals,
             array_parameter_casts,

@@ -107,7 +107,7 @@ pub(crate) struct Test {
 /// The one conversion instruction between two computational kinds, or none when
 /// they are already the same. `None` means there is no such instruction --
 /// which is every case involving a reference.
-fn convert_kind(
+pub(crate) fn convert_kind(
     code: &mut Code,
     origin: &nts_semantic_schema::Origin,
     from: Kind,
@@ -1939,6 +1939,13 @@ impl Emitter<'_> {
         let fused = self.fusable(&ops, &terminator);
 
         for &value in &ops {
+            if self.literal_data.omitted(value) {
+                continue;
+            }
+            if self.literal_data.root(value).is_some() {
+                crate::literal_data::construct(self, code, pool, value)?;
+                continue;
+            }
             if Some(value) == fused {
                 continue;
             }
@@ -4113,7 +4120,7 @@ impl Emitter<'_> {
     }
 
     /// The wrapper class for a growable array, by its element type.
-    fn growable_class(&self, ty: &HirType) -> Result<String, Diagnostic> {
+    pub(crate) fn growable_class(&self, ty: &HirType) -> Result<String, Diagnostic> {
         let HirType::Managed(ManagedType::Array(element)) = ty else {
             return Err(refuse(
                 self.func,
@@ -4136,7 +4143,7 @@ impl Emitter<'_> {
     /// and an `i32` fits a `double` exactly -- so the element converts on the
     /// way in and back on the way out, which is the both-ends rule these arms
     /// keep everywhere else.
-    fn growable_element(&self, ty: &HirType) -> Result<(String, Kind), Diagnostic> {
+    pub(crate) fn growable_element(&self, ty: &HirType) -> Result<(String, Kind), Diagnostic> {
         let HirType::Managed(ManagedType::Array(element)) = ty else {
             return Err(refuse(
                 self.func,
@@ -5623,7 +5630,7 @@ impl Emitter<'_> {
     }
 
     /// The descriptor of what an array holds.
-    fn element_descriptor(&self, ty: &HirType) -> Result<String, Diagnostic> {
+    pub(crate) fn element_descriptor(&self, ty: &HirType) -> Result<String, Diagnostic> {
         let HirType::Managed(ManagedType::Array(element)) = ty else {
             return Err(refuse(
                 self.func,

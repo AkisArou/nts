@@ -26,6 +26,7 @@ mod gobject;
 mod header;
 mod launcher;
 mod layouts;
+mod literal_data;
 mod literals;
 mod memory;
 mod native;

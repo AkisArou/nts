@@ -68,6 +68,7 @@ mod interface_identities;
 pub mod interprocedural;
 pub mod layout;
 pub mod linearize;
+pub mod literal_data;
 pub mod liveness;
 pub mod loops;
 mod member_key;

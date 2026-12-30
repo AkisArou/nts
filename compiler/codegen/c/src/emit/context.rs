@@ -224,6 +224,7 @@ pub(super) struct Context<'a> {
     /// The target's C ABI, which decides every size and offset emitted.
     pub(super) abi: NativeAbi,
     pub(super) literals: &'a Literals,
+    pub(super) literal_data: &'a nts_core::hir::literal_data::Plans,
     pub(super) templates: bool,
     /// Whether the product's exports enter through its start
     /// ([`nts_codegen_common::product::Product::enters`]).

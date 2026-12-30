@@ -70,6 +70,9 @@ mod exported_closure_values;
 #[path = "literal_assertions.rs"]
 mod literal_assertions;
 
+#[path = "literal_data.rs"]
+mod literal_data;
+
 #[path = "native.rs"]
 mod native;
 

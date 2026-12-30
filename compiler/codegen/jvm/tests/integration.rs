@@ -109,6 +109,9 @@ mod inherited_faces;
 #[path = "intrinsics.rs"]
 mod intrinsics;
 
+#[path = "literal_data.rs"]
+mod literal_data;
+
 #[path = "java_surface.rs"]
 mod java_surface;
 

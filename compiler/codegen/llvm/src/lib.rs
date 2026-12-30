@@ -49,6 +49,7 @@ mod gobject;
 /// Product support declarations checked by the runtime-call constructor.
 pub use gobject::SUPPORT_SIGNATURES as GOBJECT_SUPPORT_SIGNATURES;
 mod indirect;
+mod literal_data;
 mod native;
 mod nested_indices;
 mod objc;
@@ -2558,6 +2559,30 @@ fn element_tag(ty: &HirType) -> String {
             signed: false,
         } => format!("u{bits}"),
         other => format!("{other:?}"),
+    }
+}
+
+fn array_descriptor(
+    program: &Emission<'_>,
+    cycles: &nts_core::hir::Cycles,
+    element: &HirType,
+) -> String {
+    if let Some(at) = typed_array_element(program, element) {
+        typed_array_descriptor(&program.layouts[at])
+    } else if element.is_managed() {
+        // The acyclic twin is never buffered. See `Cycles::array`.
+        if cycles.array(element) {
+            "@nts_desc_ref".to_owned()
+        } else {
+            "@nts_desc_ref_acyclic".to_owned()
+        }
+    } else if let Some(counting) = nts_codegen_common::counting::counted_element(element) {
+        format!(
+            "@{}",
+            nts_codegen_common::counting::array_descriptor_name(&counting)
+        )
+    } else {
+        format!("@nts_desc_arr_{}", element_tag(element))
     }
 }
 
@@ -5141,6 +5166,14 @@ fn function(
     let rebased = nested.rewrite(func);
     let func = rebased.as_ref();
     let mut out = String::new();
+    let literal_data = if program.census.is_none() {
+        nts_core::hir::literal_data::Plans::select(func, |_| true)
+    } else {
+        nts_core::hir::literal_data::Plans::default()
+    };
+    for plan in &literal_data.sites {
+        literal_data::builder(&mut out, program, func, platform, plan)?;
+    }
     let mut returns = return_ty_of(&func.return_type, func)?.to_owned();
     let mut params = Vec::new();
     // An erased parameter arrives as two scalars and is put back together at
@@ -5269,6 +5302,19 @@ fn function(
         let mut lines = Vec::new();
         let mut suspension_slots = Vec::new();
         for &value in &block.ops {
+            if literal_data.omitted(value) {
+                continue;
+            }
+            if literal_data.root(value).is_some() {
+                let callee = DirectCallee::global(
+                    Site::function(func),
+                    platform,
+                    literal_data::symbol(program, func, value),
+                )?;
+                let call = runtime_call::direct("ptr", &callee, "");
+                lines.push(format!("{} = {call}", name(value)));
+                continue;
+            }
             let line = if let Some(line) = nested.operation(func, value) {
                 line?
             } else {
@@ -6277,23 +6323,7 @@ fn allocation(
                 (true, true) => "@nts_array_new_in",
                 (false, true) => "@nts_array_new_uninitialized_in",
             };
-            let descriptor = if let Some(at) = typed_array_element(program, element) {
-                typed_array_descriptor(&program.layouts[at])
-            } else if element.is_managed() {
-                // The acyclic twin is never buffered. See `Cycles::array`.
-                if cycles.array(element) {
-                    "@nts_desc_ref".to_owned()
-                } else {
-                    "@nts_desc_ref_acyclic".to_owned()
-                }
-            } else if let Some(counting) = nts_codegen_common::counting::counted_element(element) {
-                format!(
-                    "@{}",
-                    nts_codegen_common::counting::array_descriptor_name(&counting)
-                )
-            } else {
-                format!("@nts_desc_arr_{}", element_tag(element))
-            };
+            let descriptor = array_descriptor(program, cycles, element);
             let mut before = Vec::new();
             let mut operands: Vec<Operand<'_>> = region
                 .iter()
