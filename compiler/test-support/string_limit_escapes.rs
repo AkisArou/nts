@@ -125,6 +125,8 @@ arrayText false 7
 arrayText true Invalid string length
 consoleLine false written
 consoleLine true Invalid string length
+refusedBeforeAYield false 6
+refusedBeforeAYield true true Invalid string length
 Invalid string length,Invalid string length,Invalid string length,Invalid string length,Invalid string length,Invalid string length,Invalid string length,Invalid string length,1
 3,3,3,3,3,4,3,3,1";
 

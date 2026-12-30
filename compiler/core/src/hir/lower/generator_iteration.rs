@@ -282,7 +282,7 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         if raises {
-            if direct {
+            if direct && !self.iterators.generator_request(at) {
                 self.emit_the_raise_test(origin);
             } else {
                 self.implicit_raise_test(at, origin)?;
@@ -363,19 +363,22 @@ impl FuncBuilder<'_> {
         let declared = self.generator_declared(frame).unwrap_or(frame);
         let asynchronous =
             abstract_generator_kind(self.snapshot, declared) == Some(GeneratorKind::Async);
+        let carries = !asynchronous
+            && (self.raises
+                || self.a_try_in_this_function_would_catch()
+                || self.a_walk_closed_from_here_runs_code()
+                || self.async_body.is_some()
+                || (!walking && self.async_result.is_some()));
         let (resume, raises) = if let Some(name) = made_here {
-            let raises = !without_the_raising_suffix(&name).1.is_empty();
-            (
-                Callee::Direct(crate::hir::suspend::resume_name(&name)),
-                raises,
-            )
+            self.direct_generator_resumption(
+                sequence,
+                frame,
+                &name,
+                !walking && !asynchronous,
+                carries,
+            )?
         } else {
-            let raises = !asynchronous
-                && (self.raises
-                    || self.a_try_in_this_function_would_catch()
-                    || self.a_walk_closed_from_here_runs_code()
-                    || self.async_body.is_some())
-                && self.generator_walk_raises(sequence, declared, walking)?;
+            let raises = carries && self.generator_family_raises(sequence, declared)?;
             let mut resume = self.generator_dispatch(sequence, declared)?;
             if raises {
                 let Callee::Virtual { slot, declared } = &mut resume else {
@@ -416,32 +419,72 @@ impl FuncBuilder<'_> {
         })
     }
 
-    fn generator_walk_raises(
+    fn direct_generator_resumption(
         &self,
         at: NodeId,
-        declared: TypeId,
-        walking: bool,
-    ) -> Result<bool, Diagnostic> {
-        let Some(targets) = self
-            .iterators
-            .generator_targets(declared)
-            .filter(|_| walking)
+        frame: TypeId,
+        name: &str,
+        written: bool,
+        carries: bool,
+    ) -> Result<(Callee, bool), Diagnostic> {
+        let (ordinary, suffix) = without_the_raising_suffix(name);
+        let raises = if written {
+            // The call that made the frame may have had a different handler.
+            carries && (!suffix.is_empty() || self.direct_generator_raises(at, frame)?)
+        } else {
+            !suffix.is_empty()
+        };
+        let body = if raises && suffix.is_empty() {
+            format!("{ordinary}{}", super::RAISING_SUFFIX)
+        } else if raises {
+            name.to_owned()
+        } else {
+            ordinary.to_owned()
+        };
+        Ok((
+            Callee::Direct(crate::hir::suspend::resume_name(&body)),
+            raises,
+        ))
+    }
+
+    fn direct_generator_raises(&self, at: NodeId, frame: TypeId) -> Result<bool, Diagnostic> {
+        let Some(declaration) = self
+            .generators
+            .iter()
+            .find_map(|(&node, &index)| (generator_frame(index) == frame).then_some(node))
         else {
-            // Written calls and untracked frames use the ordinary selector.
+            return Ok(false);
+        };
+        let Some(symbol) = self
+            .name_node(declaration)
+            .and_then(|name| self.node(name).symbol)
+        else {
+            return Ok(false);
+        };
+        self.generator_body_raises(at, declaration, symbol.0)
+    }
+
+    fn generator_family_raises(&self, at: NodeId, declared: TypeId) -> Result<bool, Diagnostic> {
+        let Some(targets) = self.iterators.generator_targets(declared) else {
             self.check_untracked_generator_step(at)?;
             return Ok(false);
         };
         let mut raises = false;
         for target in targets {
-            if !self.throwing.contains(&target.symbol) {
-                continue;
-            }
-            if !self.raising.contains(&target.declaration) {
-                return Err(
-                    self.unsupported(at, "a generator whose raising resumption is unavailable")
-                );
-            }
-            raises = true;
+            raises |= self.generator_body_raises(at, target.declaration, target.symbol)?;
+        }
+        Ok(raises)
+    }
+
+    fn generator_body_raises(
+        &self,
+        at: NodeId,
+        body: NodeId,
+        symbol: u32,
+    ) -> Result<bool, Diagnostic> {
+        let raises = self.throwing.contains(&symbol);
+        if raises && !self.raising.contains(&body) {
+            return Err(self.unsupported(at, "a generator whose raising resumption is unavailable"));
         }
         Ok(raises)
     }
@@ -557,8 +600,11 @@ impl FuncBuilder<'_> {
         // type the snapshot has never heard of, so `const g = upto(n);
         // g.next()` refused with `an object type that is not in the snapshot`.
         let Walk::Generator {
-            resume, element, ..
-        } = self.generator_resumption(member, frame, false)?
+            resume,
+            element,
+            raises,
+            ..
+        } = self.generator_resumption(id, frame, false)?
         else {
             return Err(self.unsupported(id, "a generator whose walk is not a frame"));
         };
@@ -571,20 +617,7 @@ impl FuncBuilder<'_> {
         }
 
         let origin = self.origin(member);
-        // **The resumption answers `done`, not "produced a value".** Taken from
-        // `walk_condition`, which runs a generator loop while `!at` where `at`
-        // is exactly this call's result -- so a `Not` here inverts it. The
-        // emitted resumption agrees: it sets the frame's state to `-1` and
-        // returns `true` on the path that finishes.
-        let done = self.push(
-            OpKind::Call {
-                callee: resume,
-                args: vec![frame],
-                frame: None,
-            },
-            HirType::Bool,
-            origin.clone(),
-        );
+        let done = self.resume_generator(id, frame, resume, raises, &origin)?;
         // **The same fact `begin_generator` refuses, said at the call.** That
         // refusal fires while lowering the *generator*; this is a different
         // function, and `generator_element` answers from the type argument
@@ -805,7 +838,7 @@ impl FuncBuilder<'_> {
         if arguments.len() > 1 {
             return Err(self.unsupported(id, "a `return()` with more than one argument"));
         }
-        let walk = self.generator_resumption(member, frame, false)?;
+        let walk = self.generator_resumption(id, frame, false)?;
         let Some(close) = Self::generator_close_of(&walk, id) else {
             return Err(self.unsupported(id, "a `return()` on a value that is not a generator"));
         };

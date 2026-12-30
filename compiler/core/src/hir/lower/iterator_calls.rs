@@ -118,6 +118,7 @@ pub(super) struct Plan {
     sites: FxHashMap<NodeId, Site>,
     generator_families: FxHashMap<TypeId, GeneratorFamily>,
     generator_steps: FxHashMap<NodeId, TypeId>,
+    generator_requests: FxHashMap<NodeId, (TypeId, Option<NodeId>)>,
     generator_close_guards: FxHashSet<NodeId>,
     methods: FxHashMap<(TypeId, super::MemberKey), Option<Rc<Method>>>,
     /// Written iterator result types consumed by `AsyncFromSyncIterator`.
@@ -132,7 +133,9 @@ impl Plan {
         for at in 0..probe.snapshot.nodes.len() {
             let Ok(at) = u32::try_from(at) else { break };
             let at = NodeId(at);
-            if !plan.generator_families.is_empty() && plan.record_generator_step(probe, at) {
+            if !plan.generator_families.is_empty()
+                && plan.record_generator_step(probe, generators, at)
+            {
                 continue;
             }
             let conversions = plan.conversion_methods(probe, at);
@@ -242,8 +245,14 @@ impl Plan {
         }
     }
 
-    fn record_generator_step(&mut self, probe: &FuncBuilder<'_>, at: NodeId) -> bool {
-        let Some(input) = input_of(probe, at) else {
+    fn record_generator_step(
+        &mut self,
+        probe: &FuncBuilder<'_>,
+        generators: &FxHashMap<NodeId, usize>,
+        at: NodeId,
+    ) -> bool {
+        let request = generator_request_receiver(probe, at);
+        let Some(input) = request.or_else(|| input_of(probe, at)) else {
             return false;
         };
         let (input, forced) = probe.sequence_source(input);
@@ -252,6 +261,16 @@ impl Plan {
         };
         if forced.is_some() || !self.generator_families.contains_key(&ty) {
             return false;
+        }
+        let constructor = probe
+            .snapshot
+            .call_targets
+            .get(&input)
+            .and_then(|target| target.callee)
+            .filter(|callee| generators.contains_key(callee));
+        if request.is_some() {
+            self.generator_requests.insert(at, (ty, constructor));
+            return true;
         }
         let Some(targets) = self.generator_targets(ty) else {
             return true;
@@ -288,17 +307,39 @@ impl Plan {
         self.generator_close_guards.contains(&at)
     }
 
+    pub(super) fn generator_request(&self, at: NodeId) -> bool {
+        self.generator_requests.contains_key(&at)
+    }
+
     /// An untracked body may raise, so its family cannot certify a raising dispatch.
     pub(super) fn generator_targets(&self, ty: TypeId) -> Option<&[Target]> {
         let family = self.generator_families.get(&ty)?;
         (!family.has_untracked_body).then_some(family.named.as_slice())
     }
 
-    fn generator_targets_at(&self, at: NodeId) -> &[Target] {
-        self.generator_steps
-            .get(&at)
-            .and_then(|&ty| self.generator_targets(ty))
+    fn generator_targets_at(&self, at: NodeId) -> impl Iterator<Item = &Target> {
+        let (targets, constructor) =
+            if let Some(&(ty, constructor)) = self.generator_requests.get(&at) {
+                let targets = if constructor.is_some() {
+                    self.generator_families
+                        .get(&ty)
+                        .map(|family| family.named.as_slice())
+                } else {
+                    self.generator_targets(ty)
+                };
+                (targets, constructor)
+            } else {
+                (
+                    self.generator_steps
+                        .get(&at)
+                        .and_then(|&ty| self.generator_targets(ty)),
+                    None,
+                )
+            };
+        targets
             .unwrap_or_default()
+            .iter()
+            .filter(move |target| constructor.is_none_or(|node| node == target.declaration))
     }
 
     pub(super) fn awaits_result(&self, ty: TypeId) -> bool {
@@ -414,6 +455,11 @@ impl Plan {
             .map(|target| target.declaration)
             .collect()
     }
+}
+
+fn generator_request_receiver(probe: &FuncBuilder<'_>, at: NodeId) -> Option<NodeId> {
+    let (receiver, key) = probe.member_access_key(probe.call_site(at)?.callee)?;
+    (key.is_name("next") || key.is_name("return")).then_some(receiver)
 }
 
 fn awaits_result(probe: &FuncBuilder<'_>, at: NodeId) -> bool {

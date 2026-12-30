@@ -372,13 +372,14 @@ pub fn provides(func: &Func) -> Option<String> {
 /// left containing `Await`, which nothing downstream accepts — the caller drops
 /// them, the way it drops any refused function.
 pub fn transform(program: &mut Program) -> Vec<Diagnostic> {
-    transform_with_sites(program, |_, _, _| {})
+    transform_with_sites(program, |_, _, _, _| {})
 }
 
 pub(super) fn transform_with_sites(
     program: &mut Program,
-    mut move_sites: impl FnMut(&str, &str, fn(ValueId) -> ValueId),
+    mut move_sites: impl FnMut(&str, &str, fn(ValueId) -> ValueId, bool),
 ) -> Vec<Diagnostic> {
+    share_generator_body(program, &mut move_sites);
     let mut refusals = Vec::new();
     let mut added: Vec<Func> = Vec::new();
     let mut layouts: Vec<Layout> = Vec::new();
@@ -418,7 +419,12 @@ pub(super) fn transform_with_sites(
                 resume,
                 layout,
             }) => {
-                move_sites(&program.funcs[index].name, &resume.name, resume_value);
+                move_sites(
+                    &program.funcs[index].name,
+                    &resume.name,
+                    resume_value,
+                    false,
+                );
                 if let Some(frame) = &program.funcs[index].frame {
                     program.generators.push(super::GeneratorResumption {
                         constructor: generator_constructor(&program.funcs[index]).to_owned(),
@@ -450,9 +456,10 @@ pub(super) fn transform_with_sites(
                 // carry identity, which `canonicalize_objects`' own comment records a wrong
                 // answer from (`new B() instanceof A` answering `true`).
                 //
-                // The ordinary copy contributes the layout. After splitting,
-                // fill_raising_resumptions adds any requested raising selector
-                // to that same layout.
+                // Both copies of a synchronous body use the same suspension
+                // points and spills. The first layout contributes the name
+                // and ordinary selector. Once split, fill_raising_resumptions
+                // adds any requested raising selector.
                 //
                 // Keyed on the id rather than on the name's suffix, because that is the
                 // invariant being kept; `function_copies` puts the plain copy first, so the
@@ -536,11 +543,8 @@ fn answer_for_frames(program: &mut Program, frames: &[Layout]) {
 /// set of dispatch selectors exist. Resolve it only if a surviving call uses it.
 pub(super) const RAISING_RESUME_PLACEHOLDER: u32 = u32::MAX;
 
-fn fill_raising_resumptions(program: &mut Program) {
-    let Some(ordinary_slot) = program.member_origins.generator_resume else {
-        return;
-    };
-    let requested: rustc_hash::FxHashSet<_> = program
+fn requested_resumptions(program: &Program) -> rustc_hash::FxHashSet<&str> {
+    program
         .funcs
         .iter()
         .flat_map(|func| {
@@ -557,9 +561,119 @@ fn fill_raising_resumptions(program: &mut Program) {
                         declared,
                     },
                 ..
-            } => Some(declared.clone()),
+            } => Some(declared.as_str()),
             _ => None,
         })
+        .collect()
+}
+
+/// A frame can be resumed first by an ordinary call and then by a call with
+/// a handler. Number its suspensions and assign its spills from one body.
+/// The two entries differ in what happens at an escaping throw.
+fn share_generator_body(
+    program: &mut Program,
+    copy_sites: &mut impl FnMut(&str, &str, fn(ValueId) -> ValueId, bool),
+) {
+    let pairs = generator_body_pairs(program);
+    for (ordinary, raising) in pairs {
+        let mut body = program.funcs[raising].clone();
+        let original = &mut program.funcs[ordinary];
+        copy_sites(&body.name, &original.name, |value| value, true);
+        body.name.clone_from(&original.name);
+        body.frame.clone_from(&original.frame);
+        body.exported = original.exported;
+        body.raises = false;
+        *original = body;
+    }
+}
+
+fn generator_body_pairs(program: &Program) -> Vec<(usize, usize)> {
+    let raising_bodies: Vec<_> = program
+        .funcs
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| body.raises && synchronous_generator(body))
+        .collect();
+    if raising_bodies.is_empty() {
+        return Vec::new();
+    }
+    let requested = requested_resumptions(program);
+    let direct = directly_requested_raising_resumptions(program);
+    let families: rustc_hash::FxHashSet<_> = program
+        .layouts
+        .iter()
+        .filter(|layout| {
+            program
+                .member_origins
+                .generator_resume
+                .and_then(|slot| layout.methods.get(&slot))
+                .is_some_and(|ordinary| {
+                    requested
+                        .contains(format!("{ordinary}{}", super::lower::RAISING_SUFFIX).as_str())
+                })
+        })
+        .flat_map(|layout| layout.types.iter().copied())
+        .collect();
+    let ordinary: rustc_hash::FxHashMap<_, _> = program
+        .funcs
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| synchronous_generator(body) && !body.raises)
+        .map(|(index, body)| (body.name.as_str(), index))
+        .collect();
+    raising_bodies
+        .into_iter()
+        .filter_map(|(raising, body)| {
+            let frame = body.frame.as_ref()?;
+            if !families.contains(&frame.declared)
+                && !direct.contains(resume_name(generator_constructor(body)).as_str())
+            {
+                return None;
+            }
+            let name = body.name.strip_suffix(super::lower::RAISING_SUFFIX)?;
+            let ordinary = *ordinary.get(name)?;
+            Some((ordinary, raising))
+        })
+        .collect()
+}
+
+fn synchronous_generator(body: &Func) -> bool {
+    body.frame
+        .as_ref()
+        .is_some_and(|frame| frame.kind == super::GeneratorKind::Sync)
+}
+
+fn directly_requested_raising_resumptions(program: &Program) -> rustc_hash::FxHashSet<&str> {
+    program
+        .funcs
+        .iter()
+        .flat_map(|func| {
+            func.blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .map(|id| &func.values[id.0 as usize])
+        })
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                callee: Callee::Direct(name),
+                ..
+            } if resumed_function(name)
+                .is_some_and(|name| name.ends_with(super::lower::RAISING_SUFFIX)) =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn fill_raising_resumptions(program: &mut Program) {
+    let Some(ordinary_slot) = program.member_origins.generator_resume else {
+        return;
+    };
+    let requested: rustc_hash::FxHashSet<_> = requested_resumptions(program)
+        .into_iter()
+        .map(str::to_owned)
         .collect();
     if requested.is_empty() {
         return;
@@ -1706,8 +1820,9 @@ fn resume_function(
                 carry(&mut build, frame, slot_of, original);
             }
             let Some((op, awaited)) = next else {
+                let uncaught = ordinary_generator_raise(func, &block.terminator, mode);
                 let terminator = retarget(&block.terminator, &starts, shift);
-                let terminator = complete_generator(&mut build, frame, terminator, mode);
+                let terminator = complete_generator(&mut build, frame, terminator, mode, uncaught);
                 // A terminator reads values too, and a jump's arguments are the
                 // easiest to forget: a loop's counter is a block parameter of
                 // the header, and a segment reached only from the dispatch is
@@ -1829,6 +1944,14 @@ fn resume_function(
     assembled_resume(name, func, frame_ty.clone(), build, blocks, mode)
 }
 
+fn ordinary_generator_raise(func: &Func, terminator: &Terminator, mode: Mode) -> bool {
+    matches!(mode, Mode::Generator)
+        && !func.raises
+        && matches!(terminator, Terminator::Return(Some(value))
+            if func.value(*value).origin.generated
+                == Some(nts_semantic_schema::GeneratedReason::ExceptionCleanup))
+}
+
 /// Finish a generator exactly once; later resumptions observe completed state.
 /// As with for...of, the return payload is discarded and only done is reported.
 /// An async generator's body has settled the step already, where it ended.
@@ -1837,12 +1960,16 @@ fn complete_generator(
     frame: ValueId,
     terminator: Terminator,
     mode: Mode,
+    uncaught: bool,
 ) -> Terminator {
     if matches!(mode, Mode::Async { .. }) || !matches!(terminator, Terminator::Return(_)) {
         return terminator;
     }
     let completed = build.constant(-1);
     build.set(frame, FIELD_STATE, completed);
+    if uncaught {
+        return uncaught_generator_exit(build);
+    }
     match mode {
         Mode::Generator => {
             let done = build.push(OpKind::ConstBool(true), HirType::Bool);
@@ -1851,6 +1978,27 @@ fn complete_generator(
         Mode::AsyncGenerator { .. } => Terminator::Return(None),
         Mode::Async { .. } => unreachable!("async returns are unchanged"),
     }
+}
+
+fn uncaught_generator_exit(build: &mut Build) -> Terminator {
+    let thrown = build.push(
+        OpKind::Call {
+            callee: Callee::External("nts_raise_take".to_owned()),
+            args: Vec::new(),
+            frame: None,
+        },
+        HirType::Erased,
+    );
+    let detail = build.push(OpKind::ConstNull, HirType::Managed(ManagedType::String));
+    build.push(
+        OpKind::Call {
+            callee: Callee::External("nts_uncaught".to_owned()),
+            args: vec![thrown, detail],
+            frame: None,
+        },
+        HirType::Void,
+    );
+    Terminator::Unreachable
 }
 
 /// Stop here, and say how to be started again.

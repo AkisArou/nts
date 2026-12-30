@@ -522,3 +522,19 @@ export function consoleLine(over: boolean): string {
     return describe(error);
   }
 }
+
+function* yieldPair(part: string): Generator<string> {
+  yield part + part;
+}
+
+/** The refusal happens in the yield operand, before next can answer. */
+export function refusedBeforeAYield(over: boolean): string {
+  const part = over ? halfPlusTwo() : units(3);
+  const generator = yieldPair(part);
+  try {
+    const result = generator.next();
+    return result.done ? "done" : String(result.value.length);
+  } catch (error) {
+    return outcome(error);
+  }
+}

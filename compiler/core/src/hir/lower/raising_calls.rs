@@ -842,6 +842,7 @@ impl FuncBuilder<'_> {
     /// reachable entries** across all 29 runtime corpora.
     pub(super) fn a_raising_body_carries_this_call(&self, id: NodeId) -> Result<(), Diagnostic> {
         if !self.raises
+            || self.iterators.generator_request(id)
             || self.intrinsic_constructor_check(id)
             || self.tested_for_a_raise(id)
             || erased_calls::inline_method(self, id)
@@ -1888,6 +1889,16 @@ impl FuncBuilder<'_> {
             HirType::Managed(_) | HirType::NativePointer(_) => OpKind::ConstNull,
             HirType::Void | HirType::Never => return None,
         };
-        Some(self.push(kind, returns, origin.clone()))
+        let mut origin = origin.clone();
+        if self
+            .generator
+            .as_ref()
+            .is_some_and(|frame| frame.kind == super::GeneratorKind::Sync)
+        {
+            // Both resumptions use the same suspension points. Only the
+            // ordinary entry terminates the program at this exceptional exit.
+            origin.generated = Some(nts_semantic_schema::GeneratedReason::ExceptionCleanup);
+        }
+        Some(self.push(kind, returns, origin))
     }
 }

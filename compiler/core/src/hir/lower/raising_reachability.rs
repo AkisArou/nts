@@ -9,6 +9,7 @@ use super::{
     instance_type_of, iterator_close, parameters_of, parse_bigint, raising_callees_of, syntax,
     the_constructor_declared_by,
 };
+use nts_semantic_schema::DeclarationModifiers;
 
 /// Every symbol whose function can raise a `throw`.
 ///
@@ -1047,6 +1048,12 @@ pub(super) fn a_copy_can_contain(
             },
         );
     }
+    if probe.iterators.generator_request(call) {
+        return probe
+            .implicit_iterator_callees(call)
+            .iter()
+            .all(|declaration| eligible.contains(declaration));
+    }
     let direct = probe.super_accessor_declarations(call);
     if !direct.is_empty() {
         return direct.into_iter().all(|member| {
@@ -1508,6 +1515,14 @@ pub(super) fn calls_guarded_by_a_try(
             // `tests/programs/a-runtime-promise-job-catches-a-named-callback`.
             guarded_a_call = true;
             continue;
+        } else if probe.iterators.generator_request(id) && in_an_ordinary_async_body(probe, id) {
+            let callees = probe.implicit_iterator_callees(id);
+            if !callees.is_empty() {
+                called.extend(callees);
+                guarded_calls.insert(id);
+                guarded_a_call = true;
+            }
+            continue;
         } else {
             let rejecting = super::async_generators::rejecting_regions(probe, id);
             // A for-await rejection guard already covers the iterator and its body.
@@ -1540,4 +1555,12 @@ pub(super) fn calls_guarded_by_a_try(
         }
     }
     (called, guarded_a_call, guarded_calls)
+}
+
+fn in_an_ordinary_async_body(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+    probe.enclosing_callable(at).is_some_and(|body| {
+        let modifiers = probe.node(body).modifiers;
+        modifiers.contains(DeclarationModifiers::ASYNC)
+            && !modifiers.contains(DeclarationModifiers::GENERATOR)
+    })
 }

@@ -71,7 +71,8 @@ and so do stepping one by hand with `next()` and closing it with `return()`. A
 `for...of` over a generator allocates nothing per element, and one left early
 closes the generator, which runs every `finally` around the `yield` it stopped
 at. A throw that escapes a resumption completes the generator and reaches
-the handler of the walk or a caller. If a throw already left a walk's body,
+the handler of the walk, the written `next()` or `return()` call, or a caller.
+A subsequent `next()` answers done. If a throw already left a walk's body,
 it takes precedence over a throw from closing the generator.
 
 Refused, by name:
