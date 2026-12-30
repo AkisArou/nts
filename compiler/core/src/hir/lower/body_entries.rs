@@ -419,10 +419,8 @@ impl FuncBuilder<'_> {
         let is_static = is_static_member(self.snapshot, member);
         let class_name = self.class_name_for(class, instance, is_static)?;
 
-        // A static method has no receiver: it is a namespaced function, and its
-        // call sites name the class rather than an instance. So it is lowered
-        // without the `this` parameter, and without a slot -- nothing overrides
-        // a static method, because a call site names the class it is written on.
+        // Static methods have direct entries. An entry for a repeatable class
+        // receives the evaluated constructor that owns its static slots.
 
         // An `abstract` method declares a dispatch slot and nothing else. It is
         // lowered rather than refused because the *signature* is needed: a call
@@ -459,17 +457,11 @@ impl FuncBuilder<'_> {
         let made =
             self.begin_made_constructor(class, member, instance, is_constructor && !is_static)?;
         if is_static {
-            // No receiver, so no `this`.
-            //
-            // **A base, though.** This used to clear that too, saying "reaching
-            // either inside a static method is a TypeScript error, so there is
-            // nothing to refuse here that the checker has not". Half right:
-            // `this` is, and `super` is not. `static make() { return
-            // super.make() * 3 }` is ordinary TypeScript calling the base
-            // class's static member, and it was refused as ``super` outside a
-            // derived class` -- inside a derived class.
+            // The lexical base supplies `super` even when the class has
+            // static storage and the entry takes no constructor argument.
             self.this = None;
             self.base = self.base_class(class);
+            self.bind_static_record_parameter(class, member, &mut params)?;
         } else if made.is_none() {
             // `this` is parameter zero. Its type is the class's instance type
             // -- or, for one copy of a generic class, the instantiation's.
@@ -994,22 +986,7 @@ impl FuncBuilder<'_> {
             // by the walk rather than here: lowered on its own it has a free
             // name, and "`base`, a name from an enclosing scope" says which.
             // That is a closure, and this is not the path that builds one.
-            // **Two statements that declare no value and do nothing at run
-            // time.** An empty statement is obvious; a class declaration inside
-            // a function is not, and needs nothing done here for a reason worth
-            // writing down: the driver walks *every* `CLASS_DECLARATION` node
-            // wherever it sits, so the layout and the members are already
-            // lowered, and `new L()` resolves through the checker's type rather
-            // than through a binding. The same reason `bind_nested_function`
-            // answers `Ok(())` for a function nothing captures.
-            //
-            // A method that reads an enclosing local is not answered by this and
-            // is not meant to be: the member is lowered by a builder with no
-            // enclosing bindings, so it refuses inside the method and names the
-            // name. `blockers/a-class-capturing-its-enclosing-scope` holds it.
-            //
-            // An `interface` or a `type` inside a body is the same statement
-            // with even less to it: TypeScript erases both, and the hierarchy
+            // TypeScript erases an `interface` or a `type`. The hierarchy
             // walks every `INTERFACE_DECLARATION` wherever it sits, so a
             // literal built at a local interface is laid out like one built at
             // a module-scope one. Found by `fuzz-statements.mjs`, whose function
@@ -1021,53 +998,13 @@ impl FuncBuilder<'_> {
                 | syntax::INTERFACE_DECLARATION
                 | syntax::TYPE_ALIAS_DECLARATION,
             ) => Ok(()),
-            // **A class declaration does one thing at run time: it evaluates its
-            // `static` initialisers and its `static { … }` blocks.** Which is the
-            // one clause the paragraph above was missing -- it said such a
-            // declaration "declares no value and does nothing at run time", true of
-            // the layout and the members and false of the statics, and a class
-            // declared inside **any** block therefore never ran its static block:
+            // A class declaration evaluates its static initializers and blocks
+            // wherever the declaration appears. If it can run again, it also
+            // creates the constructor record those elements initialize.
             //
-            //     { class InBlock { static { order.push("in a block") } } }
-            //     class AtModuleScope { static { order.push("at module scope") } }
-            //
-            // answered `at module scope` where node answers both, silently. The two
-            // module-scope loops in `lower` already call this for exactly this
-            // reason, each with a comment saying so; a class one block in reached
-            // here instead and was answered `Ok(())`.
-            //
-            // Pinned by the conformance lane as
-            // `outcomes/a-static-block-of-a-class-in-a-block`, and it is the cause
-            // of `test262`'s `static-init-abrupt` as well: a bare block does it too,
-            // not only a function body.
-            //
-            // **What this does not make exact, and cannot here.** A class declared
-            // in a *function* body is a fresh class per call in the language, so
-            // node runs its statics per call against new storage; this program has
-            // one class and one set of statics, so running them per call re-runs
-            // them against the same storage. Closer than never running them, and
-            // still not the language -- a fresh class per call is a
-            // monomorphisation question rather than a statement-lowering one.
-            Some(syntax::CLASS_DECLARATION) => {
-                self.lower_static_fields(id)?;
-                if !self.is_terminated()
-                    && let Some(symbol) = self
-                        .children(id)
-                        .into_iter()
-                        .find(|at| self.kind_of(*at) == Some(syntax::IDENTIFIER))
-                        .and_then(|name| self.node(name).symbol)
-                {
-                    if self.initialization.class_cell(symbol.0) {
-                        let cell = self.open_class_cell(symbol.0, id)?;
-                        let origin = self.origin(id);
-                        let ready =
-                            self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
-                        self.field_set(cell, 0, ready, &origin);
-                    }
-                    self.mark_initialized(id, symbol.0);
-                }
-                Ok(())
-            }
+            // `outcomes/a-static-block-of-a-class-in-a-block` and test262's
+            // `static-init-abrupt` exercise the order and abrupt completion.
+            Some(syntax::CLASS_DECLARATION) => self.lower_class_statement(id),
             Some(syntax::FUNCTION_DECLARATION) => self.bind_nested_function(id),
             Some(syntax::THROW_STATEMENT) => self.lower_throw(id),
             Some(syntax::TRY_STATEMENT) => self.lower_try(id),
@@ -1181,6 +1118,9 @@ impl FuncBuilder<'_> {
     fn lower_expression_kind(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         match self.kind_of(id) {
             Some(syntax::IDENTIFIER) => self.lower_identifier(id),
+            Some(syntax::CLASS_EXPRESSION) if self.repeated_class(id) => {
+                self.evaluate_class_record(id)
+            }
             Some(syntax::NUMERIC_LITERAL) => self.lower_number(id),
             Some(syntax::BIGINT_LITERAL) => self.lower_bigint(id),
             Some(syntax::STRING_LITERAL) => self.lower_string(id),

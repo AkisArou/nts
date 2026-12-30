@@ -437,7 +437,10 @@ impl FuncBuilder<'_> {
         })
     }
 
-    fn lower_initializer_effects(&mut self, initializer: NodeId) -> Result<(), Diagnostic> {
+    pub(super) fn lower_initializer_effects(
+        &mut self,
+        initializer: NodeId,
+    ) -> Result<(), Diagnostic> {
         let initializer = self.through_assertions(initializer);
         if let Some(result) = self.lower_named_reference_effects(initializer) {
             return result;
@@ -647,6 +650,13 @@ impl FuncBuilder<'_> {
     /// static blocks. A field without representable storage still runs its
     /// initializer for effects.
     pub(super) fn lower_static_fields(&mut self, class: NodeId) -> Result<(), Diagnostic> {
+        self.lower_class_definition(class).map(drop)
+    }
+
+    pub(super) fn lower_class_definition(
+        &mut self,
+        class: NodeId,
+    ) -> Result<Option<ValueId>, Diagnostic> {
         self.check_class_decorators(class)?;
         if self.probing_cut_writes()
             && self.children(class).into_iter().any(|child| {
@@ -665,7 +675,8 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(class, "an unresolved class definition in a cut"));
         }
         if let Some(operand) = self.heritage_never_constructs(class) {
-            return self.throw_invalid_heritage(operand);
+            self.throw_invalid_heritage(operand)?;
+            return Ok(None);
         }
         if let Some(base) = self.inline_heritage_class(class) {
             self.lower_module_heritage(base)?;
@@ -674,12 +685,34 @@ impl FuncBuilder<'_> {
             self.lower_ambient_heritage(class)?;
         }
         if self.is_terminated() {
-            return Ok(());
+            return Ok(None);
         }
         self.lower_class_keys(class)?;
         if self.is_terminated() {
-            return Ok(());
+            return Ok(None);
         }
+        let record = self
+            .class_record_type(class)?
+            .map(|ty| self.allocate(ty, &self.origin(class)));
+        let previous_this = self.this;
+        if let Some(record) = record {
+            self.class_environment.push((class, record));
+            self.this = Some(record);
+        }
+        let result = self.lower_class_static_elements(class, record);
+        if record.is_some() {
+            self.this = previous_this;
+            self.class_environment.pop();
+        }
+        result?;
+        Ok(record)
+    }
+
+    fn lower_class_static_elements(
+        &mut self,
+        class: NodeId,
+        record: Option<ValueId>,
+    ) -> Result<(), Diagnostic> {
         for member in self.children(class) {
             // **A static element that throws ends the class's evaluation there.**
             // `ClassDefinitionEvaluation` runs the static elements in source order
@@ -728,6 +761,10 @@ impl FuncBuilder<'_> {
             let Some(initializer) = self.static_field_initializer(member) else {
                 continue;
             };
+            if let Some(record) = record {
+                self.initialize_class_record_field(class, record, member, initializer)?;
+                continue;
+            }
             match self.initializer_disposition(member)? {
                 EvaluationDisposition::Static => {}
                 EvaluationDisposition::Deferred(InitializerTarget::Global(global)) => {

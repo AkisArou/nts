@@ -495,6 +495,9 @@ impl FuncBuilder<'_> {
         if !is_static_member_symbol(self.snapshot, symbol) {
             return None;
         }
+        if let Some(place) = self.class_record_place(id, object, symbol) {
+            return Some(place.and_then(|place| self.read_place(id, &place)));
+        }
         let rebound = self
             .checked_computed_static_member(id)
             .is_some_and(|checked| checked != symbol);

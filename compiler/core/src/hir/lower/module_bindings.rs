@@ -103,6 +103,7 @@ pub(super) struct ModuleScope {
     pub(super) global_object: Option<(NodeId, String)>,
     /// Symbol to index in [`Program::globals`](crate::hir::Program::globals).
     pub(super) variables: rustc_hash::FxHashMap<u32, u32>,
+    pub(super) class_records: FxHashMap<NodeId, super::class_evaluation::ClassRecord>,
     /// The type of each global, by the same index.
     pub(super) types: Vec<HirType>,
     /// The globals themselves, handed to the program once collection is done.
@@ -522,6 +523,7 @@ pub(super) fn collect_module_scope(
             *disposition = EvaluationDisposition::Deferred(InitializerTarget::Global(global));
         }
     }
+    scope.class_records = super::class_evaluation::records(&probe, closures);
     collect_static_fields(snapshot, &mut probe, &mut scope);
     add_initialized_flags(&probe, &mut scope);
     // What materializing the globals' types produced. Nothing else collects
@@ -1165,6 +1167,12 @@ fn collect_static_fields(
             continue;
         }
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
+        if probe
+            .enclosing_class(id)
+            .is_some_and(|class| scope.class_records.contains_key(&class))
+        {
+            continue;
+        }
         // `modifiers, name, ?/!, type, initializer`, which is the same slot
         // layout `initialize_fields` reads for an instance field.
         let Some([_, Some(name_node), _, _, initializer]) = probe.child_slots::<5>(id) else {

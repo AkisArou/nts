@@ -171,6 +171,13 @@ impl FuncBuilder<'_> {
     pub(super) fn super_receiver(&mut self, id: NodeId) -> Option<Result<ValueId, Diagnostic>> {
         self.request_capture(super::THIS_CAPTURE);
         let this = self.this?;
+        if self
+            .class_environment
+            .iter()
+            .any(|&(_, record)| this == record)
+        {
+            return None;
+        }
         Some((|| {
             if self.super_in_an_arrow_before_super_call(id) {
                 return Err(self.unsupported(id, SUPER_IN_AN_ARROW_BEFORE_SUPER_CALL));

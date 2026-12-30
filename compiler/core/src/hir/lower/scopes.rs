@@ -1,11 +1,14 @@
 //! Runtime scope ancestry, constructed once from the immutable snapshot.
 
-use nts_semantic_schema::{NodeId, NodeKind, SemanticSnapshot, VariableKind, syntax};
+use nts_semantic_schema::{
+    DeclarationModifiers, NodeId, NodeKind, SemanticSnapshot, VariableKind, syntax,
+};
 
 #[derive(Clone, Copy)]
 struct Scope {
     module_level: bool,
     in_loop: bool,
+    in_instance_field: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -39,6 +42,7 @@ impl Index {
             scopes: vec![Scope {
                 module_level: true,
                 in_loop: false,
+                in_instance_field: false,
             }],
         };
         let mut next = 0;
@@ -67,18 +71,23 @@ impl Index {
             };
             let function = kind.is_some_and(function_boundary);
             let in_loop = kind.is_some_and(loop_boundary);
-            let scope =
-                if function || in_loop || matches!(kind, Some(syntax::SOURCE_FILE | syntax::BLOCK))
-                {
-                    let at = index.scopes.len();
-                    index.scopes.push(Scope {
-                        module_level: !function && parent.module_level,
-                        in_loop: !function && (in_loop || parent.in_loop),
-                    });
-                    at
-                } else {
-                    owner
-                };
+            let instance_field = kind == Some(syntax::PROPERTY_DECLARATION)
+                && !node.modifiers.contains(DeclarationModifiers::STATIC);
+            let scope = if function
+                || in_loop
+                || instance_field
+                || matches!(kind, Some(syntax::SOURCE_FILE | syntax::BLOCK))
+            {
+                let at = index.scopes.len();
+                index.scopes.push(Scope {
+                    module_level: !function && parent.module_level,
+                    in_loop: !function && (in_loop || parent.in_loop),
+                    in_instance_field: instance_field || parent.in_instance_field,
+                });
+                at
+            } else {
+                owner
+            };
             let declaration_kind = if kind == Some(syntax::VARIABLE_DECLARATION_LIST) {
                 Some(VariableKind::from_flags(node.flags))
             } else if function {
@@ -113,6 +122,11 @@ impl Index {
 
     pub(super) fn is_within_a_function(&self, id: NodeId) -> bool {
         !self.scopes[self.owners[id.0 as usize].scope].module_level
+    }
+
+    pub(super) fn evaluation_can_repeat(&self, id: NodeId) -> bool {
+        let scope = self.scopes[self.owners[id.0 as usize].scope];
+        !scope.module_level || scope.in_loop || scope.in_instance_field
     }
 }
 

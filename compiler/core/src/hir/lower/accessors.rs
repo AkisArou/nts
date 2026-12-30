@@ -46,8 +46,12 @@ impl FuncBuilder<'_> {
             .iter()
             .copied()
             .find(|at| self.kind_of(*at) == Some(syntax::GET_ACCESSOR))?;
-        let owner = if self.ambient_member_kind(id)
-            == Some(nts_semantic_schema::AmbientMemberKind::Static)
+        let receiver = match self.lower_static_member_receiver(id, object, declaration) {
+            Ok(receiver) => receiver,
+            Err(error) => return Some(Err(error)),
+        };
+        let owner = if receiver.is_some()
+            || self.ambient_member_kind(id) == Some(nts_semantic_schema::AmbientMemberKind::Static)
             || self.checked_computed_static_member(id).is_some()
         {
             self.declaring_class_name(declaration)?
@@ -63,7 +67,7 @@ impl FuncBuilder<'_> {
         Some(Ok(self.push(
             OpKind::Call {
                 callee: Callee::Direct(format!("{owner}.{name}")),
-                args: Vec::new(),
+                args: receiver.into_iter().collect(),
                 frame: None,
             },
             ty,
@@ -1071,7 +1075,7 @@ impl FuncBuilder<'_> {
         &mut self,
         object: NodeId,
         member: NodeId,
-    ) -> Option<Place> {
+    ) -> Option<Result<Place, Diagnostic>> {
         let access = self.node(member).parent?;
         let symbol = self.access_member_symbol(access, member)?;
         // **`static`, and asked about the symbol before anything else.** Without
@@ -1090,8 +1094,13 @@ impl FuncBuilder<'_> {
             .iter()
             .copied()
             .find(|at| self.kind_of(*at) == Some(syntax::SET_ACCESSOR))?;
-        let owner = if self.ambient_member_kind(access)
-            == Some(nts_semantic_schema::AmbientMemberKind::Static)
+        let receiver = match self.lower_static_member_receiver(access, object, declaration) {
+            Ok(receiver) => receiver,
+            Err(error) => return Some(Err(error)),
+        };
+        let owner = if receiver.is_some()
+            || self.ambient_member_kind(access)
+                == Some(nts_semantic_schema::AmbientMemberKind::Static)
             || self.checked_computed_static_member(access).is_some()
         {
             self.declaring_class_name(declaration)?
@@ -1116,8 +1125,8 @@ impl FuncBuilder<'_> {
         // program -- so it is closed here before it can ship rather than after.
         let access = self.node(member).parent.unwrap_or(member);
         let suffix = self.raising_suffix_of(access);
-        Some(Place::Setter {
-            object: None,
+        Some(Ok(Place::Setter {
+            object: receiver,
             callee: Callee::Direct(format!("{owner}.{setter}{suffix}")),
             getter: declares_a_getter.then(|| Callee::Direct(format!("{owner}.{getter}{suffix}"))),
             // **The setter's own parameter, and only then the member's type.**
@@ -1142,7 +1151,7 @@ impl FuncBuilder<'_> {
                 .accessor_parameter_type(declaration)
                 .or_else(|| self.type_of(member)),
             at: access,
-        })
+        }))
     }
 
     /// The representation a `set` accessor's parameter is declared with.

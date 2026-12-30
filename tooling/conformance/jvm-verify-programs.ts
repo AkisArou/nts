@@ -8,6 +8,7 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/a-closure-calling-an-optional-interface-method/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/json-of-a-row-another-kind-was-stored-in/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/json-of-a-row-another-kind-was-stored-in-control/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-class-evaluation-owns-its-statics/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-rejecting-thenable/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/source-date-utc/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-copy-answers-every-type-it-is-shared-by/tsconfig.json", import.meta.url), "compiled-program"),

@@ -36,19 +36,10 @@ impl FuncBuilder<'_> {
             else {
                 return Err(self.unsupported(declaration, "a declaration of unexpected shape"));
             };
-            // **A class is not a value here.** `const C = class { … }`
-            // declares a *type*: the driver lowers a class's members wherever
-            // the class sits, and `new C()` resolves through the checker's
-            // type rather than through this binding, so there is nothing left
-            // for the binding to hold. Module scope gives the same answer by
-            // allocating no global for one. The class is evaluated all the
-            // same ([`Self::evaluate_a_class_initializer`]).
-            //
-            // Naming the class -- `const C = class L { … }` -- changes none of
-            // that. The name is in scope inside the class body and nowhere
-            // else, which is a fact about the checker's scopes and not about
-            // storage.
-            if self.evaluate_a_class_initializer(initializer)? {
+            // The static representation gives an at-most-once class's name
+            // the declaration's identity without a binding slot. The ordinary
+            // value path below binds the constructor of a repeatable class.
+            if self.evaluate_static_class_binding(initializer)? {
                 if self.is_terminated() {
                     return Ok(());
                 }
@@ -957,6 +948,11 @@ impl FuncBuilder<'_> {
     pub(super) fn lower_identifier(&mut self, id: NodeId) -> Result<ValueId, Diagnostic> {
         self.check_value_identity(id)?;
         if let Some(symbol) = self.node(id).symbol
+            && let Some(record) = self.read_class_record_name(symbol)
+        {
+            return Ok(record);
+        }
+        if let Some(symbol) = self.node(id).symbol
             && let Some(declaration) = self.initialization.uninitialized_local(id, symbol.0)
         {
             self.check_initialized(id, symbol.0)?;
@@ -1277,6 +1273,16 @@ impl FuncBuilder<'_> {
             && record.flags.contains(SymbolFlags::CLASS)
             && let Some(index) = self.class_tokens.get(&symbol.0).copied()
         {
+            if record
+                .declarations
+                .iter()
+                .any(|&class| self.repeated_class(class))
+            {
+                return Err(self.unsupported(
+                    id,
+                    "a class evaluation captured without its constructor value",
+                ));
+            }
             let ty = crate::hir::class_token(index);
             let base = self.token_base(id);
             self.layouts.push(Layout {

@@ -2120,6 +2120,7 @@ struct FuncBuilder<'a> {
     /// The token index of each class used as a value; see
     /// [`Naming::class_tokens`], and its reason for being decided once.
     class_tokens: &'a rustc_hash::FxHashMap<u32, usize>,
+    class_environment: Vec<(NodeId, ValueId)>,
     /// Which of them this function allocated.
     ///
     /// A closure nobody creates is not lowered at all. That is the rule
@@ -2256,6 +2257,7 @@ impl<'a> FuncBuilder<'a> {
             presence_keys: &context.naming.presence_keys,
             omitted_keys: &context.naming.omitted_keys,
             class_tokens: &context.naming.class_tokens,
+            class_environment: Vec::new(),
             written_order: &context.naming.written_order,
             added_keys: std::rc::Rc::default(),
             used_closures: Vec::new(),
@@ -2797,6 +2799,7 @@ mod capture_discovery;
 mod cast_descriptions;
 pub(super) mod catch_calls;
 mod claimed_reads;
+mod class_evaluation;
 mod class_members;
 mod closure_bodies;
 mod closure_calls;

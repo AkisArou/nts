@@ -134,6 +134,39 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   does not use it (L24–L26 in [open questions](../open-questions.md)).
 - *Designed, not built:* nullable fields.
 
+### Class evaluation
+
+The compiler distinguishes a class declaration's layout and code from the
+identity created when its syntax is evaluated. Module evaluation runs once.
+A class at module scope has at most one evaluation when the path to its
+syntax crosses no loop or re-enterable body. Within a callable body the same
+proof requires an at-most-once invocation, including calls through aliases,
+callbacks and recursion. An unknown invocation count requires the
+per-evaluation representation.
+
+A class proved to run at most once uses static storage for its fields, a
+static descriptor, and the same direct entries and method objects as a
+module-level class. It emits the same code and data as a class with no
+per-evaluation representation.
+
+Each other evaluation creates one class record at the class expression or
+declaration, with typed static slots and the constructor, prototype and
+private brand identities of that evaluation. It records the evaluated base
+when there is one. Evaluations of one declaration share field offsets,
+tracing metadata and method bodies. An object's descriptor provides the
+record for its class and the records of its evaluated bases. Statically
+resolved calls still use the shared body and supply the record required by
+that body. Static initialization writes that evaluation's slots in source
+order. Private access and `instanceof` use the relevant evaluation identity.
+
+A method value is materialized on first use in the record of its declaring
+evaluation, and subsequent reads return that callable. Calling it uses the
+invocation's receiver. The record and anything it references participate in
+ordinary object ownership and cycle tracing. Code, slots and links for these
+operations are emitted only where a reachable class evaluation needs them.
+Direct construction uses the shared body and descriptor when the compiler
+proves that the evaluation's state and identities are unobservable.
+
 ## Interfaces satisfied by shape
 
 A class satisfies an interface by having its members; `implements` is optional.
@@ -574,6 +607,9 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 
 ## Decisions
 
+- **Class layout belongs to the declaration and class identity belongs to the
+  evaluation.** A proof of at most one evaluation permits static storage.
+  [Class evaluation](#class-evaluation).
 - **Each observed builtin has one immutable object identity.** This includes
   builtin functions, prototype objects and constructor references. Its emitted
   metadata and call entries follow use. [Static intrinsic objects](#static-intrinsic-objects).

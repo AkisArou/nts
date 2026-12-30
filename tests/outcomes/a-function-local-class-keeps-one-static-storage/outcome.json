@@ -1,8 +1,161 @@
 {
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "disagrees",
+    "counts": {
+      "functions": 3,
+      "expected": 87,
+      "compared": 58,
+      "unavailable": 29,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 29,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 87,
+      "received": 87,
+      "complete": true
+    },
+    "refusals": [
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "`C`, a name from an enclosing scope is not supported by this lowering yet"
+      },
+      {
+        "stage": "lowering",
+        "code": "NTS1003",
+        "message": "`expressed` cannot be compiled because it calls `Type15#inc`, and `C`, a name from an enclosing scope is not supported by this lowering yet"
+      }
+    ],
+    "disagreements": [
+      {
+        "compiled": "declared 0 4028000000000000",
+        "node": "declared 0 4026000000000000"
+      },
+      {
+        "compiled": "declared 1 4041000000000000",
+        "node": "declared 1 4026000000000000"
+      },
+      {
+        "compiled": "declared 2 404c000000000000",
+        "node": "declared 2 4026000000000000"
+      },
+      {
+        "compiled": "declared 3 4053800000000000",
+        "node": "declared 3 4026000000000000"
+      },
+      {
+        "compiled": "declared 4 4059000000000000",
+        "node": "declared 4 4026000000000000"
+      },
+      {
+        "compiled": "declared 5 405e800000000000",
+        "node": "declared 5 4026000000000000"
+      },
+      {
+        "compiled": "declared 6 4062000000000000",
+        "node": "declared 6 4026000000000000"
+      },
+      {
+        "compiled": "declared 7 4064c00000000000",
+        "node": "declared 7 4026000000000000"
+      },
+      {
+        "compiled": "declared 8 4067800000000000",
+        "node": "declared 8 4026000000000000"
+      },
+      {
+        "compiled": "declared 9 406a400000000000",
+        "node": "declared 9 4026000000000000"
+      },
+      {
+        "compiled": "declared 10 406d000000000000",
+        "node": "declared 10 4026000000000000"
+      },
+      {
+        "compiled": "declared 11 406fc00000000000",
+        "node": "declared 11 4026000000000000"
+      },
+      {
+        "compiled": "declared 12 4071400000000000",
+        "node": "declared 12 4026000000000000"
+      },
+      {
+        "compiled": "declared 13 4072a00000000000",
+        "node": "declared 13 4026000000000000"
+      },
+      {
+        "compiled": "declared 14 4074000000000000",
+        "node": "declared 14 4026000000000000"
+      },
+      {
+        "compiled": "declared 15 4075600000000000",
+        "node": "declared 15 4026000000000000"
+      },
+      {
+        "compiled": "declared 16 4076c00000000000",
+        "node": "declared 16 4026000000000000"
+      },
+      {
+        "compiled": "declared 17 4078200000000000",
+        "node": "declared 17 4026000000000000"
+      },
+      {
+        "compiled": "declared 18 4079800000000000",
+        "node": "declared 18 4026000000000000"
+      },
+      {
+        "compiled": "declared 19 407ae00000000000",
+        "node": "declared 19 4026000000000000"
+      },
+      {
+        "compiled": "declared 20 407c400000000000",
+        "node": "declared 20 4026000000000000"
+      },
+      {
+        "compiled": "declared 21 407da00000000000",
+        "node": "declared 21 4026000000000000"
+      },
+      {
+        "compiled": "declared 22 407f000000000000",
+        "node": "declared 22 4026000000000000"
+      },
+      {
+        "compiled": "declared 23 4080300000000000",
+        "node": "declared 23 4026000000000000"
+      },
+      {
+        "compiled": "declared 24 4080e00000000000",
+        "node": "declared 24 4026000000000000"
+      },
+      {
+        "compiled": "declared 25 4081900000000000",
+        "node": "declared 25 4026000000000000"
+      },
+      {
+        "compiled": "declared 26 4082400000000000",
+        "node": "declared 26 4026000000000000"
+      },
+      {
+        "compiled": "declared 27 4082f00000000000",
+        "node": "declared 27 4026000000000000"
+      },
+      {
+        "compiled": "declared 28 4083a00000000000",
+        "node": "declared 28 4026000000000000"
+      }
+    ],
+    "aborts": [],
+    "error": null
+  },
   "run": "check",
   "category": "wrong-answer",
-  "nts": "checked 87 cases across 3 function(s) | Error: 58 case(s) disagree between the compiled program and node",
+  "nts": "disagrees: 58 compared, 87 expected, 29 disagreements",
   "node": null,
-  "measured_with": "4a788f874c642d31",
+  "measured_with": "e4855d72167c393f",
   "source": "measured"
 }

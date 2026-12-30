@@ -7164,3 +7164,11 @@ operation that JavaScript requires to throw on absence may raise its usual
 TypeError.
 
 See [Types](../../language/types.md#decisions).
+### Class identity belongs to each evaluation (12-30)
+
+For #1914. Evaluations of one declaration share instance layouts and member
+bodies. A repeated evaluation gets its own constructor and class record,
+with storage for its statics and the identities reached from its instances.
+A proof that the class can run at most once preserves the existing static
+representation, including direct calls and static slots.
+[Objects](../../foundations/objects.md#class-evaluation)

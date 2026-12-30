@@ -683,7 +683,11 @@ impl FuncBuilder<'_> {
             return self.finish_call(id, callee, args, lent, Some(declaration));
         }
 
-        let args = self.lower_arguments(id, arguments)?;
+        let record = self.lower_static_record_argument(id, member)?;
+        let args = record
+            .into_iter()
+            .chain(self.lower_arguments(id, arguments)?)
+            .collect();
         let rebound = self.snapshot.rebound_static_calls.contains(&id);
         let expected = self.call_result_type(id).ok_or_else(|| {
             if rebound {

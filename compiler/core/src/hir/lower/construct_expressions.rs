@@ -900,14 +900,16 @@ impl FuncBuilder<'_> {
         }
     }
 
-    /// Whether a binding's initializer is a class expression, which is
-    /// evaluated here: its static fields and blocks run, in order, as a class
-    /// declaration's do where it stands.
-    ///
-    /// The binding holds nothing (see `lower_variable_statement`), and both
-    /// sites that lower one -- a local and a module-scope declaration -- once
-    /// skipped it, so nothing evaluated the class: `const E = class { static {
-    /// bump(); } }` never called `bump`, silently.
+    pub(super) fn evaluate_static_class_binding(
+        &mut self,
+        initializer: Option<NodeId>,
+    ) -> Result<bool, Diagnostic> {
+        let initializer = initializer.filter(|&class| !self.repeated_class(class));
+        self.evaluate_a_class_initializer(initializer)
+    }
+
+    /// Evaluate a class expression for its effects. This serves discarded
+    /// expressions and bindings that use the declaration's static identity.
     pub(super) fn evaluate_a_class_initializer(
         &mut self,
         initializer: Option<NodeId>,
@@ -939,6 +941,16 @@ impl FuncBuilder<'_> {
         member: &str,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
+        if self
+            .snapshot
+            .call_targets
+            .get(&id)
+            .and_then(|target| target.callee)
+            .and_then(|declaration| self.enclosing_class(declaration))
+            .is_some_and(|class| self.repeated_class(class))
+        {
+            return Err(self.unsupported(id, "a static super call needing an evaluated base class"));
+        }
         let args = self.lower_arguments(id, arguments)?;
         let ty = self
             .type_of(id)

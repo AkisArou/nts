@@ -362,6 +362,13 @@ impl FuncBuilder<'_> {
         if let Err(diagnostic) = self.check_class_binding(target) {
             return Some(Err(diagnostic));
         }
+        if let Some(symbol) = self.access_member_symbol(target, member)
+            && is_static_member_symbol(self.snapshot, symbol)
+            && let Some(reference) = self.member_reference(target)
+            && let Some(place) = self.class_record_place(target, reference.receiver, symbol)
+        {
+            return Some(place);
+        }
         self.static_field_destination(target, member)
             .map(|result| result.map(Place::Global))
     }
@@ -516,7 +523,7 @@ impl FuncBuilder<'_> {
             return place;
         }
         if let Some(place) = self.static_accessor_place(*object_node, *member) {
-            return Ok(place);
+            return place;
         }
         if let Some(place) = self.super_setter_place(target, *object_node) {
             return place;
