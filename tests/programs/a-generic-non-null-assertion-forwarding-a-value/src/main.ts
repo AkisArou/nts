@@ -541,3 +541,34 @@ export function walksOfOptionalSourcesControl(n: number): string {
   return walkAndCopyMapControl<number[] | null>(map) + " " +
     walkAndCopyFieldControl<number[] | null>({ value: values });
 }
+
+function visitIndex(visits: number[], index: number): number {
+  visits.push(index);
+  return index;
+}
+
+function readIndex<T extends number[] | null>(map: Map<string, T>, visits: number[], index: number): number {
+  try {
+    return map.get("missing")![visitIndex(visits, index)] ?? -2;
+  } catch {
+    return -1;
+  }
+}
+
+function readIndexControl<T extends number[] | null>(map: Map<string, T>, visits: number[], index: number): number {
+  const value = map.get("missing") as T;
+  const at = visitIndex(visits, index);
+  return value == null ? -1 : value[at] ?? -2;
+}
+
+export function indexEvaluationOrder(n: number): string {
+  const visits: number[] = [];
+  const value = readIndex(new Map<string, number[] | null>(), visits, n);
+  return value + " " + visits.join();
+}
+
+export function indexEvaluationOrderControl(n: number): string {
+  const visits: number[] = [];
+  const value = readIndexControl(new Map<string, number[] | null>(), visits, n);
+  return value + " " + visits.join();
+}

@@ -168,9 +168,11 @@ pub(super) fn lower(
         && let Some(parameter) = forwarded::parameter(builder, id)
         && let Some(carrier) = builder.represent(parameter)
     {
-        if builder.values[value.0 as usize].ty == HirType::Erased && carrier != HirType::Erased {
-            let allowed = absence_tags(builder.parts_of(parameter));
-            return read_payload(builder, id, value, carrier, &allowed);
+        // An optional read may carry a tag beyond what fits in T's storage.
+        // Leave it intact until a slot or an operation actually needs a
+        // concrete representation.
+        if builder.values[value.0 as usize].ty == HirType::Erased {
+            return Ok(value);
         }
         return builder.coerce(value, &carrier, source);
     }
