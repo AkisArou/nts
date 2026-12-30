@@ -10166,7 +10166,6 @@ tests/typescript/type-form-routes/claims-definite-local-returned-reader.ts	{"kin
 tests/typescript/type-form-routes/claims-non-null-array-element.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/type-form-routes/claims-non-null-find-generic-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/type-form-routes/claims-non-null-map-interface-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/type-form-routes/claims-non-null-optional-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/type-form-routes/claims-void-array-element.ts	{"kind":"pass"}
 tests/typescript/type-form-routes/claims-void-generic-result.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/type-form-routes/claims-void-interface-field.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}

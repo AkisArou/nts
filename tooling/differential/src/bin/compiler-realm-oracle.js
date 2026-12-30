@@ -27,6 +27,7 @@ function valueOf(value, path) {
   switch (typeof value) {
     case "number": return {number: numberBits(value)};
     case "string": return {string: value};
+    case "boolean": return {boolean: value};
     case "object":
     case "function": return {intrinsic: idOf(value, path)};
     default: throw new Error(`unrecognised realm property ${path}`);
@@ -62,6 +63,12 @@ function isConstructor(object) {
 }
 
 function slotsOf(object) {
+  if (Array.isArray(object)) return "array";
+  try {
+    return {string: String.prototype.valueOf.call(object)};
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+  }
   try {
     return {number: numberBits(Number.prototype.valueOf.call(object))};
   } catch (error) {

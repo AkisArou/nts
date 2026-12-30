@@ -33,7 +33,7 @@ impl Wrapper {
         }
     }
 
-    fn type_id(self) -> TypeId {
+    pub(super) fn type_id(self) -> TypeId {
         TypeId(match self {
             Self::Number => crate::hir::NUMBER_WRAPPER,
             Self::String => crate::hir::STRING_WRAPPER,
@@ -41,7 +41,7 @@ impl Wrapper {
         })
     }
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Number => "Number",
             Self::String => "String",

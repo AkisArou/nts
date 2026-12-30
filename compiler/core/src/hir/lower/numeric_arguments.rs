@@ -97,6 +97,19 @@ fn contract(builtin: Builtin<'_>, position: usize) -> Option<Undefined> {
 }
 
 impl FuncBuilder<'_> {
+    pub(super) fn tagged_method_number(
+        &mut self,
+        at: NodeId,
+        methods: MethodsOf,
+        name: &str,
+        position: usize,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let undefined =
+            contract(Builtin::Method(methods, name), position).expect("numeric method position");
+        self.realm_number_argument(at, value, undefined, NumberHint::Number)
+    }
+
     pub(super) fn builtin_string_unit_at(
         &mut self,
         at: NodeId,

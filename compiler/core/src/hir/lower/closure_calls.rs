@@ -744,6 +744,7 @@ impl FuncBuilder<'_> {
         ty: &HirType,
     ) -> Result<ValueId, Diagnostic> {
         let arguments = self.argument_sources.remove(&id).unwrap_or_default();
+        self.check_extracted_call(id, this, &args)?;
         let ty = ty.clone();
         let origin = self.origin(id);
         let bound_reference = arguments.typed_references.filter(|&index| {

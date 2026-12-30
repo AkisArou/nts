@@ -3,6 +3,10 @@
 use nts_semantic_schema::WellKnownSymbol;
 use serde::{Serialize, Serializer};
 
+mod indexed;
+
+pub(super) use indexed::{ARRAY, STRING};
+
 /// A canonical intrinsic identity. A path is its stable spelling, even if
 /// another property (or another global) refers to the same object.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
@@ -22,6 +26,7 @@ pub enum RealmValue {
     Intrinsic(IntrinsicId),
     String(&'static str),
     Number(RealmNumber),
+    Boolean(bool),
 }
 
 /// Exact binary64 bits, including the sign of zero and nonfinite numbers.
@@ -93,6 +98,11 @@ impl RealmProperty {
     const fn number(key: &'static str, value: f64) -> Self {
         Self::fixed(key, RealmValue::Number(RealmNumber::new(value)))
     }
+
+    const fn symbol(mut self, key: WellKnownSymbol) -> Self {
+        self.key = RealmKey::WellKnownSymbol(key);
+        self
+    }
 }
 
 /// Internal slots are independent of the object's lookup parent.
@@ -101,11 +111,28 @@ impl RealmProperty {
 pub enum RealmSlots {
     Ordinary,
     Number(RealmNumber),
+    Array,
+    String(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RealmEntry {
+    Number,
+    ArrayAt,
+    StringIdentity,
+    StringHelper {
+        helper: &'static str,
+        numbers: u8,
+        predicate: bool,
+    },
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct RealmFunction {
     pub constructible: bool,
+    #[serde(skip)]
+    pub(crate) entry: RealmEntry,
 }
 
 /// Function defaults are stored once. Inventory and lookup see the same
@@ -134,7 +161,10 @@ impl RealmObject {
             id: IntrinsicId(id),
             parent: Some(IntrinsicId("Function.prototype")),
             slots: RealmSlots::Ordinary,
-            function: Some(RealmFunction { constructible }),
+            function: Some(RealmFunction {
+                constructible,
+                entry: RealmEntry::Number,
+            }),
             head: Some([
                 RealmProperty::data(
                     "length",
@@ -144,6 +174,29 @@ impl RealmObject {
                 ),
                 RealmProperty::data("name", RealmValue::String(name), false, true),
             ]),
+            tail,
+        }
+    }
+
+    const fn with_entry(mut self, entry: RealmEntry) -> Self {
+        if let Some(function) = &mut self.function {
+            function.entry = entry;
+        }
+        self
+    }
+
+    const fn object(
+        id: &'static str,
+        parent: Option<IntrinsicId>,
+        slots: RealmSlots,
+        tail: &'static [RealmProperty],
+    ) -> Self {
+        Self {
+            id: IntrinsicId(id),
+            parent,
+            slots,
+            function: None,
+            head: None,
             tail,
         }
     }

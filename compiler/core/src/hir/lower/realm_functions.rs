@@ -1,5 +1,7 @@
 //! Materialize observed realm functions through the ordinary callable object ABI.
 
+mod indexed;
+
 use super::numeric_arguments::{I32, Undefined, is_tag};
 use super::numeric_builtins::NumberFormat;
 use super::primitive_conversion::{NumberHint, PrimitiveHint};
@@ -10,7 +12,7 @@ use super::{
     closure_index, closure_type, syntax,
 };
 use crate::hir::features::{
-    IntrinsicId, RealmKey, RealmPropertyKind, RealmValue, compiler_realm_object,
+    IntrinsicId, RealmEntry, RealmKey, RealmPropertyKind, RealmValue, compiler_realm_object,
 };
 use crate::hir::{UNIFORM_THIS, tags};
 
@@ -51,15 +53,37 @@ fn length(intrinsic: IntrinsicId) -> f64 {
 }
 
 pub(super) fn arity(intrinsic: IntrinsicId) -> usize {
-    match intrinsic.0 {
-        "parseInt" => 2,
-        "Number.prototype.valueOf" => 0,
-        _ => 1,
+    match entry(intrinsic) {
+        RealmEntry::Number => match intrinsic.0 {
+            "parseInt" => 2,
+            "Number.prototype.valueOf" => 0,
+            _ => 1,
+        },
+        RealmEntry::ArrayAt => 1,
+        RealmEntry::StringHelper { numbers, .. } => usize::from(numbers),
+        RealmEntry::StringIdentity | RealmEntry::Unsupported => 0,
     }
 }
 
-fn takes_receiver(intrinsic: IntrinsicId) -> bool {
-    intrinsic.0.starts_with("Number.prototype.")
+fn entry(intrinsic: IntrinsicId) -> RealmEntry {
+    compiler_realm_object(intrinsic.0)
+        .and_then(|object| object.function)
+        .expect("realm callable in the catalogue")
+        .entry
+}
+
+fn receiver_prototype(intrinsic: IntrinsicId) -> Option<&'static str> {
+    intrinsic
+        .0
+        .rsplit_once('.')
+        .and_then(|(parent, _)| parent.ends_with(".prototype").then_some(parent))
+}
+
+fn value_entry(intrinsic: IntrinsicId) -> bool {
+    match entry(intrinsic) {
+        RealmEntry::Number => intrinsic.0 != "Number.prototype.toLocaleString",
+        _ => receiver_prototype(intrinsic).is_some(),
+    }
 }
 
 fn cannot_construct(intrinsic: IntrinsicId) -> bool {
@@ -69,10 +93,26 @@ fn cannot_construct(intrinsic: IntrinsicId) -> bool {
 }
 
 pub(super) fn result_type(intrinsic: IntrinsicId) -> HirType {
-    match intrinsic.0 {
-        "Number" | "parseFloat" | "parseInt" | "Number.prototype.valueOf" => HirType::NUMBER,
-        _ if takes_receiver(intrinsic) => STRING,
-        _ => HirType::Bool,
+    match entry(intrinsic) {
+        RealmEntry::Number => match intrinsic.0 {
+            "Number" | "parseFloat" | "parseInt" | "Number.prototype.valueOf" => HirType::NUMBER,
+            _ if receiver_prototype(intrinsic).is_some() => STRING,
+            _ => HirType::Bool,
+        },
+        RealmEntry::ArrayAt | RealmEntry::Unsupported => HirType::Erased,
+        RealmEntry::StringHelper {
+            predicate: true, ..
+        } => HirType::Bool,
+        RealmEntry::StringIdentity | RealmEntry::StringHelper { .. } => STRING,
+    }
+}
+
+fn primitive_prototype(ty: &HirType) -> Option<&'static str> {
+    match ty {
+        HirType::Float { .. } | HirType::Int { .. } => Some("Number.prototype"),
+        HirType::Managed(ManagedType::String) => Some("String.prototype"),
+        HirType::Managed(ManagedType::Array(_)) => Some("Array.prototype"),
+        _ => None,
     }
 }
 
@@ -103,7 +143,7 @@ pub(super) fn collect(probe: &FuncBuilder<'_>, closures: &mut Vec<ClosureInfo>) 
         }
         closures.push(ClosureInfo {
             source: ClosureSource::Intrinsic(intrinsic),
-            reads_this: takes_receiver(intrinsic),
+            reads_this: receiver_prototype(intrinsic).is_some(),
             ..ClosureInfo::as_written(at)
         });
     }
@@ -182,20 +222,21 @@ impl FuncBuilder<'_> {
             operand.object
         } else {
             let member = self.member_reference(self.through_assertions(at))?;
-            if !matches!(
-                self.checked_type_of(member.receiver)?,
-                HirType::Float { .. } | HirType::Int { .. }
-            ) {
-                return None;
-            }
-            let key = self.realm_key(member)?;
-            let RealmValue::Intrinsic(id) = property(IntrinsicId("Number.prototype"), &key)? else {
+            let prototype = primitive_prototype(&self.checked_type_of(member.receiver)?)?;
+            let key = self.realm_property_key(member)?;
+            let RealmPropertyKind::Data {
+                value: RealmValue::Intrinsic(id),
+                ..
+            } = compiler_realm_object(prototype)?
+                .own_property(key.key())?
+                .kind
+            else {
                 return None;
             };
             compiler_realm_object(id.0)?
         };
         object.function?;
-        (object.id.0 != "Number.prototype.toLocaleString").then_some(object.id)
+        value_entry(object.id).then_some(object.id)
     }
 
     pub(super) fn realm_closure_index(&self, at: NodeId) -> Option<usize> {
@@ -206,7 +247,8 @@ impl FuncBuilder<'_> {
         &mut self,
         at: NodeId,
     ) -> Option<Result<ValueId, Diagnostic>> {
-        let index = self.realm_closure_index(at)?;
+        let intrinsic = self.realm_function(at)?;
+        let index = closure_index_of(&self.closures, intrinsic)?;
         let operand = self.known_realm_object(at);
         // A direct call must still use its intrinsic route even if another
         // expression has made the same callable available.
@@ -222,13 +264,18 @@ impl FuncBuilder<'_> {
                 self.check_global_reference_initialized(operand.at, &operand.global)?;
             } else if let Some(member) = self.member_reference(self.through_assertions(at)) {
                 let receiver = self.lower_expression(member.receiver)?;
-                if !matches!(
-                    self.values[receiver.0 as usize].ty,
-                    HirType::Float { .. } | HirType::Int { .. }
-                ) {
+                // Number's constructor is the value of its own constructor
+                // property when read from a statically represented number.
+                let expected = receiver_prototype(intrinsic).unwrap_or("Number.prototype");
+                let actual = primitive_prototype(&self.values[receiver.0 as usize].ty);
+                if actual != Some(expected) {
                     return Err(self.unsupported(
                         at,
-                        "a Number method read from a receiver without a number representation",
+                        match expected {
+                            "Array.prototype" => "an Array method read from a receiver without an array representation",
+                            "String.prototype" => "a String method read from a receiver without a string representation",
+                            _ => "a Number method read from a receiver without a number representation",
+                        },
                     ));
                 }
                 self.read_from.insert(at, receiver);
@@ -337,7 +384,8 @@ impl FuncBuilder<'_> {
     pub(super) fn is_intrinsic_receiver_argument(&self, call: NodeId, at: NodeId) -> bool {
         self.through_call_or_apply(call)
             .and_then(|callee| self.intrinsic_callback(callee))
-            .is_some_and(takes_receiver)
+            .and_then(receiver_prototype)
+            .is_some()
             && self.arguments_of(call).first() == Some(&at)
     }
 
@@ -544,15 +592,20 @@ impl FuncBuilder<'_> {
             });
         }
         let first = ValueId(u32::try_from(first).expect("first argument index"));
-        let value = if info.reads_this {
-            let this = ValueId(u32::try_from(UNIFORM_THIS).expect("receiver index"));
-            let receiver = self.require_number_receiver(at, intrinsic, this)?;
-            self.call_number_method(at, intrinsic, receiver, first)?
-        } else {
-            self.call_number_function(at, intrinsic, first)?
+        let this = ValueId(u32::try_from(UNIFORM_THIS).expect("receiver index"));
+        let value = match entry(intrinsic) {
+            RealmEntry::Number if info.reads_this => {
+                let receiver =
+                    self.require_wrapped_receiver(at, intrinsic, this, Wrapper::Number)?;
+                Some(self.call_number_method(at, intrinsic, receiver, first)?)
+            }
+            RealmEntry::Number => Some(self.call_number_function(at, intrinsic, first)?),
+            entry => self.call_indexed_intrinsic(at, intrinsic, entry, this, first)?,
         };
         let ty = self.returns.clone();
-        self.terminate(Terminator::Return(Some(value)));
+        if let Some(value) = value {
+            self.terminate(Terminator::Return(Some(value)));
+        }
         Ok(self.finish(
             super::closure_body_name(index, info.reads_this),
             params,
@@ -562,29 +615,35 @@ impl FuncBuilder<'_> {
         ))
     }
 
-    fn require_number_receiver(
+    fn require_wrapped_receiver(
         &mut self,
         at: NodeId,
         intrinsic: IntrinsicId,
         value: ValueId,
+        wrapper: Wrapper,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(at);
         let tag = self.push(OpKind::TagOf { value }, I32, origin.clone());
-        let valid = is_tag(self, at, tag, tags::NUMBER);
-        let number = self.new_block();
+        let expected = match wrapper {
+            Wrapper::Number => tags::NUMBER,
+            Wrapper::String => tags::STRING,
+            Wrapper::Boolean => tags::BOOLEAN,
+        };
+        let valid = is_tag(self, at, tag, expected);
+        let primitive = self.new_block();
         let object = self.new_block();
         let done = self.new_block();
-        let result = self.push_block_param(done, HirType::NUMBER, origin.clone());
-        self.branch_empty(valid, number, object);
-        self.switch_to(number);
-        let numeric = self.push(OpKind::unerase(value), HirType::NUMBER, origin.clone());
+        let result = self.push_block_param(done, wrapper.payload(), origin.clone());
+        self.branch_empty(valid, primitive, object);
+        self.switch_to(primitive);
+        let payload = self.push(OpKind::unerase(value), wrapper.payload(), origin.clone());
         self.terminate(Terminator::Jump {
             target: done,
-            args: vec![numeric],
+            args: vec![payload],
         });
 
         self.switch_to(object);
-        let class = TypeId(crate::hir::NUMBER_WRAPPER);
+        let class = wrapper.type_id();
         self.layout_of(at, class)?;
         let valid = self.push(
             OpKind::InstanceOf {
@@ -604,16 +663,20 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Object(class)),
             origin,
         );
-        let numeric = self.wrapper_primitive(at, object, Wrapper::Number, PrimitiveHint::Number)?;
+        let payload = self.wrapper_primitive(at, object, wrapper, PrimitiveHint::Default)?;
         self.terminate(Terminator::Jump {
             target: done,
-            args: vec![numeric],
+            args: vec![payload],
         });
         self.switch_to(wrong);
         self.throw_provided_error(
             at,
             "TypeError",
-            &format!("{} requires that 'this' be a Number", intrinsic.0),
+            &format!(
+                "{} requires that 'this' be a {}",
+                intrinsic.0,
+                wrapper.name()
+            ),
         )?;
         self.terminate(Terminator::Unreachable);
         self.switch_to(done);

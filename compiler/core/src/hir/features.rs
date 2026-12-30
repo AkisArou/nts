@@ -42,11 +42,11 @@ pub use reached::{
     ModuleEvaluation, ReachContext, ReachWork, ReachedFeature, ReachedFeatures, reached_features,
     reached_requirements,
 };
-pub(super) use realm::number_constant;
 pub use realm::{
     IntrinsicId, RealmFunction, RealmKey, RealmNumber, RealmObject, RealmProperty,
     RealmPropertyKind, RealmSlots, RealmValue,
 };
+pub(super) use realm::{RealmEntry, number_constant};
 
 use super::{OpKind, Program};
 

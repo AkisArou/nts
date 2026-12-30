@@ -101,11 +101,11 @@ mod tests {
     }
 
     #[test]
-    fn number_realm_matches_node() {
+    fn builtin_realm_matches_node() {
         let output = Command::new("node")
             .arg("-e")
             .arg(include_str!("compiler-realm-oracle.js"))
-            .args(["Number", "parseFloat", "parseInt"])
+            .args(["Array", "Number", "String", "parseFloat", "parseInt"])
             .output()
             .expect("run Node to enumerate the covered builtin roots");
         assert!(

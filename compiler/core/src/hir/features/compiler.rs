@@ -57,7 +57,9 @@ struct Root {
 impl Root {
     fn realm(&self) -> &'static [RealmObject] {
         match self.global {
+            "Array" => realm::ARRAY,
             "Number" => realm::NUMBER,
+            "String" => realm::STRING,
             "parseFloat" => realm::PARSE_FLOAT,
             "parseInt" => realm::PARSE_INT,
             _ => &[],
@@ -531,7 +533,8 @@ pub fn compiler_realm() -> impl Iterator<Item = &'static RealmObject> {
 /// Find the canonical object described by a covered global or intrinsic ID.
 #[must_use]
 pub fn compiler_realm_object(id: &str) -> Option<&'static RealmObject> {
-    let root = id.split_once('.').map_or(id, |(global, _)| global);
+    let path = id.strip_prefix("get ").unwrap_or(id);
+    let root = path.split_once('.').map_or(path, |(global, _)| global);
     let index = ROOTS
         .binary_search_by_key(&root, |entry| entry.global)
         .ok()?;

@@ -265,8 +265,9 @@ per-target check (decision 11). Upstream declarations stay as written.
 
 ### Read-only builtin objects
 
-The Number catalogue covers the constructor and prototype, the functions on
-them, and the shared `parseFloat` and `parseInt` identities. Lowering uses it
+The realm catalogue covers the Number, Array and String constructors and
+prototypes, their methods, and the shared `parseFloat` and `parseInt`
+identities. Lowering uses it
 for direct function metadata reads and for `Object.keys`,
 `Object.getOwnPropertyNames`, and `Object.hasOwn` when their operands prove
 the identity and any property key. A key list is a fresh array on each call.
@@ -290,6 +291,18 @@ implements `[[Construct]]`, and where the selected provider implements its call
 and construction. A property can be present in the ECMAScript inventory while
 its implementation has a narrower set of admitted calls. Call admission uses
 the existing provider selection and its representation checks.
+
+A method row supplies its property and canonical function entry together.
+Aliases point to that same entry. Array's extracted `at` reads the actual
+receiver's length and indexed storage through the erased array reader.
+Other Array receivers need the generic indexed-object implementation.
+Array and String entries use the catalogue's numeric argument contracts and
+the shared number conversion, including the number hint for object arguments.
+String helpers check the receiver, use the shared implicit string conversion,
+and convert positional arguments in order. String's `valueOf` and `toString`
+read the primitive payload of a String receiver or its immutable wrapper.
+Lowering refuses unsupported calls when the function and receiver are known.
+Uniform entries check receivers whose representations arrive through erasure.
 
 [ECMA-262's builtin defaults][builtin-defaults] determine the usual function
 names, required arities, construction, parents and attributes. Each intrinsic's

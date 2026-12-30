@@ -268,7 +268,11 @@ impl FuncBuilder<'_> {
     /// comparing the truncated magnitude with zero handles both without any
     /// float-to-integer cast. Domain checks must read this result, and the
     /// runtime receives the same integer that was checked.
-    fn lower_to_integer_or_infinity(&mut self, value: ValueId, origin: &Origin) -> ValueId {
+    pub(super) fn lower_to_integer_or_infinity(
+        &mut self,
+        value: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
         // Keep constant calls such as `toFixed(3)` free of conversion control
         // flow on every backend. Numeric signs are pure too; do not evaluate
         // a load, call, conversion or a narrower float as a literal.

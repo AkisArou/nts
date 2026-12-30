@@ -944,6 +944,2397 @@
       }
     },
     "realm": {
+      "Array": {
+        "function": {
+          "constructible": true
+        },
+        "id": "Array",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "Array"
+            },
+            "writable": false
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "prototype"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "isArray"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.isArray"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "from"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.from"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "fromAsync"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.fromAsync"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "of"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.of"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "get": "get Array.species",
+            "key": {
+              "well_known_symbol": "Species"
+            },
+            "kind": "accessor",
+            "set": null
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": null
+        },
+        "slots": "ordinary"
+      },
+      "Array.from": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.from",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "from"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "from"
+        },
+        "slots": "ordinary"
+      },
+      "Array.fromAsync": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.fromAsync",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "fromAsync"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Array.isArray": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.isArray",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "isArray"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "isArray"
+        },
+        "slots": "ordinary"
+      },
+      "Array.of": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.of",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "of"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "of"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype": {
+        "function": null,
+        "id": "Array.prototype",
+        "parent": "Object.prototype",
+        "properties": [
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "constructor"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "at"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.at"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "concat"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.concat"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "copyWithin"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.copyWithin"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "fill"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.fill"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "find"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.find"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "findIndex"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.findIndex"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "findLast"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.findLast"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "findLastIndex"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.findLastIndex"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "lastIndexOf"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.lastIndexOf"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "pop"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.pop"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "push"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.push"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "reverse"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.reverse"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "shift"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.shift"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "unshift"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.unshift"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "slice"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.slice"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "sort"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.sort"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "splice"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.splice"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "includes"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.includes"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "indexOf"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.indexOf"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "join"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.join"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "keys"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.keys"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "entries"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.entries"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "values"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.values"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "forEach"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.forEach"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "filter"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.filter"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "flat"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.flat"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "flatMap"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.flatMap"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "map"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.map"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "every"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.every"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "some"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.some"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "reduce"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.reduce"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "reduceRight"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.reduceRight"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toReversed"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.toReversed"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toSorted"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.toSorted"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toSpliced"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.toSpliced"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "with"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.with"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toLocaleString"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.toLocaleString"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toString"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.toString"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "well_known_symbol": "Iterator"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.values"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "well_known_symbol": "Unscopables"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "Array.prototype.unscopables"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "array"
+      },
+      "Array.prototype.at": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.at",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "at"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.at"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.concat": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.concat",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "concat"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.concat"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.copyWithin": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.copyWithin",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "copyWithin"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Array.prototype.entries": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.entries",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "entries"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Array.prototype.every": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.every",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "every"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.every"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.fill": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.fill",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "fill"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.fill"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.filter": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.filter",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "filter"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.filter"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.find": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.find",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "find"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.find"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.findIndex": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.findIndex",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "findIndex"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.findIndex"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.findLast": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.findLast",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "findLast"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.findLast"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.findLastIndex": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.findLastIndex",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "findLastIndex"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.findLastIndex"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.flat": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.flat",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "flat"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Array.prototype.flatMap": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.flatMap",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "flatMap"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Array.prototype.forEach": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.forEach",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "forEach"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.forEach"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.includes": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.includes",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "includes"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.includes"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.indexOf": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.indexOf",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "indexOf"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.indexOf"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.join": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.join",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "join"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.join"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.keys": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.keys",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "keys"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Array.prototype.lastIndexOf": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.lastIndexOf",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "lastIndexOf"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.lastIndexOf"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.map": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.map",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "map"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.map"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.pop": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.pop",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "pop"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.pop"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.push": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.push",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "push"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.push"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.reduce": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.reduce",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "reduce"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.reduce"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.reduceRight": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.reduceRight",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "reduceRight"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.reduceRight"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.reverse": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.reverse",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "reverse"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.reverse"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.shift": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.shift",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "shift"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.shift"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.slice": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.slice",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "slice"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.slice"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.some": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.some",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "some"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.some"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.sort": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.sort",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "sort"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.sort"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.splice": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.splice",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "splice"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.splice"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.toLocaleString": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.toLocaleString",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toLocaleString"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Array.prototype.toReversed": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.toReversed",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toReversed"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.toReversed"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.toSorted": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.toSorted",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toSorted"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.toSorted"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.toSpliced": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.toSpliced",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toSpliced"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Array.prototype.toString": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.toString",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toString"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.toString"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.unscopables": {
+        "function": null,
+        "id": "Array.prototype.unscopables",
+        "parent": null,
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "at"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "copyWithin"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "entries"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "fill"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "find"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "findIndex"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "findLast"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "findLastIndex"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "flat"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "flatMap"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "includes"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "keys"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "toReversed"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "toSorted"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "toSpliced"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": true,
+            "key": {
+              "string": "values"
+            },
+            "kind": "data",
+            "value": {
+              "boolean": true
+            },
+            "writable": true
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Array.prototype.unshift": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.unshift",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "unshift"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.unshift"
+        },
+        "slots": "ordinary"
+      },
+      "Array.prototype.values": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.values",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "values"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "Array.prototype.with": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Array.prototype.with",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "with"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:Array",
+          "member": "prototype.with"
+        },
+        "slots": "ordinary"
+      },
       "Number": {
         "function": {
           "constructible": true
@@ -1624,6 +4015,2681 @@
             "kind": "data",
             "value": {
               "string": "valueOf"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String": {
+        "function": {
+          "constructible": true
+        },
+        "id": "String",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "String"
+            },
+            "writable": false
+          },
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "prototype"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "fromCharCode"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.fromCharCode"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "fromCodePoint"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.fromCodePoint"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "raw"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.raw"
+            },
+            "writable": true
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": null
+        },
+        "slots": "ordinary"
+      },
+      "String.fromCharCode": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.fromCharCode",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "fromCharCode"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "fromCharCode"
+        },
+        "slots": "ordinary"
+      },
+      "String.fromCodePoint": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.fromCodePoint",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "fromCodePoint"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "fromCodePoint"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype": {
+        "function": null,
+        "id": "String.prototype",
+        "parent": "Object.prototype",
+        "properties": [
+          {
+            "configurable": false,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "constructor"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "anchor"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.anchor"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "at"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.at"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "big"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.big"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "blink"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.blink"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "bold"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.bold"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "charAt"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.charAt"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "charCodeAt"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.charCodeAt"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "codePointAt"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.codePointAt"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "concat"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.concat"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "endsWith"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.endsWith"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "fontcolor"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.fontcolor"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "fontsize"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.fontsize"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "fixed"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.fixed"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "includes"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.includes"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "indexOf"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.indexOf"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "isWellFormed"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.isWellFormed"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "italics"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.italics"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "lastIndexOf"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.lastIndexOf"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "link"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.link"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "localeCompare"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.localeCompare"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "match"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.match"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "matchAll"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.matchAll"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "normalize"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.normalize"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "padEnd"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.padEnd"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "padStart"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.padStart"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "repeat"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.repeat"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "replace"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.replace"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "replaceAll"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.replaceAll"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "search"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.search"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "slice"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.slice"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "small"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.small"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "split"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.split"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "strike"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.strike"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "sub"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.sub"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "substr"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.substr"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "substring"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.substring"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "sup"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.sup"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "startsWith"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.startsWith"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toString"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.toString"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toWellFormed"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.toWellFormed"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "trim"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.trim"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "trimStart"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.trimStart"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "trimLeft"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.trimStart"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "trimEnd"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.trimEnd"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "trimRight"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.trimEnd"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toLocaleLowerCase"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.toLocaleLowerCase"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toLocaleUpperCase"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.toLocaleUpperCase"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toLowerCase"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.toLowerCase"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "toUpperCase"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.toUpperCase"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "valueOf"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.valueOf"
+            },
+            "writable": true
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "well_known_symbol": "Iterator"
+            },
+            "kind": "data",
+            "value": {
+              "intrinsic": "String.prototype.iterator"
+            },
+            "writable": true
+          }
+        ],
+        "provider": null,
+        "slots": {
+          "string": ""
+        }
+      },
+      "String.prototype.anchor": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.anchor",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "anchor"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.at": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.at",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "at"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.at"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.big": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.big",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "big"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.blink": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.blink",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "blink"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.bold": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.bold",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "bold"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.charAt": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.charAt",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "charAt"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.charAt"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.charCodeAt": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.charCodeAt",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "charCodeAt"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.charCodeAt"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.codePointAt": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.codePointAt",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "codePointAt"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.codePointAt"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.concat": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.concat",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "concat"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.concat"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.endsWith": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.endsWith",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "endsWith"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.endsWith"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.fixed": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.fixed",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "fixed"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.fontcolor": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.fontcolor",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "fontcolor"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.fontsize": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.fontsize",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "fontsize"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.includes": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.includes",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "includes"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.includes"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.indexOf": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.indexOf",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "indexOf"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.indexOf"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.isWellFormed": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.isWellFormed",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "isWellFormed"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.isWellFormed"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.italics": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.italics",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "italics"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.iterator": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.iterator",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "[Symbol.iterator]"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.lastIndexOf": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.lastIndexOf",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "lastIndexOf"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.lastIndexOf"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.link": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.link",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "link"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.localeCompare": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.localeCompare",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "localeCompare"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.match": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.match",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "match"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.matchAll": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.matchAll",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "matchAll"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.normalize": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.normalize",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "normalize"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.padEnd": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.padEnd",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "padEnd"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.padEnd"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.padStart": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.padStart",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "padStart"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.padStart"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.repeat": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.repeat",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "repeat"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.repeat"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.replace": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.replace",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "replace"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.replace"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.replaceAll": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.replaceAll",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "replaceAll"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.replaceAll"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.search": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.search",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "search"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.slice": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.slice",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "slice"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.slice"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.small": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.small",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "small"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.split": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.split",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "split"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.split"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.startsWith": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.startsWith",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "startsWith"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.startsWith"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.strike": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.strike",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "strike"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.sub": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.sub",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "sub"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.substr": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.substr",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "substr"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.substring": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.substring",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "4000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "substring"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.substring"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.sup": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.sup",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "sup"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.toLocaleLowerCase": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.toLocaleLowerCase",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toLocaleLowerCase"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.toLocaleLowerCase"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.toLocaleUpperCase": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.toLocaleUpperCase",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toLocaleUpperCase"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.toLocaleUpperCase"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.toLowerCase": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.toLowerCase",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toLowerCase"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.toLowerCase"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.toString": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.toString",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toString"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.prototype.toUpperCase": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.toUpperCase",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toUpperCase"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.toUpperCase"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.toWellFormed": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.toWellFormed",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "toWellFormed"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.toWellFormed"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.trim": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.trim",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "trim"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.trim"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.trimEnd": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.trimEnd",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "trimEnd"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.trimEnd"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.trimStart": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.trimStart",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "trimStart"
+            },
+            "writable": false
+          }
+        ],
+        "provider": {
+          "feature": "es:String",
+          "member": "prototype.trimStart"
+        },
+        "slots": "ordinary"
+      },
+      "String.prototype.valueOf": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.prototype.valueOf",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "valueOf"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "String.raw": {
+        "function": {
+          "constructible": false
+        },
+        "id": "String.raw",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "raw"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
+      "get Array.species": {
+        "function": {
+          "constructible": false
+        },
+        "id": "get Array.species",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "0000000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "get [Symbol.species]"
             },
             "writable": false
           }

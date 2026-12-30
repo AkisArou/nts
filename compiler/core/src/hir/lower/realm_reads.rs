@@ -1,6 +1,6 @@
 //! Catalogue queries whose source operands prove the observed builtin identity.
 
-use nts_semantic_schema::Library;
+use nts_semantic_schema::{Library, PropertyKey, WellKnownSymbol};
 
 use super::call_site::MemberReference;
 use super::construction::CheckedGlobalReference;
@@ -15,6 +15,20 @@ pub(super) struct RealmOperand {
     pub(super) at: NodeId,
     pub(super) global: CheckedGlobalReference,
     pub(super) object: &'static RealmObject,
+}
+
+pub(super) enum RealmMemberKey {
+    String(String),
+    Symbol(WellKnownSymbol),
+}
+
+impl RealmMemberKey {
+    pub(super) fn key(&self) -> RealmKey<'_> {
+        match self {
+            Self::String(name) => RealmKey::String(name),
+            Self::Symbol(symbol) => RealmKey::WellKnownSymbol(*symbol),
+        }
+    }
 }
 
 impl FuncBuilder<'_> {
@@ -32,6 +46,28 @@ impl FuncBuilder<'_> {
             .map(str::to_owned)
     }
 
+    pub(super) fn realm_property_key(&self, member: MemberReference) -> Option<RealmMemberKey> {
+        if let Some(name) = self.realm_key(member) {
+            return Some(RealmMemberKey::String(name));
+        }
+        if member.optional || !member.indexed {
+            return None;
+        }
+        let (global, _) = self.builtin_global_member(member.key)?;
+        if global.name != "Symbol" || global.library != Library::Es || !global.bindings.is_empty() {
+            return None;
+        }
+        let PropertyKey::Symbol(key) = self.checked_expression_key(member.key)? else {
+            return None;
+        };
+        let known = self
+            .snapshot
+            .well_known_symbols
+            .iter()
+            .find_map(|(&symbol, &ty)| (ty == key).then_some(symbol))?;
+        Some(RealmMemberKey::Symbol(known))
+    }
+
     /// Follow own data references only. The terminal must be the checker's
     /// ECMAScript global, and bracket keys must have a proven runtime value.
     /// No intermediate object escapes when the observation is a catalogue
@@ -43,7 +79,7 @@ impl FuncBuilder<'_> {
             let Some(member) = self.member_reference(at) else {
                 break;
             };
-            path.push(self.realm_key(member)?);
+            path.push(self.realm_property_key(member)?);
             at = member.receiver;
         }
         let global = self.checked_global_reference(at)?;
@@ -56,11 +92,11 @@ impl FuncBuilder<'_> {
             return None;
         }
         let mut object = compiler_realm_object(&global.name)?;
-        for name in path.iter().rev() {
+        for key in path.iter().rev() {
             let RealmPropertyKind::Data {
                 value: RealmValue::Intrinsic(identity),
                 ..
-            } = object.own_property(RealmKey::String(name))?.kind
+            } = object.own_property(key.key())?.kind
             else {
                 return None;
             };
@@ -83,7 +119,9 @@ impl FuncBuilder<'_> {
             Some(operand) => operand.object,
             None => compiler_realm_object(self.intrinsic_binding(member.receiver)?.0)?,
         };
-        object.function?;
+        if object.function.is_none() && name == "name" {
+            return None;
+        }
         let RealmPropertyKind::Data { value, .. } =
             object.own_property(RealmKey::String(&name))?.kind
         else {
@@ -92,6 +130,7 @@ impl FuncBuilder<'_> {
         let (operation, ty) = match value {
             RealmValue::String(value) => (OpKind::ConstString(value.into()), STRING),
             RealmValue::Number(value) => (OpKind::ConstFloat(value.value()), HirType::NUMBER),
+            RealmValue::Boolean(value) => (OpKind::ConstBool(value), HirType::Bool),
             RealmValue::Intrinsic(_) => return None,
         };
         Some((|| {
