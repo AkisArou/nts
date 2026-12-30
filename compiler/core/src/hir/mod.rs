@@ -9444,6 +9444,9 @@ fn optimize_contents(
     if changed_layouts && let Some(seal) = cycle_seal.as_deref_mut() {
         seal.checkpoint(program, "tables::NativeLayouts::apply");
     }
+    if changed_layouts {
+        tables::readonly_loops::optimize(program);
+    }
     if provider == Memory::ReferenceCounting {
         inputs.map_raw_reads(rewritten);
     }

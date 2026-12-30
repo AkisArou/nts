@@ -32,6 +32,7 @@
 use super::{HirType, ManagedType, ValueId, contents::CollectionSlot};
 
 mod layout;
+pub(super) mod readonly_loops;
 pub(super) use layout::{
     Collection, ColumnAccess, ColumnUse, ENTRY_GET_F64, ENTRY_SET_F64, GET_F64, NativeLayouts,
     RewrittenRead, SET_ADD_F64, SET_F64, accepts_raw_column, accepts_raw_probe, column_access,
