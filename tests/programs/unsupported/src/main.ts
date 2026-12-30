@@ -34,13 +34,9 @@ export function callsErrorToString(): number {
   return new Coded("x").toString().length;
 }
 
-// A typed array is a view onto storage something else can also see, and since
-// `ManagedType::View` it is one here too -- so `.buffer` left this file for
-// `tests/programs/typed-array-aliasing`, which tests what it is *for*. What remains
-// refused is a method the lowering has no arm for: the runtime's array helpers
-// are compiled for `double` and must not be handed a window of bytes.
-export function callsAMethodOnATypedArray(): number {
-  return new Uint8Array(4).indexOf(7);
+// Direct eval needs a runtime source evaluator.
+export function evaluatesSourceAtRuntime(): number {
+  return eval("7");
 }
 
 // A compound assignment through an accessor **whose value is erased**.

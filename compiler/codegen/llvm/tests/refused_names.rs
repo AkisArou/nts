@@ -17,7 +17,7 @@ fn refused_function_names_do_not_leave_unreferenced_private_data() {
         .join("../../..")
         .canonicalize_utf8()
         .expect("repository root");
-    let control = SOURCE.replace("bytes.indexOf(n)", "bytes[0]!");
+    let control = SOURCE.replace("eval(String(bytes[0]!))", "bytes[0]!");
     for (label, source, refused) in [
         ("control", control.as_str(), false),
         ("refused", SOURCE, true),

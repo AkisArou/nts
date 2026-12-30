@@ -3,8 +3,7 @@
 //! `benches.sh` found this in CLBG reverse-complement: another export keeps
 //! emission nonempty after the nested function and its caller are refused.
 //! The compiler still collected the nested function's name even though no
-//! emitted descriptor read it. The control changes only the refused byte
-//! `indexOf` operation to a supported element read.
+//! emitted descriptor read it. The control reads the same byte directly.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::scratch;
@@ -24,7 +23,7 @@ fn a_refused_nested_function_leaves_no_unread_immortal_name() {
         .join("../../..")
         .canonicalize_utf8()
         .unwrap();
-    let control = SOURCE.replace("bytes.indexOf(n)", "bytes[0]!");
+    let control = SOURCE.replace("eval(String(bytes[0]!))", "bytes[0]!");
     for (label, source, refused) in [
         ("control", control.as_str(), false),
         ("refused", SOURCE, true),
