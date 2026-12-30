@@ -762,10 +762,10 @@ impl FuncBuilder<'_> {
         call: NodeId,
         declaration: NodeId,
     ) -> Option<(HirType, HirType)> {
+        let copies = self.calls.generic?.copies.get(&declaration)?;
         let view @ HirType::Managed(ManagedType::Array(_)) = self.call_result_type(call)? else {
             return None;
         };
-        let copies = self.calls.generic?.copies.get(&declaration)?;
         let suffix = self.calls.suffix(call)?;
         let copy = copies.iter().find(|copy| &copy.suffix == suffix)?;
         let result = self.declared_result_type(declaration)?;

@@ -917,10 +917,17 @@ impl FuncBuilder<'_> {
         symbol: nts_semantic_schema::SymbolId,
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
-        if self.values[value.0 as usize].ty == HirType::Erased
-            && claimed_reads::names_a_claim(self, symbol)
-        {
-            return claimed_reads::narrowed(self, id, value);
+        if self.values[value.0 as usize].ty == HirType::Erased {
+            if let Some(want) = self.type_of(id)
+                && want != HirType::Erased
+                && let Some(read) =
+                    super::assertions::read_forwarded_parameter(self, id, id, value, &want)
+            {
+                return read;
+            }
+            if claimed_reads::names_a_claim(self, symbol) {
+                return claimed_reads::narrowed(self, id, value);
+            }
         }
         self.narrowed(id, value)
     }
