@@ -6,7 +6,7 @@
 //   node tooling/bench/native-counts.ts      the gate step: protocol and base come from the controller
 //     [--base <store>/<revision> | --seed]    hand run with a comparison base or explicit seeding
 //     [--output <dir>]                       default: the gate run's native-counts/
-//     [--bench <nts-bench>] [--jobs N]
+//     [--bench <nts-bench>] [--base-bench <verified nts-bench>] [--jobs N]
 //     [case ...]                             count only these rows: compared, never accepted
 //
 // Exit 0 green: every comparable count is inside its band or dropped past it,
@@ -20,7 +20,7 @@
 // Exit 77 (skipped): no explicit flag and no protocol declaration from the controller.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +33,7 @@ import { ToolingInstrumentError } from "../gate/step-result.ts";
 import { LEGACY_NATIVE_COUNTS_SKIP, NATIVE_COUNT_PROTOCOL } from "../gate/verdict-policy.ts";
 import { durableRecord } from "../gate/durable-record.ts";
 import { hostObservations, type HostObservations } from "../gate/host-observations.ts";
-import { COUNT_BACKENDS, COUNT_COLUMNS, UNSTEADY_LIMIT, absorbedCountApprovals, checkCountAcceptances, compareCounts, emptyCountComparison, movedRows, readCountAcceptances, readSnapshots, sameCountIdentity, verdictOf, writeSnapshots,
+import { COUNT_BACKENDS, COUNT_COLUMNS, SNAPSHOT_BENCH, UNSTEADY_LIMIT, absorbedCountApprovals, checkCountAcceptances, compareCounts, emptyCountComparison, movedRows, readCountAcceptances, readSnapshots, sameCountIdentity, verdictOf, writeSnapshots,
   type CountAcceptance, type CountApprovalScope, type CountBackend, type CountComparison, type CountIdentity, type CountObservation, type CountSnapshot, type CountVerdict } from "../records/native-counts.ts";
 import { benchmarkCases, benchmarkIdentities } from "./case-inputs.ts";
 import { runCells } from "./run-cells.ts";
@@ -42,9 +42,10 @@ import { KNOWN_UNSTEADY } from "./known-unsteady.ts";
 import { sourceDigest, sourcePathDifferences } from "./source-identity.ts";
 import { countDriverIdentity, hostTools } from "./count-driver-identity.ts";
 import { COUNT_DRIVER_ENTRY, countProbeLauncher, requireCountCheckout } from "./count-probe-launcher.ts";
+import { prepareRecountBase, recountRows, refreshedBase } from "./recount-base.ts";
+import { COUNT_DRIVER, RECOUNT_ARM, RECOUNT_DRIVER, RECOUNT_RECEIPTS } from "./recount-driver.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const COUNT_DRIVER = fileURLToPath(new URL("./count-driver.ts", import.meta.url));
 export const COUNT_BANDS = fileInput(new URL("../../results/benchmarks/count-bands.json", import.meta.url));
 /** The variable the full check names a run's base in: a snapshot directory, or `seed`. */
 export const COUNT_BASE = "NTS_COUNT_BASE";
@@ -119,7 +120,7 @@ export function readBase(directory: string, root: string, expected?: string) {
 }
 
 type Measured = { path: string; observations: Map<CountBackend, CountObservation>; wall_s: number };
-type BenchInputs = { root: string; commit: string; driver?: string; launcher?: ReturnType<typeof countProbeLauncher> };
+type BenchInputs = { root: string; commit: string; driver?: string; launcher?: ReturnType<typeof countProbeLauncher>; buildOutput?: string };
 const NATIVE_SUFFIX = { c: "nts", llvm: "ntsllvm" } as const;
 
 /** Only comparable base cells request replay. Case directories are immediate
@@ -150,7 +151,7 @@ export function requireProbeDriver(snapshots: ReadonlyMap<CountBackend, CountSna
 /** Count one row in a build directory of its own, so rows run at once. */
 export async function countRow(bench: string, path: string, output: string, digest: string, env: NodeJS.ProcessEnv, clock: () => number,
   replay: string | undefined, pass: string, inputs: BenchInputs): Promise<Measured> {
-  const name = basename(path), build = join(output, "build", name), rows = join(output, "rows");
+  const name = basename(path), build = join(inputs.buildOutput ?? output, "build", name), rows = join(output, "rows");
   mkdirSync(rows, { recursive: true });
   const counts = join(rows, `${name}${pass}.jsonl`), log = join(rows, `${name}${pass}.log`), started = clock();
   const redirect = inputs.launcher?.row();
@@ -224,6 +225,57 @@ function reportComparisons(output: string, revision: string, base: string | null
   return verdict;
 }
 
+function observed(backend: CountBackend, rows: ReadonlyMap<string, Measured>) {
+  return new Map([...rows].map(([path, row]) => [path, row.observations.get(backend)!]));
+}
+
+type Recount = {
+  base: ReturnType<typeof readBase>; identities: ReadonlyMap<string, CountIdentity>;
+  directory: string; driver: string; paths: string[]; cache: boolean;
+};
+
+/** Reuse only cells of this accepted snapshot recounted at this driver. */
+export function cachedRecount(plan: Recount) {
+  const { directory, base, driver, cache } = plan;
+  const store = join(directory, "recounts", base.fingerprint, driver);
+  const path = join(store, base.revision);
+  const cached = cache && existsSync(path) ? readSnapshots(path).snapshots : undefined;
+  return { store, cached };
+}
+
+export async function recountBase(plan: Recount, cached: ReturnType<typeof cachedRecount>, lanes: number,
+  measure: (path: string) => Promise<Measured>): Promise<ReadonlyMap<CountBackend, CountSnapshot>> {
+  const { base, identities } = plan;
+  const needed = recountRows(base.snapshots, identities);
+  const previous = new Map(COUNT_BACKENDS.map(backend => [backend, new Map(cached.cached?.get(backend)?.rows.map(row => [row.path, row.value]))]));
+  const savedCell = (path: string, backend: CountBackend, reps: number) => {
+    const saved = previous.get(backend)!.get(path);
+    return saved && sameCountIdentity(saved, identities.get(path)) && saved.commit === base.revision && saved.reps === reps ? saved : undefined;
+  };
+  const missing = plan.paths.filter(path => [...(needed.get(path) ?? [])].some(([backend, before]) => !savedCell(path, backend, before.reps)));
+  console.log(`native counts: verified ${base.revision.slice(0, 12)} under driver ${plan.driver.slice(0, 12)}, ${missing.length} row(s) to recount`);
+  const measured = new Map((await runCells(missing.map(path => ({ path, backend: "native-counts" })), lanes,
+    cell => measure(cell.path))).map(row => [row.path, row]));
+  const updated = COUNT_BACKENDS.map(backend => {
+    const counts = observed(backend, measured);
+    for (const [path, cells] of needed) {
+      const before = cells.get(backend), saved = before && savedCell(path, backend, before.reps);
+      if (saved) counts.set(path, { kind: "counted", ...saved });
+    }
+    return refreshedBase(base.snapshots.get(backend)!, identities, counts, (path, reason) =>
+      hold(`cannot recount verified ${base.revision.slice(0, 12)} under the new driver: ${COUNT_COLUMNS[backend]} ${path}: ${reason}`));
+  });
+  if (plan.cache && missing.length) {
+    const rows = updated.map(snapshot => {
+      const byPath = previous.get(snapshot.metadata.backend)!;
+      for (const row of snapshot.rows) if (needed.get(row.path)?.has(snapshot.metadata.backend)) byPath.set(row.path, row.value);
+      return { metadata: snapshot.metadata, rows: [...byPath].map(([path, value]) => ({ path, value })) };
+    });
+    writeSnapshots(cached.store, rows, { version: 1, revision: base.revision, base: null, verdict: "pass", backends: [], walls: {} });
+  }
+  return new Map(updated.map(snapshot => [snapshot.metadata.backend, snapshot]));
+}
+
 /** A dropped approval is a red finding even if the driver cannot replay the base. */
 export function checkProbeBase(revision: string, base: Pick<ReturnType<typeof readBase>, "revision" | "verdict" | "snapshots">,
   identities: ReadonlyMap<string, CountIdentity>, driver: string, acceptances: readonly CountAcceptance[], approvalScope?: CountApprovalScope): CountComparison[] {
@@ -239,7 +291,7 @@ export function checkProbeBase(revision: string, base: Pick<ReturnType<typeof re
 /** `host` supplies the step's clock and width: a test's own observations, else the live host's. */
 export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.ProcessEnv = process.env, host?: HostObservations): Promise<number> {
   let baseFlag: string | undefined, output: string | undefined, bench: string | undefined, jobs: number | undefined, probe: string | undefined;
-  let expectedSnapshot: string | undefined;
+  let expectedSnapshot: string | undefined, baseBench: string | undefined;
   const selected: string[] = [];
   while (args.length) {
     const flag = args.shift();
@@ -247,6 +299,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
     else if (flag === "--seed") baseFlag = "seed";
     else if (flag === "--output") { output = args.shift(); assert.ok(output, "--output needs a directory"); }
     else if (flag === "--bench") { bench = args.shift(); assert.ok(bench, "--bench needs a binary"); }
+    else if (flag === "--base-bench") { baseBench = args.shift(); assert.ok(baseBench, "--base-bench needs a binary"); }
     else if (flag === "--probe") { probe = args.shift(); assert.match(probe ?? "", /^[0-9a-f]{40}$/, "--probe needs the measured commit at cwd"); }
     else if (flag === "--snapshot-digest") { expectedSnapshot = args.shift(); assert.match(expectedSnapshot ?? "", /^[0-9a-f]{64}$/, "--snapshot-digest needs the expected SHA-256"); }
     else if (flag === "--jobs") { jobs = Number(args.shift()); assert.ok(Number.isSafeInteger(jobs) && jobs >= 1, "--jobs takes a whole number of at least 1"); }
@@ -255,7 +308,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
       assert.ok(!selected.includes(path), `native counts: duplicate benchmark case ${path}`);
       selected.push(path);
     }
-    else assert.fail(`usage: native-counts.ts [--base <store>/<revision> | --seed] [--probe <commit>] [--output <dir>] [--bench <nts-bench>] [--jobs N] [case ...]; not ${flag}`);
+    else assert.fail(`usage: native-counts.ts [--base <store>/<revision> | --seed] [--probe <commit>] [--output <dir>] [--bench <nts-bench>] [--base-bench <nts-bench>] [--jobs N] [case ...]; not ${flag}`);
   }
   const chosen = chosenBase(baseFlag, env);
   if (chosen === undefined) {
@@ -269,6 +322,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
   output = resolve(output ?? (env.NTS_GATE_RUN_DIR ? join(env.NTS_GATE_RUN_DIR, "native-counts") : hold("no --output, and no gate run directory")));
   bench = resolve(bench ?? (env.NTS_BIN ? join(dirname(env.NTS_BIN), "nts-bench") : join(root, "target/release/nts-bench")));
   if (!existsSync(bench)) hold(`no count binary at ${bench}`);
+  if (baseBench && !existsSync(baseBench)) hold(`no verified count binary at ${baseBench}`);
   const commit = probe ?? git(root, "rev-parse", "HEAD");
   if (probe) requireCountCheckout(root, commit);
   const controller = probe ? git(ROOT, "rev-parse", "HEAD") : undefined;
@@ -317,25 +371,66 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
         cases: Object.fromEntries(identities),
       });
     }
-    const replay = countReplayRequests(identities, base?.snapshots);
     // The longest rows first, by their wall in the base's run: a long row
     // started last is the run's whole tail.
     const walls = base?.walls ?? {};
     const order = [...paths].sort((a, b) => (walls[b] ?? Infinity) - (walls[a] ?? Infinity) || (a < b ? -1 : 1));
+    const changes = !probe && base ? recountRows(base.snapshots, identities) : undefined;
+    const plan: Recount | undefined = base && changes?.size ? {
+      base, identities, directory: chosen, driver, paths: order.filter(path => changes.has(path)),
+      cache: !selected.length && !baseFlag,
+    } : undefined;
+    // Both arms of a transition do the same work size. The old count itself
+    // never participates, even when its repetition count is replayed.
+    const replaySnapshots = plan && new Map([...plan.base.snapshots].map(([backend, snapshot]) => [backend, {
+      ...snapshot, rows: snapshot.rows.map(row => changes?.get(row.path)?.has(backend)
+        ? { path: row.path, value: { ...row.value, driver } } : row),
+    }]));
+    const replay = countReplayRequests(identities, replaySnapshots ?? base?.snapshots);
     const width = jobs ?? (env.NTS_GATE_JOBS ? Number(env.NTS_GATE_JOBS) : Math.min(8, observations.availableWidth()));
     assert.ok(Number.isSafeInteger(width) && width >= 1, `the step's workers are a whole number of at least 1, not ${env.NTS_GATE_JOBS}`);
-    const lanes = Math.min(width, order.length);
+    const lanes = Math.max(1, Math.min(width, order.length));
     console.log(`native counts at ${commit.slice(0, 12)} against ${base ? `base ${base.revision.slice(0, 12)}` : "no base (seeding)"}: ${paths.length} rows, ${lanes} at once; bands ${JSON.stringify(bands)} bp; driver ${driver.slice(0, 12)} (${tools.clang}; ${tools.perf})`);
     reservation = await admitJob({ key: "native-counts", what: `native counts at ${commit.slice(0, 12)}, ${lanes} rows at once` }, { report: line => console.error(line) });
-    const measured = await runCells(order.map(path => ({ path, backend: "native-counts" })), lanes, cell => countRow(bench!, cell.path, output!, digest, env, () => observations.now(), replay.get(cell.path), "", inputs),
+    const receipts = join(scratch, "recount-receipts");
+    if (plan) mkdirSync(receipts);
+    const clock = () => observations.now();
+    const measured = await runCells(order.map(path => ({ path, backend: "native-counts" })), lanes, cell => {
+      const capture = changes?.has(cell.path);
+      return countRow(bench!, cell.path, output!, digest, capture ? { ...env, [RECOUNT_RECEIPTS]: receipts, [RECOUNT_ARM]: "candidate" } : env,
+        clock, replay.get(cell.path), "", capture ? { ...inputs, driver: RECOUNT_DRIVER } : inputs);
+    },
       { ended: (_, row) => console.log(`counted ${row.path} in ${row.wall_s.toFixed(0)} s: ${[...row.observations].map(([backend, one]) => `${backend} ${one.kind}`).join(", ")}`) });
     const byPath = new Map(measured.map(row => [row.path, row]));
+    const startedRecount = clock();
+    let snapshots: ReadonlyMap<CountBackend, CountSnapshot> | undefined = base?.snapshots;
+    if (plan) {
+      let prepared: ReturnType<typeof prepareRecountBase> | undefined, baseDigest: string | undefined;
+      snapshots = await recountBase(plan, cachedRecount(plan), lanes, async path => {
+        if (!prepared) {
+          try {
+            prepared = prepareRecountBase(root, plan.base.revision, scratch, baseBench ? resolve(baseBench) : join(chosen, SNAPSHOT_BENCH), env);
+          } catch (error) {
+            return hold(`cannot prepare verified ${plan.base.revision.slice(0, 12)} for a recount: ${brief(String(error))}`);
+          }
+          baseDigest = sourceDigest(prepared.root, plan.base.revision, "nts-bench");
+          if (!execFileSync(prepared.bench, ["--help"], { cwd: prepared.root, env, encoding: "utf8" }).includes("--count-driver <file>"))
+            launcher = countProbeLauncher(prepared.root, git(prepared.root, "rev-parse", `${plan.base.revision}:${COUNT_DRIVER_ENTRY}`), RECOUNT_DRIVER, env, scratch);
+        }
+        // The native runtime embeds assertion source paths. Give both arms
+        // the same build path so that path alone cannot change the image.
+        return countRow(prepared.bench, path, join(output!, "recount"), baseDigest!, { ...env, [RECOUNT_RECEIPTS]: receipts, [RECOUNT_ARM]: "base" },
+          clock, replay.get(path), "", { root: prepared.root, commit: plan.base.revision, driver: launcher ? undefined : RECOUNT_DRIVER, launcher, buildOutput: output! });
+      });
+      if (prepared) requireCountCheckout(prepared.root, plan.base.revision);
+      const reused = readdirSync(receipts).filter(file => file.endsWith(".reused")).length;
+      console.log(`native counts: verified comparison base ready in ${((clock() - startedRecount) / 60000).toFixed(2)} min; reused ${reused} identical executable count(s)`);
+    }
     // A selection compares its own rows alone, and is never a snapshot.
     const baseOf = (backend: CountBackend) => {
-      const snapshot = base?.snapshots.get(backend);
+      const snapshot = snapshots?.get(backend);
       return snapshot && selected.length ? { ...snapshot, rows: snapshot.rows.filter(row => paths.includes(row.path)) } : snapshot ?? null;
     };
-    const observed = (backend: CountBackend, rows: ReadonlyMap<string, Measured>) => new Map([...rows].map(([path, row]) => [path, row.observations.get(backend)!]));
     // A count that moved past its band is counted again: a move decides only when it reproduces.
     const moved = [...new Set(COUNT_BACKENDS.flatMap(backend => movedRows({ base: baseOf(backend), identities, observations: observed(backend, byPath), band: bands[backend] })))].sort();
     if (moved.length) console.log(`counting again ${moved.length} row(s) that moved past their band: ${moved.join(", ")}`);
@@ -353,7 +448,7 @@ export async function runNativeCounts(args = process.argv.slice(2), env: NodeJS.
       return 0;
     }
     if (verdict.verdict === "pass") {
-      const written = writeSnapshots(candidateStore(output), comparisons.map(one => one.snapshot), verdict);
+      const written = writeSnapshots(candidateStore(output), comparisons.map(one => one.snapshot), verdict, probe ? undefined : bench);
       console.log(`native counts green at ${commit.slice(0, 12)}; its snapshot ${written} is accepted once the core run is green`);
       return 0;
     }

@@ -588,9 +588,9 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   seed([mainDriver,mainDriver]);
   assert.match(stranded(),new RegExp(`re-base it to ${mainDriver} with a fresh count at that driver`));
   seed([olderDriver,olderDriver]);
-  assert.match(stranded(),new RegExp(`retire it: verified ${verified}'s snapshot records driver ${olderDriver.slice(0,12)}, so every row is recorded fresh`));
+  assert.match(stranded(),new RegExp(`re-base it to ${mainDriver} with fresh counts of verified and the candidate: verified ${verified}'s snapshot records driver ${olderDriver.slice(0,12)}, so comparable rows are recounted at the new driver`));
   const mixed=seed([mainDriver,olderDriver]);
-  const conditional=`re-base it to ${mainDriver} with a fresh count at that driver if verified's snapshot is at it, and retire it otherwise`;
+  const conditional=`retire it if the rise is gone, or re-base it to ${mainDriver} with fresh counts of verified and the candidate`;
   const reportsMixed=stranded();
   assert.ok(reportsMixed.includes(conditional));
   assert.ok(reportsMixed.includes(`verified ${verified}'s snapshot rows record multiple drivers: ${[mainDriver,olderDriver].sort().join(', ')}`));

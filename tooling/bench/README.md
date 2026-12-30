@@ -502,7 +502,10 @@ then reuses the accepted warmup and counted repetitions for each comparable
 native column and any repeat. It compares with the existing column band and
 holds if a comparable count reports a different number of repetitions,
 including on a repeat triggered by another column.
-New rows and changed measurement identities size their work by calibration.
+New rows and changed case sources size their work by calibration. On a
+driver change, the full check counts verified's comparable cells with the
+current instrument at the accepted work size. It reuses the candidate's new
+count when the native executable is byte-identical.
 A selection of cases writes only comparison evidence.
 
 The launcher passes the driver an internal `NTS_BENCH_COUNT_REPS` JSON

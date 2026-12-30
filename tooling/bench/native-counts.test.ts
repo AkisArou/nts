@@ -12,8 +12,8 @@ import { acceptsLegacyNativeCountsSkip, LEGACY_NATIVE_COUNTS_SKIP } from "../gat
 import { spawnTest } from "../gate/test-wait.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { COUNT_DRIVER_ENTRY, countProbeLauncher } from "./count-probe-launcher.ts";
-import { COUNT_BACKENDS, verdictOf, writeSnapshots, type CountSnapshot } from "../records/native-counts.ts";
-import { checkProbeBase, chosenBase, comparisonLines, countReplayRequests, countRow, readBands, readBase, requireProbeDriver, rowObservations } from "./native-counts.ts";
+import { COUNT_BACKENDS, compareCounts, verdictOf, writeSnapshots, type CountSnapshot } from "../records/native-counts.ts";
+import { cachedRecount, checkProbeBase, chosenBase, comparisonLines, countReplayRequests, countRow, readBands, readBase, recountBase, requireProbeDriver, rowObservations } from "./native-counts.ts";
 import { COUNT_DRIVER_REPLAY_COMPATIBILITY, compatibleCountDriverTree, countDriverIdentity } from "./count-driver-identity.ts";
 import { digestOf, sourceDigest } from "./source-identity.ts";
 
@@ -53,6 +53,53 @@ test("replay requests only the comparable case and backend cells", () => {
   assert.throws(() => countReplayRequests(identities, snapshots), /duplicate replay for benchmarks\/cases\/event-state \(nts C\)/);
   snapshots.get("c")!.rows = [cell(event, 1.5)];
   assert.throws(() => countReplayRequests(identities, snapshots), /benchmarks\/cases\/event-state \(nts C\) repetitions must be a whole number/);
+});
+
+test("a changed count driver compares against verified under that driver, including a planted rise", async t => {
+  const directory = testScratch(t, "native-recount");
+  const unchanged = "benchmarks/cases/same", changed = "benchmarks/cases/changed", editedSource = "benchmarks/cases/edited-source";
+  const revision = "a".repeat(40), candidate = "b".repeat(40);
+  const source = "c".repeat(64), oldDriver = "d".repeat(64), driver = "e".repeat(64);
+  const paths = [unchanged, changed, editedSource];
+  const identities = new Map(paths.map(path => [path, { source: path === editedSource ? DIGEST : source, driver }]));
+  const snapshots = new Map(COUNT_BACKENDS.map((backend): [typeof backend, CountSnapshot] => [backend, {
+    metadata: { version: 1, backend, revision },
+    rows: paths.map(path => ({ path, value: { source, driver: oldDriver, commit: revision, instructions: 12, reps: 4 } })),
+  }]));
+  const plan = { base: { revision, snapshots, verdict: null, fingerprint: "f".repeat(64), walls: {}, streaks: { c: {}, llvm: {} } },
+    identities, directory, driver, paths, cache: true };
+  const bench = join(directory, "stub-bench");
+  // The new instrument counts 10 instructions/op instead of the accepted
+  // driver's 3. Planted growth in one cell is independent of that change.
+  writeFileSync(bench, `#!/bin/sh
+[ "$5" = "$FIXTURE_BUILD_OUTPUT/build/$8" ] || exit 2
+row="$8"
+printf '%s\\n' '${header()}' "{\\"row\\":\\"$row\\",\\"status\\":\\"counted\\",\\"cells\\":{\\"nts C\\":{\\"instructions\\":40,\\"reps\\":4},\\"nts LLVM\\":{\\"instructions\\":40,\\"reps\\":4}}}" > "$7"
+`, { mode: 0o700 });
+  const calls: string[] = [];
+  const measure = (path: string) => {
+    calls.push(path);
+    return countRow(bench, path, join(directory, "verified"), DIGEST, testEnvironment({ FIXTURE_BUILD_OUTPUT: directory }),
+      () => 0, undefined, "", { root: directory, commit: revision, buildOutput: directory });
+  };
+  const base = await recountBase(plan, cachedRecount(plan), 1, measure);
+  assert.deepEqual(calls, [unchanged, changed]);
+  assert.equal(base.get("c")!.rows.find(row => row.path === editedSource)!.value.driver, oldDriver);
+  assert.deepEqual(base.get("llvm")!.rows.find(row => row.path === unchanged)!.value,
+    { source, driver, commit: revision, instructions: 40, reps: 4 });
+  const compare = (rise: boolean) => COUNT_BACKENDS.map(backend => {
+    const observations = new Map(paths.map(path => [path, {
+      kind: "counted" as const, instructions: rise && path === changed && backend === "c" ? 60 : 40, reps: 4,
+    }]));
+    return compareCounts({ backend, base: base.get(backend)!, revision: candidate, identities, observations, repeats: observations, band: 100 });
+  });
+  assert.equal(verdictOf(compare(false)), "pass");
+  assert.equal(verdictOf(compare(true)), "fail");
+  assert.deepEqual(compare(true).flatMap(one => one.rose.map(row => row.path)), [changed]);
+  assert.match(comparisonLines(compare(true)[0]!).join("\n"), /ROSE past its band: benchmarks\/cases\/changed/);
+  assert.deepEqual(await recountBase(plan, cachedRecount(plan), 1, async () => assert.fail("the verified count is cached")), base);
+  await assert.rejects(recountBase({ ...plan, cache: false }, { store: directory, cached: undefined }, 1,
+    async path => ({ path, wall_s: 0, observations: new Map() })), /cannot recount verified.*nts C benchmarks\/cases\/same/);
 });
 
 test("a probe reports the dropped LLVM approval before an incompatible C base driver can hold it", () => {

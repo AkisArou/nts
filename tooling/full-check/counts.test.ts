@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { testScratch } from "../gate/test-scratch.ts";
 import { durableRecord } from "../gate/durable-record.ts";
-import { COUNT_BACKENDS, storedRevisions, writeSnapshots, type CountSnapshot, type CountVerdict } from "../records/native-counts.ts";
+import { COUNT_BACKENDS, SNAPSHOT_BENCH, storedRevisions, writeSnapshots, type CountSnapshot, type CountVerdict } from "../records/native-counts.ts";
 import { acceptCounts, nativeCountsStatus, nativeCountsText, runCounts, snapshotOf, unusableBase } from "./counts.ts";
 
 const A = "a".repeat(40), B = "b".repeat(40), C = "c".repeat(40), SOURCE = "1".repeat(64), DRIVER = "2".repeat(64);
@@ -19,10 +19,16 @@ test("a green run's snapshot is accepted into the store, which keeps only the sn
   writeSnapshots(layout.counts, snapshots(A), verdict(A, null));
   writeSnapshots(layout.counts, snapshots(B), verdict(B, A));
   const run = join(home, "run");
-  writeSnapshots(join(runCounts(run), "snapshot"), snapshots(C, 2), verdict(C, B));
+  const bench = join(home, SNAPSHOT_BENCH);
+  writeFileSync(join(home, "producer"), "verified benchmark binary");
+  symlinkSync("producer", bench);
+  writeSnapshots(join(runCounts(run), "snapshot"), snapshots(C, 2), verdict(C, B), bench);
   assert.match(acceptCounts(layout, C, run, [B]), /accepted at cccccccccccc \(c 2, llvm 2 rows\); removed 1 older snapshot/);
   assert.deepEqual(storedRevisions(layout.counts), [B, C]);
   assert.equal(unusableBase(layout, C), null);
+  rmSync(run, { recursive: true });
+  rmSync(join(home, "producer"));
+  assert.equal(readFileSync(join(snapshotOf(layout, C), SNAPSHOT_BENCH), "utf8"), "verified benchmark binary");
   assert.match(unusableBase(layout, A)!, /no snapshot accepted at aaaaaaaaaaaa/);
   // A run that left no snapshot (the step was red or held) accepts nothing.
   assert.match(acceptCounts(layout, A, join(home, "empty"), []), /left no snapshot/);

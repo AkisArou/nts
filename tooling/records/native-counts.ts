@@ -17,7 +17,7 @@
 // inside the band cannot accumulate across revisions.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +26,7 @@ import { fileInput } from "../gate/reader-inputs/main.ts";
 import { parseLineRecord, serializeLineRecord, type LineRecordFormat } from "../census/line-record.ts";
 
 export const COUNT_BACKENDS = ["c", "llvm"] as const;
+export const SNAPSHOT_BENCH = "nts-bench";
 export type CountBackend = typeof COUNT_BACKENDS[number];
 /** The count table's column each backend's row is. */
 export const COUNT_COLUMNS: Readonly<Record<CountBackend, string>> = { c: "nts C", llvm: "nts LLVM" };
@@ -115,28 +116,18 @@ export function staleDriverAcceptances(acceptances: readonly CountAcceptance[], 
 /** Verified's recorded driver, the estimate for an empty snapshot, or why it is unknown. */
 export type VerifiedDriver = { revision: string; driver: string; fallback?: true } | { error: string };
 
-/**
- * What an acceptance left at the old driver owes once the count driver is
- * `after`, decided by verified's snapshot driver, the base the full check
- * compares with. A row whose driver differs from its base row's is recorded
- * fresh. So when verified is at another driver every row is recorded fresh,
- * the fresh row holds the approved rise, and the acceptance is retired. An
- * approval moved to `after` would be inert only until verified reaches a
- * snapshot at `after`, and would then accept a later comparable rise up to
- * its count. When verified is already at `after` (a revert that restores
- * the driver from before a culprit verified never passed), rows are compared
- * again, and the acceptance is re-based to `after` with a fresh count there.
- */
+/** A stale approval needs evidence at the new count driver if the rise still reproduces. */
 function driverRemedy(after: string, verified: VerifiedDriver): string {
   if ("error" in verified)
-    return `re-base it to ${after} with a fresh count at that driver if verified's snapshot is at it, and retire it otherwise (verified's count driver is unknown: ${verified.error})`;
+    return `retire it if the rise is gone, or re-base it to ${after} with fresh counts of verified and the candidate (verified's count driver is unknown: ${verified.error})`;
   const { revision, driver, fallback } = verified;
-  const remedy = driver === after ? `re-base it to ${after} with a fresh count at that driver` : "retire it";
+  const remedy = driver === after ? `re-base it to ${after} with a fresh count at that driver`
+    : `retire it if the rise is gone, or re-base it to ${after} with fresh counts of verified and the candidate`;
   if (fallback) return `${remedy} (listing fallback: verified ${revision} has no snapshot rows; its driver listing under current host tools gives ${driver.slice(0, 12)})`;
   const base = `verified ${revision}'s snapshot records driver ${driver.slice(0, 12)}`;
   return driver === after
     ? `${remedy}: ${base}, so its rows are compared again`
-    : `${remedy}: ${base}, so every row is recorded fresh and the fresh row holds its rise`;
+    : `${remedy}: ${base}, so comparable rows are recounted at the new driver`;
 }
 
 /** Why an ordinary change may not leave `entry` at the driver it replaces, and what it owes. */
@@ -491,7 +482,7 @@ export function readSnapshots(directory: string) {
 const syncDirectory = (path: string) => { const fd = openSync(path, "r"); try { fsyncSync(fd); } finally { closeSync(fd); } };
 
 /** Write a revision's snapshots and verdict into `store` at once: a reader sees the old directory or the new, never a part. */
-export function writeSnapshots(store: string, snapshots: readonly CountSnapshot[], verdict: CountVerdict): string {
+export function writeSnapshots(store: string, snapshots: readonly CountSnapshot[], verdict: CountVerdict, bench?: string): string {
   const revision = hex(verdict.revision, 40, "the accepted revision");
   assert.deepEqual(snapshots.map(one => one.metadata.backend).sort(), [...COUNT_BACKENDS].sort(), "native counts: a snapshot names every backend once");
   for (const one of snapshots) assert.equal(one.metadata.revision, revision, `native counts: a ${one.metadata.backend} snapshot of ${one.metadata.revision.slice(0, 12)} in ${revision.slice(0, 12)}'s`);
@@ -501,6 +492,16 @@ export function writeSnapshots(store: string, snapshots: readonly CountSnapshot[
     mkdirSync(partial);
     for (const one of snapshots) durableBytes(join(partial, `${one.metadata.backend}.tsv`), serializeCountSnapshot(one));
     durableRecord(join(partial, "verdict.json"), verdict);
+    if (bench) {
+      const source = realpathSync(bench), pinned = join(partial, SNAPSHOT_BENCH);
+      try { linkSync(source, pinned); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+        copyFileSync(source, pinned);
+        const fd = openSync(pinned, "r");
+        try { fsyncSync(fd); } finally { closeSync(fd); }
+      }
+    }
     if (existsSync(target)) {
       const old = join(store, `.${revision}.replaced.${randomUUID()}`);
       renameSync(target, old); renameSync(partial, target); rmSync(old, { recursive: true, force: true });

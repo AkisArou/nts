@@ -97,7 +97,7 @@ test("a driver change fails each acceptance left at accepted main's identity, an
 
   const stale = problems([acceptance(before), acceptance(older, "benchmarks/cases/absorbed")]);
   assert.equal(stale.length, 1);
-  assert.match(stale[0]!, /count acceptance benchmarks\/cases\/fib \(c\), approval #1 \(a decision\).* names the count driver [0-9a-f]{12} this change replaces with [0-9a-f]{12}; in this change, retire it: verified d{40}'s snapshot records driver [0-9a-f]{12}, so every row is recorded fresh/);
+  assert.match(stale[0]!, /count acceptance benchmarks\/cases\/fib \(c\), approval #1 \(a decision\).* names the count driver [0-9a-f]{12} this change replaces with [0-9a-f]{12}; in this change, retire it if the rise is gone, or re-base it to [0-9a-f]{64} with fresh counts of verified and the candidate: verified d{40}'s snapshot records driver [0-9a-f]{12}, so comparable rows are recounted at the new driver/);
   assert.ok(stale[0]!.includes(before.slice(0, 12)) && stale[0]!.includes(after.slice(0, 12)));
   assert.deepEqual(problems([acceptance(after), acceptance(older, "benchmarks/cases/absorbed")]), [], "a later approval at the new identity is not left behind");
   assert.deepEqual(problems([acceptance(older, "benchmarks/cases/absorbed")]), [], "retired");
@@ -130,8 +130,8 @@ test("a full-check culprit revert passes and names, for each acceptance it stran
   };
   // The usual revert: verified never passed the culprit, so its snapshot is at A.
   assert.match(stranded({ revision, driver: a }), new RegExp(`re-base it to ${a} with a fresh count at that driver: verified ${revision}'s snapshot records driver ${a.slice(0, 12)}, so its rows are compared again$`));
-  assert.match(stranded({ revision, driver: recorded }), new RegExp(`retire it: verified ${revision}'s snapshot records driver ${recorded.slice(0, 12)}, so every row is recorded fresh`));
-  assert.match(stranded({ error: "no verified" }), new RegExp(`re-base it to ${a} with a fresh count at that driver if verified's snapshot is at it, and retire it otherwise \\(verified's count driver is unknown: no verified\\)$`));
+  assert.match(stranded({ revision, driver: recorded }), new RegExp(`re-base it to ${a} with fresh counts of verified and the candidate: verified ${revision}'s snapshot records driver ${recorded.slice(0, 12)}, so comparable rows are recounted at the new driver`));
+  assert.match(stranded({ error: "no verified" }), new RegExp(`re-base it to ${a} with fresh counts of verified and the candidate \\(verified's count driver is unknown: no verified\\)$`));
 });
 
 test("benchmark approvals accept the receipt-backed driver span with current generated inventories", t => {

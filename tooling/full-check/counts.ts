@@ -8,7 +8,7 @@
 // the previous main would double main's commits and the landing queue.
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { COUNT_BACKENDS, pruneSnapshots, readSnapshots, writeSnapshots, type CountLine, type CountVerdict } from "../records/native-counts.ts";
+import { COUNT_BACKENDS, SNAPSHOT_BENCH, pruneSnapshots, readSnapshots, writeSnapshots, type CountLine, type CountVerdict } from "../records/native-counts.ts";
 import type { Layout } from "./layout.ts";
 
 /** The core step that counts, as all.sh names it. */
@@ -63,7 +63,8 @@ export function acceptCounts(layout: Pick<Layout, "counts">, commit: string, run
   if (!existsSync(candidate)) return `native counts: ${run} left no snapshot of ${commit.slice(0, 12)}; nothing accepted`;
   const read = readSnapshots(candidate);
   if (!read.verdict || read.verdict.verdict !== "pass" || read.verdict.revision !== commit) throw new Error(`native counts: ${candidate} is not a green run's snapshot of ${commit.slice(0, 12)}`);
-  writeSnapshots(layout.counts, COUNT_BACKENDS.map(backend => read.snapshots.get(backend)!), read.verdict);
+  const bench = join(candidate, SNAPSHOT_BENCH);
+  writeSnapshots(layout.counts, COUNT_BACKENDS.map(backend => read.snapshots.get(backend)!), read.verdict, existsSync(bench) ? bench : undefined);
   const removed = pruneSnapshots(layout.counts, new Set([commit, ...keep]));
   const rows = COUNT_BACKENDS.map(backend => `${backend} ${read.snapshots.get(backend)!.rows.length}`).join(", ");
   return `native counts accepted at ${commit.slice(0, 12)} (${rows} rows)${removed.length ? `; removed ${removed.length} older snapshot(s)` : ""}`;

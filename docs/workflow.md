@@ -807,6 +807,8 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   never in a commit: a commit describing the previous main would double
   main's commits and the landing queue. The store keeps verified's snapshot
   and the one before it; nothing else can be a base.
+  The snapshot retains the pinned `nts-bench` that produced it, for measuring
+  the same compiler again when the instrument changes.
 - **What a row binds.** Its benchmark case; its source identity, the
   case's resolved compile inputs (`build-records.ts`'s
   `benchmarkIdentities`); the count driver's identity, the committed harness
@@ -849,9 +851,14 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   row's repetitions for both warmup and counted work. Every counted repeat
   for a comparable cell must report the accepted work size, including a
   repeat triggered by another backend. A different work size holds by name.
-  New rows and rows whose source or driver identity changed size their work
-  by calibration. Counts compare per operation, as integers, against the
-  column's band in `results/benchmarks/count-bands.json`. A count that
+  New rows and rows whose source identity changed size their work by
+  calibration. When the driver changes, cells with the same source are
+  recounted at verified using the current count driver and host tools, at
+  the same repetitions as the candidate. A byte-identical native executable
+  can reuse the candidate's count. The verified counts are cached for that
+  snapshot and driver so another attempt uses the same base. A missing
+  comparable recount holds by row name. Counts compare per operation, as
+  integers, against the column's band in `results/benchmarks/count-bands.json`. A count that
   moves past its band is counted again, and the move decides only when that
   repeat agrees with it inside the band; one that does not is unsteady,
   named with both counts and the band, and keeps its base row, and one whose
@@ -873,7 +880,7 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   through (`count-driver.ts`'s `countedRunFailure`). timeout's bound, a wrapper
   that could not run, perf writing no counter line, and a SIGKILL (the OOM
   killer's) are the instrument's. A drop past the band, a new row and a
-  row whose source or driver identity changed are written at acceptance; a
+  row whose source identity changed are written at acceptance; a
   row inside its band keeps the base's row and its measured commit, so rises
   inside the band never accumulate. A case that is gone leaves the snapshot.
 - **Owner-approved rises.** The reviewed `tooling/records/native-count-acceptances.json`
@@ -890,17 +897,10 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   plus the column's band, and drops with a red row if either count exceeds
   that limit. A changed identity,
   missing evidence, or mismatched evidence drops an active approval by name
-  and is red. A row whose driver differs from its base row's is recorded
-  fresh, and an approval at a driver the count no longer has is dropped red.
-  So the change that moves the count driver settles, in the same commit, each
-  approval at accepted main's driver identity, by verified's snapshot driver,
-  the base. When verified is at another driver, every row is recorded fresh
-  and holds the approved rise, and the approval is retired: moved to the new
-  driver it would be inert only until verified reaches a snapshot there, and
-  would then accept a later comparable rise up to its count. When verified is
-  already at the new driver, as after a revert that restores the driver from
-  before a culprit verified never passed, rows are compared again, and the
-  approval is re-based to that driver with a fresh count at it. The landing's
+  and is red. The change that moves the driver retires each stale approval
+  whose rise is gone, or re-bases it with fresh counts at the new driver.
+  When verified already records that driver, its stored base count can be
+  used. The landing's
   `benchmark-identities` check refuses one left behind and names its remedy,
   using the driver recorded in the accepted snapshot rows for `refs/heads/verified`.
   An empty snapshot uses the verified listing under current host tools and

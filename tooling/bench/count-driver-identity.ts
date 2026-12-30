@@ -1,8 +1,8 @@
 // The count driver's identity: what a native count is measured with, apart
 // from the compiler and runtime it measures. Every native count row and every
 // count acceptance (tooling/records/native-count-acceptances.json) names one.
-// A change to it invalidates every row, which the full check then records
-// fresh, never compares; an acceptance at the old identity can accept nothing
+// A change to it requires a recount of verified's comparable cells.
+// An acceptance at the old identity can accept nothing
 // after that, so the landing refuses a driver change that leaves one behind
 // (checkCountAcceptanceDrivers, run by the benchmark-identities tree check).
 import assert from "node:assert/strict";
