@@ -880,6 +880,7 @@ pub(super) fn suspension(
             promise,
             frame,
             resume,
+            ..
         } => {
             let task = if program.census.is_some() {
                 format!("{name}_task")

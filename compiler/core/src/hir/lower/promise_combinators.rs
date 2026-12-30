@@ -8,18 +8,18 @@
 //!   (`nts_promise_all`): one combinator, and an array the promises fill.
 //! * **A tuple of values represented differently**, `Promise<[number, string]>`,
 //!   is built by the program, which is the only party that knows its layout.
-//!   A [`ClosureSource::Gathering`] per element is the reaction the runtime
-//!   would have been: it counts, and the last to settle reads each promise at
-//!   its own type and builds the tuple.
+//!   The reactions share one state record. Each job knows its input position,
+//!   and the last fulfilment reads the sources at their own types.
 
 use nts_semantic_schema::syntax;
 
 use super::{
-    Absent, ArrayFill, AsyncResult, BinOp, ClosureInfo, ClosureSource, Diagnostic, Facts, Field,
-    Func, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin, Param, ParamShape, Terminator,
-    TypeId, ValueId, closure_names, closure_type,
+    Absent, ArrayFill, AsyncResult, BinOp, Callee, ClosureInfo, ClosureSource, Copy, Diagnostic,
+    Facts, Field, Func, FuncBuilder, HirType, Layout, LayoutCollector, Lowered, LoweringSnapshot,
+    ManagedType, NodeId, OpKind, Origin, Param, ParamShape, Shared, Terminator, TypeId, ValueId,
+    closure_type,
     iterable_walks::Walk,
-    promise_settlement::{erased_promise, reads_as},
+    promise_settlement::{PAIR, reads_as},
     table_methods::walks_pairs,
 };
 
@@ -28,29 +28,18 @@ use super::{
 const A_GATHERING_IN_A_GENERIC: &str = "a `Promise.all` of a tuple inside a generic function or class, whose copies \
                                         would each need their own reaction";
 
-/// The fields of a gathering, which every element's shares but the first.
-const SOURCE: u32 = 0;
-const PROMISES: u32 = 1;
-const OWED: u32 = 2;
-const RESULT: u32 = 3;
+/// A gathering's fixed fields, followed by the sources in input order.
+const RESULT: u32 = 0;
+const OWED: u32 = 1;
+const SOURCES: u32 = 2;
 
-/// Every `Promise.all` whose result is a tuple the program builds.
-fn gathering_sites<'a>(probe: &'a FuncBuilder<'_>) -> impl Iterator<Item = NodeId> + 'a {
-    (0..probe.snapshot.nodes.len())
-        .map(|at| NodeId(u32::try_from(at).unwrap_or(u32::MAX)))
-        .filter(|site| probe.gathered_tuple(*site).is_some())
-}
-
-/// Whether the program gathers a tuple anywhere, and so subscribes closures it
-/// does not write: asked before they are made, for the slot they are called
-/// through ([`needs_closure_slots`](super::needs_closure_slots)).
-pub(super) fn gathers(probe: &FuncBuilder) -> bool {
-    gathering_sites(probe).next().is_some()
-}
-
-/// The closure each gathering subscribes, appended to `closures`.
+/// Assign the state layout and job names for each gathering site.
 pub(super) fn gatherings(probe: &FuncBuilder, closures: &mut Vec<ClosureInfo>) {
-    for site in gathering_sites(probe) {
+    for at in 0..probe.snapshot.nodes.len() {
+        let site = NodeId(u32::try_from(at).unwrap_or(u32::MAX));
+        if probe.gathered_tuple(site).is_none() {
+            continue;
+        }
         let generic = std::iter::successors(probe.node(site).parent, |at| probe.node(*at).parent)
             .any(|enclosing| {
                 probe
@@ -74,27 +63,100 @@ fn array_of(element: HirType) -> HirType {
     HirType::Managed(ManagedType::Array(Box::new(element)))
 }
 
-/// What a gathering holds: the promise it is subscribed to, every promise, how
-/// many have yet to be fulfilled, and the promise it settles.
-fn gathering_fields(tuple: TypeId) -> Vec<Field> {
-    [
-        ("source", erased_promise()),
-        ("promises", array_of(erased_promise())),
-        ("owed", array_of(HirType::NUMBER)),
-        (
-            "result",
-            promise_of(HirType::Managed(ManagedType::Object(tuple))),
-        ),
-    ]
-    .into_iter()
-    .map(|(name, ty)| Field {
-        name: (name.to_owned()).into(),
-        ty,
-        readonly: true,
-        declared_by: None,
-        written: None,
-    })
-    .collect()
+/// The shared state and the typed payload readers for one tuple call site.
+struct Gathering {
+    index: usize,
+    tuple: TypeId,
+    slots: Vec<Field>,
+    payloads: Vec<HirType>,
+}
+
+impl Gathering {
+    fn tuple_type(&self) -> HirType {
+        HirType::Managed(ManagedType::Object(self.tuple))
+    }
+
+    fn result_type(&self) -> HirType {
+        promise_of(self.tuple_type())
+    }
+
+    fn state_type(&self) -> HirType {
+        HirType::Managed(ManagedType::Object(closure_type(self.index)))
+    }
+
+    fn name(&self) -> String {
+        format!("PromiseAll{}", self.index)
+    }
+
+    fn reaction(&self, position: u32) -> String {
+        format!("{}#element{position}", self.name())
+    }
+
+    fn finish(&self) -> String {
+        format!("{}#fulfil", self.name())
+    }
+
+    fn layout(&self) -> Layout {
+        let fields = [
+            ("result".to_owned(), self.result_type(), true),
+            ("owed".to_owned(), PAIR, false),
+        ]
+        .into_iter()
+        .chain(self.payloads.iter().enumerate().map(|(position, payload)| {
+            (
+                format!("source{position}"),
+                promise_of(payload.clone()),
+                true,
+            )
+        }))
+        .map(|(name, ty, readonly)| Field {
+            name: name.into(),
+            ty,
+            readonly,
+            declared_by: None,
+            written: None,
+        })
+        .collect();
+        Layout {
+            types: vec![closure_type(self.index)],
+            name: self.name(),
+            interfaces: Vec::new(),
+            fields,
+            methods: std::collections::BTreeMap::new(),
+            base: None,
+        }
+    }
+}
+
+/// Lower only the jobs whose state was actually constructed by a call site.
+pub(super) fn lower_gathering_jobs(
+    layout_collector: &mut LayoutCollector,
+    snapshot: &LoweringSnapshot<'_>,
+    foreign: &crate::hir::runtime::ForeignTable,
+    shared: &Shared,
+    lowered: &mut Lowered,
+    wanted: &mut std::collections::BTreeSet<usize>,
+    index: usize,
+) {
+    let site = shared.closures[index].node;
+    let mut finish = shared.builder(snapshot, foreign, Copy::default());
+    let built = finish.gathering_plan(site, index).and_then(|plan| {
+        let body = finish.lower_gathering_finish(site, &plan)?;
+        for (position, payload) in (0u32..).zip(&plan.payloads) {
+            let mut reaction = shared.builder(snapshot, foreign, Copy::default());
+            lowered
+                .program
+                .funcs
+                .push(reaction.lower_gathering_reaction(site, &plan, position, payload));
+        }
+        Ok(body)
+    });
+    match built {
+        Ok(func) => lowered.program.funcs.push(func),
+        Err(diagnostic) => lowered.diagnostics.push(diagnostic),
+    }
+    finish.harvest(wanted, &mut lowered.arrivals);
+    layout_collector.collect(&mut lowered.program, finish.layouts.into_layouts());
 }
 
 /// A combinator's elements: each one, where the program says how many there
@@ -141,8 +203,8 @@ impl FuncBuilder<'_> {
             // arriving here means the shape is not what this reads.
             return Err(self.unsupported(id, "a `Promise` combinator with these arguments"));
         };
-        if let Some(tuple) = self.gathered_tuple(id) {
-            return self.gather(id, *only, tuple);
+        if self.gathered_tuple(id).is_some() {
+            return self.gather(id, *only);
         }
         // Asked of the promises, before the result's type: a promise of a C
         // handle settles outside the value `all` collects
@@ -536,14 +598,23 @@ impl FuncBuilder<'_> {
         })
     }
 
-    /// `Promise.all` of a tuple: a promise of each element, and one reaction on
-    /// each.
-    fn gather(
-        &mut self,
-        id: NodeId,
-        argument: NodeId,
-        tuple: TypeId,
-    ) -> Result<ValueId, Diagnostic> {
+    fn gathering_plan(&mut self, site: NodeId, index: usize) -> Result<Gathering, Diagnostic> {
+        let tuple = self
+            .gathered_tuple(site)
+            .ok_or_else(|| self.unsupported(site, "a `Promise.all` of a tuple that is not one"))?;
+        let slots = self.layout_of(site, tuple)?.fields;
+        let payloads = self.gathered_payloads(site, &slots)?;
+        Ok(Gathering {
+            index,
+            tuple,
+            slots,
+            payloads,
+        })
+    }
+
+    /// `Promise.all` of a tuple: snapshot the sources in operand order, then
+    /// register a direct job for each position using the same state record.
+    fn gather(&mut self, id: NodeId, argument: NodeId) -> Result<ValueId, Diagnostic> {
         let index = self
             .closures
             .iter()
@@ -552,70 +623,49 @@ impl FuncBuilder<'_> {
         if let Some(reason) = self.closures[index].refusal {
             return Err(self.unsupported(id, reason));
         }
-        let Some(slot) = self.hierarchy.closure_slot else {
-            return Err(
-                self.unsupported(id, "a promise reaction in a program with no closure slot")
-            );
-        };
-        let slots = self.layout_of(id, tuple)?.fields;
-        let payloads = self.gathered_payloads(id, &slots)?;
+        let plan = self.gathering_plan(id, index)?;
         let origin = self.origin(id);
-        let fields = gathering_fields(tuple);
-        for field in &fields {
-            self.materialize(id, &field.ty)?;
-        }
-        let values = self.gathered_values(id, argument, payloads.len(), &origin)?;
-        let mut sources = Vec::with_capacity(values.len());
-        for (value, payload) in values.into_iter().zip(&payloads) {
-            let promise = self.as_a_promise(argument, value, payload)?;
-            sources.push(self.promise_read_as(promise, erased_promise(), &origin));
-        }
-        let promises = self.array_of_promises(sources.clone(), erased_promise(), &origin);
-        let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
-        let first = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-        let owed = self.push(
-            OpKind::ArrayNew {
-                length: one,
-                // Filled: its one element is stored below.
-                fill: ArrayFill::Filled,
-                region: None,
-            },
-            fields[OWED as usize].ty.clone(),
-            origin.clone(),
-        );
-        #[allow(clippy::cast_precision_loss)]
-        let count = self.push(
-            OpKind::ConstFloat(sources.len() as f64),
-            HirType::NUMBER,
-            origin.clone(),
-        );
-        self.array_put(owed, first, count, &origin);
+        let values = self.gathered_values(id, argument, plan.payloads.len(), &origin)?;
+        let sources = values
+            .into_iter()
+            .zip(&plan.payloads)
+            .map(|(value, payload)| self.as_a_promise(argument, value, payload))
+            .collect::<Result<Vec<_>, _>>()?;
         let result = self.runtime_call(
             "nts_promise_new",
             Vec::new(),
-            fields[RESULT as usize].ty.clone(),
+            plan.result_type(),
             origin.clone(),
         );
-        self.layouts.push(self.closure_layout(index, fields));
+        if sources.is_empty() {
+            let tuple = self.allocate(plan.tuple_type(), &origin);
+            self.fulfil_gathered(id, &plan, result, tuple)?;
+            return Ok(result);
+        }
+        let count = self.push(
+            OpKind::ConstInt(sources.len() as i128),
+            PAIR,
+            origin.clone(),
+        );
+        self.layouts.push(plan.layout());
         self.used_closures.push(index);
-        for source in sources {
-            let reaction = self.allocate(
-                HirType::Managed(ManagedType::Object(closure_type(index))),
-                &origin,
-            );
-            for (field, value) in [
-                (SOURCE, source),
-                (PROMISES, promises),
-                (OWED, owed),
-                (RESULT, result),
-            ] {
-                self.field_set(reaction, field, value, &origin);
-            }
+        let state = self.allocate(plan.state_type(), &origin);
+        self.field_set(state, RESULT, result, &origin);
+        self.field_set(state, OWED, count, &origin);
+        for (field, source) in (SOURCES..).zip(sources) {
+            self.field_set(state, field, source, &origin);
+        }
+        for ((position, payload), field) in (0u32..).zip(&plan.payloads).zip(SOURCES..) {
+            // Borrow the stored source, so a newly made promise moves into its
+            // field. The job receives a separate reference to the shared state.
+            let promise = self.gathered_field(state, field, promise_of(payload.clone()), &origin);
+            self.push(OpKind::Retain(state), HirType::Void, origin.clone());
             self.push(
-                OpKind::PromiseSubscribe {
-                    promise: source,
-                    reaction,
-                    slot,
+                OpKind::Suspend {
+                    promise: Some(promise),
+                    frame: state,
+                    resume: plan.reaction(position),
+                    shared: true,
                 },
                 HirType::Void,
                 origin.clone(),
@@ -624,51 +674,57 @@ impl FuncBuilder<'_> {
         Ok(result)
     }
 
-    /// One element of a gathered tuple settled: a rejection rejects the result,
-    /// and the last fulfilment builds the tuple and fulfils it.
-    pub(super) fn lower_gathering(
-        &mut self,
-        index: usize,
-        info: &ClosureInfo,
-    ) -> Result<Func, Diagnostic> {
-        let site = info.node;
-        if let Some(reason) = info.refusal {
-            return Err(self.unsupported(site, reason));
-        }
-        let Some(tuple) = self.gathered_tuple(site) else {
-            return Err(self.unsupported(site, "a `Promise.all` of a tuple that is not one"));
-        };
-        let slots = self.layout_of(site, tuple)?.fields;
-        let payloads = self.gathered_payloads(site, &slots)?;
-        let (_, name) = closure_names(index);
-        let receiver_ty = HirType::Managed(ManagedType::Object(closure_type(index)));
-        let origin = self.origin(site);
-        let receiver = self.push(OpKind::Param(0), receiver_ty.clone(), origin.clone());
-        let params = vec![Param {
-            name: "this".to_owned(),
-            shape: ParamShape::Ordinary,
-            ty: receiver_ty,
-            origin: origin.clone(),
-            known: Facts::TOP,
-            written: None,
-        }];
-        let fields = gathering_fields(tuple);
-        for field in &fields {
-            self.materialize(site, &field.ty)?;
-        }
-        let [source, promises, owed, result] = [SOURCE, PROMISES, OWED, RESULT].map(|field| {
-            self.push(
-                OpKind::FieldGet {
-                    object: receiver,
-                    field,
-                },
-                fields[field as usize].ty.clone(),
-                origin.clone(),
-            )
-        });
-        self.layouts.push(self.closure_layout(index, fields));
+    fn gathered_param(&mut self, plan: &Gathering, origin: &Origin) -> (ValueId, Vec<Param>) {
+        let ty = plan.state_type();
+        let state = self.push(OpKind::Param(0), ty.clone(), origin.clone());
+        (
+            state,
+            vec![Param {
+                name: "state".to_owned(),
+                shape: ParamShape::Ordinary,
+                ty,
+                origin: origin.clone(),
+                known: Facts::TOP,
+                written: None,
+            }],
+        )
+    }
 
-        let [rejected, fulfilled, last, join] = [(); 4].map(|()| self.new_block());
+    fn gathered_field(
+        &mut self,
+        state: ValueId,
+        field: u32,
+        ty: HirType,
+        origin: &Origin,
+    ) -> ValueId {
+        self.push(
+            OpKind::FieldGet {
+                object: state,
+                field,
+            },
+            ty,
+            origin.clone(),
+        )
+    }
+
+    /// One element's own job. A rejection settles the result in this job;
+    /// the remaining count can reach zero only if every job saw a fulfilment.
+    fn lower_gathering_reaction(
+        &mut self,
+        site: NodeId,
+        plan: &Gathering,
+        position: u32,
+        payload: &HirType,
+    ) -> Func {
+        let origin = self.origin(site);
+        let (state, params) = self.gathered_param(plan, &origin);
+        let source = self.gathered_field(
+            state,
+            SOURCES + position,
+            promise_of(payload.clone()),
+            &origin,
+        );
+        let [rejected, fulfilled, last, done] = [(); 4].map(|()| self.new_block());
         let is_rejected = self.runtime_call(
             "nts_promise_is_rejected",
             vec![source],
@@ -683,7 +739,7 @@ impl FuncBuilder<'_> {
             else_args: Vec::new(),
         });
         self.switch_to(rejected);
-        // The first rejection wins: settling a promise again does nothing.
+        let result = self.gathered_field(state, RESULT, plan.result_type(), &origin);
         self.runtime_call(
             "nts_promise_reject_with",
             vec![result, source],
@@ -691,110 +747,115 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         self.terminate(Terminator::Jump {
-            target: join,
+            target: done,
             args: Vec::new(),
         });
         self.switch_to(fulfilled);
-        let none_owed = self.one_fewer_owed(owed, &origin);
+        let none_owed = self.one_fewer_owed(state, &origin);
         self.terminate(Terminator::Branch {
             cond: none_owed,
             then_target: last,
             then_args: Vec::new(),
-            else_target: join,
+            else_target: done,
             else_args: Vec::new(),
         });
         self.switch_to(last);
-        let built = self.build_gathered(site, tuple, (promises, &payloads, &slots), &origin)?;
-        self.fulfil(
-            site,
-            &AsyncResult {
-                promise: result,
-                payload: HirType::Managed(ManagedType::Object(tuple)),
-                absent: Absent::Impossible,
-                written: None,
+        self.push(
+            OpKind::Call {
+                callee: Callee::Direct(plan.finish()),
+                args: vec![state],
+                frame: None,
             },
-            Some(built),
-        )?;
+            HirType::Void,
+            origin.clone(),
+        );
         self.terminate(Terminator::Jump {
-            target: join,
+            target: done,
             args: Vec::new(),
         });
-        self.switch_to(join);
+        self.switch_to(done);
+        self.push(OpKind::Release(state), HirType::Void, origin.clone());
         self.terminate(Terminator::Return(None));
-        Ok(self.finish(name, params, HirType::Void, origin, false))
+        self.finish(
+            plan.reaction(position),
+            params,
+            HirType::Void,
+            origin,
+            false,
+        )
     }
 
     /// Count one fulfilment, and answer whether it was the last.
-    fn one_fewer_owed(&mut self, owed: ValueId, origin: &Origin) -> ValueId {
-        let first = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-        let count = self.push(
-            OpKind::ArrayGet {
-                array: owed,
-                index: first,
-                checked: true,
-            },
-            HirType::NUMBER,
-            origin.clone(),
-        );
-        let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
+    fn one_fewer_owed(&mut self, state: ValueId, origin: &Origin) -> ValueId {
+        let count = self.gathered_field(state, OWED, PAIR, origin);
+        let one = self.push(OpKind::ConstInt(1), PAIR, origin.clone());
         let left = self.push(
             OpKind::Binary {
                 op: BinOp::Sub,
                 lhs: count,
                 rhs: one,
             },
-            HirType::NUMBER,
+            PAIR,
             origin.clone(),
         );
-        self.array_put(owed, first, left, origin);
+        self.field_set(state, OWED, left, origin);
+        let zero = self.push(OpKind::ConstInt(0), PAIR, origin.clone());
         self.push(
             OpKind::Binary {
                 op: BinOp::Eq,
                 lhs: left,
-                rhs: first,
+                rhs: zero,
             },
             HirType::Bool,
             origin.clone(),
         )
     }
 
-    /// The tuple, each promise read at what it settles with.
-    fn build_gathered(
+    /// Build the result once, using every source's static payload type.
+    fn lower_gathering_finish(
         &mut self,
         site: NodeId,
-        tuple: TypeId,
-        (promises, payloads, slots): (ValueId, &[HirType], &[Field]),
-        origin: &Origin,
-    ) -> Result<ValueId, Diagnostic> {
-        let mut values = Vec::with_capacity(slots.len());
-        for (at, (payload, slot)) in payloads.iter().zip(slots).enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let at = self.push(
-                OpKind::ConstFloat(at as f64),
-                HirType::NUMBER,
-                origin.clone(),
-            );
-            let promise = self.push(
-                OpKind::ArrayGet {
-                    array: promises,
-                    index: at,
-                    checked: true,
-                },
-                erased_promise(),
-                origin.clone(),
-            );
-            let promise = self.promise_read_as(promise, promise_of(payload.clone()), origin);
+        plan: &Gathering,
+    ) -> Result<Func, Diagnostic> {
+        let origin = self.origin(site);
+        let (state, params) = self.gathered_param(plan, &origin);
+        let mut values = Vec::with_capacity(plan.slots.len());
+        for ((payload, slot), field) in plan.payloads.iter().zip(&plan.slots).zip(SOURCES..) {
+            let promise = self.gathered_field(state, field, promise_of(payload.clone()), &origin);
             let value = self
-                .read_fulfilment(promise, payload, origin)
+                .read_fulfilment(promise, payload, &origin)
                 .unwrap_or_else(|| {
                     self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone())
                 });
             values.push(self.coerce(value, &slot.ty, site)?);
         }
-        let built = self.allocate(HirType::Managed(ManagedType::Object(tuple)), origin);
+        let built = self.allocate(plan.tuple_type(), &origin);
         for (field, value) in (0u32..).zip(values) {
-            self.field_set(built, field, value, origin);
+            self.field_set(built, field, value, &origin);
         }
-        Ok(built)
+        let result = self.gathered_field(state, RESULT, plan.result_type(), &origin);
+        self.fulfil_gathered(site, plan, result, built)?;
+        self.terminate(Terminator::Return(None));
+        Ok(self.finish(plan.finish(), params, HirType::Void, origin, false))
+    }
+
+    fn fulfil_gathered(
+        &mut self,
+        site: NodeId,
+        plan: &Gathering,
+        promise: ValueId,
+        tuple: ValueId,
+    ) -> Result<(), Diagnostic> {
+        self.fulfil(
+            site,
+            &AsyncResult {
+                promise,
+                payload: plan.tuple_type(),
+                absent: Absent::Impossible,
+                written: None,
+            },
+            Some(tuple),
+        )?;
+        Ok(())
     }
 }

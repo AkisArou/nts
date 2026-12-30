@@ -2760,6 +2760,7 @@ fn suspension(
             promise,
             frame,
             resume,
+            ..
         } => {
             // With a promise, a subscription; without one, the resumption is
             // queued at once -- the one job a subscription to a fulfilled

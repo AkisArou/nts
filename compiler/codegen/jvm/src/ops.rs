@@ -2305,6 +2305,12 @@ impl Emitter<'_> {
             {
                 Placed::Stored
             }
+            OpKind::Suspend {
+                promise: Some(promise),
+                frame,
+                resume,
+                shared: true,
+            } => self.subscribe_shared(code, pool, (*promise, *frame), resume, &origin)?,
             OpKind::Suspend { promise, frame, .. } => {
                 self.suspend(code, pool, *promise, *frame, &origin)?
             }
@@ -3664,6 +3670,35 @@ impl Emitter<'_> {
         };
         self.load(code, pool, promise)?;
         self.load(code, pool, frame)?;
+        code.invoke_static(
+            origin,
+            pool,
+            types::PROMISE,
+            "subscribe",
+            "(Lnts/rt/NtsPromise;Lnts/rt/NtsResumable;)V",
+        );
+        Ok(Placed::Stored)
+    }
+
+    fn subscribe_shared(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        (promise, state): (ValueId, ValueId),
+        resume: &str,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<Placed, Diagnostic> {
+        let ty = types::descriptor(
+            types::Shape::packaged(self.program, self.shape.package),
+            self.ty(state),
+        )
+        .ok_or_else(|| refuse(self.func, "a shared reaction with unrepresentable state"))?;
+        let class = crate::shared_reactions::class_name(self.shape.package, resume);
+        self.load(code, pool, promise)?;
+        code.new_object(origin, pool, &class);
+        code.dup(origin);
+        self.load(code, pool, state)?;
+        code.invoke_special(origin, pool, &class, "<init>", &format!("({ty})V"));
         code.invoke_static(
             origin,
             pool,

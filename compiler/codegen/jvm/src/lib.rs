@@ -59,6 +59,7 @@ mod program;
 pub mod program_runtime;
 mod publication;
 mod regexp;
+mod shared_reactions;
 pub use program::JvmProgram;
 mod intcall;
 pub mod ops;
@@ -509,6 +510,10 @@ fn emit_program(
     published.extend(key_names);
     published.extend(matchers);
     published.extend(literal_classes);
+    match shared_reactions::emit(package, program) {
+        Ok(classes) => published.extend(classes),
+        Err(diagnostic) => diagnostics.push(diagnostic),
+    }
     match member_pairs::attribute(program, published.classes(), &builder) {
         Ok(attribute) => builder
             .attributes
@@ -4513,7 +4518,13 @@ fn resumes(
     let wanted = types::class_name(package, layout);
     for func in &program.funcs {
         for op in func.placed() {
-            let nts_core::hir::OpKind::Suspend { frame, resume, .. } = &op.kind else {
+            let nts_core::hir::OpKind::Suspend {
+                frame,
+                resume,
+                shared: false,
+                ..
+            } = &op.kind
+            else {
                 continue;
             };
             let nts_core::hir::HirType::Managed(nts_core::hir::ManagedType::Object(id)) =

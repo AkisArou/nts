@@ -864,6 +864,7 @@ fn subscribe(state: HirType, frame: bool) -> Func {
             promise: Some(ValueId(0)),
             frame: ValueId(1),
             resume: "resume".into(),
+            shared: false,
         }
     } else {
         OpKind::PromiseSubscribe {

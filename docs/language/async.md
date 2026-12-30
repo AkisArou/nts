@@ -42,6 +42,11 @@ for every backend, enforced by shared ordering fixtures, is decided
   last element, as node's does. Iterators with user-defined steps and map
   entry pairs are refused (NTS1001). `Promise.allSettled`, `any` and `try`
   are not provided (NTS1100).
+- For a fixed tuple, `Promise.all` shares one typed state record across the
+  element jobs. It saves the source promises in input order. The first
+  rejecting job rejects the result, and the final fulfilling job reads each
+  source at its payload type and builds the result tuple. A repeated promise
+  still registers one job per input position.
 - `new Promise(executor)` compiles where the executor is an arrow written at
   the call: it runs synchronously, and `resolve(v)` settles the promise. A
   `resolve` or `reject` stored, captured or passed on is one function object

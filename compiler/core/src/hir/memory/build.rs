@@ -1754,6 +1754,7 @@ mod tests {
                             promise: Some(ValueId(0)),
                             frame: ValueId(1),
                             resume: "resume".to_owned(),
+                            shared: false,
                         }
                     } else {
                         OpKind::PromiseSubscribe {

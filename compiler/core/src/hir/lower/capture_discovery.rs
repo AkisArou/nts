@@ -176,9 +176,8 @@ pub(super) enum ClosureSource {
     /// run, then settle the import's promise with its namespace or its error. The
     /// node is the module's root. See [`module_jobs`](super::module_namespaces::module_jobs).
     ModuleJob { module: usize },
-    /// The reaction a `Promise.all` of a tuple subscribes to each element: it
-    /// counts them, and the last to be fulfilled builds the tuple. The node is
-    /// the call. See [`promise_combinators`](super::promise_combinators).
+    /// The shared state and direct jobs for a tuple `Promise.all` call site.
+    /// See [`promise_combinators`](super::promise_combinators).
     Gathering,
     /// The function `f.bind(r, ...bound)` makes: it holds `f`, `r` and the bound
     /// arguments, and calls `f` with `r` as its `this` and the bound arguments
@@ -214,7 +213,7 @@ impl ClosureSource {
     pub(super) const fn has_call_slot(self) -> bool {
         !matches!(
             self,
-            Self::LiteralEnvironment | Self::Method { value: false }
+            Self::LiteralEnvironment | Self::Method { value: false } | Self::Gathering
         )
     }
 
@@ -226,7 +225,7 @@ impl ClosureSource {
     /// left out until that is measured on its own, so this change stays about
     /// the reaction.
     pub(super) const fn only_the_runtime_calls(self) -> bool {
-        matches!(self, Self::Reaction | Self::Gathering)
+        matches!(self, Self::Reaction)
     }
 }
 

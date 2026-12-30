@@ -2080,6 +2080,7 @@ fn pause(
                     promise: None,
                     frame,
                     resume: resume.to_owned(),
+                    shared: false,
                 },
                 HirType::Void,
             );
@@ -2098,6 +2099,7 @@ fn pause(
                     promise: Some(promise),
                     frame,
                     resume: resume.to_owned(),
+                    shared: false,
                 },
                 HirType::Void,
             );
@@ -2195,7 +2197,10 @@ fn give_the_frame_back(
             continue;
         }
         let pausing = block.ops.last().is_some_and(|last| {
-            matches!(build.values[last.0 as usize].kind, OpKind::Suspend { .. })
+            matches!(
+                build.values[last.0 as usize].kind,
+                OpKind::Suspend { shared: false, .. }
+            )
         });
         if pausing {
             continue;

@@ -489,6 +489,7 @@ fn a_region_holding_a_suspension_stays() {
             promise: Some(input),
             frame: input,
             resume: "finish#resume".to_owned(),
+            shared: false,
         },
         HirType::Void,
     ));

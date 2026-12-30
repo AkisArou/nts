@@ -215,6 +215,18 @@ pub(super) fn lower_wanted_closures(
     let mut done: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
     while let Some(index) = wanted.iter().copied().find(|at| !done.contains(at)) {
         done.insert(index);
+        if closures[index].source == ClosureSource::Gathering {
+            super::promise_combinators::lower_gathering_jobs(
+                layout_collector,
+                snapshot,
+                foreign,
+                shared,
+                lowered,
+                wanted,
+                index,
+            );
+            continue;
+        }
         let copy_for = |raises| closure_copy(&closures[index], raises);
         let aliases = || closure_aliases(snapshot, closures, index);
         if let ClosureSource::Method { value } = closures[index].source {
@@ -1046,13 +1058,13 @@ impl FuncBuilder<'_> {
                 rejects, executor, ..
             } => Some(self.lower_resolving_function(index, info, rejects, executor)),
             ClosureSource::Reaction => Some(self.lower_reaction(index, info)),
-            ClosureSource::Gathering => Some(self.lower_gathering(index, info)),
             ClosureSource::Bound => Some(self.lower_bound_function(index, info)),
             ClosureSource::ModuleJob { module } => Some(self.lower_module_job(index, module)),
             ClosureSource::Authored
             | ClosureSource::Function
             | ClosureSource::Method { .. }
-            | ClosureSource::LiteralEnvironment => None,
+            | ClosureSource::LiteralEnvironment
+            | ClosureSource::Gathering => None,
         }
     }
 }

@@ -4034,6 +4034,7 @@ fn suspension(index: usize, op: &nts_core::hir::Op) -> String {
             promise,
             frame,
             resume,
+            ..
         } => match promise {
             Some(promise) => format!("suspend %{} -> {resume}(%{})", promise.0, frame.0),
             None => format!("suspend -> {resume}(%{})", frame.0),

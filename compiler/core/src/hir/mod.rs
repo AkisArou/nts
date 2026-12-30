@@ -2338,7 +2338,8 @@ pub enum OpKind {
     /// `hir::reachable` would prune, and the failure would be a link error
     /// rather than a diagnostic.
     ///
-    /// Produces nothing. The suspension itself is the `Return` that follows.
+    /// Produces nothing. An await returns after handing off its frame; a
+    /// combinator can post several jobs on the same state and continue.
     ///
     /// **With no promise, the resumption is queued as a microtask at once**:
     /// an `await` of a value already in hand (`super::settled`), which takes
@@ -2347,6 +2348,9 @@ pub enum OpKind {
         promise: Option<ValueId>,
         frame: ValueId,
         resume: String,
+        /// The job owns a reference to shared state and chooses its own entry.
+        /// An await uses its frame's single resume entry.
+        shared: bool,
     },
     /// Subscribe a **reaction closure** to a promise: `p.then(f)` and its
     /// siblings. Produces nothing.
