@@ -865,7 +865,16 @@ impl FuncBuilder<'_> {
         self.switch_to(settles);
         let value = values.first().copied();
         if rejects {
-            self.reject_with(parameter, promise, value)?;
+            let reason = match value {
+                Some(reason) if !executor && !self.values[reason.0 as usize].ty.is_managed() => {
+                    Some(self.coerce(reason, &HirType::Erased, parameter)?)
+                }
+                None if !executor => {
+                    Some(self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone()))
+                }
+                reason => reason,
+            };
+            self.reject_with(parameter, promise, reason)?;
         } else {
             // **At what `then` delivers**: this function's own parameter type,
             // which `check_delivery` held the promise's payload to at the

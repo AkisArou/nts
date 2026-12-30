@@ -41,6 +41,18 @@ class Throws {
   }
 }
 
+class RejectsWithNumber {
+  then(_resolve: (value: number) => void, reject: (reason: number) => void): void {
+    reject(23);
+  }
+}
+
+class RejectsWithoutArgument {
+  then(_resolve: (value: number) => void, reject: () => void): void {
+    reject();
+  }
+}
+
 class GetterThrows {
   get then(): (resolve: (value: number) => void) => void {
     console.log("throwing get");
@@ -75,6 +87,16 @@ async function run(): Promise<void> {
   console.log("getter", await new GetterReturns());
   console.log("nested", await new Nested());
   console.log("later", await new Later());
+  try {
+    await new RejectsWithNumber();
+  } catch (reason) {
+    console.log("number reason", String(reason));
+  }
+  try {
+    await new RejectsWithoutArgument();
+  } catch (reason) {
+    console.log("omitted reason", String(reason));
+  }
   await ticker;
 }
 
