@@ -8,8 +8,9 @@ use super::module_cut_writes::ReferenceUse;
 
 use super::{
     Absent, BinOp, Binds, CallbackResult, CallbackReturn, Callee, Diagnostic, FuncBuilder, HirType,
-    ManagedType, NativeBy, NodeId, OpKind, Origin, Representation, SemanticSnapshot, Step, TypeId,
-    ValueId, Walk, claimed_reads, parts_within, property_keys, representation_within, syntax,
+    ManagedType, NativeBy, NodeId, OpKind, Origin, Representation, SemanticSnapshot, Step,
+    Terminator, TypeId, ValueId, Walk, claimed_reads, parts_within, property_keys,
+    representation_within, syntax,
 };
 use crate::hir::array_helpers::ArrayOp;
 
@@ -914,6 +915,83 @@ impl FuncBuilder<'_> {
         Ok(self.push(OpKind::Length(value), HirType::NUMBER, origin))
     }
 
+    /// Read the value of the first step of a fresh Map key iterator. The
+    /// intermediate objects cannot escape, so a table cursor can answer it.
+    pub(super) fn lower_first_map_key(
+        &mut self,
+        id: NodeId,
+        step: NodeId,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let step = self.call_site(self.through_parentheses(step))?;
+        let next = self.member_reference(step.callee)?;
+        if step.optional
+            || next.optional
+            || next.indexed
+            || self.literal_name(next.key).as_deref() != Some("next")
+            || !step.arguments(self).is_empty()
+        {
+            return None;
+        }
+        let iterator = self.through_parentheses(next.receiver);
+        let keys = self.call_site(iterator)?;
+        let (map, Some("keys")) = self.sequence_source(iterator) else {
+            return None;
+        };
+        if keys.optional
+            || self.pending_chain(map)
+            || !matches!(
+                self.type_of(map),
+                Some(HirType::Managed(ManagedType::Map(..)))
+            )
+        {
+            return None;
+        }
+        Some((|| {
+            let (table, guard) = super::access::receiver(self, map)?;
+            if let Some(guard) = guard {
+                let key = super::access::Key::Name("keys".to_owned());
+                super::access::require(self, keys.callee, &guard, &key, false)?;
+            }
+            if !matches!(
+                self.values[table.0 as usize].ty,
+                HirType::Managed(ManagedType::Map(..))
+            ) {
+                return Err(self.unsupported(map, "a Map iterator without a table receiver"));
+            }
+            self.read_first_map_key(id, table)
+        })())
+    }
+
+    fn read_first_map_key(&mut self, id: NodeId, table: ValueId) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        let cursor = self.first_table_cursor(table, &origin);
+        let live = self.table_cursor_is_live(cursor, &origin);
+        let read = self.new_block();
+        let join = self.new_block();
+        let missing = self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
+        self.terminate(Terminator::Branch {
+            cond: live,
+            then_target: read,
+            then_args: Vec::new(),
+            else_target: join,
+            else_args: vec![missing],
+        });
+        self.switch_to(read);
+        let key = self.call_runtime(
+            "nts_map_key_at",
+            vec![table, cursor],
+            HirType::Erased,
+            &origin,
+        );
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: vec![key],
+        });
+        self.switch_to(join);
+        let key = self.push_block_param(join, HirType::Erased, origin);
+        self.narrowed(id, key)
+    }
+
     /// A method on a `Map` or a `Set`.
     ///
     /// Keys and values cross as `NtsValue`s, which is what the table stores, so
@@ -922,9 +1000,7 @@ impl FuncBuilder<'_> {
     /// back, because `V | undefined` *is* an erased value and the slot is
     /// returned whole.
     ///
-    /// The iterating half -- `keys`, `values`, `entries`, `forEach` -- is
-    /// absent, and refused by name rather than by silence: each needs the
-    /// iteration protocol, which does not exist yet.
+    /// Table walks and directly consumed iterator steps lower at their consumers.
     pub(super) fn lower_table_method(
         &mut self,
         id: NodeId,

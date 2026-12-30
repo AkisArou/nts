@@ -28,4 +28,5 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/indexed-builtin-function-values/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-sparse-store-into-tagged-values/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/map-readonly-loop/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-generic-map-lru/tsconfig.json", import.meta.url), "compiled-program"),
 ]);

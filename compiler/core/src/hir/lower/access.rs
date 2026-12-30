@@ -588,6 +588,12 @@ impl FuncBuilder<'_> {
                 ),
             ));
         };
+        if self.kind_of(id) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
+            && self.literal_name(*member).as_deref() == Some("value")
+            && let Some(read) = self.lower_first_map_key(id, *object)
+        {
+            return read;
+        }
         if self.ambient_member_kind(id) == Some(nts_semantic_schema::AmbientMemberKind::Namespace) {
             if self.kind_of(id) == Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
                 return self.lower_identifier(*member);

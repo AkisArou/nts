@@ -352,18 +352,7 @@ impl FuncBuilder<'_> {
                     origin.clone(),
                 )
             }
-            Walk::Table { .. } | Walk::Entries { .. } => {
-                let zero = self.push(OpKind::ConstInt(0), TABLE_CURSOR, origin.clone());
-                self.push(
-                    OpKind::Binary {
-                        op: BinOp::Ge,
-                        lhs: at,
-                        rhs: zero,
-                    },
-                    HirType::Bool,
-                    origin.clone(),
-                )
-            }
+            Walk::Table { .. } | Walk::Entries { .. } => self.table_cursor_is_live(at, origin),
         })
     }
 
@@ -405,14 +394,29 @@ impl FuncBuilder<'_> {
             return Ok((iterator, Some(index), Some(sequence)));
         }
         let start = match walk {
-            Walk::Table { .. } | Walk::Entries { .. } => {
-                let zero = self.push(OpKind::ConstInt(0), TABLE_CURSOR, origin.clone());
-                self.call_runtime("nts_map_next", vec![sequence, zero], TABLE_CURSOR, origin)
-            }
+            Walk::Table { .. } | Walk::Entries { .. } => self.first_table_cursor(sequence, origin),
             _ => self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone()),
         };
         self.bindings.insert(index, start);
         Ok((sequence, Some(index), None))
+    }
+
+    pub(super) fn first_table_cursor(&mut self, sequence: ValueId, origin: &Origin) -> ValueId {
+        let zero = self.push(OpKind::ConstInt(0), TABLE_CURSOR, origin.clone());
+        self.call_runtime("nts_map_next", vec![sequence, zero], TABLE_CURSOR, origin)
+    }
+
+    pub(super) fn table_cursor_is_live(&mut self, cursor: ValueId, origin: &Origin) -> ValueId {
+        let zero = self.push(OpKind::ConstInt(0), TABLE_CURSOR, origin.clone());
+        self.push(
+            OpKind::Binary {
+                op: BinOp::Ge,
+                lhs: cursor,
+                rhs: zero,
+            },
+            HirType::Bool,
+            origin.clone(),
+        )
     }
 
     /// The end of what a walk kept on loan, once its loop is over.
