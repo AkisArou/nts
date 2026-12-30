@@ -2087,15 +2087,23 @@ fn local_tuples(func: &Func) -> LocalTuples {
             _ => None,
         }
     };
+    let mut stores: FxHashMap<ValueId, usize> = FxHashMap::default();
+    for op in &func.values {
+        if let OpKind::ArraySet { array, .. } = op.kind {
+            *stores.entry(array).or_default() += 1;
+        }
+    }
     let mut tuples: LocalTuples = FxHashMap::default();
     for (index, op) in func.values.iter().enumerate() {
+        let array = ValueId(u32::try_from(index).unwrap_or(u32::MAX));
+        // A length is a number the program wrote, `new Array(4294967295)`
+        // included, so it sizes nothing here until the function has a store
+        // for each of its positions, which a local tuple needs anyway.
         if let OpKind::ArrayNew { length, .. } = op.kind
             && let Some(length) = position(length)
+            && length <= stores.get(&array).copied().unwrap_or(0)
         {
-            tuples.insert(
-                ValueId(u32::try_from(index).unwrap_or(u32::MAX)),
-                vec![Vec::new(); length],
-            );
+            tuples.insert(array, vec![Vec::new(); length]);
         }
     }
     if tuples.is_empty() {
@@ -4434,6 +4442,39 @@ mod tests {
             ],
             0,
         )
+    }
+
+    #[test]
+    fn a_local_tuple_is_sized_by_its_stores_not_by_its_written_length() {
+        let array = |length: i128| {
+            let mut values = vec![
+                op(OpKind::ConstInt(length)),
+                op(OpKind::ArrayNew {
+                    length: ValueId(0),
+                    fill: crate::hir::ArrayFill::Holes,
+                    region: None,
+                }),
+                op(OpKind::ConstInt(0)),
+                op(OpKind::ArraySet {
+                    array: ValueId(1),
+                    index: ValueId(2),
+                    value: ValueId(2),
+                    checked: true,
+                }),
+            ];
+            values[1].ty =
+                HirType::Managed(crate::hir::ManagedType::Array(Box::new(HirType::NUMBER)));
+            let ops = (0..4).map(ValueId).collect();
+            let blocks = vec![block(Vec::new(), ops, Terminator::Return(None))];
+            func(values, blocks, 0)
+        };
+        assert_eq!(
+            local_tuples(&array(1)).get(&ValueId(1)),
+            Some(&vec![vec![ValueId(2)]])
+        );
+        // `new Array(-1)` after its `ToUint32`: 103 GB, were it reserved.
+        assert!(local_tuples(&array(4_294_967_295)).is_empty());
+        assert!(local_tuples(&array(i128::from(u64::MAX))).is_empty());
     }
 
     #[test]

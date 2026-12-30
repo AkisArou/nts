@@ -974,3 +974,59 @@ export function run(): boolean {
     }
     assert!(llvm.text.contains("@objc_msgSendSuper"), "{}", llvm.text);
 }
+
+/// A record's size decides whether it crosses in registers, whatever length its
+/// array has: the length is a number the program wrote, and listing two billion
+/// elements to refuse the record asked for more memory than a machine has.
+#[test]
+fn a_record_is_not_classified_one_element_at_a_time() {
+    let binding = r#"
+declare module "c:wide" {
+  import type { ByValue, CArray, Ptr, Struct } from "c:types";
+  import type { c_char, c_int } from "@nts/scalars";
+  export type Wide = Struct<{ bytes: CArray<c_char, 2000000000> }, "wide">;
+  export type Sixteen = Struct<{ bytes: CArray<c_char, 16> }, "sixteen">;
+  export function find_wide(n: c_int): Ptr<Wide>;
+  export function take_wide(v: ByValue<Wide>): c_int;
+  export function find_sixteen(n: c_int): Ptr<Sixteen>;
+  export function take_sixteen(v: ByValue<Sixteen>): c_int;
+}
+"#;
+    let emitted = |name: &str, body: &str| {
+        let source = format!(
+            "import * as wide from \"c:wide\";\n\
+             import type {{ c_int }} from \"@nts/scalars\";\n\
+             export function run(): number {{ return {body}; }}\n"
+        );
+        let (_, prepared) = prepare(name, binding, &source);
+        assert!(
+            prepared.diagnostics.is_empty(),
+            "{:?}",
+            prepared.diagnostics
+        );
+        nts_codegen_llvm::emit(&prepared.program, nts_codegen_llvm::Platform::APPLE_ARM64)
+    };
+
+    let refused = emitted("arm64-wide", "wide.take_wide(wide.find_wide(1 as c_int))");
+    assert_eq!(refused.diagnostics.len(), 1, "{:?}", refused.diagnostics);
+    assert!(
+        refused.diagnostics[0]
+            .message
+            .contains("an argument over sixteen bytes"),
+        "{:?}",
+        refused.diagnostics
+    );
+
+    let control = emitted(
+        "arm64-sixteen",
+        "wide.take_sixteen(wide.find_sixteen(1 as c_int))",
+    );
+    assert!(control.diagnostics.is_empty(), "{:?}", control.diagnostics);
+    assert!(
+        control
+            .text
+            .contains("declare i32 @take_sixteen([2 x i64])"),
+        "{}",
+        control.text
+    );
+}

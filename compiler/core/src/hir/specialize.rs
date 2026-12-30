@@ -178,6 +178,12 @@ pub fn specialize(
             // at 1.18x node with equal instructions).
             && eligible[lhs.0 as usize].is_some()
             && eligible[rhs.0 as usize].is_some()
+            // ...or a side that is already an integer the other does not fit,
+            // for the same reason. `new Array(n - 1)` compares its length with
+            // the length's own `ToUint32`: joined, `n - 1` became a `u32` too,
+            // and a negative one was equal to what it wraps to.
+            && holds(func, analysis, *lhs, *rhs)
+            && holds(func, analysis, *rhs, *lhs)
         {
             classes.union(lhs.0, rhs.0);
         }
@@ -205,7 +211,7 @@ pub fn specialize(
         };
     }
 
-    let pinned = pinned_widths(func, &mut classes, count);
+    let pinned = pinned_widths(func, analysis, &mut classes, count);
     refuse_classes_that_disagree_with_a_pinned_member(&pinned, &mut verdict);
 
     // A class with no arithmetic in it has nothing to make faster. Specializing
@@ -422,10 +428,14 @@ fn refuse_classes_that_disagree_with_a_pinned_member(
 /// such members disagree, or the floats in the class need something wider, the
 /// class stays as it is.
 ///
+/// A member the type cannot hold disagrees with it as a second such member
+/// does: a value that may be negative has 32 bits and is no `u32`.
+///
 /// `None` for a root means "disagreeing members, refuse"; an absent root has no
 /// integer member and is free.
 fn pinned_widths(
     func: &Func,
+    analysis: &Analysis,
     classes: &mut Classes,
     count: usize,
 ) -> FxHashMap<u32, Option<(u8, bool)>> {
@@ -445,7 +455,36 @@ fn pinned_widths(
             }
         }
     }
+    for index in 0..count {
+        let value = ValueId(u32::try_from(index).unwrap_or(0));
+        if !matches!(func.values[index].ty, HirType::Float { .. })
+            || analysis.get(value).is_bottom()
+        {
+            continue;
+        }
+        if let Some(requirement) = pinned.get_mut(&classes.find(value.0))
+            && let Some((bits, signed)) = *requirement
+            && !fits_integer(analysis, value, bits, signed)
+        {
+            *requirement = None;
+        }
+    }
     pinned
+}
+
+/// Whether every number `value` can be is one an integer type holds.
+fn fits_integer(analysis: &Analysis, value: ValueId, bits: u8, signed: bool) -> bool {
+    let (least, greatest) = whole_numbers_of(bits, signed);
+    analysis.is_integral_within_ignoring_zero_sign(value, least, greatest)
+}
+
+/// Whether `fixed` leaves `value` its number: it is no integer yet, or one of a
+/// type that holds every number `value` can be.
+fn holds(func: &Func, analysis: &Analysis, fixed: ValueId, value: ValueId) -> bool {
+    match func.values[fixed.0 as usize].ty {
+        HirType::Int { bits, signed } => fits_integer(analysis, value, bits, signed),
+        _ => true,
+    }
 }
 
 fn width_of(
@@ -1659,6 +1698,17 @@ fn compares_as_a_number(func: &Func, value: ValueId) -> bool {
     )
 }
 
+/// The least and greatest whole number an integer type holds, no further than
+/// a double counts exactly.
+fn whole_numbers_of(bits: u8, signed: bool) -> (f64, f64) {
+    let past = 2_f64.powi(i32::from(bits) - i32::from(signed));
+    let least = if signed { -past } else { 0.0 };
+    (
+        least.max(facts::SAFE_MIN),
+        (past - 1.0).min(facts::SAFE_MAX),
+    )
+}
+
 /// The type two operands of a comparison should be brought to.
 ///
 /// Preferring the integer side when the other is *provably* integral matters
@@ -1676,9 +1726,13 @@ fn comparison_type(func: &Func, analysis: &Analysis, lhs: ValueId, rhs: ValueId)
     // Narrowing the other side is only allowed if it is provably a whole number
     // already inside that integer's range — otherwise the conversion would
     // change which values compare equal.
+    // An unsigned type holds no negative: `-1` brought to a `u32` is
+    // 4294967295, and equal to it.
     let fits = |value: ValueId, target: &HirType| match target {
-        HirType::Int { bits: 32, .. } => analysis.is_integral_within(value, I32_MIN, I32_MAX),
-        HirType::Int { .. } => analysis.is_integral_within(value, facts::SAFE_MIN, facts::SAFE_MAX),
+        HirType::Int { bits, signed } => {
+            let (least, greatest) = whole_numbers_of(*bits, *signed);
+            analysis.is_integral_within(value, least, greatest)
+        }
         _ => false,
     };
 
@@ -2067,6 +2121,117 @@ mod tests {
                 span: Span::new(0, 1),
             }),
         }
+    }
+
+    const U32: HirType = HirType::Int {
+        bits: 32,
+        signed: false,
+    };
+
+    /// The types the one comparison in `values` is made at, once the function
+    /// they are the whole of is specialized. The first is a parameter.
+    fn compared_at(values: Vec<Op>) -> (HirType, HirType) {
+        let origin = Origin::source(Location {
+            file: SourceId(0),
+            span: Span::new(0, 1),
+        });
+        let last = u32::try_from(values.len()).expect("a handful of values");
+        let mut func = Func {
+            name: "f".to_owned(),
+            params: vec![Param {
+                name: "n".to_owned(),
+                ty: values[0].ty.clone(),
+                origin: origin.clone(),
+                known: crate::hir::facts::Facts::TOP,
+                written: None,
+                shape: crate::hir::ParamShape::Ordinary,
+            }],
+            return_type: HirType::Bool,
+            values,
+            blocks: vec![Block {
+                params: Vec::new(),
+                ops: (0..last).map(ValueId).collect(),
+                terminator: Terminator::Return(Some(ValueId(last - 1))),
+            }],
+            origin,
+            exported: true,
+            raises: false,
+            initializes_receiver: false,
+            async_result: None,
+            frame: None,
+            abstract_declaration: false,
+            obligations: Vec::new(),
+            exact: rustc_hash::FxHashMap::default(),
+            written_return: None,
+            result_absent: crate::hir::Absent::Impossible,
+            validation: None,
+            written_return_elements: Vec::new(),
+        };
+        let analysis = crate::hir::flow::analyze(&func);
+        super::specialize(
+            &mut func,
+            &analysis,
+            &crate::hir::signatures::Expected::default(),
+        );
+        let compared = func.values.iter().find_map(|op| match op.kind {
+            OpKind::Binary { op, lhs, rhs } if op.is_comparison() => Some((lhs, rhs)),
+            _ => None,
+        });
+        let (lhs, rhs) = compared.expect("the comparison stays");
+        let ty = |value: ValueId| func.values[value.0 as usize].ty.clone();
+        (ty(lhs), ty(rhs))
+    }
+
+    fn compare(op: crate::hir::BinOp, lhs: u32, rhs: u32) -> OpKind {
+        OpKind::Binary {
+            op,
+            lhs: ValueId(lhs),
+            rhs: ValueId(rhs),
+        }
+    }
+
+    /// `new Array(-1)` compares `-1` with its `ToUint32`. Brought to a `u32`
+    /// the two were equal, and the `RangeError` never thrown.
+    #[test]
+    fn a_negative_is_not_compared_as_an_unsigned_integer() {
+        let equality = |constant: f64| {
+            compared_at(vec![
+                op(OpKind::Param(0), U32),
+                op(OpKind::ConstFloat(constant), HirType::NUMBER),
+                op(compare(crate::hir::BinOp::Eq, 1, 0), HirType::Bool),
+            ])
+        };
+        assert_eq!(equality(-1.0), (HirType::NUMBER, HirType::NUMBER));
+        assert_eq!(equality(7.0), (U32, U32));
+    }
+
+    /// `new Array(n - 1)` does so with a length nobody knows: the subtraction
+    /// takes a width of its own, and not the type of the `ToUint32` it meets.
+    #[test]
+    fn a_value_that_may_be_negative_takes_no_unsigned_type_from_a_comparison() {
+        let i32_ = HirType::Int {
+            bits: 32,
+            signed: true,
+        };
+        let less_one = compare(crate::hir::BinOp::Sub, 0, 1);
+        let coerced = OpKind::Unary {
+            op: crate::hir::UnOp::ToUint32,
+            operand: ValueId(2),
+        };
+        let wide = HirType::Int {
+            bits: 64,
+            signed: true,
+        };
+        assert_eq!(
+            compared_at(vec![
+                op(OpKind::Param(0), i32_),
+                op(OpKind::ConstFloat(1.0), HirType::NUMBER),
+                op(less_one, HirType::NUMBER),
+                op(coerced, U32),
+                op(compare(crate::hir::BinOp::Ne, 2, 3), HirType::Bool),
+            ]),
+            (wide.clone(), wide)
+        );
     }
 
     /// `n: u64 => helper(n, n, n)`, specialized: what the call's second

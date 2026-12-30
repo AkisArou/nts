@@ -368,7 +368,12 @@ struct Leaf {
     float: bool,
 }
 
-/// Every scalar in `pointee`, at its offset from `base`. `Some(false)` when a
+/// The most scalars a record crossing in registers holds: sixteen bytes of
+/// `char`. A homogeneous floating-point aggregate has four.
+const MOST_SCALARS: u32 = 16;
+
+/// Every scalar in `pointee`, at its offset from `base`, or enough of an array
+/// of them to show there are more than [`MOST_SCALARS`]. `Some(false)` when a
 /// member is misaligned, which puts the whole record in memory.
 fn walk(pointee: &Pointee, base: u32, platform: Platform, leaves: &mut Vec<Leaf>) -> Option<bool> {
     match pointee {
@@ -383,7 +388,10 @@ fn walk(pointee: &Pointee, base: u32, platform: Platform, leaves: &mut Vec<Leaf>
         }
         Pointee::Array { element, length } => {
             let step = native_shape(element, platform.abi)?.size;
-            for at in 0..*length {
+            // The length is a number the program wrote. Its elements are one
+            // type at one stride, so past the most a register class asks of
+            // they say nothing the first ones did not.
+            for at in 0..(*length).min(MOST_SCALARS + 1) {
                 if !walk(element, base + at * step, platform, leaves)? {
                     return Some(false);
                 }

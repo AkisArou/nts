@@ -693,6 +693,12 @@ pub(crate) fn c_private_source_spelled(name: &str, spelled: String) -> String {
 }
 
 fn c_identifier_spelling(name: &str) -> String {
+    // `{ "": n }` declares a property whose name is empty. `_` alone is its
+    // spelling and no other name's: one that begins with `_` ends with another
+    // (`_` is `__`), and every escape is longer.
+    if name.is_empty() {
+        return "_".to_owned();
+    }
     // A qualified name carries punctuation no C identifier may: `Class#method`
     // for a method, `Class.method` for a static one, `Class<id>` for one
     // instantiation of a generic class, and `name@module` for a function whose
@@ -1192,6 +1198,22 @@ mod jvm_tests {
                 format!("{name}_"),
                 "`{name}` is declared by a header this compiler's output includes",
             );
+        }
+    }
+
+    /// `{ "": n }` is an ordinary property, so the empty name is spelled like
+    /// any other and shares its spelling with none.
+    #[test]
+    fn the_empty_name_has_a_spelling_of_its_own() {
+        assert_eq!(c_identifier(""), "_");
+        let near = [
+            "_", "__", "___", "#", ".", "@", "<", ">", "#_", "._", "a", "header", "v0", "\u{200c}",
+            "\u{200d}", "__nts_",
+        ];
+        for name in near {
+            assert_ne!(c_identifier(name), c_identifier(""), "{name:?}");
+            assert_ne!(c_member(name), c_member(""), "{name:?}");
+            assert_ne!(c_private_source(name), c_private_source(""), "{name:?}");
         }
     }
 
