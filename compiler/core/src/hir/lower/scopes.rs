@@ -12,6 +12,7 @@ struct Scope {
 struct Owner {
     scope: usize,
     lexical_declaration: bool,
+    catch_parameter: bool,
 }
 
 pub(super) struct Index {
@@ -44,14 +45,21 @@ impl Index {
         while next < pending.len() {
             let (id, owner, declaration_kind) = pending[next];
             next += 1;
+            let node = &snapshot.nodes[id];
             index.owners[id] = Owner {
                 scope: owner,
                 lexical_declaration: matches!(
                     declaration_kind,
                     Some(VariableKind::Let | VariableKind::Const)
                 ),
+                // A catch parameter belongs to its handler even if the try
+                // is at module scope. A closure there captures that binding.
+                catch_parameter: node.kind == NodeKind::Syntax(syntax::VARIABLE_DECLARATION)
+                    && node.parent.is_some_and(|parent| {
+                        snapshot.nodes[parent.0 as usize].kind
+                            == NodeKind::Syntax(syntax::CATCH_CLAUSE)
+                    }),
             };
-            let node = &snapshot.nodes[id];
             let parent = index.scopes[owner];
             let kind = match node.kind {
                 NodeKind::Syntax(kind) => Some(kind),
@@ -98,7 +106,9 @@ impl Index {
     pub(super) fn is_module_scope(&self, declaration: NodeId) -> bool {
         let owner = self.owners[declaration.0 as usize];
         let scope = self.scopes[owner.scope];
-        scope.module_level && !(owner.lexical_declaration && scope.in_loop)
+        scope.module_level
+            && !owner.catch_parameter
+            && !(owner.lexical_declaration && scope.in_loop)
     }
 
     pub(super) fn is_within_a_function(&self, id: NodeId) -> bool {

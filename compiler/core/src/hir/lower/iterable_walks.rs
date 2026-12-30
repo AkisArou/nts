@@ -2,7 +2,7 @@
 
 use super::{
     BinOp, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, NodeId, OpKind,
-    Origin, PatternScope, PropertyKey, Step, TypeId, TypeKind, UnOp, ValueId,
+    Origin, PatternScope, PropertyKey, Step, SymbolId, TypeId, TypeKind, UnOp, ValueId,
     abstract_generator_kind, describe, syntax,
 };
 
@@ -1513,7 +1513,7 @@ impl FuncBuilder<'_> {
                 for ((name, symbol), value) in names.iter().zip(symbols).zip(values) {
                     // A hole consumed its position above and binds nothing.
                     if let (Some(name), Some(symbol)) = (name, symbol) {
-                        self.bind_head_name(*name, *symbol, value)?;
+                        self.bind_head_name(id, *name, *symbol, value)?;
                     }
                 }
                 Ok(())
@@ -1525,7 +1525,7 @@ impl FuncBuilder<'_> {
                         let symbol = self.node(half).symbol.ok_or_else(|| {
                             self.unsupported(half, "a `for...of` name with no symbol")
                         })?;
-                        self.bind_head_name(half, symbol.0, value)?;
+                        self.bind_head_name(id, half, symbol.0, value)?;
                     } else {
                         let scope = self.head_pattern_scope(half);
                         self.bind_pattern(half, value, scope)?;
@@ -1573,10 +1573,15 @@ impl FuncBuilder<'_> {
     /// binding a local of the module's evaluation that nothing else sees.
     fn bind_head_name(
         &mut self,
+        loop_node: NodeId,
         name: NodeId,
         symbol: u32,
         value: ValueId,
     ) -> Result<(), Diagnostic> {
+        if let Some(caught) = self.for_each_catch_binding(loop_node) {
+            let place = self.place_for_symbol(name, SymbolId(caught))?;
+            return self.write_place(name, &place, value);
+        }
         if let Some(declaration) = self.ancestor(name, syntax::VARIABLE_DECLARATION) {
             let kind = self.declaration_kind(declaration);
             if let Some(place) = self.binding_a_var_writes(kind, declaration, name)? {

@@ -3,7 +3,7 @@
 use super::module_bindings::{EvaluationDisposition, InitializerDisposition, InitializerTarget};
 use super::{
     BinOp, Diagnostic, FuncBuilder, HirType, LoweringSnapshot, NodeId, OpKind, PatternScope, Place,
-    ValueId, declares_a_class, names_a_class_element, property_keys::PropertyKey, syntax,
+    PropertyKey, ValueId, declares_a_class, names_a_class_element, syntax,
 };
 
 /// Reads that happen before the module declaring them has evaluated.
