@@ -650,15 +650,9 @@ impl FuncBuilder<'_> {
 
     /// A method call on a typed array.
     ///
-    /// Two steps, the same two an array takes: the receiver's *declared* class
-    /// first, because `class Bytes extends Uint8Array` writes its own methods
-    /// and the representation says how the bytes are arranged rather than what
-    /// declared them; then the built-ins.
-    ///
-    /// The second step is where a view differs. An array falls through to the
-    /// runtime's helpers, which read a block at one width and know nothing
-    /// about an offset; a view has none of those yet, so the fall-through is a
-    /// refusal naming the method rather than a helper handed the wrong shape.
+    /// Resolve a source method through the receiver's declared class or a
+    /// proved allocation before lowering the builtin. The view's type gives
+    /// the element width. Its class decides which method runs.
     pub(super) fn lower_view_method(
         &mut self,
         id: NodeId,

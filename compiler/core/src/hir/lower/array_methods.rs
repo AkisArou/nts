@@ -355,10 +355,17 @@ impl FuncBuilder<'_> {
             .node(id)
             .parent
             .is_some_and(|parent| self.kind_of(parent) == Some(syntax::NON_NULL_EXPRESSION));
+        // A direct erased return can carry the absence even when the checker
+        // calls the read a number. An erased annotation on an intermediate
+        // binding is insufficient: the checker's later reads of that binding
+        // can still narrow it to a number based on this assignment.
+        let returns_absence = self.expecting == Some(HirType::Erased)
+            && self
+                .operand_parent(id)
+                .is_some_and(|parent| self.kind_of(parent) == Some(syntax::RETURN_STATEMENT));
         if !asserted
             && self.view_element(array).is_some()
-            && (self.type_of(id) == Some(HirType::Erased)
-                || self.contextual_type(id, 0) == Some(HirType::Erased))
+            && (self.type_of(id) == Some(HirType::Erased) || returns_absence)
             && matches!(
                 self.values[index.0 as usize].ty,
                 HirType::Int { .. } | HirType::Float { .. }
