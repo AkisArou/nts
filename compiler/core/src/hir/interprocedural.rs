@@ -60,13 +60,13 @@ use super::{Callee, Func, OpKind, Program, ValueId};
 /// this means a bug, and looping forever would hide it. What the iteration
 /// holds then is not a fixpoint -- a bound still climbing from the bottom is
 /// true of the rounds so far and of nothing after -- so it is not handed on:
-/// [`settle`] answers as though nothing crossed between functions.
+/// [`worklist::settle`] answers as though nothing crossed between functions.
 const ROUND_CAP: u32 = 32;
 
 /// Rounds a whole-program fact may change before it is widened.
 ///
-/// [`flow`] widens a loop header after three visits, because a counter's bound
-/// grows by one per round and a million-trip loop cannot take a million rounds.
+/// [`flow`] widens a loop header after three changes, because a counter's bound
+/// can grow by one per round and a million-trip loop cannot take a million rounds.
 /// The same holds one level up, and nothing did it there: a fact that feeds
 /// itself across a call or a field -- a counter field written with its own
 /// value plus a step, a position handed to a callee that returns it one
@@ -488,7 +488,7 @@ mod tests {
     }
 
     /// Rounds of `next = step(previous)` through [`widen_one`] until nothing
-    /// changes, as [`settle`] runs them: the fact it stops at, and how many
+    /// changes, as [`worklist::settle`] runs them: the fact it stops at, and how many
     /// rounds that took.
     fn run(step: impl Fn(Facts) -> Facts) -> (Facts, u32) {
         let (mut changes, mut fact) = (0, upto(0.0));
