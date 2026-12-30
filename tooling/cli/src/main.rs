@@ -4704,6 +4704,7 @@ fn build(rest: &[String]) -> Result<()> {
         .find(|pair| pair[0] == "--os")
         .map(|pair| pair[1].clone());
     let cache_dir = cache_directory(&tsconfig, &resolved);
+    let relocation_policy = elf_relocations::DriverPolicy::default();
     let mut built = 0usize;
     let mut refused = 0usize;
     for (name, product) in chosen {
@@ -4838,6 +4839,7 @@ fn build(rest: &[String]) -> Result<()> {
                         cache_dir.as_deref(),
                         &needs,
                         tools.context("native build toolchain")?,
+                        &relocation_policy,
                     )?
                 }
                 "jvm" => build_jvm(
@@ -5533,6 +5535,7 @@ fn build_c(
     cache_dir: Option<&Utf8Path>,
     needs: &nts_build::dependencies::Resolution,
     tools: Toolchain,
+    relocation_policy: &elf_relocations::DriverPolicy,
 ) -> Result<build_manifest::Refusals> {
     let mut report = EmissionReport::live();
     let input = EmissionInput::open_for(tsconfig, emission, target.into(), &mut report)?;
@@ -5558,7 +5561,16 @@ fn build_c(
         &mut report,
     )?;
     let artifact = link_c(
-        name, product, out, &wrote, native, cache_dir, target, needs, tools,
+        name,
+        product,
+        out,
+        &wrote,
+        native,
+        cache_dir,
+        target,
+        needs,
+        tools,
+        relocation_policy,
     )?;
     println!("  {artifact}");
     let shipped: Vec<Utf8PathBuf> = vendored_frameworks(needs, target)?
@@ -8236,6 +8248,7 @@ fn link_c(
     target: &nts_build::config::Target,
     needs: &nts_build::dependencies::Resolution,
     mut tools: Toolchain,
+    relocation_policy: &elf_relocations::DriverPolicy,
 ) -> Result<Utf8PathBuf> {
     // **A static archive is linked by its consumer**, with whatever linker
     // that is, and LTO objects are bitcode: `ld` without clang's plugin reads
@@ -8476,15 +8489,17 @@ fn link_c(
                 && tools.leading.is_empty()
                 && tools.link.is_empty()
                 && tools.linker.is_none();
-            if elf_relocations::eligible(
+            let packing = elf_relocations::eligible(
                 &target.id,
                 cfg!(target_arch = "x86_64") && is_host(target),
                 shared,
                 validated_driver,
                 &needs.libs,
-            ) && elf_relocations::uses_builtin_driver_policy(&command, artifact.as_std_path())
-            {
-                elf_relocations::link(&command, artifact.as_std_path())?;
+            )
+            .then(|| relocation_policy.packing(&command, artifact.as_std_path()))
+            .flatten();
+            if let Some(packing) = packing {
+                elf_relocations::link(&command, artifact.as_std_path(), packing)?;
             } else {
                 command
                     .arg("-o")

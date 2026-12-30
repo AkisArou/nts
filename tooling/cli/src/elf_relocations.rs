@@ -1,5 +1,6 @@
 //! Packed relative relocations for GNU/Linux x86-64 executables.
 
+use std::cell::OnceCell;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
@@ -11,6 +12,32 @@ const SHT_DYNAMIC: usize = 6;
 const SHT_GNU_VERNEED: usize = 0x6fff_fffe;
 const DT_RELR: usize = 36;
 const VER_FLG_WEAK: usize = 2;
+const RELR_GLIBC: (u32, u32) = (2, 36);
+
+/// One lazy answer for the build's default native executable driver. The
+/// eligibility check excludes other targets and caller-supplied link options.
+#[derive(Default)]
+pub(super) struct DriverPolicy(OnceCell<Option<Packing>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Packing {
+    Plain,
+    TryPacked,
+}
+
+impl DriverPolicy {
+    pub(super) fn packing(&self, command: &Command, artifact: &Path) -> Option<Packing> {
+        *self.0.get_or_init(|| {
+            uses_builtin_driver_policy(command, artifact).then(|| {
+                if driver_glibc_version(command).is_some_and(|version| version < RELR_GLIBC) {
+                    Packing::Plain
+                } else {
+                    Packing::TryPacked
+                }
+            })
+        })
+    }
+}
 
 pub(super) fn eligible(
     target: &str,
@@ -31,7 +58,7 @@ pub(super) fn eligible(
 /// A driver alias can discover a different default config than the canonical
 /// executable used by the bundled archive build. Inspect the actual driver's
 /// link plan without running it, and leave implicit configs and specs in charge.
-pub(super) fn uses_builtin_driver_policy(command: &Command, artifact: &Path) -> bool {
+fn uses_builtin_driver_policy(command: &Command, artifact: &Path) -> bool {
     let Ok(artifact) = std::path::absolute(artifact) else {
         return false;
     };
@@ -53,19 +80,34 @@ pub(super) fn uses_builtin_driver_policy(command: &Command, artifact: &Path) -> 
         })
 }
 
+/// Ask the selected driver for its libc. A missing or unreadable version
+/// leaves the finished ELF check in charge.
+fn driver_glibc_version(command: &Command) -> Option<(u32, u32)> {
+    let found = driver_command(command)
+        .arg("-print-file-name=libc.so.6")
+        .output()
+        .ok()?;
+    let path = Path::new(std::str::from_utf8(&found.stdout).ok()?.trim_end());
+    if !found.status.success() || !path.is_absolute() {
+        return None;
+    }
+    let banner = Command::new(path).env("LC_ALL", "C").output().ok()?;
+    let first_line = std::str::from_utf8(&banner.stdout).ok()?.lines().next()?;
+    if !banner.status.success() || !first_line.starts_with("GNU C Library ") {
+        return None;
+    }
+    let (_, version) = first_line.rsplit_once(" release version ")?;
+    let version = version.split(',').next()?.trim_end_matches('.');
+    glibc_version(version)
+}
+
 /// Publish only the selected ELF. If the packed form is unusable, its
 /// ordinary replacement is produced in the same private staging claim.
-pub(super) fn link(command: &Command, artifact: &Path) -> Result<()> {
+pub(super) fn link(command: &Command, artifact: &Path, packing: Packing) -> Result<()> {
     let artifact = std::path::absolute(artifact)?;
     nts_publication::publish(&artifact, |candidate| {
-        let packed = command_to(command, candidate).arg(PACK).output()?;
-        if packed.status.success() && std::fs::File::open(candidate).is_ok_and(keep_link) {
+        if packing == Packing::TryPacked && try_packed(command, candidate)? {
             return Ok(());
-        }
-        match std::fs::remove_file(candidate) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
         }
         let output = command_to(command, candidate).output()?;
         if !output.status.success() {
@@ -79,13 +121,33 @@ pub(super) fn link(command: &Command, artifact: &Path) -> Result<()> {
     .with_context(|| format!("linking {}", artifact.display()))
 }
 
+fn try_packed(command: &Command, candidate: &Path) -> io::Result<bool> {
+    let packed = command_to(command, candidate).arg(PACK).output()?;
+    if packed.status.success() && std::fs::File::open(candidate).is_ok_and(keep_link) {
+        return Ok(true);
+    }
+    match std::fs::remove_file(candidate) {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn command_to(command: &Command, candidate: &Path) -> Command {
-    let mut link = Command::new(command.get_program());
+    let mut link = driver_command(command);
     link.args(command.get_args());
-    let mut output = candidate;
+    let output = command
+        .get_current_dir()
+        .and_then(|directory| candidate.strip_prefix(directory).ok())
+        .unwrap_or(candidate);
+    link.arg("-o").arg(output);
+    link
+}
+
+fn driver_command(command: &Command) -> Command {
+    let mut link = Command::new(command.get_program());
     if let Some(directory) = command.get_current_dir() {
         link.current_dir(directory);
-        output = candidate.strip_prefix(directory).unwrap_or(candidate);
     }
     for (key, value) in command.get_envs() {
         match value {
@@ -93,7 +155,6 @@ fn command_to(command: &Command, candidate: &Path) -> Command {
             None => link.env_remove(key),
         };
     }
-    link.arg("-o").arg(output);
     link
 }
 
@@ -230,16 +291,15 @@ fn glibc_library(name: &[u8]) -> bool {
 }
 
 fn supports_relr(requirement: &[u8]) -> bool {
-    let Some(version) = requirement.strip_prefix(b"GLIBC_") else {
-        return false;
-    };
-    let mut parts = version.split(|byte| *byte == b'.');
-    let parse = |part| std::str::from_utf8(part).ok()?.parse::<u32>().ok();
-    parts
-        .next()
-        .and_then(parse)
-        .zip(parts.next().and_then(parse))
-        .is_some_and(|version| version >= (2, 36))
+    std::str::from_utf8(requirement)
+        .ok()
+        .and_then(|name| glibc_version(name.strip_prefix("GLIBC_")?))
+        .is_some_and(|version| version >= RELR_GLIBC)
+}
+
+fn glibc_version(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 #[cfg(test)]
@@ -395,39 +455,63 @@ mod tests {
         let packed = elf_with_relative_relocations(true, &["GLIBC_2.36", "GLIBC_ABI_DT_RELR"]);
         let fixture = scratch.join("packed.elf");
         std::fs::write(&fixture, &packed).expect("writing the packed ELF fixture");
+        let plain = elf_with_relative_relocations(false, &["GLIBC_2.35"]);
+        let plain_fixture = scratch.join("plain.elf");
+        std::fs::write(&plain_fixture, &plain).expect("writing the plain ELF fixture");
         let low_floor = scratch.join("low-floor.elf");
         std::fs::write(
             &low_floor,
             elf_with_relative_relocations(true, &["GLIBC_2.34", "GLIBC_ABI_DT_RELR"]),
         )
         .expect("writing the lower-floor ELF fixture");
-        let script = r#"
+        let script = r#"#!/bin/sh
+    if [ "$1" = -print-file-name=libc.so.6 ]; then
+        printf 'libc\n' >> "$LINK_TRACE"
+        printf '%s\n' "$LIBC"
+        exit
+    fi
     mode=ordinary
     while [ "$#" -gt 0 ]; do
         case "$1" in
             -o) output=$2; shift ;;
+            '-###')
+                printf 'plan\n' >> "$LINK_TRACE"
+                printf 'clang version 23\n' >&2
+                exit 0 ;;
             -Wl,-z,pack-relative-relocs) mode=packed ;;
         esac
         shift
     done
     printf '%s\n' "$mode" >> "$LINK_TRACE"
     if [ "$mode" = ordinary ]; then
-        printf ordinary > "$output"
+        cp "$PLAIN_FIXTURE" "$output"
     else
         [ "$LINK_SUPPORT" != unsupported ] && cp "$LINK_FIXTURE" "$output"
     fi
     "#;
-        for (support, attempts, expected) in [
-            ("supported", "packed\n", packed.as_slice()),
-            ("unsupported", "packed\nordinary\n", &b"ordinary"[..]),
-            ("low-floor", "packed\nordinary\n", &b"ordinary"[..]),
+        let driver_path = scratch.join("driver");
+        crate::scratch::write_executable(&driver_path, script).expect("writing the link driver");
+        for (support, version, attempts, expected) in [
+            ("supported", "2.36", "packed\n", &packed),
+            ("older", "2.35", "ordinary\n", &plain),
+            ("legacy", "2.17, with vendor details", "ordinary\n", &plain),
+            ("unknown", "unknown", "packed\n", &packed),
+            ("unsupported", "2.36", "packed\nordinary\n", &plain),
+            ("low-floor", "2.36", "packed\nordinary\n", &plain),
         ] {
-            let artifact = scratch.join(support);
+            let libc = scratch.join(format!("{support}-libc.so.6"));
+            crate::scratch::write_executable(
+                &libc,
+                format!("#!/bin/sh\necho 'GNU C Library stable release version {version}.'\n")
+                    .as_bytes(),
+            )
+            .expect("writing the driver-selected libc version reporter");
             let trace = scratch.join(format!("{support}.log"));
-            let mut driver = Command::new("sh");
+            let mut driver = Command::new(&driver_path);
             driver
-                .args(["-c", script, "link"])
                 .env("LINK_TRACE", &trace)
+                .env("LIBC", libc)
+                .env("PLAIN_FIXTURE", &plain_fixture)
                 .env("LINK_SUPPORT", support)
                 .env(
                     "LINK_FIXTURE",
@@ -437,12 +521,20 @@ mod tests {
                         &fixture
                     },
                 );
-            link(&driver, &artifact).expect("linking the product");
+            let policy = DriverPolicy::default();
+            for product in 0..2 {
+                let artifact = scratch.join(format!("{support}-{product}"));
+                let packing = policy
+                    .packing(&driver, &artifact)
+                    .expect("using built-in policy");
+                link(&driver, &artifact, packing).expect("linking the product");
+                assert_eq!(&std::fs::read(artifact).expect("linked product"), expected);
+            }
             assert_eq!(
                 std::fs::read_to_string(trace).expect("link trace"),
-                attempts
+                format!("plan\nlibc\n{attempts}{attempts}"),
+                "{support}"
             );
-            assert_eq!(std::fs::read(artifact).expect("linked product"), expected);
         }
     }
 }
