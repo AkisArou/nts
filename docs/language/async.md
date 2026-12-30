@@ -104,7 +104,7 @@ from a written iterator's `next()` even when the result says it is done, and
 the value from `return()` when the loop closes it. An error that leaves the
 loop still takes precedence over a rejection from `return()`.
 
-Awaiting a value that is no promise costs its microtask and no promise
+Awaiting a plain value costs its microtask and no promise allocation
 (`hir::settled`). Refused, by name:
 
 - `for await` over an `AsyncIterable` object, as ``NTS1001 a `for...of` over `AsyncIterable` ``;

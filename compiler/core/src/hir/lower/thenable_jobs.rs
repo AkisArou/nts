@@ -176,12 +176,9 @@ pub(super) fn thenables(
                     None => Thenable::Refused("a thenable whose `then` has no declaration to call"),
                 }
             }
-            // Inherited: the declaring class's job covers it.
-            nts_semantic_schema::MemberKind::Method => continue,
-            // **Refused rather than skipped**, because skipping is a wrong
-            // answer: the specification calls a `then` whatever kind of member
-            // holds it, and a site resolving with one of these would fulfil
-            // with the object where node calls it.
+            // The declaring class supplies inherited methods. A setter-only
+            // property reads as undefined.
+            MemberKind::Method | MemberKind::Accessor(Accessor::Set) => continue,
             MemberKind::Accessor(Accessor::Get | Accessor::GetSet) => {
                 let key = MemberKey {
                     key: then.name.clone(),
@@ -192,7 +189,6 @@ pub(super) fn thenables(
                 }
                 getter_thenable(probe, hierarchy, class, then, throwing, raising, closures)
             }
-            MemberKind::Accessor(Accessor::Set) => continue,
             nts_semantic_schema::MemberKind::Field => Thenable::Refused(
                 "a thenable whose `then` is a field holding a function, which a job would call through the field rather than a method",
             ),
@@ -336,7 +332,11 @@ fn getter_thenable(
         return Thenable::Refused(RAISING_THEN);
     }
     let Some((parameters, _)) = signature_key(snapshot, then.ty) else {
-        if matches!(snapshot.types[then.ty.0 as usize].kind, TypeKind::Never) {
+        // A getter that always throws can have an inferred `void` result.
+        if matches!(
+            snapshot.types[then.ty.0 as usize].kind,
+            TypeKind::Never | TypeKind::Void | TypeKind::Undefined
+        ) {
             return Thenable::Getter {
                 declaration,
                 raises,
@@ -1072,31 +1072,28 @@ impl FuncBuilder<'_> {
             );
             let (hit, miss) = self.split_on(test);
             self.switch_to(hit);
-            match arm {
-                Thenable::Refused(reason) => {
-                    let what = self.push(
-                        OpKind::ConstString(format!("resolving a promise with {reason}").into()),
-                        HirType::Managed(ManagedType::String),
-                        origin.clone(),
-                    );
-                    self.runtime_call("nts_refused", vec![what], HirType::Void, origin.clone());
-                    self.terminate(Terminator::Unreachable);
-                }
-                _ => {
-                    let object = self.push(
-                        OpKind::unerase(erased),
-                        HirType::Managed(ManagedType::Object(class)),
-                        origin.clone(),
-                    );
-                    let done = self.resolve_class_then(
-                        id,
-                        result.promise,
-                        object,
-                        (class, arm),
-                        [join, plain],
-                    )?;
-                    self.jump_to(done);
-                }
+            if let Thenable::Refused(reason) = arm {
+                let what = self.push(
+                    OpKind::ConstString(format!("resolving a promise with {reason}").into()),
+                    HirType::Managed(ManagedType::String),
+                    origin.clone(),
+                );
+                self.runtime_call("nts_refused", vec![what], HirType::Void, origin.clone());
+                self.terminate(Terminator::Unreachable);
+            } else {
+                let object = self.push(
+                    OpKind::unerase(erased),
+                    HirType::Managed(ManagedType::Object(class)),
+                    origin.clone(),
+                );
+                let done = self.resolve_class_then(
+                    id,
+                    result.promise,
+                    object,
+                    (class, arm),
+                    [join, plain],
+                )?;
+                self.jump_to(done);
             }
             self.switch_to(miss);
         }

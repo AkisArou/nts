@@ -54,7 +54,7 @@ class RejectsWithoutArgument {
 }
 
 class GetterThrows {
-  get then(): (resolve: (value: number) => void) => void {
+  get then() {
     console.log("throwing get");
     throw "from getter";
   }
