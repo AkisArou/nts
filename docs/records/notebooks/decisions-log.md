@@ -7154,3 +7154,13 @@ scanner reads resolved tool and operand paths and stores scalar switches
 in the invocation identity.
 
 See [Native](../../targets/native.md#decisions).
+
+### Generic non-null assertions (12-30)
+
+A non-null assertion on a type parameter keeps its representation. A move
+into a slot of that parameter checks only the absences the slot cannot hold.
+A failed check stops by name, so it cannot direct control to a handler. An
+operation that JavaScript requires to throw on absence may raise its usual
+TypeError.
+
+See [Types](../../language/types.md#decisions).

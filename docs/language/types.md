@@ -221,7 +221,8 @@ Until each case meets the policy, a wrong answer that runs is recorded under
   at the first read that needs the narrowed representation (11-01,
   [log](../records/notebooks/decisions-log.md#language-11-01)).
   A generic non-null assertion at a slot that cannot carry its value
-  stops by name and skips handlers.
+  stops by name and skips handlers
+  ([log](../records/notebooks/decisions-log.md#generic-non-null-assertions-12-30)).
 - **A literal type is tested where an erased value enters it, and is never a
   proof:** an erased value asserted to a literal type or an `enum` tests its
   value as well as its tag, and a mismatch is the same catchable `TypeError`. A
