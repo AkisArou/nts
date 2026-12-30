@@ -572,3 +572,25 @@ export function indexEvaluationOrderControl(n: number): string {
   const value = readIndexControl(new Map<string, number[] | null>(), visits, n);
   return value + " " + visits.join();
 }
+
+function compareAbsences<T>(xs: T[]): string {
+  const value = xs[1]!;
+  return String(value === null) + " " + (xs[1]! == null);
+}
+
+function compareAbsencesControl<T>(xs: T[]): string {
+  const value = xs[1] as T;
+  return String(value === null) + " " + ((xs[1] as T) == null);
+}
+
+export function observedAbsences(n: number): string {
+  return compareAbsences<string | null>([String(n), null]) + " " +
+    compareAbsences<string | undefined>([String(n), undefined]) + " " +
+    compareAbsences<number | null>([n, null]);
+}
+
+export function observedAbsencesControl(n: number): string {
+  return compareAbsencesControl<string | null>([String(n), null]) + " " +
+    compareAbsencesControl<string | undefined>([String(n), undefined]) + " " +
+    compareAbsencesControl<number | null>([n, null]);
+}

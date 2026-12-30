@@ -237,10 +237,9 @@ pub(super) fn stop_a_lie(
     stop_unless_carried(builder, at, read, (accepted, schema, want), declined(tag));
 }
 
-/// Whether `node` is a claimed read whose consumer asks only whether it is
-/// there, so that its value arrives erased: what a consumer that would
-/// otherwise answer from the checker's type -- `typeof`, `=== undefined` --
-/// asks before it does.
+/// Whether `node` may retain a tag when its consumer observes its kind.
+/// Inspect the lowered value before reading the tag, since a generic copy
+/// can hold that same type in a nullable pointer.
 pub(super) fn stays_erased(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
     let mut read = node;
     while builder.kind_of(read) == Some(syntax::PARENTHESIZED_EXPRESSION) {

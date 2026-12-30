@@ -2,7 +2,7 @@
 
 use super::{
     Absent, BinOp, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, NodeId, OpKind,
-    PropertyKey, Representation, SemanticSnapshot, TypeId, TypeKind, ValueId, claimed_reads,
+    PropertyKey, Representation, SemanticSnapshot, TypeId, TypeKind, UnOp, ValueId, claimed_reads,
     describe, named, provided, strict_operator, syntax,
 };
 
@@ -1203,6 +1203,9 @@ impl FuncBuilder<'_> {
             if Self::tests_undefined(operator, written) {
                 self.observe_indexed_absence(value, operand);
             }
+            if self.values[operand.0 as usize].ty != HirType::Erased {
+                return Ok(self.concrete_absence_test(id, operator, value, operand, written));
+            }
             let value = operand;
             let origin = self.origin(id);
             let tag_value = self.push(
@@ -1270,6 +1273,45 @@ impl FuncBuilder<'_> {
                 origin,
             ))
         })())
+    }
+
+    /// A generic read may keep a tag until it reaches this comparison, or
+    /// arrive in the copy's pointer representation of its one absence.
+    fn concrete_absence_test(
+        &mut self,
+        id: NodeId,
+        operator: u16,
+        at: NodeId,
+        value: ValueId,
+        written: u32,
+    ) -> ValueId {
+        let compares_carried = self.absences_of(at).is_some_and(|absences| {
+            if strict_operator(operator) {
+                absences.contains(&written)
+            } else {
+                !absences.is_empty()
+            }
+        });
+        let negated = matches!(
+            operator,
+            syntax::EXCLAMATION_EQUALS_TOKEN | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN
+        );
+        let origin = self.origin(id);
+        match compares_carried
+            .then(|| self.absence_of(at, value))
+            .flatten()
+        {
+            Some(condition) if negated => self.push(
+                OpKind::Unary {
+                    op: UnOp::Not,
+                    operand: condition,
+                },
+                HirType::Bool,
+                origin,
+            ),
+            Some(condition) => condition,
+            None => self.push(OpKind::ConstBool(negated), HirType::Bool, origin),
+        }
     }
 
     fn tests_undefined(operator: u16, written: u32) -> bool {
