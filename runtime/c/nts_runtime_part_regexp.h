@@ -85,7 +85,7 @@ bool nts_regexp_test(NtsRegExp *regexp, const NtsString *input) {
       (matcher->flags & (NTS_REGEXP_GLOBAL | NTS_REGEXP_STICKY)) != 0;
   const double start = update ? nts_to_integer(regexp->last_index) : 0;
   const NtsUnits units = nts_units(input);
-  uint64_t span = UINT64_MAX;
+  uint64_t end = UINT64_MAX;
   if (start <= units.length) {
     NtsRegExpScratch scratch = {0};
     if (matcher->state_slots != 0) {
@@ -98,15 +98,15 @@ bool nts_regexp_test(NtsRegExp *regexp, const NtsString *input) {
         abort();
       memset(scratch.slots, 0, bytes);
     }
-    span = matcher->search(units.data, units.length, units.wide,
-                           start <= 0 ? 0u : (uint32_t)start, &scratch);
+    end = matcher->search(units.data, units.length, units.wide,
+                          start <= 0 ? 0u : (uint32_t)start, &scratch);
     nts_heap_free(scratch.slots);
     nts_heap_free(scratch.choices);
     nts_heap_free(scratch.undo);
   }
   if (update)
-    regexp->last_index = span == UINT64_MAX ? 0 : (double)(uint32_t)span;
-  return span != UINT64_MAX;
+    regexp->last_index = end == UINT64_MAX ? 0 : (double)(uint32_t)end;
+  return end != UINT64_MAX;
 }
 
 static void *nts_regexp_grow(void *buffer, size_t *capacity, size_t element) {

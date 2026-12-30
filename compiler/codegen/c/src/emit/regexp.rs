@@ -1,6 +1,6 @@
 //! Spell the literal continuation graph as C control flow.
 
-use nts_codegen_common::regexp::{Membership, Pool, Table};
+use nts_codegen_common::regexp::{Automaton, Membership, Pool, State, Table};
 use nts_core::hir::regexp::{Matcher, STICKY, Step};
 use std::fmt::Write as _;
 
@@ -137,6 +137,7 @@ fn emit_search(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) 
     // it was given. Its unicode skip, which retries past a pair's trail,
     // would be dead after the sticky `at != start` return, so it is written
     // only for a search that slides.
+    let automaton = pool.automaton(id);
     let reach = pool.reach(id);
     let fails = reach.fails;
     let retries_skip = !sticky && unicode && matcher.first.is_some();
@@ -177,6 +178,10 @@ fn emit_search(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) 
             pool.table(set)
         );
     }
+    if let Some(automaton) = automaton {
+        emit_automaton(out, pool, matcher, automaton);
+        return;
+    }
     if retries_skip || retries_fail {
         let _ = writeln!(out, "candidate:");
     }
@@ -204,6 +209,17 @@ fn emit_search(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) 
     } else {
         let _ = writeln!(out, "  at = start;");
     }
+    emit_continuations(out, pool, matcher, reach, retries_fail);
+}
+
+fn emit_continuations(
+    out: &mut String,
+    pool: &Pool<'_>,
+    matcher: &Matcher,
+    reach: &nts_core::hir::regexp::Reach,
+    retries_fail: bool,
+) {
+    let unicode = matcher.unicode();
     let _ = writeln!(out, "  goto rx{};", matcher.entry);
     for &index in &reach.steps {
         let _ = writeln!(out, "rx{index}:");
@@ -212,7 +228,7 @@ fn emit_search(out: &mut String, pool: &Pool<'_>, id: usize, matcher: &Matcher) 
     // Every step ends in a jump or a return, so a matcher none of whose
     // reachable steps can fail ends here: nothing reaches a backtrack, and no
     // saved choice is ever resumed.
-    if fails {
+    if reach.fails {
         let _ = writeln!(out, "backtrack:");
         let resume = &reach.resumes;
         if !resume.is_empty() {
@@ -261,7 +277,7 @@ fn step_reads_length(step: &Step) -> bool {
 fn emit_step(out: &mut String, pool: &Pool<'_>, matcher: &Matcher, step: &Step) {
     match step {
         Step::Accept => {
-            let _ = writeln!(out, "  return (uint64_t)start << 32 | at;");
+            let _ = writeln!(out, "  return at;");
         }
         Step::Consume { set, next } => {
             if set.ranges().is_empty() {
@@ -269,17 +285,8 @@ fn emit_step(out: &mut String, pool: &Pool<'_>, matcher: &Matcher, step: &Step) 
                 return;
             }
             let _ = writeln!(out, "  if (at >= length) goto backtrack;");
-            let _ = writeln!(
-                out,
-                "  unit = wide ? units[at] : ((const uint8_t *)data)[at];"
-            );
             let decodes = matcher.decodes(set);
-            if decodes {
-                let _ = writeln!(
-                    out,
-                    "  step = 1;\n  if (wide && (unit & 0xFC00u) == 0xD800u && at + 1 < length && (units[at + 1] & 0xFC00u) == 0xDC00u) {{ unit = 0x10000u + ((unit - 0xD800u) << 10) + (units[at + 1] - 0xDC00u); step = 2; }}"
-                );
-            }
+            emit_read(out, decodes);
             let test = member(
                 pool.membership(set),
                 decodes,
@@ -328,6 +335,108 @@ fn emit_step(out: &mut String, pool: &Pool<'_>, matcher: &Matcher, step: &Step) 
             );
             let _ = writeln!(out, "  goto rx{next};");
         }
+    }
+}
+
+fn emit_read(out: &mut String, decodes: bool) {
+    let _ = writeln!(
+        out,
+        "  unit = wide ? units[at] : ((const uint8_t *)data)[at];"
+    );
+    if decodes {
+        let _ = writeln!(
+            out,
+            "  step = 1;\n  if (wide && (unit & 0xFC00u) == 0xD800u && at + 1 < length && (units[at + 1] & 0xFC00u) == 0xDC00u) {{ unit = 0x10000u + ((unit - 0xD800u) << 10) + (units[at + 1] - 0xDC00u); step = 2; }}"
+        );
+    }
+}
+
+fn emit_automaton(out: &mut String, pool: &Pool<'_>, matcher: &Matcher, automaton: &Automaton) {
+    let saved = if automaton.remembers_end {
+        let _ = writeln!(out, "  uint64_t saved = UINT64_MAX;");
+        "saved"
+    } else {
+        "UINT64_MAX"
+    };
+    let _ = writeln!(out, "  at = start; goto rx0;");
+    for (index, state) in automaton.states.iter().enumerate() {
+        let _ = writeln!(out, "rx{index}:");
+        emit_state(
+            out,
+            pool,
+            matcher,
+            (index, state),
+            saved,
+            index == 0 && automaton.shared_entry,
+        );
+    }
+    let _ = writeln!(out, "}}");
+}
+
+fn emit_state(
+    out: &mut String,
+    pool: &Pool<'_>,
+    matcher: &Matcher,
+    (index, state): (usize, &State),
+    saved: &str,
+    entry_dispatch: bool,
+) {
+    let end = if state.accepts() { "at" } else { saved };
+    if state.edges.is_empty() {
+        if state.restarts() {
+            let _ = writeln!(out, "  goto rx0;");
+        } else {
+            let _ = writeln!(out, "  return {end};");
+        }
+        return;
+    }
+    if index == 0
+        && state.searches()
+        && let Some(set) = &matcher.first
+    {
+        let _ = writeln!(
+            out,
+            "  if (!wide) at = nts_regexp_find(data, length, 0, at, &__nts_regexp_set_{});",
+            pool.table(set)
+        );
+    }
+    let _ = writeln!(out, "  if (at >= length) return {end};");
+    let decodes = state.decodes;
+    emit_read(out, decodes);
+    if entry_dispatch {
+        let _ = writeln!(out, "entry_dispatch:");
+    }
+    let advance = if decodes { "at += step" } else { "++at" };
+    if state.remembers_end() {
+        let _ = writeln!(out, "  saved = at;");
+    }
+    for edge in &state.edges {
+        let test = member(
+            pool.membership(&edge.set),
+            decodes,
+            edge.set.end() > nts_core::hir::regexp::UNIT_END,
+        );
+        let _ = writeln!(
+            out,
+            "  if ({test}) {{ {advance}; goto rx{}; }}",
+            edge.target
+        );
+    }
+    if state.restarts() {
+        let _ = writeln!(out, "  goto entry_dispatch;");
+    } else if state.searches() {
+        if matcher.unicode() && !decodes {
+            // Successful edges are below the surrogates. On a scan miss,
+            // advancing the search must still skip both units of a pair.
+            let _ = writeln!(
+                out,
+                "  at += 1 + (wide && (unit & 0xFC00u) == 0xD800u && at + 1 < length && (units[at + 1] & 0xFC00u) == 0xDC00u); goto rx0;"
+            );
+        } else {
+            let _ = writeln!(out, "  {advance}; goto rx0;");
+        }
+    } else {
+        let _ = writeln!(out, "  return {end};");
     }
 }
 

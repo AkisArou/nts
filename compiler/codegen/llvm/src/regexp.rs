@@ -2,7 +2,7 @@
 
 use super::runtime_call::{self, Operand, Site};
 use super::{Platform, declaration};
-use nts_codegen_common::regexp::{Membership, Pool, Table, resume_points};
+use nts_codegen_common::regexp::{Automaton, Membership, Pool, State, Table, resume_points};
 use nts_core::hir::regexp::{CharacterSet, Matcher, STICKY, Step, UNIT_END};
 use nts_diagnostics::Diagnostic;
 use std::fmt::Write as _;
@@ -177,8 +177,8 @@ fn emit_matcher(
     matcher: &Matcher,
     runtime: Runtime<'_>,
 ) -> Result<(), Diagnostic> {
-    let sticky = matcher.flags & STICKY != 0;
     let unicode = matcher.unicode();
+    let automaton = pool.automaton(id);
     let _ = writeln!(
         out,
         "define internal i64 @__nts_regexp_search_{id}(ptr %data, i32 %length, i32 %wide, i32 %from, ptr %scratch) {{"
@@ -194,6 +194,27 @@ fn emit_matcher(
         crate::frames::register("%start", "i32", 4),
         crate::frames::register("%at", "i32", 4),
     );
+    if automaton.is_some_and(|automaton| automaton.remembers_end) {
+        let _ = writeln!(
+            out,
+            "  {}\n  store i64 -1, ptr %saved_end, align 8",
+            crate::frames::register("%saved_end", "i64", 8)
+        );
+    }
+    if let Some(automaton) = automaton.filter(|automaton| automaton.shared_entry) {
+        let _ = writeln!(
+            out,
+            "  {}",
+            crate::frames::register("%dispatch_unit", "i32", 4)
+        );
+        if automaton.states[0].decodes {
+            let _ = writeln!(
+                out,
+                "  {}",
+                crate::frames::register("%dispatch_step", "i32", 4)
+            );
+        }
+    }
     if unicode {
         // A search under `u` that starts inside a surrogate pair starts at
         // its lead, as node does.
@@ -208,6 +229,19 @@ fn emit_matcher(
         );
     }
     let _ = writeln!(out, "  %origin = load i32, ptr %start, align 4");
+    if let Some(automaton) = automaton {
+        emit_automaton(out, pool, matcher, automaton, runtime)?;
+        return Ok(());
+    }
+    emit_continuations(out, pool, (id, matcher), runtime)
+}
+
+fn emit_continuations(
+    out: &mut String,
+    pool: &Pool<'_>,
+    (id, matcher): (usize, &Matcher),
+    runtime: Runtime<'_>,
+) -> Result<(), Diagnostic> {
     if let Some(set) = &matcher.required {
         let call = runtime.find("%origin", pool.table(set))?;
         let _ = writeln!(out, "  %required = {call}");
@@ -251,7 +285,7 @@ fn emit_matcher(
         let _ = writeln!(out, "  ]");
     }
     let _ = writeln!(out, "advance:");
-    emit_advance(out, sticky, unicode);
+    emit_advance(out, matcher.flags & STICKY != 0, matcher.unicode());
     let _ = writeln!(out, "no_match:\n  ret i64 -1\n}}");
     Ok(())
 }
@@ -355,7 +389,7 @@ fn emit_step(
         Step::Accept => {
             let _ = writeln!(
                 out,
-                "  %match_start = load i32, ptr %start, align 4\n  %match_end = load i32, ptr %at, align 4\n  %start_wide = zext i32 %match_start to i64\n  %high = shl i64 %start_wide, 32\n  %low = zext i32 %match_end to i64\n  %span = or i64 %high, %low\n  ret i64 %span"
+                "  %match_end = load i32, ptr %at, align 4\n  %end = zext i32 %match_end to i64\n  ret i64 %end"
             );
         }
         Step::Consume { set, next } => emit_consume(out, pool, matcher, i, set, *next),
@@ -517,9 +551,30 @@ fn emit_consume(
         return;
     }
     let decodes = matcher.decodes(set);
+    let tag = i.to_string();
+    emit_read(out, &tag, decodes, "backtrack");
+    emit_member(
+        out,
+        pool,
+        set,
+        (&tag, &format!("%unit{i}"), decodes),
+        (&format!("consume{i}"), "backtrack"),
+    );
+    let step = if decodes {
+        format!("%step{i}")
+    } else {
+        "1".to_owned()
+    };
     let _ = writeln!(
         out,
-        "  %pos{i} = load i32, ptr %at, align 4\n  %in_bounds{i} = icmp ult i32 %pos{i}, %length\n  br i1 %in_bounds{i}, label %read{i}, label %backtrack\nread{i}:\n  %index{i} = zext i32 %pos{i} to i64\n  br i1 %iswide, label %wide{i}, label %narrow{i}"
+        "consume{i}:\n  %following{i} = add i32 %pos{i}, {step}\n  store i32 %following{i}, ptr %at, align 4\n  br label %rx{next}"
+    );
+}
+
+fn emit_read(out: &mut String, i: &str, decodes: bool, miss: &str) {
+    let _ = writeln!(
+        out,
+        "  %pos{i} = load i32, ptr %at, align 4\n  %in_bounds{i} = icmp ult i32 %pos{i}, %length\n  br i1 %in_bounds{i}, label %read{i}, label %{miss}\nread{i}:\n  %index{i} = zext i32 %pos{i} to i64\n  br i1 %iswide, label %wide{i}, label %narrow{i}"
     );
     for (label, ty, align) in [("wide", "i16", 2), ("narrow", "i8", 1)] {
         let _ = writeln!(
@@ -547,17 +602,26 @@ fn emit_consume(
             "  %unit{i} = phi i32 [ %wide_unit{i}, %wide{i} ], [ %narrow_unit{i}, %narrow{i} ]"
         );
     }
+}
+
+fn emit_member(
+    out: &mut String,
+    pool: &Pool<'_>,
+    set: &CharacterSet,
+    (i, unit, decodes): (&str, &str, bool),
+    (hit_label, miss_label): (&str, &str),
+) {
     match pool.membership(set) {
         Membership::Ranges(ranges) => {
             let mut any = "false".to_owned();
             for (index, &(start, end)) in ranges.iter().enumerate() {
                 let hit = format!("%hit{i}_{index}");
                 if end == start + 1 {
-                    let _ = writeln!(out, "  {hit} = icmp eq i32 %unit{i}, {start}");
+                    let _ = writeln!(out, "  {hit} = icmp eq i32 {unit}, {start}");
                 } else {
                     let _ = writeln!(
                         out,
-                        "  %from{i}_{index} = sub i32 %unit{i}, {start}\n  {hit} = icmp ult i32 %from{i}_{index}, {}",
+                        "  %from{i}_{index} = sub i32 {unit}, {start}\n  {hit} = icmp ult i32 %from{i}_{index}, {}",
                         end - start
                     );
                 }
@@ -565,7 +629,10 @@ fn emit_consume(
                 let _ = writeln!(out, "  {either} = or i1 {any}, {hit}");
                 any = either;
             }
-            let _ = writeln!(out, "  br i1 {any}, label %consume{i}, label %backtrack");
+            let _ = writeln!(
+                out,
+                "  br i1 {any}, label %{hit_label}, label %{miss_label}"
+            );
         }
         Membership::Table(table) => {
             let set_name = format!("@__nts_regexp_set_{table}");
@@ -573,31 +640,203 @@ fn emit_consume(
                 // A supplementary point is outside the bitmap.
                 let _ = writeln!(
                     out,
-                    "  %bmp{i} = icmp ult i32 %unit{i}, 65536\n  br i1 %bmp{i}, label %bits{i}, label %beyond{i}\nbeyond{i}:"
+                    "  %bmp{i} = icmp ult i32 {unit}, 65536\n  br i1 %bmp{i}, label %bits{i}, label %beyond{i}\nbeyond{i}:"
                 );
                 if set.end() > UNIT_END {
                     let _ = writeln!(
                         out,
-                        "  %supplementary{i} = call i1 @__nts_regexp_set_{table}_has(i32 %unit{i})\n  br i1 %supplementary{i}, label %consume{i}, label %backtrack"
+                        "  %supplementary{i} = call i1 @__nts_regexp_set_{table}_has(i32 {unit})\n  br i1 %supplementary{i}, label %{hit_label}, label %{miss_label}"
                     );
                 } else {
-                    let _ = writeln!(out, "  br label %backtrack");
+                    let _ = writeln!(out, "  br label %{miss_label}");
                 }
                 let _ = writeln!(out, "bits{i}:");
             }
             let _ = writeln!(
                 out,
-                "  %page{i} = lshr i32 %unit{i}, 8\n  %page_index{i} = zext i32 %page{i} to i64\n  %page_ptr{i} = getelementptr i8, ptr {set_name}_pages, i64 %page_index{i}\n  %block{i} = load i8, ptr %page_ptr{i}, align 1\n  %block_wide{i} = zext i8 %block{i} to i32\n  %block_base{i} = shl i32 %block_wide{i}, 2\n  %quarter_raw{i} = lshr i32 %unit{i}, 6\n  %quarter{i} = and i32 %quarter_raw{i}, 3\n  %word_index{i} = or i32 %block_base{i}, %quarter{i}\n  %word_index_wide{i} = zext i32 %word_index{i} to i64\n  %word_ptr{i} = getelementptr i64, ptr {set_name}_blocks, i64 %word_index_wide{i}\n  %word{i} = load i64, ptr %word_ptr{i}, align 8\n  %bit{i} = and i32 %unit{i}, 63\n  %bit_wide{i} = zext i32 %bit{i} to i64\n  %shifted{i} = lshr i64 %word{i}, %bit_wide{i}\n  %member{i} = trunc i64 %shifted{i} to i1\n  br i1 %member{i}, label %consume{i}, label %backtrack"
+                "  %page{i} = lshr i32 {unit}, 8\n  %page_index{i} = zext i32 %page{i} to i64\n  %page_ptr{i} = getelementptr i8, ptr {set_name}_pages, i64 %page_index{i}\n  %block{i} = load i8, ptr %page_ptr{i}, align 1\n  %block_wide{i} = zext i8 %block{i} to i32\n  %block_base{i} = shl i32 %block_wide{i}, 2\n  %quarter_raw{i} = lshr i32 {unit}, 6\n  %quarter{i} = and i32 %quarter_raw{i}, 3\n  %word_index{i} = or i32 %block_base{i}, %quarter{i}\n  %word_index_wide{i} = zext i32 %word_index{i} to i64\n  %word_ptr{i} = getelementptr i64, ptr {set_name}_blocks, i64 %word_index_wide{i}\n  %word{i} = load i64, ptr %word_ptr{i}, align 8\n  %bit{i} = and i32 {unit}, 63\n  %bit_wide{i} = zext i32 %bit{i} to i64\n  %shifted{i} = lshr i64 %word{i}, %bit_wide{i}\n  %member{i} = trunc i64 %shifted{i} to i1\n  br i1 %member{i}, label %{hit_label}, label %{miss_label}"
             );
         }
     }
-    let step = if decodes {
-        format!("%step{i}")
-    } else {
-        "1".to_owned()
-    };
+}
+
+fn emit_automaton(
+    out: &mut String,
+    pool: &Pool<'_>,
+    matcher: &Matcher,
+    automaton: &Automaton,
+    runtime: Runtime<'_>,
+) -> Result<(), Diagnostic> {
+    if let Some(set) = &matcher.required {
+        let call = runtime.find("%origin", pool.table(set))?;
+        let _ = writeln!(
+            out,
+            "  %required = {call}\n  %missing = icmp eq i32 %required, %length\n  br i1 %missing, label %no_match, label %scan_start\nscan_start:"
+        );
+    }
     let _ = writeln!(
         out,
-        "consume{i}:\n  %following{i} = add i32 %pos{i}, {step}\n  store i32 %following{i}, ptr %at, align 4\n  br label %rx{next}"
+        "  store i32 %origin, ptr %at, align 4\n  br label %rx0"
+    );
+    for (index, state) in automaton.states.iter().enumerate() {
+        let _ = writeln!(out, "rx{index}:");
+        if index == 0
+            && state.searches()
+            && let Some(set) = &matcher.first
+        {
+            let call = runtime.find("%scan_at", pool.table(set))?;
+            let _ = writeln!(
+                out,
+                "  br i1 %iswide, label %scan_read, label %scan_byte\nscan_byte:\n  %scan_at = load i32, ptr %at, align 4\n  %scan_found = {call}\n  store i32 %scan_found, ptr %at, align 4\n  br label %scan_read\nscan_read:"
+            );
+        }
+        emit_state(out, pool, matcher, (index, state), automaton);
+    }
+    if automaton.remembers_end {
+        let _ = writeln!(
+            out,
+            "saved_match:\n  %saved = load i64, ptr %saved_end, align 8\n  ret i64 %saved"
+        );
+    }
+    let _ = writeln!(out, "no_match:\n  ret i64 -1\n}}");
+    Ok(())
+}
+
+fn emit_state(
+    out: &mut String,
+    pool: &Pool<'_>,
+    matcher: &Matcher,
+    (index, state): (usize, &State),
+    automaton: &Automaton,
+) {
+    let end = if state.accepts() {
+        format!("accept{index}")
+    } else if automaton.remembers_end && !state.searches() {
+        "saved_match".into()
+    } else {
+        "no_match".into()
+    };
+    if state.edges.is_empty() {
+        let target = if state.restarts() { "rx0" } else { &end };
+        let _ = writeln!(out, "  br label %{target}");
+    } else {
+        emit_state_read(
+            out,
+            pool,
+            matcher,
+            (index, state),
+            &end,
+            index == 0 && automaton.shared_entry,
+        );
+    }
+    if state.accepts() {
+        let _ = writeln!(
+            out,
+            "accept{index}:\n  %end{index} = load i32, ptr %at, align 4\n  %result{index} = zext i32 %end{index} to i64\n  ret i64 %result{index}"
+        );
+    }
+}
+
+fn emit_state_read(
+    out: &mut String,
+    pool: &Pool<'_>,
+    matcher: &Matcher,
+    (index, state): (usize, &State),
+    end: &str,
+    entry_dispatch: bool,
+) {
+    let index = index.to_string();
+    emit_read(out, &index, state.decodes, end);
+    if entry_dispatch {
+        emit_jump_to_entry(out, &index, state.decodes);
+        let _ = writeln!(
+            out,
+            "entry_dispatch:\n  %pose = load i32, ptr %at, align 4\n  %unite = load i32, ptr %dispatch_unit, align 4"
+        );
+        if state.decodes {
+            let _ = writeln!(out, "  %stepe = load i32, ptr %dispatch_step, align 4");
+        }
+        emit_state_edges(out, pool, matcher, ("e", state), end);
+    } else {
+        emit_state_edges(out, pool, matcher, (&index, state), end);
+    }
+}
+
+fn emit_jump_to_entry(out: &mut String, tag: &str, decodes: bool) {
+    let _ = writeln!(out, "  store i32 %unit{tag}, ptr %dispatch_unit, align 4");
+    if decodes {
+        let _ = writeln!(out, "  store i32 %step{tag}, ptr %dispatch_step, align 4");
+    }
+    let _ = writeln!(out, "  br label %entry_dispatch");
+}
+
+fn emit_state_edges(
+    out: &mut String,
+    pool: &Pool<'_>,
+    matcher: &Matcher,
+    (i, state): (&str, &State),
+    end: &str,
+) {
+    let decodes = state.decodes;
+    if state.remembers_end() {
+        let _ = writeln!(
+            out,
+            "  %mark{i} = zext i32 %pos{i} to i64\n  store i64 %mark{i}, ptr %saved_end, align 8"
+        );
+    }
+    let stride = if decodes {
+        format!("%step{i}")
+    } else {
+        "1".into()
+    };
+    let _ = writeln!(out, "  %after_unit{i} = add i32 %pos{i}, {stride}");
+    let scan = format!("resume_scan{i}");
+    let miss = if state.searches() { &scan } else { end };
+    for (j, edge) in state.edges.iter().enumerate() {
+        let tag = format!("{i}_{j}");
+        let target = format!("take{tag}");
+        let otherwise = format!("test{i}_{}", j + 1);
+        let last = j + 1 == state.edges.len();
+        emit_member(
+            out,
+            pool,
+            &edge.set,
+            (&tag, &format!("%unit{i}"), decodes),
+            (&target, if last { miss } else { &otherwise }),
+        );
+        let _ = writeln!(
+            out,
+            "{target}:\n  store i32 %after_unit{i}, ptr %at, align 4\n  br label %rx{}",
+            edge.target
+        );
+        if !last {
+            let _ = writeln!(out, "{otherwise}:");
+        }
+    }
+    if state.searches() {
+        let _ = writeln!(out, "resume_scan{i}:");
+        if state.restarts() {
+            emit_jump_to_entry(out, i, decodes);
+        } else {
+            emit_scan_miss(out, i, matcher.unicode() && !decodes);
+        }
+    }
+}
+
+fn emit_scan_miss(out: &mut String, i: &str, unresolved_pair: bool) {
+    if unresolved_pair {
+        let _ = writeln!(
+            out,
+            "  %lead_mask{i} = and i32 %unit{i}, 64512\n  %lead_unit{i} = icmp eq i32 %lead_mask{i}, 55296\n  %next_in_bounds{i} = icmp ult i32 %after_unit{i}, %length\n  %pair_in_bounds{i} = and i1 %lead_unit{i}, %next_in_bounds{i}\n  br i1 %pair_in_bounds{i}, label %check_pair{i}, label %skip_one{i}\ncheck_pair{i}:"
+        );
+        // A unit in the lead range already proves the subject is wide.
+        let _ = writeln!(
+            out,
+            "  %after_index{i} = zext i32 %after_unit{i} to i64\n  %after_ptr{i} = getelementptr i16, ptr %data, i64 %after_index{i}\n  %after_raw{i} = load i16, ptr %after_ptr{i}, align 2\n  %after_mask{i} = and i16 %after_raw{i}, -1024\n  %after_is_trail{i} = icmp eq i16 %after_mask{i}, -9216\n  %skip_trail{i} = zext i1 %after_is_trail{i} to i32\n  %after_char{i} = add i32 %after_unit{i}, %skip_trail{i}\n  store i32 %after_char{i}, ptr %at, align 4\n  br label %rx0\nskip_one{i}:"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  store i32 %after_unit{i}, ptr %at, align 4\n  br label %rx0"
     );
 }

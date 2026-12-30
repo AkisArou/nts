@@ -601,7 +601,7 @@ pub fn emit_planned_for_census<'p>(
             _ => None,
         })
         .collect();
-    let regexps = program.regexps.select(&matcher_ids);
+    let regexps = program.regexps.select_native(&matcher_ids);
     // Recorded now, from the bodies that survived, and so before the
     // translation unit below is assembled: the `#include` and the shipped
     // tables both read this one recording.

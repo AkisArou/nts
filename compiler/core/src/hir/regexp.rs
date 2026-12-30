@@ -100,7 +100,9 @@ impl CharacterSet {
         Self(ranges)
     }
 
-    fn difference(&self, other: &Self) -> Self {
+    /// The members of this set outside `other`.
+    #[must_use]
+    pub fn difference(&self, other: &Self) -> Self {
         self.intersection(&other.complement(POINT_END))
     }
 

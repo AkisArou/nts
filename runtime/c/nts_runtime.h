@@ -2208,8 +2208,8 @@ typedef struct NtsRegExp NtsRegExp;
 typedef struct NtsRegExpScratch NtsRegExpScratch;
 
 /* The generated function searches from a UTF-16 offset. Success returns
- * the start in the high word and the end in the low word; UINT64_MAX is
- * failure. The subject and scratch are borrowed for this call. The generated
+ * the end as a UTF-16 offset; UINT64_MAX is failure. The subject and scratch
+ * are borrowed for this call. The generated
  * function only runs matcher control flow and storage primitives, and cannot
  * raise a JavaScript exception. */
 typedef uint64_t (*NtsRegExpSearch)(const void *data, uint32_t length,

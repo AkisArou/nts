@@ -6,7 +6,11 @@ use nts_core::hir::{
     regexp::{CharacterSet, Matcher, Reach, Step, UNIT_END},
 };
 use nts_unicode::{Canonicalization, FoldRange, fold_ranges};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod automaton;
+pub use automaton::{Automaton, State};
 
 /// Continuations that can be restored by a backtracking choice.
 #[must_use]
@@ -146,7 +150,8 @@ pub struct Pool<'a> {
     /// The reach of C matchers and LLVM matchers with capture state.
     reaches: BTreeMap<usize, Reach>,
     indices: BTreeMap<(&'a JsText, u8), usize>,
-    sets: BTreeMap<&'a CharacterSet, usize>,
+    sets: BTreeMap<Cow<'a, CharacterSet>, usize>,
+    automata: BTreeMap<usize, Automaton>,
     prefilters: BTreeSet<&'a CharacterSet>,
     references: References,
 }
@@ -189,12 +194,22 @@ impl<'a> MatcherIndex<'a> {
     /// only the steps and character sets each search reaches ([`reach`]).
     #[must_use]
     pub fn select(&self, ids: &BTreeSet<usize>) -> Pool<'a> {
+        self.select_for(ids, false)
+    }
+
+    #[must_use]
+    pub fn select_native(&self, ids: &BTreeSet<usize>) -> Pool<'a> {
+        self.select_for(ids, true)
+    }
+
+    fn select_for(&self, ids: &BTreeSet<usize>, native: bool) -> Pool<'a> {
         Pool::from_matchers(
             self.entries
                 .values()
                 .copied()
                 .filter(|(id, _)| ids.contains(id)),
             true,
+            native,
         )
     }
 }
@@ -217,27 +232,34 @@ impl<'a> Pool<'a> {
     #[must_use]
     pub fn new(program: &'a Program) -> Self {
         let by_key = matchers(program.funcs.iter().flat_map(|func| &func.values));
-        Self::from_matchers(by_key.into_values().enumerate(), false)
+        Self::from_matchers(by_key.into_values().enumerate(), false, true)
     }
 
     fn from_matchers(
         matchers: impl IntoIterator<Item = (usize, &'a Matcher)>,
         prune: bool,
+        native: bool,
     ) -> Self {
         let matchers: Vec<_> = matchers.into_iter().collect();
         let mut reaches = BTreeMap::new();
         let mut indices = BTreeMap::new();
         let mut sets = BTreeMap::new();
+        let mut automata = BTreeMap::new();
         let mut prefilters = BTreeSet::new();
         let mut references = References::default();
         for &(id, matcher) in &matchers {
             indices.insert((&matcher.source, matcher.flags), id);
-            let walk = (prune
+            let prune = prune
                 || matcher
                     .steps
                     .iter()
-                    .any(|step| matches!(step, Step::Backreference { .. })))
-            .then(|| reach(matcher));
+                    .any(|step| matches!(step, Step::Backreference { .. }));
+            let walk = (native || prune).then(|| reach(matcher));
+            let automaton = walk
+                .as_ref()
+                .filter(|_| native)
+                .and_then(|walk| Automaton::build(matcher, walk));
+            let walk = walk.filter(|_| prune);
             // A search that matches nothing reads nothing, so it tests no set.
             if !matcher.matches_nothing() {
                 let reached_steps = walk
@@ -259,11 +281,32 @@ impl<'a> Pool<'a> {
                 });
                 // A search scans for a prefilter set through its table at any
                 // size.
-                for set in consumed.chain(&matcher.first).chain(&matcher.required) {
-                    let next = sets.len();
-                    sets.entry(set).or_insert(next);
+                let uses_first = automaton
+                    .as_ref()
+                    .is_none_or(|automaton| automaton.states[0].searches());
+                let first = matcher.first.iter().filter(|_| uses_first);
+                if let Some(automaton) = automaton {
+                    for edge in automaton.states.iter().flat_map(|state| &state.edges) {
+                        if edge.set.ranges().len() > INLINE_RANGES {
+                            let next = sets.len();
+                            if !sets.contains_key(&edge.set) {
+                                sets.insert(Cow::Owned(edge.set.clone()), next);
+                            }
+                        }
+                    }
+                    automata.insert(id, automaton);
+                } else {
+                    for set in consumed {
+                        let next = sets.len();
+                        sets.entry(Cow::Borrowed(set)).or_insert(next);
+                    }
                 }
-                prefilters.extend(matcher.first.iter().chain(&matcher.required));
+                let first = first.chain(&matcher.required);
+                for set in first.clone() {
+                    let next = sets.len();
+                    sets.entry(Cow::Borrowed(set)).or_insert(next);
+                }
+                prefilters.extend(first);
             }
             if let Some(walk) = walk {
                 reaches.insert(id, walk);
@@ -274,6 +317,7 @@ impl<'a> Pool<'a> {
             reaches,
             indices,
             sets,
+            automata,
             prefilters,
             references,
         }
@@ -317,6 +361,11 @@ impl<'a> Pool<'a> {
             .chain((!self.references.folds.is_empty()).then_some("nts_regexp_backreference_folded"))
     }
 
+    #[must_use]
+    pub fn automaton(&self, id: usize) -> Option<&Automaton> {
+        self.automata.get(&id)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (usize, &'a Matcher)> + '_ {
         self.matchers.iter().copied()
     }
@@ -343,7 +392,7 @@ impl<'a> Pool<'a> {
         let mut sets: Vec<_> = self
             .sets
             .iter()
-            .map(|(set, &index)| (index, *set))
+            .map(|(set, &index)| (index, set.as_ref()))
             .collect();
         sets.sort_unstable_by_key(|&(index, _)| index);
         sets.into_iter()
