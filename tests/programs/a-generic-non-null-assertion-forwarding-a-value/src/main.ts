@@ -705,3 +705,23 @@ export function missingLookupsControl(n: number): string {
     String(lookupThroughLocal(map, "missing", n)) + " " +
     readCell(registry, "key") + " " + readCell(registry, "missing");
 }
+
+class MapText {
+  constructor(readonly n: number) {}
+  valueOf(): number { return this.n; }
+  toString(): string { return "mapped " + this.n; }
+}
+
+export function mapObjectConversion(n: number): string {
+  const registry = new Registry<MapText | null>();
+  registry.set("key", new MapText(n));
+  const value = registry.get("key");
+  return value === null ? "missing" : String(value);
+}
+
+export function mapObjectConversionControl(n: number): string {
+  const registry = new Registry<MapText | null>();
+  registry.set("key", new MapText(n));
+  const value = registry.getControl("key");
+  return value === null ? "missing" : String(value);
+}
