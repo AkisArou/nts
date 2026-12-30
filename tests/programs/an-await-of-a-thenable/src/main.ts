@@ -46,11 +46,7 @@
 // value can be an instance of one tests for it and queues the job;
 // `nts_promise_claim` is the pair's `alreadyResolved`.
 //
-// # Two arms refuse, by name, and are listed in `example-refusals`
-//
-// `throwsInThen`: a throw from `then` must reject the promise, so the job has
-// to catch it, and a method has no raising copy to catch it through. Refused
-// at the resolve site rather than ending the program where node rejects.
+// # The remaining refusal in `example-refusals`
 //
 // `asItsBase`: the checker types `await held` from `held: Base`, which has no
 // `then`, so the promise is typed to settle with a `Base` -- and `Derived`'s

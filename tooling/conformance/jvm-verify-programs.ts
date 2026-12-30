@@ -1,5 +1,6 @@
 import {projectConfig} from "../gate/reader-inputs/main.ts";
 
 export const JVM_VERIFY_PROGRAMS = Object.freeze([
+  projectConfig(new URL("../../tests/programs/a-rejecting-thenable/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/source-date-utc/tsconfig.json", import.meta.url), "compiled-program"),
 ]);

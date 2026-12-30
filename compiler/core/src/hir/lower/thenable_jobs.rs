@@ -41,8 +41,8 @@ pub(super) enum Then {
 ///
 /// **What a site does with a candidate depends on whether it proves the
 /// value is one.** A site whose static type is the class or below it resolves
-/// only with instances of it, and refuses at compile time where the answer is
-/// not a plain [`Self::Job`]. A site that merely *could* receive one -- an
+/// only with instances of it, and reports [`Self::Refused`] at compile time.
+/// A site that merely *could* receive one -- an
 /// erased value, or a class below the static type -- decides when the value
 /// arrives, as the specification's own `Get(x, "then")` does. Refusing those
 /// would refuse every `await` of an `unknown` in a program that declares one
@@ -63,11 +63,7 @@ pub(super) enum Thenable {
     Refused(&'static str),
 }
 
-/// Why a `then` that can throw is refused where a site proves it reaches one.
-///
-/// A throw from `then` rejects the promise, so the job must catch it -- and
-/// only a plain function has a raising copy to catch a throw through, which
-/// is the same line a `try` around a call to such a method is refused at.
+/// A throw from `then` needs a raising entry so resolution can reject with it.
 const RAISING_THEN: &str = "a thenable whose `then` can throw: no raising entry can carry its exception to promise resolution";
 
 /// The census's two tables: the classes a resolve site tests for at run

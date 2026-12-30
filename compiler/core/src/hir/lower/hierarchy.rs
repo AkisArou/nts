@@ -2,9 +2,9 @@
 
 use super::{
     ClosureInfo, FuncBuilder, HirType, Layout, LoweringSnapshot, ManagedType, MemberKey,
-    MemberKind, NodeId, NodeKind, Program, SemanticSnapshot, TypeId, TypeKind, access_families,
-    collect_anonymous_objects, collect_interfaces, collect_stored_members, declares_a_class,
-    generator_indices, hierarchy_class_name, infer_implements, instance_type_of,
+    MemberKind, MethodAccessor, NodeId, NodeKind, Program, SemanticSnapshot, TypeId, TypeKind,
+    access_families, collect_anonymous_objects, collect_interfaces, collect_stored_members,
+    declares_a_class, generator_indices, hierarchy_class_name, infer_implements, instance_type_of,
     instantiation_suffix, literal_methods, member_dispatch_key, needs_closure_slots,
     nominal_or_stand_in, provided_error_identities, syntax, template_instances, widest_closure,
 };
@@ -360,9 +360,10 @@ impl Hierarchy {
     pub(super) fn declares_a_then(&self) -> bool {
         self.declares.iter().any(|(class, names)| {
             !self.faces.contains(class)
-                && names
-                    .iter()
-                    .any(|name| name == &crate::hir::member_key::MemberKey::named("then"))
+                && names.iter().any(|name| {
+                    name.key.is_name("then")
+                        && matches!(name.accessor, MethodAccessor::Method | MethodAccessor::Get)
+                })
         })
     }
 

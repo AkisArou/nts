@@ -28,10 +28,11 @@ for every backend, enforced by shared ordering fixtures, is decided
 - Reactions run in the order they were added, each as a microtask. Subscribing
   to a promise that has already settled queues a microtask; it never runs the
   reaction inline.
-- Resolving with a value follows the specification's three cases: a promise is
-  adopted, which takes two microtasks; a thenable, an instance of a class that
-  declares `then`, is followed by a job that calls its `then`; anything else
-  fulfils.
+- Resolving with a promise adopts it in two microtasks. Resolution reads a
+  thenable's `then` synchronously, including any getter, and saves the callable
+  for its job. A getter that throws rejects immediately. Once the job starts,
+  the first resolve or reject callback claims the pair, and a throw from
+  `then` rejects only while that pair is still open. Plain values fulfil directly.
 - `.then`, `.catch` and `.finally` work as methods on any promise, with one
   function type per handler; a `finally` callback that can return a promise is
   refused. `Promise.resolve`, `reject`, `all`, `race` and `withResolvers` are
