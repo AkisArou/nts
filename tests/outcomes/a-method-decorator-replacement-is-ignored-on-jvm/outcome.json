@@ -1,8 +1,161 @@
 {
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "disagrees",
+    "counts": {
+      "functions": 2,
+      "expected": 58,
+      "compared": 58,
+      "unavailable": 0,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 29,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 58,
+      "received": 58,
+      "complete": true
+    },
+    "refusals": [
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "a class decorator is not supported by this lowering yet"
+      },
+      {
+        "stage": "lowering",
+        "code": "NTS1005",
+        "message": "this statement, which module evaluation therefore skips; the rest of the module's evaluation still runs, and every value this line would have computed keeps whatever it held before it"
+      }
+    ],
+    "disagreements": [
+      {
+        "compiled": "decorated 0 4014000000000000",
+        "node": "decorated 0 4024000000000000"
+      },
+      {
+        "compiled": "decorated 1 4014000000000000",
+        "node": "decorated 1 4024000000000000"
+      },
+      {
+        "compiled": "decorated 2 4018000000000000",
+        "node": "decorated 2 4026000000000000"
+      },
+      {
+        "compiled": "decorated 3 4028000000000000",
+        "node": "decorated 3 4031000000000000"
+      },
+      {
+        "compiled": "decorated 4 401c000000000000",
+        "node": "decorated 4 4028000000000000"
+      },
+      {
+        "compiled": "decorated 5 4020000000000000",
+        "node": "decorated 5 402a000000000000"
+      },
+      {
+        "compiled": "decorated 6 4014000000000000",
+        "node": "decorated 6 4024000000000000"
+      },
+      {
+        "compiled": "decorated 7 4014000000000000",
+        "node": "decorated 7 4024000000000000"
+      },
+      {
+        "compiled": "decorated 8 4018000000000000",
+        "node": "decorated 8 4026000000000000"
+      },
+      {
+        "compiled": "decorated 9 4028000000000000",
+        "node": "decorated 9 4031000000000000"
+      },
+      {
+        "compiled": "decorated 10 4020000000000000",
+        "node": "decorated 10 402a000000000000"
+      },
+      {
+        "compiled": "decorated 11 4024000000000000",
+        "node": "decorated 11 402e000000000000"
+      },
+      {
+        "compiled": "decorated 12 4028000000000000",
+        "node": "decorated 12 4031000000000000"
+      },
+      {
+        "compiled": "decorated 13 4020000000000000",
+        "node": "decorated 13 402a000000000000"
+      },
+      {
+        "compiled": "decorated 14 4022000000000000",
+        "node": "decorated 14 402c000000000000"
+      },
+      {
+        "compiled": "decorated 15 4028000000000000",
+        "node": "decorated 15 4031000000000000"
+      },
+      {
+        "compiled": "decorated 16 4014000000000000",
+        "node": "decorated 16 4024000000000000"
+      },
+      {
+        "compiled": "decorated 17 4014000000000000",
+        "node": "decorated 17 4024000000000000"
+      },
+      {
+        "compiled": "decorated 18 4014000000000000",
+        "node": "decorated 18 4024000000000000"
+      },
+      {
+        "compiled": "decorated 19 4028000000000000",
+        "node": "decorated 19 4031000000000000"
+      },
+      {
+        "compiled": "decorated 20 4028000000000000",
+        "node": "decorated 20 4031000000000000"
+      },
+      {
+        "compiled": "decorated 21 4014000000000000",
+        "node": "decorated 21 4024000000000000"
+      },
+      {
+        "compiled": "decorated 22 4014000000000000",
+        "node": "decorated 22 4024000000000000"
+      },
+      {
+        "compiled": "decorated 23 4028000000000000",
+        "node": "decorated 23 4031000000000000"
+      },
+      {
+        "compiled": "decorated 24 4028000000000000",
+        "node": "decorated 24 4031000000000000"
+      },
+      {
+        "compiled": "decorated 25 4018000000000000",
+        "node": "decorated 25 4026000000000000"
+      },
+      {
+        "compiled": "decorated 26 4014000000000000",
+        "node": "decorated 26 4024000000000000"
+      },
+      {
+        "compiled": "decorated 27 4018000000000000",
+        "node": "decorated 27 4026000000000000"
+      },
+      {
+        "compiled": "decorated 28 4014000000000000",
+        "node": "decorated 28 4024000000000000"
+      }
+    ],
+    "aborts": [],
+    "error": null
+  },
   "run": "check",
   "category": "wrong-answer",
-  "nts": "checked 58 cases across 2 function(s) | Error: 29 case(s) disagree between the compiled program and node",
+  "nts": "disagrees: 58 compared, 58 expected, 29 disagreements",
   "node": null,
-  "measured_with": "25bddf7b71b404f1",
+  "measured_with": "0fca49099451ee5d",
   "source": "measured"
 }
