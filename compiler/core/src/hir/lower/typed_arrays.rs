@@ -1,7 +1,7 @@
 //! Choose typed-array shapes and lower their construction, copying, and methods.
 
 use super::{
-    ArrayFill, BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, NodeId,
+    ArrayFill, BinOp, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, NodeId,
     NumericBuiltin, OpKind, Origin, SemanticSnapshot, TypeId, TypeKind, ValueId, provided, syntax,
     type_bases,
 };
@@ -673,7 +673,46 @@ impl FuncBuilder<'_> {
         let name = self
             .literal_name(member)
             .unwrap_or_else(|| "a computed name".to_owned());
+        if super::view_methods::element_method(&name)
+            && let Some(owner) = self.allocated_view_method_owner(id, receiver, member, &name)?
+        {
+            return self.lower_object_method(id, receiver, owner, member, arguments);
+        }
         self.lower_view_builtin(id, receiver, &name, arguments)
+    }
+
+    fn allocated_view_method_owner(
+        &self,
+        id: NodeId,
+        receiver: ValueId,
+        member: NodeId,
+        name: &str,
+    ) -> Result<Option<TypeId>, Diagnostic> {
+        let Some(key) = self.property_key(member).map(MemberKey::method) else {
+            return Ok(None);
+        };
+        let receiver_op = &self.values[receiver.0 as usize];
+        if !self.hierarchy.declares.iter().any(|(&class, members)| {
+            members.contains(&key) && self.represent(class).as_ref() == Some(&receiver_op.ty)
+        }) {
+            return Ok(None);
+        }
+        // A newly constructed view keeps its source class even when a binding
+        // is annotated with the builtin type. Its descriptor was set in HIR.
+        if let Some(class) = self.values.iter().rev().find_map(|op| match op.kind {
+            OpKind::ViewOfClass { view, class } if view == receiver => Some(class),
+            _ => None,
+        }) {
+            return Ok(self.hierarchy.declaring(class, &key).map(|_| class));
+        }
+        if matches!(&receiver_op.kind, OpKind::Call { callee: Callee::External(helper), .. } if helper == "nts_view_new")
+        {
+            return Ok(None);
+        }
+        Err(self.unsupported(
+            id,
+            &format!("a typed array `{name}` call whose receiver may use a source override"),
+        ))
     }
 
     pub(super) fn view_member_owner(&self, receiver: NodeId, member: NodeId) -> Option<TypeId> {

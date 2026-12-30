@@ -341,12 +341,6 @@ impl FuncBuilder<'_> {
         // without proving what it holds. Both other backends emit it, so this
         // is a routing decision rather than an ABI change.
         //
-        // **Arrays only.** A view is an `NtsView` and `nts_array_element`
-        // asserts `nts_is_array`, so routing one there would trade an abort for
-        // a different abort. `blockers/an-out-of-range-read-that-still-traps`
-        // carries that half; it is a smaller cone -- a typed array's length is nearly always
-        // the thing the loop is bounded by -- and it wants a view-shaped helper
-        // rather than a cast.
         // **`xs[i]!` keeps the trapping read**, which is what the comment above
         // means by "the claim that one is there". Under
         // `noUncheckedIndexedAccess` the checker types *every* element access
@@ -361,6 +355,19 @@ impl FuncBuilder<'_> {
             .node(id)
             .parent
             .is_some_and(|parent| self.kind_of(parent) == Some(syntax::NON_NULL_EXPRESSION));
+        if !asserted
+            && self.view_element(array).is_some()
+            && (self.type_of(id) == Some(HirType::Erased)
+                || self.contextual_type(id, 0) == Some(HirType::Erased))
+            && matches!(
+                self.values[index.0 as usize].ty,
+                HirType::Int { .. } | HirType::Float { .. }
+            )
+        {
+            let origin = self.origin(id);
+            let index = self.coerce(index, &HirType::NUMBER, id)?;
+            return Ok(self.view_read_or_undefined(array, index, false, &origin));
+        }
         // **And only where the slot itself cannot hold the absence.**
         //
         // That is the whole of the reason the trap exists -- "there is no

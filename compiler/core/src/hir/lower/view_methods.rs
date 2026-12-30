@@ -11,9 +11,24 @@
 use super::iteration_callbacks::{Iteration, iteration_method};
 use super::{
     Absent, ArrayFill, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId,
-    OpKind, Origin, Place, PropertyKey, Terminator, ValueId, syntax,
+    OpKind, Origin, Place, PropertyKey, Terminator, UnOp, ValueId, syntax,
 };
 use crate::hir::array_helpers::ArrayOp;
+
+pub(super) fn element_method(name: &str) -> bool {
+    iteration_method(name).is_some()
+        || matches!(
+            name,
+            "at" | "with"
+                | "reverse"
+                | "toReversed"
+                | "sort"
+                | "toSorted"
+                | "indexOf"
+                | "lastIndexOf"
+                | "includes"
+        )
+}
 
 pub(super) fn has_written_species(probe: &FuncBuilder<'_>, class: NodeId) -> bool {
     probe.children(class).into_iter().any(|member| {
@@ -35,18 +50,7 @@ impl FuncBuilder<'_> {
         let Some(PropertyKey::Name(name)) = self.access_key(member.access, "") else {
             return false;
         };
-        (iteration_method(&name).is_some()
-            || matches!(
-                name.as_str(),
-                "at" | "with"
-                    | "reverse"
-                    | "toReversed"
-                    | "sort"
-                    | "toSorted"
-                    | "indexOf"
-                    | "lastIndexOf"
-                    | "includes"
-            ))
+        element_method(&name)
             && matches!(
                 self.type_of(member.receiver),
                 Some(HirType::Managed(ManagedType::View(_)))
@@ -164,11 +168,12 @@ impl FuncBuilder<'_> {
         self.push(OpKind::Convert(read), HirType::NUMBER, origin.clone())
     }
 
-    /// `view[at]`, or `undefined` where `at` is past either end.
+    /// `view[at]`, or `undefined` for an invalid integer index.
     pub(super) fn view_read_or_undefined(
         &mut self,
         view: ValueId,
         at: ValueId,
+        whole: bool,
         origin: &Origin,
     ) -> ValueId {
         let zero = self.range_number(0.0, origin);
@@ -182,6 +187,20 @@ impl FuncBuilder<'_> {
         let ends = self.range_test(BinOp::Lt, at, length, origin);
         self.range_branch(ends, (present, Vec::new()), (done, vec![undefined]));
         self.switch_to(present);
+        if !whole {
+            let read = self.new_block();
+            let truncated = self.push(
+                OpKind::Unary {
+                    op: UnOp::Trunc,
+                    operand: at,
+                },
+                HirType::NUMBER,
+                origin.clone(),
+            );
+            let integral = self.range_test(BinOp::Eq, at, truncated, origin);
+            self.range_branch(integral, (read, Vec::new()), (done, vec![undefined]));
+            self.switch_to(read);
+        }
         let value = self.view_read(view, at, origin);
         let value = self.erase_number(value, origin);
         self.terminate(Terminator::Jump {
@@ -308,7 +327,7 @@ impl FuncBuilder<'_> {
         let index = self.view_index_argument(id, arguments.first())?;
         self.validate_view(id, view, "at")?;
         let at = self.view_position(id, view, index);
-        Ok(self.view_read_or_undefined(view, at, &origin))
+        Ok(self.view_read_or_undefined(view, at, true, &origin))
     }
 
     /// `view.with(index, value)`: a copy with one element replaced. The value
