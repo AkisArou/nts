@@ -565,16 +565,16 @@ typedef enum NtsSortOrder {
     for (size_t at = 0; at < count; at++) {                                    \
       type bits;                                                               \
       memcpy(&bits, bytes + at * sizeof(type), sizeof(type));                  \
-      if (order == NTS_SORT_FLOATING && nts_sort_nan_##suffix(bits)) {          \
+      if (order == NTS_SORT_FLOATING && nts_sort_nan_##suffix(bits)) {         \
         keys[--nan_start] = bits;                                              \
       } else {                                                                 \
-        keys[numeric++] = nts_sort_key_##suffix(bits, order);                 \
+        keys[numeric++] = nts_sort_key_##suffix(bits, order);                  \
       }                                                                        \
     }                                                                          \
     type *sorted = keys;                                                       \
     if (block) {                                                               \
       if (numeric > 1u) {                                                      \
-        sorted = nts_sort_radix_##suffix(block, block + count, numeric);      \
+        sorted = nts_sort_radix_##suffix(block, block + count, numeric);       \
       }                                                                        \
     } else {                                                                   \
       nts_sort_insertion_##suffix(keys, numeric);                              \
