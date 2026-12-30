@@ -524,3 +524,7 @@ impl Solve<'_> {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "worklist_tests.rs"]
+mod tests;
