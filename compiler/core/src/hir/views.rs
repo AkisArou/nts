@@ -86,6 +86,13 @@ fn can_have_invalid_view(program: &Program) -> bool {
         }
         for &at in func.blocks.iter().flat_map(|block| &block.ops) {
             let value = func.value(at);
+            // A tagged value can supply a view only through a projection.
+            // Erased parameters of unrelated runtime callbacks are common.
+            if matches!(value.kind, OpKind::Unerase { .. })
+                && can_hold_buffer(program, &value.ty, &mut visited)
+            {
+                return true;
+            }
             let OpKind::Call {
                 callee: Callee::External(name),
                 args,
@@ -111,8 +118,7 @@ fn can_have_invalid_view(program: &Program) -> bool {
 
 fn can_hold_buffer(program: &Program, ty: &HirType, visited: &mut FxHashSet<TypeId>) -> bool {
     match ty {
-        HirType::Erased
-        | HirType::Managed(
+        HirType::Managed(
             ManagedType::Buffer
             | ManagedType::View(_)
             | ManagedType::AnyView
