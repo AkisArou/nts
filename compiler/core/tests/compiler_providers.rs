@@ -15,6 +15,40 @@ fn method(receiver: &str, member: &str, args: &str) -> String {
     format!("return {receiver}.{member}({args});")
 }
 
+fn typed_array_witness(name: &str, member: &str) -> String {
+    let receiver = format!("new {name}(8)");
+    let args = match member {
+        "buffer" => return format!("return {receiver}.buffer.byteLength;"),
+        "BYTES_PER_ELEMENT" | "length" | "byteLength" | "byteOffset" => {
+            return format!("return {receiver}.{member};");
+        }
+        "set" => return format!("const a = {receiver}; a.set(new {name}(2)); return a[0];"),
+        "copyWithin" => return format!("const a = {receiver}; a.copyWithin(0, 1); return a[0];"),
+        "forEach" => {
+            return format!("let n = 0; {receiver}.forEach(x => {{ n += x; }}); return n;");
+        }
+        "entries" => {
+            return format!(
+                "let n = 0; for (const [k, v] of {receiver}.entries()) n += k + v; return n;"
+            );
+        }
+        "keys" | "values" => {
+            return format!("let n = 0; for (const v of {receiver}.{member}()) n += v; return n;");
+        }
+        "at" | "fill" | "includes" | "indexOf" | "lastIndexOf" => "1",
+        "join" => "\",\"",
+        "slice" | "subarray" | "with" => "0, 2",
+        "every" | "some" | "filter" | "find" | "findLast" | "findIndex" | "findLastIndex" => {
+            "x => x > 0"
+        }
+        "map" => "x => x + 1",
+        "reduce" | "reduceRight" => "(a, b) => a + b, 0",
+        "reverse" | "toReversed" | "sort" | "toSorted" => "",
+        _ => panic!("missing typed array witness: {member}"),
+    };
+    method(&receiver, member, args)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "exhaustive source witnesses kept together for member-by-member audit"
@@ -23,18 +57,7 @@ fn witness(row: &CompilerProvider, member: &str) -> String {
     let name = row.global;
     if let Some(member) = member.strip_prefix("prototype.") {
         if hir::builtin::TYPED_ARRAYS.contains(&name) {
-            return match member {
-                "buffer" => format!("return new {name}(8).buffer.byteLength;"),
-                "length" | "byteLength" | "byteOffset" => format!("return new {name}(8).{member};"),
-                "set" => format!("const a = new {name}(8); a.set(new {name}(2)); return a[0];"),
-                "copyWithin" => {
-                    format!("const a = new {name}(8); a.copyWithin(0, 1); return a[0];")
-                }
-                "fill" => method(&format!("new {name}(8)"), member, "1"),
-                "join" => method(&format!("new {name}(8)"), member, "\",\""),
-                "slice" | "subarray" => method(&format!("new {name}(8)"), member, "0, 2"),
-                _ => panic!("missing typed array witness: {member}"),
-            };
+            return typed_array_witness(name, member);
         }
         match name {
             "Array" => {
