@@ -125,7 +125,7 @@ pub(super) fn emit_op(
         }
         OpKind::InstanceOf {
             value: at, classes, ..
-        } => instance_of(&name, *at, classes, context),
+        } => instance_of(&name, func, *at, classes, context),
         // A view just made, given its class: the class's descriptor written
         // into it, unless the allocation failed and there is no view.
         OpKind::ViewOfClass { view, class } => {

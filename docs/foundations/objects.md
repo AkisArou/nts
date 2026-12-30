@@ -83,8 +83,13 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   the same offset.
 - **`x instanceof C`** compares the descriptor once per class in `C`'s
   hierarchy, which is closed: a compiled program gains no subclasses, so
-  there is no chain to walk. *Designed, not built:* a single class-id range
-  test.
+  there is no chain to walk. Natively, an object known to be there is one load
+  and one compare per class (`hir::class_tests`). It is known where the program
+  made it or read through it on every path to the test, and where a missing one
+  would be read through next, before anything else could be noticed. An erased
+  value, or an object that may be null, is asked through `nts_is_class`, which
+  answers `false` for a value with no class. *Designed, not built:* a single
+  class-id range test.
 - **Own keys** (`Object.keys`, `values`, `entries`, `for...in`) are the
   layout's fields in the order the program's literals write them. A literal
   with a spread writes its source's keys, then its own new ones; that is the

@@ -40,6 +40,9 @@ mod bitwise;
 #[path = "class_factories.rs"]
 mod class_factories;
 
+#[path = "class_tests.rs"]
+mod class_tests;
+
 #[path = "cold_regions.rs"]
 mod cold_regions;
 

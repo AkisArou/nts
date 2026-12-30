@@ -37,6 +37,7 @@ pub mod claims;
 mod class_layouts;
 pub use class_layouts::{ClassLayouts, LayoutClasses};
 mod class_sets;
+mod class_tests;
 pub mod cold_regions;
 mod view_classes;
 pub use view_classes::ViewClasses;
@@ -2000,9 +2001,11 @@ pub enum OpKind {
     /// no chain to walk and no prototype to consult -- the test is a comparison
     /// against a handful of descriptor pointers, and usually against one.
     ///
-    /// The operand may be erased, in which case its tag has to say it is a
-    /// reference before its class can be asked for. The lowering emits that
-    /// test; this operation assumes it.
+    /// **The operand's type says what is known of it.** An erased one may be
+    /// anything, and a value with no class -- a number, `null` -- is an
+    /// instance of nothing. An object is one that is there: the native test
+    /// reads its descriptor unasked, so only `class_tests`, which proves that,
+    /// names an object here (`verify` refuses every other type).
     InstanceOf {
         value: ValueId,
         /// `C` and its subclasses, in a stable order so two runs of one
@@ -10298,6 +10301,15 @@ fn prepare_late(
         // `dce` or after frame placement --- and one did after this.
         conversions = reconcile(program);
         checkpoint!("reconcile after bounds");
+    }
+    // Each class test that can name its object does, which leaves the box it was
+    // asked through with no reader: before the collection below.
+    if matches!(
+        options.backend,
+        backend::Backend::C | backend::Backend::Llvm
+    ) && class_tests::name_objects(program) != 0
+    {
+        checkpoint!("class_tests::name_objects");
     }
     // **What every pass above removed, collected once they are done.** The
     // prunes and collections earlier in preparation each run after the pass

@@ -1066,3 +1066,49 @@ fn a_family_read_narrowed_by_a_test_over_stored_fields_is_the_narrowed_type() {
     assert!(refused("assertedName"), "{:?}", program.uncompiled);
     assert!(refused("labelOf"), "{:?}", program.uncompiled);
 }
+
+/// The operand types of every class test in the functions that read through
+/// `face`: its own `read*`, or whatever that was inlined into.
+fn tested_operands(program: &hir::Program, face: &str) -> Vec<bool> {
+    let default = format!("{face}#get");
+    program
+        .funcs
+        .iter()
+        .flat_map(|func| {
+            func.blocks.iter().filter_map(|block| {
+                let hir::Terminator::Branch {
+                    cond, then_target, ..
+                } = &block.terminator
+                else {
+                    return None;
+                };
+                let OpKind::InstanceOf { value, .. } = &func.value(*cond).kind else {
+                    return None;
+                };
+                let arm = &func.blocks[then_target.0 as usize];
+                arm.ops
+                    .iter()
+                    .any(|op| {
+                        matches!(&func.value(*op).kind, OpKind::Call {
+                            callee: Callee::Direct(row), ..
+                        } if row.starts_with(&default))
+                    })
+                    .then(|| func.value(*value).ty != hir::HirType::Erased)
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn only_a_default_that_reads_its_receiver_licenses_an_unboxed_test() {
+    let program = prepared_fixture("class-test-defaults");
+    let held = tested_operands(&program, "Held");
+    assert!(!held.is_empty(), "`Held` is read through a class test");
+    assert!(held.iter().all(|object| *object), "a null `Held` is read");
+    let bare = tested_operands(&program, "Bare");
+    assert!(!bare.is_empty(), "`Bare` is read through a class test");
+    assert!(
+        bare.iter().all(|object| !*object),
+        "a null `Bare` reaches a default that reads nothing: it must be tested as a box"
+    );
+}

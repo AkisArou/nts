@@ -42,7 +42,7 @@ use rustc_hash::FxHashMap;
 
 use super::{
     Absent, Block, BlockId, Callee, ClassTest, Func, HirType, ManagedType, Op, OpKind, Origin,
-    Program, Terminator, TypeId, ValueId,
+    Program, Terminator, TypeId, ValueId, class_tests,
 };
 
 /// The most classes one access tests before the table is cheaper.
@@ -191,8 +191,8 @@ impl ReadShape {
                 cond, then_target, ..
             } = &block.terminator
                 && let OpKind::InstanceOf { value, .. } = &func.value(*cond).kind
-                && let OpKind::Erase { value, .. } = &func.value(*value).kind
-                && let HirType::Managed(ManagedType::Object(face)) = func.value(*value).ty
+                && let Some(object) = class_tests::tested_object(func, *value)
+                && let HirType::Managed(ManagedType::Object(face)) = func.value(object).ty
                 && let Some(positive) = func.blocks.get(then_target.0 as usize)
                 && positive.ops.len() == 2
                 && let OpKind::Call {
@@ -218,7 +218,7 @@ fn read_positive(
     func: &Func,
     (answer, row): (&Answer, &str),
     at: usize,
-    erased: ValueId,
+    root: ValueId,
     join: Option<BlockId>,
     incoming: &[Vec<usize>],
 ) -> Option<(ValueId, ValueId, BlockId)> {
@@ -244,7 +244,7 @@ fn read_positive(
         return None;
     }
     let (receiver, call) = (positive.ops[0], positive.ops[1]);
-    if !matches!(&func.value(receiver).kind, OpKind::Unerase { value: from, .. } if *from == erased)
+    if !matches!(&func.value(receiver).kind, OpKind::Unerase { value: from, .. } if class_tests::tested_object(func, *from) == Some(root))
         || func.value(receiver).ty != receiver_kind(index.function(row).map(|(_, f)| f))
         || !matches!(&func.value(call).kind, OpKind::Call { callee: Callee::Direct(name), args, frame: None } if name == row && args.as_slice() == [receiver])
         || func.value(call).ty == HirType::Void
@@ -309,7 +309,6 @@ pub(super) fn matching_read_routes(
     let mut out = Vec::new();
     for &start in shape.starts.get(&(face, slot)).into_iter().flatten() {
         let mut at = start;
-        let mut erased = None;
         let mut root = None;
         let mut join = None;
         let mut rows = Vec::new();
@@ -349,35 +348,27 @@ pub(super) fn matching_read_routes(
                 valid = false;
                 break;
             }
-            if erased.is_some_and(|known| known != *value) {
-                valid = false;
-                break;
-            }
-            erased = Some(*value);
-            let Some(Op {
-                kind: OpKind::Erase { value: source, .. },
-                ..
-            }) = func.values.get(value.0 as usize)
-            else {
+            // The test names the object, or a box made of it beside the test.
+            let Some(source) = class_tests::tested_object(func, *value) else {
                 valid = false;
                 break;
             };
-            if root.is_some_and(|known| known != *source)
-                || func.value(*source).ty != HirType::Managed(ManagedType::Object(face))
-                || (at == start && !block.ops.contains(value))
+            if root.is_some_and(|known| known != source)
+                || func.value(source).ty != HirType::Managed(ManagedType::Object(face))
+                || (at == start && source != *value && !block.ops.contains(value))
             {
                 valid = false;
                 break;
             }
-            root = Some(*source);
+            root = Some(source);
             let Some((receiver, call, target)) =
-                read_positive(index, func, (answer, row), at, *value, join, incoming)
+                read_positive(index, func, (answer, row), at, source, join, incoming)
             else {
                 valid = false;
                 break;
             };
             join = Some(target);
-            rows.push((call, receiver, *source));
+            rows.push((call, receiver, source));
             at = else_target.0 as usize;
         }
         if !valid {

@@ -27,6 +27,37 @@ use camino::Utf8Path;
 use nts_core::hir;
 use nts_frontend_ts::Frontend;
 
+/// A class test on an object that is there is a load and a compare in the loop
+/// that reads through it; one on a value that may be no object is a call
+/// (`hir::class_tests`, #1919).
+#[test]
+fn a_class_test_of_an_object_calls_nothing() {
+    let (module, _) = rendered(
+        "class-tests",
+        r"interface Point { x: number; y: number }
+        class Flat { x: number; y: number; constructor(x: number) { this.x = x; this.y = 1; } }
+        class Moved { tag = 1; x: number; y: number; constructor(x: number) { this.x = x; this.y = 1; } }
+        export function through(n: number): number {
+          const all: Point[] = [new Flat(n), new Moved(n)];
+          let sum = 0;
+          for (let i = 0; i < n; i++) sum += all[i % 2]!.x;
+          return sum;
+        }
+        export function erased(value: unknown): boolean { return value instanceof Moved; }",
+    );
+    let named = module
+        .lines()
+        .filter(|line| line.contains("= icmp eq ptr ") && line.contains(".desc, @nts_desc_"))
+        .count();
+    let asked = module
+        .lines()
+        .filter(|line| line.contains("= call ") && line.contains("@nts_is_class("))
+        .count();
+    // However many copies `through` is compiled to, no test in it calls.
+    assert!(named > 0, "no class test names its object: {module}");
+    assert_eq!(asked, 1, "only `erased` asks the runtime: {module}");
+}
+
 /// Throw-only blocks are a function of their own, `cold` and never inlined,
 /// so clang cannot put them back into the loop's machine function
 /// (`hir::cold_regions`, #1481).

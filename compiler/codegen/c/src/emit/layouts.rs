@@ -492,7 +492,7 @@ pub(super) fn layout_of<'a>(
 ///
 /// Prefixed so it cannot collide with anything the program declares, and named
 /// after the source type so the emitted C is readable.
-/// `x instanceof C`, as one call per class that satisfies it.
+/// `x instanceof C`, as one test per class that satisfies it.
 ///
 /// The set is closed when the program is built -- `C` and everything extending
 /// it, which is usually just `C` -- so there is no chain to walk.
@@ -502,19 +502,30 @@ pub(super) fn layout_of<'a>(
 /// nothing: `instanceof Error` names all four provided error classes, and a
 /// program that throws only `TypeError` has a layout for one of them.
 ///
-/// Through `nts_is_class` rather than an inline comparison, because the LLVM
-/// backend cannot short-circuit the load without branching and one question
-/// should not have two spellings. The helper also rules out the values with no
-/// class at all -- a number, and `null`. A *string* passes that test and then
-/// compares its own descriptor, which is never a class's, so `"x" instanceof C`
-/// is false by the same comparison rather than by a case of its own.
+/// **The operand's type picks the form** ([`OpKind::InstanceOf`]). An object is
+/// one that is there, so its descriptor is loaded and compared where it stands.
+/// An erased value goes through `nts_is_class`, which rules out the values with
+/// no class at all -- a number, and `null` -- and which clang can hoist out of
+/// a loop whole, where the same null test written out is not hoisted. A
+/// *string* passes that test and then compares its own descriptor, which is
+/// never a class's, so `"x" instanceof C` is false by the same comparison
+/// rather than by a case of its own.
 pub(super) fn instance_of(
     name: &str,
+    func: &Func,
     operand: ValueId,
     classes: &[nts_core::hir::ClassId],
     context: &Context<'_>,
 ) -> String {
     let subject = value_name(operand);
+    let there = func.value(operand).ty != HirType::Erased;
+    let test = |descriptor: String| {
+        if there {
+            format!("((const NtsHeader *){subject})->descriptor == &{descriptor}")
+        } else {
+            format!("nts_is_class({subject}, &{descriptor})")
+        }
+    };
     // The class is carried alongside its layout, because the descriptor now
     // depends on *which* class is being asked about and not only on the shape
     // it shares. See `descriptor_for`.
@@ -528,21 +539,15 @@ pub(super) fn instance_of(
                 .find(|layout| layout.types.contains(class))
                 .map(|layout| (layout, *class))
         })
-        .map(|(layout, class)| {
-            format!(
-                "nts_is_class({subject}, &{})",
-                descriptor_for(context.program, layout, Some(class))
-            )
-        })
+        .map(|(layout, class)| test(descriptor_for(context.program, layout, Some(class))))
         // A class extending a typed array has no layout and a descriptor of
         // its own, the view's but for its name.
         .chain(classes.iter().filter_map(|class| {
-            context.program.view_classes.get(*class).map(|view| {
-                format!(
-                    "nts_is_class({subject}, &{}.descriptor)",
-                    view_descriptor_name(view)
-                )
-            })
+            context
+                .program
+                .view_classes
+                .get(*class)
+                .map(|view| test(format!("{}.descriptor", view_descriptor_name(view))))
         }))
         .collect();
     if tests.is_empty() {

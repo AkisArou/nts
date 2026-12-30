@@ -1391,6 +1391,7 @@ fn check_calls(program: &Program, problems: &mut Vec<Invalid>) {
         check_stores(program, func, problems);
         check_native_memory(func, problems);
         check_erasures(func, problems);
+        check_class_tests(func, problems);
         check_lengths(func, problems);
         check_unary_operands(func, problems);
         check_dispatch_slot_types(func, problems);
@@ -1709,6 +1710,35 @@ fn check_erasures(func: &Func, problems: &mut Vec<Invalid>) {
             problems.push(Invalid::OperandType {
                 func: func.name.clone(),
                 op: "an erasure recording what null slots mean for a value with no reference slots",
+                found: found.clone(),
+            });
+        }
+    }
+}
+
+/// A class test asks an erased value, or an object that is there.
+///
+/// A native backend picks the whole test from this type: a box's tag and null
+/// are looked at, an object's descriptor is loaded unasked. So any other type
+/// is a test neither form answers -- a string or an array named here would have
+/// its header compared by a pass that never proved one was there.
+fn check_class_tests(func: &Func, problems: &mut Vec<Invalid>) {
+    for op in func
+        .blocks
+        .iter()
+        .flat_map(|b| b.ops.iter().map(|v| func.value(*v)))
+    {
+        let OpKind::InstanceOf { value, .. } = &op.kind else {
+            continue;
+        };
+        let found = &func.value(*value).ty;
+        if !matches!(
+            found,
+            HirType::Erased | HirType::Managed(super::ManagedType::Object(_))
+        ) {
+            problems.push(Invalid::OperandType {
+                func: func.name.clone(),
+                op: "a class test of neither an erased value nor an object",
                 found: found.clone(),
             });
         }

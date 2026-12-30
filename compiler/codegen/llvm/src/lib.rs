@@ -4237,16 +4237,17 @@ fn static_closure_name(layout: &nts_core::hir::Layout) -> String {
     format!("__nts_fnval_{}", descriptor_name(layout))
 }
 
-/// `x instanceof C`, as one call per class that satisfies it, or'd together.
+/// `x instanceof C`, as one test per class that satisfies it, or'd together.
 ///
 /// The set is closed when the program is built, so there is no chain to walk.
 /// A class with no layout was never laid out here, so nothing can be an
 /// instance of it and it contributes nothing.
 ///
-/// Through `nts_is_class` rather than an inline comparison because this backend
-/// cannot short-circuit the load without branching: the tag has to rule out the
-/// values with no class before the descriptor is read, and a `select` would
-/// read it either way.
+/// **The operand's type picks the form** (`OpKind::InstanceOf`). An object is
+/// one that is there, so its descriptor is loaded once and compared. An erased
+/// value goes through `nts_is_class`: the tag has to rule out the values with
+/// no class before a descriptor is read, and this backend cannot short-circuit
+/// that load without branching.
 fn instance_of(
     func: &Func,
     program: &Emission<'_>,
@@ -4259,8 +4260,9 @@ fn instance_of(
     // System V takes the two scalars, extracted once for every class; Win64 a
     // copy, stored again before each call because the callee owns it.
     let win64 = indirect::applies(platform);
+    let there = func.value(operand).ty != HirType::Erased;
     let mut lines = Vec::new();
-    let shared = if win64 {
+    let shared = if win64 || there {
         Vec::new()
     } else {
         erased_argument(platform, &subject, out, 0, &mut lines)
@@ -4283,6 +4285,17 @@ fn instance_of(
             },
         };
         let at = format!("{out}.c{}", answers.len());
+        if there {
+            if answers.is_empty() {
+                lines.push(format!(
+                    "{out}.desc = load ptr, ptr {subject}{}",
+                    tbaa("ptr")
+                ));
+            }
+            lines.push(format!("{at} = icmp eq ptr {out}.desc, {descriptor}"));
+            answers.push(at);
+            continue;
+        }
         let mut argument = if win64 {
             vec![indirect::argument(ERASED_TYPE, &subject, 0, &mut lines)]
         } else {
