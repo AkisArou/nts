@@ -39,9 +39,9 @@
  * `toLocaleLowerCase` and `toLocaleUpperCase` differ from the default only for
  * Azerbaijani and Turkish (`i` keeps its dot), Lithuanian (`i` keeps its dot
  * under an accent) and Greek (uppercase drops accents). Text holding nothing
- * such a rule reads takes the paths above. The rest is converted one code
- * point at a time, twice: a count that also notes the storage width and
- * whether anything changed, then a write into the exact allocation.
+ * such a rule can read at its storage width takes the paths above. Locale
+ * mappings stage UTF-16 units in one pass, using the ordinary table for
+ * simple mappings and reading context only for the letters that need it.
  *
  * No context but one. The default (locale-insensitive) conversion is
  * per-character except `Final_Sigma`: a capital sigma lowercases to the
@@ -67,6 +67,10 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+
+#ifdef __nts_UNICODE_LOCALE
+#include "nts_runtime_storage.h"
+#endif
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -922,39 +926,184 @@ NtsString *nts_str_to_upper_case_changed(const NtsString *s) {
 #endif
 
 #ifdef __nts_UNICODE_LOCALE
-/* Where the walks below send each code point they produce. The count notes
- * the length and the bits that decide the storage width, and compares the
- * result with the input as it goes, so an unchanged text is found before
- * anything is allocated. The write fills that allocation. */
-typedef struct NtsCaseSink {
-  const NtsString *source;
-  unsigned char *narrow;
+/* Locale mappings stream UTF-16 into a bounded stack buffer. On a long
+ * string, an unchanged block can stay in the source. Grow scratch storage
+ * only when a changed suffix no longer fits. */
+typedef struct NtsLocaleOutput {
+  NtsUnits source;
   uint16_t *units;
-  uint64_t length;
+  uint32_t used;
+  uint32_t capacity;
+  uint32_t prefix;
   uint32_t wide;
-  int changed;
-} NtsCaseSink;
+  bool allocated;
+} NtsLocaleOutput;
 
-static void nts_sink_unit(NtsCaseSink *sink, uint32_t unit) {
-  const uint64_t at = sink->length++;
-  if (sink->units != NULL) {
-    sink->units[at] = (uint16_t)unit;
-  } else if (sink->narrow != NULL) {
-    sink->narrow[at] = (unsigned char)unit;
+static bool nts_locale_matches(const NtsLocaleOutput *out) {
+  if (out->used > out->source.length - out->prefix) {
+    return false;
+  }
+  if (out->source.wide) {
+    const uint16_t *source = out->source.data;
+    return memcmp(source + out->prefix, out->units,
+                  (size_t)out->used * sizeof(uint16_t)) == 0;
+  }
+  const unsigned char *source = out->source.data;
+  for (uint32_t at = 0; at < out->used; at++) {
+    if (out->units[at] != source[out->prefix + at]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static NTS_NOINLINE void nts_locale_make_room(NtsLocaleOutput *out) {
+  if (!out->allocated && nts_locale_matches(out)) {
+    out->prefix += out->used;
+    out->used = 0;
+    return;
+  }
+  if ((uint64_t)out->prefix + out->used > NTS_MAX_LENGTH) {
+    fprintf(stderr, NTS_REFUSED "a case-converted string is too long\n");
+    abort();
+  }
+  uint64_t capacity = (uint64_t)out->capacity * 2u;
+  const uint64_t limit = (uint64_t)NTS_MAX_LENGTH + 6u - out->prefix;
+  if (capacity > limit) {
+    capacity = limit;
+  }
+  if (capacity > SIZE_MAX / sizeof(uint16_t)) {
+    fprintf(stderr, NTS_REFUSED "a case-converted string is too long\n");
+    abort();
+  }
+  uint16_t *units = nts_storage_resize(out->allocated ? out->units : NULL,
+                                       (size_t)capacity * sizeof(uint16_t));
+  if (units == NULL) {
+    fprintf(stderr, "nts: out of memory converting a string\n");
+    abort();
+  }
+  if (!out->allocated) {
+    memcpy(units, out->units, (size_t)out->used * sizeof(uint16_t));
+  }
+  out->units = units;
+  out->capacity = (uint32_t)capacity;
+  out->allocated = true;
+}
+
+/* The maximum full mapping is three code points, each up to two units.
+ * Reserve that much per input unit to keep growth checks out of the loop. */
+static inline uint32_t nts_locale_scan_end(NtsLocaleOutput *out, uint32_t at) {
+  if (out->capacity - out->used < 6u) {
+    nts_locale_make_room(out);
+  }
+  const uint32_t span = (out->capacity - out->used) / 6u;
+  return at + (span < out->source.length - at ? span : out->source.length - at);
+}
+
+static inline void nts_locale_unit(NtsLocaleOutput *out, uint32_t unit) {
+  out->units[out->used++] = (uint16_t)unit;
+  out->wide |= unit;
+}
+
+static inline void nts_locale_point(NtsLocaleOutput *out, uint32_t cp) {
+  if (cp > 0xffffu) {
+    nts_locale_unit(out, 0xd800u + ((cp - 0x10000u) >> 10));
+    nts_locale_unit(out, 0xdc00u + ((cp - 0x10000u) & 0x3ffu));
   } else {
-    sink->wide |= unit;
-    sink->changed |= at >= sink->source->length ||
-                     nts_unit(sink->source, (uint32_t)at) != unit;
+    nts_locale_unit(out, cp);
   }
 }
 
-static void nts_sink_point(NtsCaseSink *sink, uint32_t cp) {
-  if (cp > 0xffffu) {
-    nts_sink_unit(sink, 0xd800u + ((cp - 0x10000u) >> 10));
-    nts_sink_unit(sink, 0xdc00u + ((cp - 0x10000u) & 0x3ffu));
-  } else {
-    nts_sink_unit(sink, cp);
+static NtsString *nts_locale_finish(const NtsString *s, NtsLocaleOutput *out) {
+  const uint32_t length = out->prefix + out->used;
+  if (!out->allocated && length == s->length && nts_locale_matches(out)) {
+    return nts_case_unchanged(s, false);
   }
+  const bool wide = out->wide > 255u;
+  NtsString *result = nts_case_allocate(length, wide);
+  if (wide) {
+    uint16_t *units = NTS_ELEMENTS(result, uint16_t);
+    if (out->source.wide) {
+      memcpy(units, out->source.data, (size_t)out->prefix * sizeof(*units));
+    } else {
+      const unsigned char *source = out->source.data;
+      for (uint32_t at = 0; at < out->prefix; at++) {
+        units[at] = source[at];
+      }
+    }
+    memcpy(units + out->prefix, out->units, (size_t)out->used * sizeof(*units));
+  } else {
+    unsigned char *units = NTS_ELEMENTS(result, unsigned char);
+    if (out->source.wide) {
+      const uint16_t *source = out->source.data;
+      for (uint32_t at = 0; at < out->prefix; at++) {
+        units[at] = (unsigned char)source[at];
+      }
+    } else {
+      memcpy(units, out->source.data, out->prefix);
+    }
+    for (uint32_t at = 0; at < out->used; at++) {
+      units[out->prefix + at] = (unsigned char)out->units[at];
+    }
+  }
+  if (out->allocated) {
+    nts_storage_free(out->units);
+  }
+  return result;
+}
+
+static inline uint32_t nts_locale_bmp(const __nts_case_tables *tables,
+                                      uint32_t unit) {
+  return tables->blocks[tables->block_bases[unit >> 8] | (unit & 255u)];
+}
+
+static inline bool nts_locale_cold_entry(uint32_t entry) {
+  return (entry & (__nts_CASE_WRITE_STOP | __nts_CASE_IDENTITY)) ==
+         __nts_CASE_WRITE_STOP;
+}
+
+static NTS_NOINLINE uint32_t nts_locale_write_cold(
+    const NtsString *s, uint32_t at, const __nts_case_tables *tables, int lower,
+    NtsLocaleOutput *out) {
+  const NtsCaseMapping mapped = nts_case_cold(s, at, tables, lower);
+  for (int each = 0; each < mapped.count; each++) {
+    nts_locale_point(out, mapped.values[each]);
+  }
+  return mapped.width;
+}
+
+typedef uint16_t NtsLocaleVector __attribute__((vector_size(16)));
+
+static inline bool nts_locale_ascii(NtsLocaleVector units, uint32_t after,
+                                    int casing, int lower,
+                                    NtsLocaleOutput *out) {
+  uint64_t non_ascii[2];
+  const NtsLocaleVector high = units & (uint16_t)0xff80u;
+  memcpy(non_ascii, &high, sizeof(high));
+  if ((non_ascii[0] | non_ascii[1]) != 0) {
+    return false;
+  }
+  /* A mark outside the vector can change the last I or J. */
+  if (lower && after >= 0x0300u &&
+      (units[7] == 'I' ||
+       (casing == NTS_CASING_LITHUANIAN && units[7] == 'J'))) {
+    return false;
+  }
+  const uint16_t first = lower ? 'A' : 'a';
+  NtsLocaleVector mapped =
+      units ^
+      ((NtsLocaleVector)((units - first) < (uint16_t)26) & (uint16_t)0x20);
+  if (casing == NTS_CASING_TURKIC) {
+    const NtsLocaleVector special =
+        (NtsLocaleVector)(units == (uint16_t)(lower ? 'I' : 'i'));
+    mapped ^= special & (uint16_t)(lower ? 0x0131u ^ 'i' : 0x0130u ^ 'I');
+    uint64_t dots[2];
+    memcpy(dots, &special, sizeof(dots));
+    out->wide |= (dots[0] | dots[1]) != 0 ? 0x0100u : 0;
+  }
+  memcpy(out->units + out->used, &mapped, sizeof(mapped));
+  out->used += 8u;
+  return true;
 }
 
 /* What a mark is to the contexts of SpecialCasing.txt: a scan passes over
@@ -1012,9 +1161,9 @@ static uint32_t nts_dotted_base(const NtsString *s, uint32_t at) {
 /* The conditional mappings of `az`/`tr` and `lt` for the character at `at`,
  * whose end is `after`: how many code points it becomes, or -1 where the
  * default mapping holds. */
-static int nts_case_tailored(const NtsString *s, uint32_t at, uint32_t after,
-                             uint32_t c, int casing, int lower,
-                             uint32_t out[3]) {
+__attribute__((always_inline)) static inline int
+nts_case_tailored(const NtsString *s, uint32_t at, uint32_t after, uint32_t c,
+                  int casing, int lower, uint32_t out[3]) {
 #ifdef __nts_UNICODE_UPPER
   if (!lower) {
     if (casing == NTS_CASING_TURKIC && c == 'i') {
@@ -1068,25 +1217,68 @@ static int nts_case_tailored(const NtsString *s, uint32_t at, uint32_t after,
 #endif
 }
 
-static void nts_case_tailored_walk(const NtsString *s,
-                                   const __nts_case_tables *tables, int casing,
-                                   int lower, NtsCaseSink *sink) {
-  uint32_t at = 0;
-  while (at < s->length) {
-    NtsCaseMapping mapped = nts_case_cold(s, at, tables, lower);
-    uint32_t tailored[3];
-    const int count = nts_case_tailored(s, at, at + mapped.width, mapped.point,
-                                        casing, lower, tailored);
-    const uint32_t *values = count < 0 ? mapped.values : tailored;
-    const int length = count < 0 ? mapped.count : count;
-    for (int each = 0; each < length; each++) {
-      nts_sink_point(sink, values[each]);
-    }
-    at += mapped.width;
+/* Each loop knows its source width and direction. In the common case the
+ * default BMP entry gives one unit; only tailored units, expansions and
+ * surrogate pairs leave that path. */
+#define NTS_LOCALE_WALK(NAME, SOURCE, TABLE, LOWER, CASING)                    \
+  static void NAME(const NtsString *s, NtsLocaleOutput *out) {                 \
+    const SOURCE *source = out->source.data;                                   \
+    const uint32_t length = out->source.length;                                \
+    uint32_t at = 0;                                                           \
+    while (at < length) {                                                      \
+      const uint32_t end = nts_locale_scan_end(out, at);                       \
+      while (at < end) {                                                       \
+        const uint32_t c = source[at];                                         \
+        if ((at & 7u) == 0 && c < 0x80u && end - at >= 8u) {                   \
+          NtsLocaleVector block;                                               \
+          for (uint32_t lane = 0; lane < 8u; lane++) {                         \
+            block[lane] = source[at + lane];                                   \
+          }                                                                    \
+          const uint32_t after = at + 8u < length ? source[at + 8u] : 0u;      \
+          if (nts_locale_ascii(block, after, CASING, LOWER, out)) {            \
+            at += 8u;                                                          \
+            continue;                                                          \
+          }                                                                    \
+        }                                                                      \
+        uint32_t tailored[3];                                                  \
+        const int count =                                                      \
+            nts_case_tailored(s, at, at + 1u, c, CASING, LOWER, tailored);     \
+        if (count >= 0) {                                                      \
+          for (int each = 0; each < count; each++) {                           \
+            nts_locale_unit(out, tailored[each]);                              \
+          }                                                                    \
+          at++;                                                                \
+          continue;                                                            \
+        }                                                                      \
+        const uint32_t entry = nts_locale_bmp(&(TABLE), c);                    \
+        if (nts_locale_cold_entry(entry)) {                                    \
+          at += nts_locale_write_cold(s, at, &(TABLE), LOWER, out);            \
+        } else {                                                               \
+          nts_locale_unit(out, c ^ (uint16_t)entry);                           \
+          at++;                                                                \
+        }                                                                      \
+      }                                                                        \
+    }                                                                          \
   }
-}
+
+#ifdef __nts_UNICODE_LOWER
+NTS_LOCALE_WALK(nts_turkic_lower8, unsigned char, __nts_case_lower_tables, 1,
+                NTS_CASING_TURKIC)
+NTS_LOCALE_WALK(nts_turkic_lower16, uint16_t, __nts_case_lower_tables, 1,
+                NTS_CASING_TURKIC)
+NTS_LOCALE_WALK(nts_lithuanian_lower8, unsigned char, __nts_case_lower_tables,
+                1, NTS_CASING_LITHUANIAN)
+NTS_LOCALE_WALK(nts_lithuanian_lower16, uint16_t, __nts_case_lower_tables, 1,
+                NTS_CASING_LITHUANIAN)
+#endif
 
 #ifdef __nts_UNICODE_UPPER
+NTS_LOCALE_WALK(nts_turkic_upper8, unsigned char, __nts_case_upper_tables, 0,
+                NTS_CASING_TURKIC)
+NTS_LOCALE_WALK(nts_turkic_upper16, uint16_t, __nts_case_upper_tables, 0,
+                NTS_CASING_TURKIC)
+NTS_LOCALE_WALK(nts_lithuanian_upper16, uint16_t, __nts_case_upper_tables, 0,
+                NTS_CASING_LITHUANIAN)
 /* Greek uppercase: CLDR's `el-Upper` as ICU applies it. Accents and breathings
  * go; a dialytika stays, and is added to an iota or upsilon whose separation
  * from the vowel before it an accent showed; an iota subscript becomes a
@@ -1135,145 +1327,177 @@ static uint32_t nts_greek_mark(uint32_t c) {
   }
 }
 
-static void nts_case_greek_walk(const NtsString *s, NtsCaseSink *sink) {
-  enum { ETA = 0x0397, IOTA = 0x0399, UPSILON = 0x03a5 };
-  int after_cased = 0;
-  /* The dialytika an iota or upsilon owes the accented vowel before it: the
-   * precomposed flag where that accent was, the combining one otherwise. */
-  uint32_t owed = 0;
-  uint32_t at = 0;
-  while (at < s->length) {
-    const NtsCaseMapping mapped =
-        nts_case_cold(s, at, &__nts_case_upper_tables, 0);
-    const uint32_t c = mapped.point;
-    const int cased = nts_is_case_ignorable(c) ? after_cased : nts_is_cased(c);
-    uint32_t facts = nts_greek_letter(c);
-    uint32_t next_owed = 0;
-    at += mapped.width;
-    if (facts == 0) {
-      for (int each = 0; each < mapped.count; each++) {
-        nts_sink_point(sink, mapped.values[each]);
-      }
-    } else {
-      uint32_t capital = facts & __nts_GREEK_CAPITAL;
-      const int dialytic = capital == IOTA || capital == UPSILON;
-      const uint32_t precomposed = facts & __nts_GREEK_ACCENT;
-      uint32_t iotas = (facts & __nts_GREEK_YPOGEGRAMMENI) != 0;
-      facts |= dialytic ? owed : 0u;
-      while (at < s->length) {
-        const uint32_t mark = nts_greek_mark(nts_unit(s, at));
-        if (mark == 0) {
-          break;
-        }
-        facts |= mark;
-        iotas += (mark & __nts_GREEK_YPOGEGRAMMENI) != 0;
-        at++;
-      }
-      if ((facts &
-           (__nts_GREEK_VOWEL | __nts_GREEK_ACCENT | __nts_GREEK_DIALYTIKA)) ==
-          (__nts_GREEK_VOWEL | __nts_GREEK_ACCENT)) {
-        next_owed =
-            precomposed ? __nts_GREEK_DIALYTIKA : NTS_GREEK_COMBINING_DIALYTIKA;
-      }
-      int tonos = 0;
-      if (capital == ETA && (facts & __nts_GREEK_ACCENT) != 0 && iotas == 0 &&
-          !after_cased && !nts_cased_follows(s, at)) {
-        capital = precomposed ? 0x0389u : capital;
-        tonos = !precomposed;
-      } else if ((facts & __nts_GREEK_DIALYTIKA) != 0 && dialytic) {
-        capital = capital == IOTA ? 0x03aau : 0x03abu;
-        facts &= ~(__nts_GREEK_DIALYTIKA | NTS_GREEK_COMBINING_DIALYTIKA);
-      }
-      nts_sink_unit(sink, capital);
-      if ((facts & (__nts_GREEK_DIALYTIKA | NTS_GREEK_COMBINING_DIALYTIKA)) !=
-          0) {
-        nts_sink_unit(sink, 0x0308u);
-      }
-      if (tonos) {
-        nts_sink_unit(sink, 0x0301u);
-      }
-      for (; iotas > 0; iotas--) {
-        nts_sink_unit(sink, IOTA);
-      }
-    }
-    after_cased = cased;
-    owed = next_owed;
-  }
-}
-#endif
+enum { ETA = 0x0397, IOTA = 0x0399, UPSILON = 0x03a5 };
 
-/* Whether a language's rules read anything in the text. Every other text has
- * the default conversion's answer. */
-static int nts_case_is_tailored(const NtsString *s, int casing, int lower) {
-  if (casing == NTS_CASING_ROOT) {
-    return 0;
+static bool nts_greek_cased_before(const NtsString *s, uint32_t at) {
+  while (at > 0) {
+    uint32_t start;
+    const uint32_t c = nts_code_point_before(s, at, &start);
+    if (!nts_is_case_ignorable(c)) {
+      return nts_is_cased(c);
+    }
+    at = start;
   }
-  for (uint32_t at = 0; at < s->length; at++) {
-    const uint32_t c = nts_unit(s, at);
-    int read = 0;
-    if (casing == NTS_CASING_GREEK) {
-#ifdef __nts_UNICODE_UPPER
-      read = !lower && nts_greek_letter(c) != 0;
-#endif
-    } else if (!lower) {
-      read = c == (casing == NTS_CASING_TURKIC ? 'i' : NTS_COMBINING_DOT);
-    } else if (casing == NTS_CASING_TURKIC) {
-      read = c == 'I' || c == 0x0130u;
-    } else {
-      read = c == 'I' || c == 'J' || c == 0x00ccu || c == 0x00cdu ||
-             c == 0x0128u || c == 0x012eu;
-    }
-    if (read) {
-      return 1;
-    }
+  return false;
+}
+
+static inline uint32_t nts_greek_owed(uint32_t facts, uint32_t precomposed) {
+  if ((facts &
+       (__nts_GREEK_VOWEL | __nts_GREEK_ACCENT | __nts_GREEK_DIALYTIKA)) ==
+      (__nts_GREEK_VOWEL | __nts_GREEK_ACCENT)) {
+    return precomposed ? __nts_GREEK_DIALYTIKA : NTS_GREEK_COMBINING_DIALYTIKA;
   }
   return 0;
 }
 
-static void nts_case_locale_walk(const NtsString *s,
-                                 const __nts_case_tables *tables, int casing,
-                                 int lower, NtsCaseSink *sink) {
-#ifdef __nts_UNICODE_UPPER
-  if (casing == NTS_CASING_GREEK) {
-    nts_case_greek_walk(s, sink);
-    return;
+/* Finish a letter that needs context or might write extra units. The scan
+ * can consume beyond the current block. Each extra iota has its own mark
+ * (or came from the precomposed base), so a long mark run can stream too. */
+static NTS_NOINLINE uint32_t nts_greek_special(const NtsString *s,
+                                               uint32_t start, uint32_t facts,
+                                               uint32_t precomposed,
+                                               uint32_t *owed,
+                                               NtsLocaleOutput *out) {
+  const uint16_t *source = out->source.data;
+  uint32_t at = start + 1u;
+  uint32_t capital = facts & __nts_GREEK_CAPITAL;
+  uint32_t iotas = (facts & __nts_GREEK_YPOGEGRAMMENI) != 0;
+  while (at < out->source.length) {
+    const uint32_t mark = nts_greek_mark(source[at]);
+    if (mark == 0) {
+      break;
+    }
+    facts |= mark;
+    iotas += (mark & __nts_GREEK_YPOGEGRAMMENI) != 0;
+    at++;
   }
-#endif
-  nts_case_tailored_walk(s, tables, casing, lower, sink);
+
+  *owed = nts_greek_owed(facts, precomposed);
+  bool tonos = false;
+  if (capital == ETA && (facts & __nts_GREEK_ACCENT) != 0 && iotas == 0 &&
+      !nts_greek_cased_before(s, start) && !nts_cased_follows(s, at)) {
+    capital = precomposed ? 0x0389u : capital;
+    tonos = !precomposed;
+  } else if ((facts & __nts_GREEK_DIALYTIKA) != 0 &&
+             (capital == IOTA || capital == UPSILON)) {
+    capital = capital == IOTA ? 0x03aau : 0x03abu;
+    facts &= ~(__nts_GREEK_DIALYTIKA | NTS_GREEK_COMBINING_DIALYTIKA);
+  }
+  nts_locale_unit(out, capital);
+  if (facts & (__nts_GREEK_DIALYTIKA | NTS_GREEK_COMBINING_DIALYTIKA)) {
+    nts_locale_unit(out, 0x0308u);
+  }
+  if (tonos) {
+    nts_locale_unit(out, 0x0301u);
+  }
+  for (; iotas > 0; iotas--) {
+    if (out->used == out->capacity) {
+      nts_locale_make_room(out);
+    }
+    nts_locale_unit(out, IOTA);
+  }
+  return at;
 }
 
-static NtsString *nts_str_locale_case(const NtsString *s,
-                                      const __nts_case_tables *tables,
-                                      int casing, int lower) {
-  NTS_NOT_REFUSED(s);
-  if (!nts_case_is_tailored(s, casing, lower)) {
-    return nts_str_case_convert(s, tables, lower, false);
+static void nts_case_greek_walk(const NtsString *s, NtsLocaleOutput *out) {
+  const uint16_t *source = out->source.data;
+  const uint32_t length = out->source.length;
+  uint32_t owed = 0;
+  uint32_t at = 0;
+  while (at < length) {
+    const uint32_t end = nts_locale_scan_end(out, at);
+    while (at < end) {
+      const uint32_t c = source[at];
+      uint32_t facts = nts_greek_letter(c);
+      if (facts == 0) {
+        owed = 0;
+        if ((at & 7u) == 0 && c < 0x80u && end - at >= 8u) {
+          NtsLocaleVector block;
+          memcpy(&block, source + at, sizeof(block));
+          if (nts_locale_ascii(block, 0, NTS_CASING_GREEK, 0, out)) {
+            at += 8u;
+            continue;
+          }
+        }
+        const uint32_t entry = nts_locale_bmp(&__nts_case_upper_tables, c);
+        if (nts_locale_cold_entry(entry)) {
+          at += nts_locale_write_cold(s, at, &__nts_case_upper_tables, 0, out);
+        } else {
+          nts_locale_unit(out, c ^ (uint16_t)entry);
+          at++;
+        }
+        continue;
+      }
+
+      const uint32_t capital = facts & __nts_GREEK_CAPITAL;
+      const uint32_t precomposed = facts & __nts_GREEK_ACCENT;
+      if (capital == IOTA || capital == UPSILON) {
+        facts |= owed;
+      }
+      if ((at + 1u < length && source[at + 1u] - 0x0300u <= 0x45u) ||
+          (facts & (__nts_GREEK_DIALYTIKA | NTS_GREEK_COMBINING_DIALYTIKA |
+                    __nts_GREEK_YPOGEGRAMMENI)) ||
+          (capital == ETA && precomposed)) {
+        /* A long mark run can use the whole output budget of this block. */
+        at = nts_greek_special(s, at, facts, precomposed, &owed, out);
+      } else {
+        owed = nts_greek_owed(facts, precomposed);
+        nts_locale_unit(out, capital);
+        at++;
+      }
+    }
   }
-  NtsCaseSink sink = {.source = s};
-  nts_case_locale_walk(s, tables, casing, lower, &sink);
-  if (!sink.changed && sink.length == s->length) {
-    return nts_case_unchanged(s, false);
-  }
-  NtsString *out = nts_case_allocate(sink.length, sink.wide > 0xffu);
-  if (sink.wide > 0xffu) {
-    sink.units = NTS_ELEMENTS(out, uint16_t);
-  } else {
-    sink.narrow = NTS_ELEMENTS(out, unsigned char);
-  }
-  sink.length = 0;
-  nts_case_locale_walk(s, tables, casing, lower, &sink);
-  return out;
 }
+#endif
 
 #ifdef __nts_UNICODE_LOWER
 NtsString *nts_str_to_locale_lower_case(const NtsString *s, double casing) {
-  return nts_str_locale_case(s, &__nts_case_lower_tables, (int)casing, 1);
+  NTS_NOT_REFUSED(s);
+  if (casing != NTS_CASING_TURKIC && casing != NTS_CASING_LITHUANIAN) {
+    return nts_str_to_lower_case(s);
+  }
+  uint16_t staged[NTS_CASE_STAGE_OUTPUT];
+  NtsLocaleOutput out = {.source = nts_units(s),
+                         .units = staged,
+                         .capacity = NTS_CASE_STAGE_OUTPUT};
+  if (casing == NTS_CASING_TURKIC) {
+    if (out.source.wide) {
+      nts_turkic_lower16(s, &out);
+    } else {
+      nts_turkic_lower8(s, &out);
+    }
+  } else if (out.source.wide) {
+    nts_lithuanian_lower16(s, &out);
+  } else {
+    nts_lithuanian_lower8(s, &out);
+  }
+  return nts_locale_finish(s, &out);
 }
 #endif
 
 #ifdef __nts_UNICODE_UPPER
 NtsString *nts_str_to_locale_upper_case(const NtsString *s, double casing) {
-  return nts_str_locale_case(s, &__nts_case_upper_tables, (int)casing, 0);
+  NTS_NOT_REFUSED(s);
+  const bool wide = (s->flags & NTS_TWO_BYTE) != 0;
+  if (casing != NTS_CASING_TURKIC &&
+      (!wide ||
+       (casing != NTS_CASING_GREEK && casing != NTS_CASING_LITHUANIAN))) {
+    return nts_str_to_upper_case(s);
+  }
+  uint16_t staged[NTS_CASE_STAGE_OUTPUT];
+  NtsLocaleOutput out = {.source = nts_units(s),
+                         .units = staged,
+                         .capacity = NTS_CASE_STAGE_OUTPUT};
+  if (casing == NTS_CASING_GREEK) {
+    nts_case_greek_walk(s, &out);
+  } else if (casing == NTS_CASING_LITHUANIAN) {
+    nts_lithuanian_upper16(s, &out);
+  } else if (wide) {
+    nts_turkic_upper16(s, &out);
+  } else {
+    nts_turkic_upper8(s, &out);
+  }
+  return nts_locale_finish(s, &out);
 }
 #endif
 #endif
