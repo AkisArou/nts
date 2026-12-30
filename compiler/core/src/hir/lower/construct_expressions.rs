@@ -1032,6 +1032,24 @@ impl FuncBuilder<'_> {
             .find(|at| self.kind_of(*at).is_some_and(declares_a_class))
     }
 
+    /// Handle a superclass constructor that owns construction itself,
+    /// including the builtin that throws before binding the instance.
+    fn make_super_instance(
+        &mut self,
+        id: NodeId,
+        member: &str,
+        arguments: &[NodeId],
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        if member != CONSTRUCTOR_KEY {
+            return None;
+        }
+        if self.calls_symbol_constructor(id) {
+            return Some(self.reject_symbol_construction(id, arguments));
+        }
+        let made_by = self.made_by.clone()?;
+        Some(self.make_the_instance(id, &made_by, arguments))
+    }
+
     /// A call into the base class, with `this` as the receiver.
     pub(super) fn lower_super(
         &mut self,
@@ -1039,15 +1057,8 @@ impl FuncBuilder<'_> {
         member: &str,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        if member == "constructor" && self.calls_symbol_constructor(id) {
-            return self.reject_symbol_construction(id, arguments);
-        }
-        // A constructor whose base makes the instance: `super(...)` is where
-        // `this` comes from.
-        if member == "constructor"
-            && let Some(made_by) = self.made_by.clone()
-        {
-            return self.make_the_instance(id, &made_by, arguments);
+        if let Some(call) = self.make_super_instance(id, member, arguments) {
+            return call;
         }
         if let Some(call) = self.gobject_super_call(id, member, arguments) {
             return call;
