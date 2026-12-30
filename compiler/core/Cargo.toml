@@ -10,6 +10,8 @@ publish.workspace = true
 [features]
 # Exhaustive slot-index verification for corpus proofs; never a default build.
 verify-slot-index = []
+# Compare every numeric epoch with the original full-sweep solver.
+verify-numeric-worklist = []
 
 [dependencies]
 nts-diagnostics.workspace = true

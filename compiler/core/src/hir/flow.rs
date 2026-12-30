@@ -151,6 +151,85 @@ pub struct Analysis {
     /// What each field this function touches held where another function, or
     /// another read through a different reference, could see it.
     observed: Observed,
+    #[cfg(any(test, feature = "verify-numeric-worklist"))]
+    completion: Completion,
+}
+
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
+#[derive(Clone, Debug)]
+struct Completion {
+    converged: bool,
+    rounds: u32,
+    headers: Vec<Option<Vec<HeaderFact>>>,
+}
+
+#[cfg(any(test, feature = "verify-numeric-worklist"))]
+impl Analysis {
+    pub(super) fn assert_same(&self, actual: &Self, at: &str, function: &str) {
+        assert_eq!(
+            self.values.len(),
+            actual.values.len(),
+            "{at}: {function} value count"
+        );
+        for (value, (expected, found)) in self.values.iter().zip(&actual.values).enumerate() {
+            assert_eq!(expected, found, "{at}: {function} ValueId({value})");
+        }
+        for (block, (expected, found)) in self.refined.iter().zip(&actual.refined).enumerate() {
+            for value in expected.keys().chain(found.keys()) {
+                assert_eq!(
+                    expected.get(value),
+                    found.get(value),
+                    "{at}: {function} block {block} refinement {value:?}"
+                );
+            }
+            assert_eq!(
+                self.less_than[block], actual.less_than[block],
+                "{at}: {function} block {block} strict bounds"
+            );
+        }
+        for field in self.observed.keys().chain(actual.observed.keys()) {
+            assert_eq!(
+                self.observed.get(field),
+                actual.observed.get(field),
+                "{at}: {function} observation {field:?}"
+            );
+        }
+        assert_eq!(
+            self.growable, actual.growable,
+            "{at}: {function} array growth"
+        );
+        for (slot, (expected, found)) in self
+            .param_lengths
+            .iter()
+            .zip(&actual.param_lengths)
+            .enumerate()
+        {
+            assert_eq!(
+                expected, found,
+                "{at}: {function} length of parameter {slot}"
+            );
+        }
+        assert_eq!(
+            self.completion.converged, actual.completion.converged,
+            "{at}: {function} local convergence"
+        );
+        assert_eq!(
+            self.completion.rounds, actual.completion.rounds,
+            "{at}: {function} local epochs"
+        );
+        for (block, (expected, found)) in self
+            .completion
+            .headers
+            .iter()
+            .zip(&actual.completion.headers)
+            .enumerate()
+        {
+            assert_eq!(
+                expected, found,
+                "{at}: {function} block {block} header widening"
+            );
+        }
+    }
 }
 
 impl Analysis {
@@ -1325,7 +1404,17 @@ fn solve_shaped(
     if !converged {
         #[cfg(flow_measure)]
         report_work_stats(func, &work_counts, live_in, &entry, &edges, rounds, false);
-        return (unknown(func, context, observed), rounds);
+        let analysis = unknown(func, context, observed);
+        #[cfg(any(test, feature = "verify-numeric-worklist"))]
+        let analysis = Analysis {
+            completion: Completion {
+                converged,
+                rounds,
+                headers: header_previous,
+            },
+            ..analysis
+        };
+        return (analysis, rounds);
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -1371,6 +1460,12 @@ fn solve_shaped(
             growable: context.whole.growable,
             param_lengths: context.param_lengths.to_vec(),
             observed,
+            #[cfg(any(test, feature = "verify-numeric-worklist"))]
+            completion: Completion {
+                converged,
+                rounds,
+                headers: header_previous,
+            },
         },
         rounds,
     )
@@ -1527,6 +1622,12 @@ fn unknown(func: &Func, context: &Context, mut observed: Observed) -> Analysis {
         growable: true,
         param_lengths: vec![Facts::TOP; func.params.len()],
         observed,
+        #[cfg(any(test, feature = "verify-numeric-worklist"))]
+        completion: Completion {
+            converged: false,
+            rounds: 0,
+            headers: Vec::new(),
+        },
     }
 }
 

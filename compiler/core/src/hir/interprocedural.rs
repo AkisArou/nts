@@ -42,6 +42,8 @@
 //! and stayed floating point — three runtime helper calls per iteration for
 //! arithmetic that fits in a register.
 
+mod rounds;
+
 use rustc_hash::FxHashMap;
 
 use super::facts::{self, Facts};
@@ -96,6 +98,7 @@ const FEEDBACK_CAP: u32 = 4;
 /// of a map with one entry per function, per function, per round: quadratic in
 /// the size of the module, and on `runtime/node/stream` three quarters of the
 /// compile.
+#[derive(Clone, PartialEq)]
 struct Crossing {
     /// Facts for each function's parameters, by function index.
     params: Vec<Vec<Facts>>,
@@ -151,11 +154,19 @@ pub fn analyze_assuming(
     let storage = super::fields::StorageGroups::build(program);
     let exposed = super::exposure::analyze(&storage, &outward);
     let shaped = Shaped::of(program, growable);
-    let mut analyses = settle(
-        &storage, &exposed, &in_slot, &outward, &written, &caps, &shaped,
-    );
+    let inputs = Inputs {
+        storage: &storage,
+        exposed: &exposed,
+        in_slot: &in_slot,
+        outward: &outward,
+        written: &written,
+        shaped: &shaped,
+        #[cfg(any(test, feature = "verify-numeric-worklist"))]
+        feedback: 0,
+    };
+    let mut analyses = settle(&inputs, &caps);
 
-    for _ in 0..FEEDBACK_CAP {
+    for _feedback in 1..=FEEDBACK_CAP {
         let counted = program
             .funcs
             .iter()
@@ -167,9 +178,12 @@ pub fn analyze_assuming(
             break;
         }
         caps = next;
-        analyses = settle(
-            &storage, &exposed, &in_slot, &outward, &written, &caps, &shaped,
-        );
+        let inputs = Inputs {
+            #[cfg(any(test, feature = "verify-numeric-worklist"))]
+            feedback: _feedback,
+            ..inputs
+        };
+        analyses = settle(&inputs, &caps);
     }
     analyses
 }
@@ -225,121 +239,103 @@ fn narrowed(
     counted
 }
 
-/// Run the parameter and return fixpoint to convergence, given loop bounds.
-fn settle(
-    storage: &super::fields::StorageGroups<'_>,
-    exposed: &super::exposure::Exposure,
-    in_slot: &FxHashMap<u32, Vec<usize>>,
-    outward: &rustc_hash::FxHashSet<&str>,
-    written: &flow::Written,
-    caps: &[FxHashMap<ValueId, Facts>],
-    shaped: &Shaped<'_>,
-) -> Vec<Analysis> {
-    let program = storage.program;
-    let growable = shaped.growable;
-    let by_name: FxHashMap<&str, usize> = program
-        .funcs
-        .iter()
-        .enumerate()
-        .map(|(index, func)| (func.name.as_str(), index))
-        .collect();
+struct Inputs<'a> {
+    storage: &'a super::fields::StorageGroups<'a>,
+    exposed: &'a super::exposure::Exposure,
+    in_slot: &'a FxHashMap<u32, Vec<usize>>,
+    outward: &'a rustc_hash::FxHashSet<&'a str>,
+    written: &'a flow::Written,
+    shaped: &'a Shaped<'a>,
+    #[cfg(any(test, feature = "verify-numeric-worklist"))]
+    feedback: u32,
+}
 
-    let mut crossing = Crossing {
-        params: seed(program, outward),
-        param_lengths: no_lengths(program),
-        whole: flow::Whole {
-            // BOTTOM rather than absent, for the same reason parameters start
-            // there: an absent entry reads as TOP at the use, and a function
-            // whose result depends on its own result then converges to TOP.
-            // `fib` returns `fib(n - 1) + fib(n - 2)`.
-            returns: program
-                .funcs
-                .iter()
-                .map(|func| (func.name.clone(), Facts::BOTTOM))
-                .collect(),
-            slot_returns: FxHashMap::default(),
-            // Not empty: an absent entry reads as TOP at the use, and a field
-            // whose value depends on its own then settles at TOP in round one
-            // and never moves. See `fields::initial`.
-            field_facts: super::fields::initial(program, &exposed.fields),
-            element_facts: FxHashMap::default(),
-            global_facts: FxHashMap::default(),
-            growable,
-        },
-    };
-    let mut changes = Changes::default();
-    // Where each function's parameters can settle: see `comparison_thresholds`.
-    let thresholds: Vec<Vec<f64>> = program.funcs.iter().map(comparison_thresholds).collect();
-    // Which functions' parameters can climb on their own: see `on_a_call_cycle`.
-    let cyclic = on_a_call_cycle(program, &by_name, in_slot);
-
-    for _ in 0..ROUND_CAP {
-        let analyses = analyze_all(shaped, &crossing, written, caps);
-
-        let params = widened_slots(
-            &mut changes.params,
-            &crossing.params,
-            arguments(program, &analyses, &by_name, in_slot, outward),
-            &thresholds,
-            Some(&cyclic),
-        );
-        let returns = widened(
-            &mut changes.returns,
-            &crossing.whole.returns,
-            return_facts(program, &analyses),
-        );
-        // From the widened returns, so that it settles when they do.
-        let slot_returns = slot_return_facts(program, in_slot, &returns);
-        // In the same fixpoint as parameters and returns, because they feed
-        // each other: a field is written with a value a call produced, and read
-        // to make an argument for the next one.
-        let fields = widened(
-            &mut changes.fields,
-            &crossing.whole.field_facts,
-            super::fields::analyze(storage, &analyses, &exposed.fields),
-        );
-        let elements = widened(
-            &mut changes.elements,
-            &crossing.whole.element_facts,
-            super::elements::analyze(program, &analyses, &exposed.elements),
-        );
-        let globals = widened(
-            &mut changes.globals,
-            &crossing.whole.global_facts,
-            super::globals::analyze(program, &analyses),
-        );
-        let param_lengths = if growable {
-            no_lengths(program)
-        } else {
-            widened_slots(
-                &mut changes.lengths,
-                &crossing.param_lengths,
-                super::fields::parameter_lengths(program, &analyses, outward),
-                &[],
-                None,
-            )
-        };
-        let whole = flow::Whole {
-            returns,
-            slot_returns,
-            field_facts: fields,
-            element_facts: elements,
-            global_facts: globals,
-            growable,
-        };
-        if params == crossing.params
-            && param_lengths == crossing.param_lengths
-            && whole == crossing.whole
-        {
-            return analyses;
+impl Inputs<'_> {
+    fn initial(&self) -> Crossing {
+        let program = self.storage.program;
+        let outward = self.outward;
+        let exposed = self.exposed;
+        let growable = self.shaped.growable;
+        Crossing {
+            params: seed(program, outward),
+            param_lengths: no_lengths(program),
+            whole: flow::Whole {
+                // BOTTOM rather than absent, for the same reason parameters start
+                // there: an absent entry reads as TOP at the use, and a function
+                // whose result depends on its own result then converges to TOP.
+                // `fib` returns `fib(n - 1) + fib(n - 2)`.
+                returns: program
+                    .funcs
+                    .iter()
+                    .map(|func| (func.name.clone(), Facts::BOTTOM))
+                    .collect(),
+                slot_returns: FxHashMap::default(),
+                // Not empty: an absent entry reads as TOP at the use, and a field
+                // whose value depends on its own then settles at TOP in round one
+                // and never moves. See `fields::initial`.
+                field_facts: super::fields::initial(program, &exposed.fields),
+                element_facts: FxHashMap::default(),
+                global_facts: FxHashMap::default(),
+                growable,
+            },
         }
-        crossing = Crossing {
-            params,
-            param_lengths,
-            whole,
-        };
     }
-    analyze_all(shaped, &Crossing::nothing(program, growable), written, caps)
+
+    fn analyze_all(
+        &self,
+        crossing: &Crossing,
+        caps: &[FxHashMap<ValueId, Facts>],
+    ) -> Vec<Analysis> {
+        (0..self.shaped.shapes.len())
+            .map(|index| self.analyze_one(index, crossing, caps))
+            .collect()
+    }
+
+    fn analyze_one(
+        &self,
+        index: usize,
+        crossing: &Crossing,
+        caps: &[FxHashMap<ValueId, Facts>],
+    ) -> Analysis {
+        flow::analyze_shaped(
+            &self.shaped.shapes[index],
+            &Context {
+                params: &crossing.params[index],
+                param_lengths: &crossing.param_lengths[index],
+                caps: &caps[index],
+                whole: &crossing.whole,
+                written: self.written,
+            },
+        )
+    }
+
+    fn fallback(&self, caps: &[FxHashMap<ValueId, Facts>]) -> Vec<Analysis> {
+        self.analyze_all(
+            &Crossing::nothing(self.storage.program, self.shaped.growable),
+            caps,
+        )
+    }
+}
+
+/// Run the parameter and return fixpoint to convergence, given loop bounds.
+fn settle(inputs: &Inputs<'_>, caps: &[FxHashMap<ValueId, Facts>]) -> Vec<Analysis> {
+    let mut rounds = rounds::Sweeps::new(inputs);
+    #[cfg(any(test, feature = "verify-numeric-worklist"))]
+    let mut oracle = rounds::Sweeps::new(inputs);
+    for _epoch in 0..ROUND_CAP {
+        let step = rounds.step(caps);
+        #[cfg(not(any(test, feature = "verify-numeric-worklist")))]
+        let _ = &step.raw;
+        #[cfg(any(test, feature = "verify-numeric-worklist"))]
+        {
+            let expected = oracle.step(caps);
+            oracle.check(&rounds, &expected, &step, _epoch);
+        }
+        if step.settled {
+            return step.analyses;
+        }
+    }
+    inputs.fallback(caps)
 }
 
 impl Crossing {
@@ -623,36 +619,6 @@ pub(super) fn targets_of(
             in_slot.get(slot).cloned().unwrap_or_default()
         }
     }
-}
-
-/// Analyze every function once, given what crosses into it.
-fn analyze_all(
-    shaped: &Shaped<'_>,
-    crossing: &Crossing,
-    written: &flow::Written,
-    caps: &[FxHashMap<ValueId, Facts>],
-) -> Vec<Analysis> {
-    // A function with no loop bounds of its own borrows this rather than
-    // making an empty map, which is the same allocation `Context` used to make
-    // for every function in the program on every round.
-    let nothing = FxHashMap::default();
-    shaped
-        .shapes
-        .iter()
-        .enumerate()
-        .map(|(index, shape)| {
-            flow::analyze_shaped(
-                shape,
-                &Context {
-                    params: &crossing.params[index],
-                    param_lengths: &crossing.param_lengths[index],
-                    caps: caps.get(index).unwrap_or(&nothing),
-                    whole: &crossing.whole,
-                    written,
-                },
-            )
-        })
-        .collect()
 }
 
 /// No parameter's array length is known: the shape the fixpoint starts from,
