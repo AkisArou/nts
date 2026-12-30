@@ -1050,13 +1050,23 @@ impl FuncBuilder<'_> {
             return self.generator_return(id, receiver, member, arguments);
         }
 
-        // A method nothing in the hierarchy declares. Falling back to the
-        // receiver's own type named a function this program never emits: on a
-        // class extending the provided `Error`, `e.toString()` became `call
-        // E#toString`, and the failure was a missing symbol at link time rather
-        // than a diagnostic here. `toString` is a real member of the declared
-        // `Error` and is not one this compiler provides, which is the same
-        // shape as reading `.stack`.
+        if member_name == "toString"
+            && self.hierarchy.is_an_error(type_id)
+            && matches!(
+                self.printers.class_target(type_id),
+                super::printed::ClassTarget::Default
+            )
+        {
+            for argument in arguments {
+                self.lower_expression(*argument)?;
+            }
+            let source = self
+                .invocation(id)
+                .and_then(|site| self.children(site.callee).first().copied())
+                .unwrap_or(id);
+            return self.error_to_string_call(source, receiver, type_id);
+        }
+
         // A *field* holding a closure, called. `o.f(x)` where `f: (x) => y` is
         // storage, not a method: nothing declares it in the hierarchy because
         // there is nothing to declare, and the value to call is in the object.

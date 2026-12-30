@@ -310,10 +310,9 @@ struct Untested<'a> {
     /// Whether a printer's answer reaches the conversions the runtime
     /// forwards it to; once one does, it has.
     forwarded: Option<bool>,
-    /// Whether an error's printer can build `name: message` past the limit
-    /// ([`super::lower::errors_can_refuse`]); where it cannot, what a printer
-    /// builds is not followed. The proof is the program's own, so the test
-    /// [`settle`] drops and the use [`untested`] accepts are the same.
+    /// Whether fixed-field error printers can build `name: message` past
+    /// the limit ([`super::lower::errors_can_refuse`]). Accessor printers
+    /// read call results, so their concatenations use the general analysis.
     printers_refuse: bool,
 }
 
@@ -344,7 +343,10 @@ impl<'a> Untested<'a> {
         let printers: rustc_hash::FxHashSet<&str> = if self.printers_refuse {
             rustc_hash::FxHashSet::default()
         } else {
-            self.program.printing_functions().collect()
+            self.program
+                .printing_functions()
+                .filter(|name| !super::lower::is_accessor_error_printer(name))
+                .collect()
         };
         for (at, func) in self.program.funcs.iter().enumerate() {
             if printers.contains(func.name.as_str()) {

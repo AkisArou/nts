@@ -2344,6 +2344,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_presence_has_error_message",
+        None,
+        None,
+        Raising::NoRaise,
+    ),
+    (
         "nts_presence_has_fn",
         Some(&[
             None,
@@ -2400,6 +2406,12 @@ static SIGNATURES: &[Declared] = &[
                 signed: false,
             }),
         ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_presence_set_error_message",
+        None,
         None,
         Raising::NoRaise,
     ),
@@ -3459,6 +3471,12 @@ static SIGNATURES: &[Declared] = &[
     ),
     ("nts_to_uint8_fn", None, None, Raising::NoRaise),
     ("nts_uncaught", None, None, Raising::Transfers),
+    (
+        "nts_uncaught_reports_to_process",
+        Some(&[]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
     (
         "nts_unit",
         Some(&[

@@ -16,7 +16,7 @@
 //! is a broken artifact, and only the field made the difference visible.
 
 use crate::program::JvmProgram;
-use nts_core::hir::{Field, HirType, Layout, ManagedType};
+use nts_core::hir::{ClassIdentity, Field, HirType, Layout, ManagedType};
 use nts_semantic_schema::TypeId;
 
 /// Names and declaring owners are facts of the immutable layout graph. Build
@@ -683,7 +683,7 @@ pub fn holds_presence(package: &str, program: &JvmProgram<'_>, layout: &Layout) 
             let nts_core::hir::Callee::External(name) = callee else {
                 continue;
             };
-            if !name.starts_with("nts_presence_") {
+            if crate::ops::inline(name) != Some(crate::ops::Inline::Presence) {
                 continue;
             }
             let Some(&receiver) = args.first() else {
@@ -709,6 +709,55 @@ pub fn holds_presence(package: &str, program: &JvmProgram<'_>, layout: &Layout) 
         }
     }
     false
+}
+
+/// Whether this emitted class needs its own word for the Error message bit.
+/// A pre-existing optional-property word can hold it. Otherwise put the word
+/// on the first participating class, never on a plain base or shared shape.
+#[must_use]
+pub(super) fn needs_error_message_presence(
+    package: &str,
+    program: &JvmProgram<'_>,
+    layout: &Layout,
+    identity: Option<&ClassIdentity>,
+) -> bool {
+    let owners = &program.error_message_owners;
+    if owners.is_empty() {
+        return false;
+    }
+    let layout_owns = |candidate: &Layout| {
+        !is_interface(program, candidate)
+            && program.identities.at(candidate).distinct().is_empty()
+            && candidate.types.iter().any(|ty| owners.contains(ty))
+    };
+    let participates = match identity {
+        Some(identity) => identity
+            .types
+            .iter()
+            .any(|ty| layout.types.contains(ty) && owners.contains(ty)),
+        None => layout_owns(layout),
+    };
+    if !participates || !sets_error_message_presence(program) {
+        return false;
+    }
+    if identity.is_some() && is_interface(program, layout) {
+        return true;
+    }
+    !holds_presence(package, program, root(program, layout))
+        && !ancestry(program, layout)
+            .into_iter()
+            .skip(usize::from(identity.is_none()))
+            .any(layout_owns)
+}
+
+fn sets_error_message_presence(program: &JvmProgram<'_>) -> bool {
+    program.funcs.iter().any(|func| {
+        func.blocks.iter().flat_map(|block| &block.ops).any(|&op| {
+            matches!(&func.value(op).kind, nts_core::hir::OpKind::Call {
+                callee: nts_core::hir::Callee::External(name), ..
+            } if crate::ops::inline(name) == Some(crate::ops::Inline::ErrorMessagePresence { set: true }))
+        })
+    })
 }
 
 /// Whether a value of `layout` is referred to as an interface, so that its

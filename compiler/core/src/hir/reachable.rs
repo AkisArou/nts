@@ -355,12 +355,13 @@ fn called_by_the_runtime<'p>(
     targets
 }
 
-/// Runtime helpers that read what they are handed and call none of it, so
-/// handing them a value keeps none of its methods. `nts_function_name` reads a
-/// name off the descriptor -- data, `Program::function_names` -- and keeping
-/// the methods of every function it might be handed kept a signature's
-/// declarations, which changed the classes the JVM emits for it.
-const READS_ONLY: &[&str] = &["nts_function_name"];
+/// Runtime helpers that access descriptor data or a header bit without
+/// invoking any of the receiver's compiled methods.
+const NO_CALLBACKS: &[&str] = &[
+    "nts_function_name",
+    "nts_presence_has_error_message",
+    "nts_presence_set_error_message",
+];
 
 /// The values an operation hands to the runtime, which calls their methods back
 /// later: an external call's arguments, a bridge's closure, a subscribed reaction.
@@ -386,7 +387,7 @@ pub fn called_back(kind: &OpKind) -> &[super::ValueId] {
         OpKind::Call {
             callee: Callee::External(name),
             ..
-        } if READS_ONLY.contains(&name.as_str()) => &[],
+        } if NO_CALLBACKS.contains(&name.as_str()) => &[],
         OpKind::Call {
             callee: Callee::External(_) | Callee::Native(_),
             args,

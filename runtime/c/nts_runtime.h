@@ -1866,6 +1866,11 @@ static inline bool nts_presence_has(const NtsHeader *object, uint32_t index) {
  * and both backends want the same one. */
 bool nts_presence_has_value(NtsValue value, uint32_t index);
 
+/* The own Error message can shadow a prototype accessor. Error objects
+ * share the flag word with strings, whose width bit is free on objects. */
+bool nts_presence_has_error_message(const NtsHeader *object);
+void nts_presence_set_error_message(NtsHeader *object);
+
 /* Linkable companions, the arrangement `nts_to_int32_fn` documents: the four
  * above are `static inline` because C should pay nothing for a bit test, and a
  * backend that cannot read a C header has no symbol to call. Reproducing the
@@ -4393,6 +4398,9 @@ NtsValue nts_raise_take(void);
  * into `thrown`, and its host releases it after conversion. The process-exit
  * path need not give it back. `detail` is borrowed until delivery finishes. */
 _Noreturn void nts_uncaught(NtsValue value, const NtsString *detail);
+
+/* Only a terminal process diagnostic may evaluate Error accessors. */
+bool nts_uncaught_reports_to_process(void);
 
 /* No arm of an open field access matched the value that arrived.
  *

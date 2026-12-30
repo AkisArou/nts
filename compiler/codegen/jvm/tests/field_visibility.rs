@@ -59,6 +59,57 @@ const EXAMPLES: &[&str] = &[
 ];
 
 #[test]
+fn a_message_getter_adds_no_storage_to_plain_errors() {
+    const PLAIN: &str = r#"export function plain(): string { return String(new Error("field")); }"#;
+    let compile = |name, source| {
+        let project = crate::scratch::StdScratchDir::in_std_target(name);
+        std::fs::write(project.join("main.ts"), source).unwrap();
+        let config = Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"compilerOptions":{"strict":true,"target":"es2022","noEmit":true,"types":[]},"files":["main.ts"]}"#,
+        )
+        .unwrap();
+        let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+            .with_checkers(std::num::NonZeroU16::MIN)
+            .snapshot(&config)
+            .unwrap();
+        assert!(!snapshot.has_errors(), "{:?}", snapshot.diagnostics);
+        let program = common::prepare(&snapshot).unwrap().program;
+        let emitted = nts_codegen_jvm::emit(&program);
+        assert!(emitted.diagnostics.is_empty(), "{:?}", emitted.diagnostics);
+        emitted
+            .classes
+            .into_iter()
+            .map(|class| (class.binary_name, class.bytes))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let control = compile("plain-error-storage", PLAIN.to_owned());
+    let with_getter = compile(
+        "getter-error-storage",
+        format!(
+            r#"{PLAIN}
+class Messaged extends Error {{
+  readonly #computed: string = "inherited";
+  override get message(): string {{ return this.#computed; }}
+}}
+export function choose(supplied: string | undefined): string {{
+  return String(new Messaged(supplied));
+}}"#
+        ),
+    );
+    assert_eq!(control["nts/gen/Error"], with_getter["nts/gen/Error"]);
+    assert!(
+        read::class_file(&with_getter["nts/gen/Messaged"])
+            .unwrap()
+            .fields
+            .iter()
+            .any(|field| field.name == nts_codegen_jvm::types::PRESENCE),
+        "the subclass that can install an own message carries the word"
+    );
+}
+
+#[test]
 fn no_generated_field_is_public() {
     let mut seen = 0usize;
     let mut presence = 0usize;

@@ -391,7 +391,8 @@ impl Cycles {
     /// The bodies the call at value `value` of the body at `at` can enter
     /// before it returns.
     fn targets<'a>(&'a self, func: &Func, at: usize, value: usize) -> &'a [usize] {
-        let OpKind::Call { callee, args, .. } = &func.values[value].kind else {
+        let kind = &func.values[value].kind;
+        let OpKind::Call { callee, .. } = kind else {
             return &[];
         };
         match (callee, &self.receivers) {
@@ -405,8 +406,14 @@ impl Cycles {
             (Callee::Virtual { .. }, Some(receivers)) => &receivers.objects,
             (Callee::Virtual { slot, .. }, None) => self.in_slot(*slot),
             (Callee::Native(_), _) => &self.bridged,
-            (Callee::External(_), _) if hands_an_object(func, args) => &self.printers,
-            (Callee::External(_), _) => &[],
+            (Callee::External(_), _) => {
+                let callbacks = super::reachable::called_back(kind);
+                if hands_an_object(func, callbacks) {
+                    &self.printers
+                } else {
+                    &[]
+                }
+            }
         }
     }
 

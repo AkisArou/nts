@@ -58,6 +58,18 @@ _Noreturn void nts_no_arm_of(NtsValue subject, const NtsString *member) {
   abort();
 }
 
+bool nts_presence_has_error_message(const NtsHeader *object) {
+  return (object->flags & NTS_TWO_BYTE) != 0u;
+}
+
+void nts_presence_set_error_message(NtsHeader *object) {
+  object->flags |= NTS_TWO_BYTE;
+}
+
+bool nts_uncaught_reports_to_process(void) {
+  return nts_env->landing == NULL && nts_env->in_callback == 0;
+}
+
 _Noreturn void nts_uncaught(NtsValue value, const NtsString *detail) {
   NTS_NOT_REFUSED(detail);
   if (detail == NULL && (nts_value_tag(value) == NTS_TAG_OBJECT ||

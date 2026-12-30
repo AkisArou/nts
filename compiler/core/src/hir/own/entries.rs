@@ -182,6 +182,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         raising_members: _,
         printed: _,
         printed_classes: _,
+        error_message_owners: _,
         typed_signatures: _,
         function_names: _,
         raising_call_slot: _,

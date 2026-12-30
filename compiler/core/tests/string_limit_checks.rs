@@ -612,6 +612,63 @@ export function made(derived: boolean): string { return converted(derived ? new 
     assert_eq!(forwarded(&prepared(source)), 0, "short errors only");
 }
 
+/// A getter can supply a long string even when every Error field store is
+/// short. Its caller checks the concatenation, but a plain Error in the same
+/// program still uses the fixed-field proof.
+#[test]
+fn an_error_getters_result_is_checked_at_conversion() {
+    let program = prepared(
+        r#"
+class Named extends Error {
+  constructor(readonly label: string) { super("message"); }
+  override get name(): string { return this.label; }
+}
+export function fromGetter(name: string): string {
+  return String(new Named(name));
+}
+export function fromFields(): string {
+  return String(new Error("message"));
+}
+"#,
+    );
+    assert_eq!(hir::string_limit::untested(&program), Vec::new());
+    assert_eq!(refusal_tests(named(&program, "fromGetter")).len(), 1);
+    assert_eq!(refusal_tests(named(&program, "fromFields")), Vec::new());
+}
+
+#[test]
+fn an_uncaught_error_message_getter_can_fail_during_reporting() {
+    let program = prepared(
+        r#"
+class Failing extends Error {
+  override get message(): string { throw "failed to read"; }
+}
+throw new Failing();
+"#,
+    );
+    let report = program
+        .funcs
+        .iter()
+        .find(|func| func.name.starts_with("@reportUncaughtError"))
+        .expect("an uncaught Error with a getter has a terminal report");
+    let ops: Vec<_> = located(report).map(|(_, _, op)| kind(report, op)).collect();
+    assert!(ops.iter().any(|op| matches!(
+        op, OpKind::Call { callee: Callee::External(name), .. } if name == "nts_raise_take"
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op, OpKind::ConstString(text) if text == "[object Error]"
+    )));
+
+    let plain = prepared("throw new Error('stored');");
+    assert!(
+        plain
+            .funcs
+            .iter()
+            .all(|func| !func.name.starts_with("@reportUncaughtError")),
+        "a plain Error uses the existing runtime report"
+    );
+}
+
 /// A conversion of an error that became a direct call of its printer keeps a
 /// test only where the error's `name: message` can pass the limit: dropping
 /// the test and accepting the untested answer are one proof

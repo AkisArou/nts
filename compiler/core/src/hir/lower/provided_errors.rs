@@ -477,7 +477,12 @@ impl FuncBuilder<'_> {
     /// verifier refused the whole program. A string that cannot be absent is
     /// itself; anything else is erased with its absence and spelled by its
     /// tag, `undefined` as the empty message.
-    fn error_message(&mut self, argument: NodeId, value: ValueId) -> Result<ValueId, Diagnostic> {
+    fn error_message(
+        &mut self,
+        argument: NodeId,
+        value: ValueId,
+        receiver: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
         let text = HirType::Managed(ManagedType::String);
         let origin = self.origin(argument);
         // Through `as any`: the assertion's type says nothing about absence,
@@ -488,6 +493,7 @@ impl FuncBuilder<'_> {
             .unwrap_or_default();
         let ty = self.values[value.0 as usize].ty.clone();
         if ty == text && absences.is_empty() {
+            self.mark_own_error_message(receiver, None, &origin);
             return Ok(value);
         }
         // Which absence a null pointer is, from the checker: a string and its
@@ -547,6 +553,7 @@ impl FuncBuilder<'_> {
         );
         let empty = self.push(OpKind::ConstString("".into()), text.clone(), origin.clone());
         let spelled = self.printer_text(argument, erased)?;
+        self.mark_own_error_message(receiver, Some(is_undefined), &origin);
         self.lower_branching_value_at(
             argument,
             text,
@@ -678,9 +685,7 @@ impl FuncBuilder<'_> {
             None
         };
         let message = match raw_message {
-            Some((argument, value)) => self.error_message(argument, value)?,
-            // `new Error()` has an empty message, not an absent one, and
-            // `new AggregateError(errors)` is the same for the same reason.
+            Some((argument, value)) => self.error_message(argument, value, receiver)?,
             None => self.push(OpKind::ConstString("".into()), text.clone(), origin.clone()),
         };
         let name = self.push(
@@ -714,6 +719,76 @@ impl FuncBuilder<'_> {
             self.field_set(receiver, field, errors, &origin);
         }
         Ok(())
+    }
+
+    /// Remember the own message only where it can shadow a prototype getter.
+    /// The backing field remains a string even when the property is absent.
+    fn mark_own_error_message(
+        &mut self,
+        receiver: ValueId,
+        undefined: Option<ValueId>,
+        origin: &Origin,
+    ) {
+        let HirType::Managed(ManagedType::Object(ty)) = self.values[receiver.0 as usize].ty else {
+            return;
+        };
+        let classes = self.printers.message_getter_classes(self.hierarchy, ty);
+        if classes.is_empty() {
+            return;
+        }
+
+        let erased = self.erased(receiver, Absent::Impossible, origin);
+        let mut mark = self.push(
+            OpKind::InstanceOf {
+                value: erased,
+                classes,
+                test: super::ClassTest::Class,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        if let Some(undefined) = undefined {
+            let yes = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+            let supplied = self.push(
+                OpKind::Binary {
+                    op: BinOp::Ne,
+                    lhs: undefined,
+                    rhs: yes,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            mark = self.push(
+                OpKind::Binary {
+                    op: BinOp::BitAnd,
+                    lhs: mark,
+                    rhs: supplied,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+        }
+        let write = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: mark,
+            then_target: write,
+            then_args: Vec::new(),
+            else_target: done,
+            else_args: Vec::new(),
+        });
+        self.switch_to(write);
+        self.call_runtime(
+            "nts_presence_set_error_message",
+            vec![receiver],
+            HirType::Void,
+            origin,
+        );
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: Vec::new(),
+        });
+        self.switch_to(done);
     }
 
     /// The provided error class this type descends from, if any.

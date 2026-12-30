@@ -4,15 +4,17 @@
 
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc, sync::Arc};
 
-use nts_semantic_schema::{NodeId, SemanticSnapshot, TypeId, TypeKind};
+use nts_semantic_schema::{NodeId, PropertyKey, SemanticSnapshot, TypeId, TypeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::super::{FuncBuilder, Hierarchy, HirType, ManagedType, Reached, syntax};
+use super::super::{FuncBuilder, Hierarchy, HirType, ManagedType, MemberKey, Reached, syntax};
 
 #[derive(Default)]
 pub(in crate::hir::lower) struct Plan {
     pub targets: Vec<Target>,
     by_class: FxHashMap<TypeId, Option<usize>>,
+    error_getters: FxHashMap<TypeId, [Option<usize>; 2]>,
+    error_message_owners: RefCell<BTreeSet<TypeId>>,
     all: Rc<[usize]>,
     by_type: RefCell<FxHashMap<TypeId, Rc<[usize]>>>,
     sites: FxHashMap<NodeId, Rc<[usize]>>,
@@ -84,7 +86,7 @@ impl Plan {
             .filter_map(|(at, symbol)| u32::try_from(at).ok().map(|at| (at, symbol)))
             .flat_map(|(at, symbol)| symbol.declarations.iter().map(move |node| (*node, at)))
             .collect();
-        for ty in classes {
+        for ty in classes.iter().copied() {
             if probe.hierarchy.faces.contains(&ty) {
                 continue;
             }
@@ -124,6 +126,7 @@ impl Plan {
             });
             plan.by_class.insert(ty, Some(index));
         }
+        plan.collect_error_getters(probe, classes, &declarations, &mut named);
         plan.all = (0..plan.targets.len()).collect::<Vec<_>>().into();
         if plan.targets.is_empty() {
             return plan;
@@ -159,12 +162,95 @@ impl Plan {
         plan
     }
 
+    fn collect_error_getters(
+        &mut self,
+        probe: &FuncBuilder<'_>,
+        classes: Vec<TypeId>,
+        declarations: &FxHashMap<NodeId, u32>,
+        named: &mut FxHashMap<String, usize>,
+    ) {
+        for ty in classes {
+            if probe.hierarchy.faces.contains(&ty) || !probe.hierarchy.is_an_error(ty) {
+                continue;
+            }
+            let getters = ["name", "message"].map(|member| {
+                let property = PropertyKey::Name(member.to_owned());
+                let declared = probe.member_declaration(ty, &property)?;
+                let symbol = probe
+                    .member_symbol(declared)
+                    .or_else(|| declarations.get(&declared).copied())?;
+                // A paired property can have its setter as the primary
+                // declaration. A data property, in contrast, hides the getter.
+                let declaration = match probe.kind_of(declared) {
+                    Some(syntax::GET_ACCESSOR) => declared,
+                    Some(syntax::SET_ACCESSOR) => probe
+                        .snapshot
+                        .symbols
+                        .get(symbol as usize)?
+                        .declarations
+                        .iter()
+                        .copied()
+                        .find(|at| probe.kind_of(*at) == Some(syntax::GET_ACCESSOR))?,
+                    _ => return None,
+                };
+                let symbol = probe.member_symbol(declaration).unwrap_or(symbol);
+                let key = MemberKey::get(property);
+                let owner = probe.hierarchy.declaring(ty, &key)?;
+                let owner = probe.hierarchy.name.get(&owner)?;
+                let name = format!("{owner}#{}", key.emitted_name());
+                Some(*named.entry(name.clone()).or_insert_with(|| {
+                    let at = self.targets.len();
+                    self.targets.push(Target {
+                        declaration,
+                        symbol,
+                        name,
+                    });
+                    at
+                }))
+            });
+            if getters.iter().any(Option::is_some) {
+                self.error_getters.insert(ty, getters);
+            }
+        }
+    }
+
+    pub(super) fn has_error_getters(&self) -> bool {
+        !self.error_getters.is_empty()
+    }
+
     pub(in crate::hir::lower) fn class_target(&self, ty: TypeId) -> ClassTarget<'_> {
         match self.by_class.get(&ty) {
             None => ClassTarget::Default,
             Some(None) => ClassTarget::Unavailable,
             Some(Some(at)) => ClassTarget::Method(&self.targets[*at]),
         }
+    }
+
+    pub(super) fn error_getters(&self, ty: TypeId) -> [Option<usize>; 2] {
+        self.error_getters.get(&ty).copied().unwrap_or_default()
+    }
+
+    pub(in crate::hir::lower) fn message_getter_classes(
+        &self,
+        hierarchy: &Hierarchy,
+        base: TypeId,
+    ) -> Vec<TypeId> {
+        let mut classes: Vec<_> = self
+            .error_getters
+            .iter()
+            .filter_map(|(&ty, getters)| {
+                (getters[1].is_some() && hierarchy.descends(ty, base)).then_some(ty)
+            })
+            .collect();
+        classes.sort_unstable_by_key(|ty| ty.0);
+        self.error_message_owners
+            .borrow_mut()
+            .extend(classes.iter().copied());
+        classes
+    }
+
+    pub(super) fn error_message_owners(&self) -> BTreeSet<TypeId> {
+        self.error_message_owners.borrow().clone()
     }
 
     pub(in crate::hir::lower) fn potential_calls(
@@ -257,6 +343,18 @@ impl Plan {
                     found.extend(self.by_class.iter().filter_map(|(class, target)| {
                         hierarchy.descends(*class, at).then_some(*target).flatten()
                     }));
+                    found.extend(
+                        self.error_getters
+                            .iter()
+                            .filter_map(|(class, getters)| {
+                                (hierarchy.descends(*class, at)
+                                    && !self.by_class.contains_key(class))
+                                .then_some(getters)
+                            })
+                            .flatten()
+                            .flatten()
+                            .copied(),
+                    );
                 }
                 Some(TypeKind::TypeParameter {
                     constraint: Some(constraint),
@@ -361,17 +459,7 @@ pub(in crate::hir::lower) fn conversion_inputs(
                     .into_iter()
                     .collect();
             }
-            // `xs.join(…)` and `xs.toString()` print every element of `xs`.
-            if matches!(
-                probe
-                    .children(callee)
-                    .last()
-                    .and_then(|member| probe.called_member_name(*member))
-                    .as_deref(),
-                Some("join" | "toString")
-            ) && let Some(receiver) = probe.children(callee).first().copied()
-                && probe.receiver_is_an_array(callee)
-            {
+            if let Some(receiver) = conversion_receiver(probe, callee) {
                 return vec![receiver];
             }
             Vec::new()
@@ -395,4 +483,23 @@ pub(in crate::hir::lower) fn conversion_inputs(
         }
         _ => Vec::new(),
     }
+}
+
+fn conversion_receiver(probe: &FuncBuilder<'_>, callee: NodeId) -> Option<NodeId> {
+    let children = probe.children(callee);
+    let receiver = *children.first()?;
+    let member = probe.called_member_name(*children.last()?)?;
+    // Array join and toString convert the elements, and Error's builtin
+    // toString reads the receiver's name and message.
+    let converts = match member.as_str() {
+        "join" => probe.receiver_is_an_array(callee),
+        "toString" => {
+            probe.receiver_is_an_array(callee)
+                || matches!(probe.type_of(receiver), Some(HirType::Managed(ManagedType::Object(ty)))
+                if probe.hierarchy.is_an_error(ty)
+                    && probe.hierarchy.declaring(ty, &MemberKey::named("toString")).is_none())
+        }
+        _ => false,
+    };
+    converts.then_some(receiver)
 }

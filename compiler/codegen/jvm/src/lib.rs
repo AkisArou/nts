@@ -670,25 +670,24 @@ fn declare_fields(
 /// `ClassFormatError` at load. That is the failure NTS4013 exists to prevent,
 /// arriving from the one direction that check does not cover.
 fn declare_presence(
-    package: &str,
     program: &JvmProgram<'_>,
     layout: &nts_core::hir::Layout,
-    interface: bool,
     builder: &mut ClassBuilder,
     pool: &mut Pool,
     origin: &nts_semantic_schema::Origin,
 ) -> Result<(), Diagnostic> {
-    if interface || !hierarchy::holds_presence(package, program, layout) {
-        return Ok(());
-    }
-    if let Some(clash) = hierarchy::declared(program, layout)
+    if builder
+        .fields
         .iter()
-        .zip(
-            hierarchy::declared_names(program, layout)
-                .map_err(|reason| name_refusal(program, reason))?,
-        )
-        .find(|(_, name)| name == types::PRESENCE)
-        .map(|(field, _)| field)
+        .any(|field| field.name == types::PRESENCE)
+        && let Some(clash) = hierarchy::declared(program, layout)
+            .iter()
+            .zip(
+                hierarchy::declared_names(program, layout)
+                    .map_err(|reason| name_refusal(program, reason))?,
+            )
+            .find(|(_, name)| name == types::PRESENCE)
+            .map(|(field, _)| field)
     {
         return Err(Diagnostic::error(
             "NTS4013",
@@ -710,15 +709,10 @@ fn declare_presence(
     builder
         .interfaces
         .push(types::PRESENCE_INTERFACE.to_owned());
-    let mut code = Code::new(vec![VType::Object(types::class_name(package, layout))], 1);
+    let class = builder.name.clone();
+    let mut code = Code::new(vec![VType::Object(class.clone())], 1);
     code.load(origin, Kind::Ref, 0);
-    code.get_field(
-        origin,
-        pool,
-        &types::class_name(package, layout),
-        types::PRESENCE,
-        "I",
-    );
+    code.get_field(origin, pool, &class, types::PRESENCE, "I");
     code.ret(origin, Some(Kind::Int));
     let rendered = code.finish(pool).map_err(|error| {
         Diagnostic::error(
@@ -736,7 +730,6 @@ fn declare_presence(
         "()I",
         Some(rendered),
     );
-    let class = types::class_name(package, layout);
     let mut code = Code::new(vec![VType::Object(class.clone()), VType::Integer], 2);
     code.load(origin, Kind::Ref, 0);
     code.load(origin, Kind::Int, 1);
@@ -763,8 +756,9 @@ fn declare_presence(
 
 /// The empty subclass that gives one class its own identity.
 ///
-/// It declares no field: the layout's class holds every one, and this exists
-/// so that `instanceof` has something to distinguish. `final`, because nothing
+/// The layout's class holds the ordinary fields. This class gives
+/// `instanceof` an identity to distinguish and can own an Error message bit.
+/// `final`, because nothing
 /// extends a class token, and the JVM resolves a superclass field statically so
 /// reaching `x` through it costs what reaching it through the base costs. The
 /// one method it may declare is `nts$print`, where this class prints
@@ -794,6 +788,9 @@ fn identity_class(
     }
     builder.source_file = Some("nts".to_owned());
     let origin = program_origin(program);
+    if hierarchy::needs_error_message_presence(package, program, layout, Some(class)) {
+        declare_presence(program, layout, &mut builder, &mut pool, &origin)?;
+    }
     builder
         .default_constructor(&origin, &mut pool)
         .map_err(|error| {
@@ -1696,15 +1693,12 @@ fn object_class(
         interface,
         &origin,
     )?;
-    declare_presence(
-        package,
-        program,
-        layout,
-        interface,
-        &mut builder,
-        &mut pool,
-        &origin,
-    )?;
+    if !interface
+        && (hierarchy::holds_presence(package, program, layout)
+            || hierarchy::needs_error_message_presence(package, program, layout, None))
+    {
+        declare_presence(program, layout, &mut builder, &mut pool, &origin)?;
+    }
     // A frame a `Suspend` names implements `NtsResumable`, with `resume()`
     // forwarding to the static body -- the same shape as a dispatch slot's
     // forwarder, and the reason promises are not blocked behind the closure

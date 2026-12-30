@@ -212,6 +212,26 @@ impl FuncBuilder<'_> {
         Ok(text)
     }
 
+    /// An explicit call of the builtin Error member has no primitive
+    /// conversion of its receiver. Subclass methods still dispatch normally.
+    pub(super) fn error_to_string_call(
+        &mut self,
+        source: NodeId,
+        receiver: ValueId,
+        ty: TypeId,
+    ) -> Result<ValueId, Diagnostic> {
+        self.require_a_printer(source, ty)?;
+        let origin = self.origin(source);
+        let erased = self.erased(receiver, Absent::Impossible, &origin);
+        let candidates =
+            self.printers
+                .for_conversion(self, source, &self.values[receiver.0 as usize].ty);
+        let text =
+            self.printing_call(source, ("nts_value_to_string", vec![erased]), &candidates)?;
+        self.guard_refusal(source, text)?;
+        Ok(text)
+    }
+
     /// `xs.join(separator)` where the elements print by programs of their own:
     /// the runtime's walk of the array's text with the separator given, thrown
     /// out of as a conversion of `xs` is. `source` is `xs`, whose printers the

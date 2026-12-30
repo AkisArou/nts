@@ -122,10 +122,14 @@ actual object's fixed string `message` field (`nts: uncaught RangeError: boom`;
 [async.md](async.md#unhandled-rejections)). Node's report format is decided,
 its cost measured first ([Decisions](#decisions)).
 
-Compiled uncaught throws hand over the value without a separate message read.
-The runtime reads the same fixed projection from the value's descriptor (or
-the JVM's `NtsThrownMessage` protocol), so reporting needs no second reference
-to the original object beside the handover.
+For a compiled throw with no handler, a host landing receives the original
+value. Terminal reports use the runtime's fixed message projection for errors
+with plain fields. For an error with a name or message getter, the terminal
+report reads `name` once and then `message` once through the receiver, and
+prints the resulting Error text. If a getter throws, the report stops reading
+members, prints `nts: uncaught [object Error]` and exits with status 1. Node's
+constructor label and additional reads during inspection belong to its stack
+report format, which is deferred with stack traces.
 
 ## Callbacks a host invokes
 

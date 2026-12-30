@@ -20,10 +20,8 @@ export function hasForIn(xs: number[]): number {
   return count;
 }
 
-// `Error` here is a message and a name (`hir::builtin`). `stack` is a record of
-// frames a compiled binary does not keep and `toString` is a method no class in
-// the hierarchy declares -- both refuse, and each says which it is rather than
-// "a property the type does not declare".
+// The stack records frames that a compiled binary does not keep. The
+// inherited toString provides a control that reads the error's name and message.
 class Coded extends Error {}
 
 export function readsAStack(): number {

@@ -42,6 +42,8 @@ use crate::hir::Printed;
 mod edges;
 #[cfg(test)]
 mod erased_arrays_tests;
+mod error_members;
+mod uncaught;
 pub(super) use edges::{ClassTarget, Plan, conversion_inputs};
 
 /// A potential poll, kept only while its descriptor can call one of these
@@ -60,7 +62,16 @@ pub(super) fn settle_checks(program: &mut Program, checks: &mut Vec<Check>) {
     }
     let present = program.funcs.iter().map(|func| func.name.clone()).collect();
     crate::hir::reachable::retain_printed(program, &present);
-    let selected: rustc_hash::FxHashSet<&str> = program.printing_functions().collect();
+    let mut selected: rustc_hash::FxHashSet<&str> = program.printing_functions().collect();
+    let getters: Vec<_> = program
+        .funcs
+        .iter()
+        .filter(|func| {
+            error_members::is_accessor_rule(&func.name) && selected.contains(func.name.as_str())
+        })
+        .flat_map(error_members::getter_calls)
+        .collect();
+    selected.extend(getters);
     let functions: rustc_hash::FxHashMap<&str, usize> = program
         .funcs
         .iter()
@@ -110,19 +121,32 @@ pub(super) fn decide(
     for layout in &program.layouts {
         // The error rule is one function per layout, written the first time an
         // answer names it; a layout whose fields do not carry it refuses.
-        let mut rule = None;
-        let mut settle = |answer: Printed| {
-            if answer != Printed::By(error_rule_name(layout)) {
+        let mut rules = BTreeMap::new();
+        let mut settle = |answer: Printed, types: &[TypeId]| {
+            let Printed::By(name) = &answer else {
+                return answer;
+            };
+            let accessor = error_members::is_accessor_rule(name);
+            if !accessor && *name != error_rule_name(layout) {
                 return answer;
             }
-            let usable = *rule.get_or_insert_with(|| match error_to_string(layout) {
-                Some(func) => {
+            if *rules.entry(name.clone()).or_insert_with(|| {
+                let func = if accessor {
+                    error_members::printer(layout, types, naming, program, name)
+                } else {
+                    error_to_string(layout)
+                };
+                if let Some(func) = func {
                     written.push(func);
                     true
+                } else {
+                    false
                 }
-                None => false,
-            });
-            if usable { answer } else { Printed::Refused }
+            }) {
+                answer
+            } else {
+                Printed::Refused
+            }
         };
         let answer = printing(
             snapshot,
@@ -133,7 +157,7 @@ pub(super) fn decide(
             layout,
             &layout.types,
         );
-        printed.insert(layout.name.clone(), settle(answer));
+        printed.insert(layout.name.clone(), settle(answer, &layout.types));
         // Each class sharing the layout prints as its own types agree, which
         // the layout's entry -- the agreement of every type -- cannot say
         // when two classes of one shape print differently.
@@ -148,12 +172,14 @@ pub(super) fn decide(
             classes
                 .entry(layout.name.clone())
                 .or_default()
-                .insert(class.symbol, settle(answer));
+                .insert(class.symbol, settle(answer, &own));
         }
     }
     program.funcs.extend(written);
     program.printed = printed;
     program.printed_classes = classes;
+    program.error_message_owners = naming.printers.error_message_owners();
+    uncaught::install(program, hierarchy, naming);
 }
 
 /// The compiler's `Error.prototype.toString` for one error layout.
@@ -161,7 +187,13 @@ fn error_rule_name(layout: &Layout) -> String {
     format!("{}@toString", layout.name)
 }
 
-/// Whether an error's printer can build `name: message` past the string
+/// A descriptor's accessor-based printer supplies values through call
+/// results. The fixed-field write bound cannot establish their lengths.
+pub(in crate::hir) fn is_accessor_error_printer(name: &str) -> bool {
+    error_members::is_accessor_rule(name)
+}
+
+/// Whether a fixed-field error printer can build `name: message` past the string
 /// limit, and so answer the refused string ([`error_to_string`]): whether the
 /// longest `name` and `message` the program can write into an error that
 /// prints by its rule, with the `": "` between them, can pass it.
@@ -280,8 +312,12 @@ fn printing(
         .iter()
         .map(|ty| {
             if hierarchy.is_an_error(*ty) {
-                return own_to_string(naming, program, *ty)
-                    .unwrap_or_else(|| Printed::By(error_rule_name(layout)));
+                return own_to_string(naming, program, *ty).unwrap_or_else(|| {
+                    Printed::By(error_members::rule_name(
+                        layout,
+                        naming.printers.error_getters(*ty),
+                    ))
+                });
             }
             if ty.0 >= super::super::SYNTHETIC_TYPE_FLOOR {
                 // A frame, a boxed record, a foreign class: nothing a program
@@ -378,19 +414,14 @@ const fn is_a_class_token(ty: TypeId) -> bool {
 /// both -- so the specification's `undefined` cases do not arise. `None` where
 /// the layout does not lay them out as strings, and those errors refuse.
 fn error_to_string(layout: &Layout) -> Option<Func> {
-    let string = HirType::Managed(ManagedType::String);
-    let field = |named: &str| {
-        layout
-            .fields
-            .iter()
-            .position(|field| field.name.is_name(named) && field.ty == string)
-            .and_then(|at| u32::try_from(at).ok())
-    };
-    let (name_at, message_at) = (field("name")?, field("message")?);
+    let (name_at, message_at) = (
+        error_field(layout, "name")?,
+        error_field(layout, "message")?,
+    );
     let this_ty = HirType::Managed(ManagedType::Object(*layout.types.first()?));
     let mut body = Body::new();
-    // b0: read both, and test the name.
     let this = body.push(OpKind::Param(0), this_ty.clone());
+    let string = HirType::Managed(ManagedType::String);
     let read = |body: &mut Body, field| {
         body.push(
             OpKind::FieldGet {
@@ -402,9 +433,41 @@ fn error_to_string(layout: &Layout) -> Option<Func> {
     };
     let name = read(&mut body, name_at);
     let message = read(&mut body, message_at);
+    Some(finish_error_rule(
+        body,
+        Vec::new(),
+        this,
+        this_ty,
+        name,
+        message,
+        error_rule_name(layout),
+    ))
+}
+
+fn error_field(layout: &Layout, named: &str) -> Option<u32> {
+    layout
+        .fields
+        .iter()
+        .position(|field| {
+            field.name.is_name(named) && field.ty == HirType::Managed(ManagedType::String)
+        })
+        .and_then(|at| u32::try_from(at).ok())
+}
+
+fn finish_error_rule(
+    mut body: Body,
+    mut blocks: Vec<Block>,
+    first: ValueId,
+    this_ty: HirType,
+    name: ValueId,
+    message: ValueId,
+    rule: String,
+) -> Func {
+    let string = HirType::Managed(ManagedType::String);
+    let entry = u32::try_from(blocks.len()).expect("an error printer has at most a few blocks");
     let zero = body.push(OpKind::ConstFloat(0.0), HirType::NUMBER);
     let unnamed = body.is_empty(name, zero);
-    let b0 = span(this, unnamed);
+    let b0 = span(first, unnamed);
     // b2: test the message.
     let no_message = body.is_empty(message, zero);
     let b2 = span(ValueId(unnamed.0 + 1), no_message);
@@ -418,41 +481,14 @@ fn error_to_string(layout: &Layout) -> Option<Func> {
         ops,
         terminator,
     };
-    let blocks = vec![
-        block(b0, branch(unnamed, 1, 2)),
+    blocks.extend([
+        block(b0, branch(unnamed, entry + 1, entry + 2)),
         block(Vec::new(), Terminator::Return(Some(message))),
-        block(b2, branch(no_message, 3, 4)),
+        block(b2, branch(no_message, entry + 3, entry + 4)),
         block(Vec::new(), Terminator::Return(Some(name))),
         block(b4, Terminator::Return(Some(text))),
-    ];
-    let origin = body.origin.clone();
-    Some(Func {
-        name: error_rule_name(layout),
-        params: vec![Param {
-            name: "this".to_owned(),
-            shape: ParamShape::Ordinary,
-            ty: this_ty,
-            origin: origin.clone(),
-            known: Facts::TOP,
-            written: None,
-        }],
-        return_type: string,
-        values: body.values,
-        blocks,
-        origin,
-        exported: false,
-        raises: false,
-        initializes_receiver: false,
-        abstract_declaration: false,
-        async_result: None,
-        frame: None,
-        obligations: Vec::new(),
-        exact: rustc_hash::FxHashMap::default(),
-        written_return: None,
-        result_absent: crate::hir::Absent::Impossible,
-        validation: None,
-        written_return_elements: Vec::new(),
-    })
+    ]);
+    body.finish(rule, vec![("this", this_ty)], string, blocks)
 }
 
 /// A two-way branch between blocks by index, with no arguments.
@@ -485,6 +521,57 @@ impl Body {
                 GeneratedReason::AbiProjection,
             ),
         }
+    }
+
+    fn finish(
+        self,
+        name: String,
+        params: Vec<(&str, HirType)>,
+        return_type: HirType,
+        blocks: Vec<Block>,
+    ) -> Func {
+        let params = params
+            .into_iter()
+            .map(|(name, ty)| Param {
+                name: name.to_owned(),
+                shape: ParamShape::Ordinary,
+                ty,
+                origin: self.origin.clone(),
+                known: Facts::TOP,
+                written: None,
+            })
+            .collect();
+        Func {
+            name,
+            params,
+            return_type,
+            values: self.values,
+            blocks,
+            origin: self.origin,
+            exported: false,
+            raises: false,
+            initializes_receiver: false,
+            abstract_declaration: false,
+            async_result: None,
+            frame: None,
+            obligations: Vec::new(),
+            exact: rustc_hash::FxHashMap::default(),
+            written_return: None,
+            result_absent: crate::hir::Absent::Impossible,
+            validation: None,
+            written_return_elements: Vec::new(),
+        }
+    }
+
+    fn call(&mut self, callee: super::Callee, args: Vec<ValueId>, ty: HirType) -> ValueId {
+        self.push(
+            OpKind::Call {
+                callee,
+                args,
+                frame: None,
+            },
+            ty,
+        )
     }
 
     fn push(&mut self, kind: OpKind, ty: HirType) -> ValueId {
@@ -708,6 +795,15 @@ fn direct_form(
                 .by_type
                 .get(ty)
                 .map(|(at, _)| error_rule_name(&printing.layouts[*at]))?;
+            // The allocation itself proves the class even when the static
+            // type has an accessor-bearing descendant elsewhere.
+            let exact = super::super::made_class(func.value(value)) == Some(*ty);
+            if exact
+                && answers.iter().any(|answer| matches!(answer, Some(Printed::By(name)) if error_members::is_accessor_rule(name)))
+                && printing.by_type.get(ty).is_some_and(|(_, answer)| matches!(answer, Printed::By(name) if name == &own))
+            {
+                return Some(Direct::Call(own, value));
+            }
             let every_one_a_rule = candidates
                 .iter()
                 .zip(&answers)

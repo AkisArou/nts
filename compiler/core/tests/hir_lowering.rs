@@ -159,9 +159,9 @@ fn an_unsupported_construct_is_refused_rather_than_skipped() {
         "the unsupported constructs should have been refused",
     );
     // Stated over *exports* rather than as a count of functions. Every export
-    // in this fixture is a construct the lowering refuses, save `supported` --
-    // so an export that survives is one that was silently skipped, which is
-    // exactly the failure above. A non-exported helper may lower perfectly well
+    // in this fixture is a construct the lowering refuses, save the two
+    // supported controls. A different export surviving can indicate the quiet
+    // failure above. A non-exported helper may lower perfectly well
     // and says nothing about that: the fixture grew an accessor whose getter
     // and setter are fine, and it is the function *using* them that is refused.
     // The count said `1` and started failing the moment that helper arrived,
@@ -180,7 +180,17 @@ fn an_unsupported_construct_is_refused_rather_than_skipped() {
         .filter(|f| f.exported && f.name != "module#init")
         .map(|f| f.name.as_str())
         .collect();
-    assert_eq!(exported, ["supported"], "only the supported export");
+    assert_eq!(exported, ["supported", "callsErrorToString"]);
+    assert!(
+        func(&lowered, "callsErrorToString")
+            .values
+            .iter()
+            .any(|op| matches!(
+                &op.kind,
+                OpKind::Call { callee: Callee::Direct(name), .. } if name == "Coded@toString"
+            )),
+        "the plain Error subclass calls its generated printer"
+    );
     assert!(lowered.diagnostics[0].code.starts_with("NTS"));
 
     let span = lowered.diagnostics[0].primary.span;

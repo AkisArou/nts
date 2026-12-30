@@ -1757,9 +1757,13 @@ pub enum Inline {
     /// The presence bits, which are a generated class's *field* here and so
     /// out of `runtime/jvm`'s reach without reflection.
     Presence,
+    /// The Error constructor's optional own message, on the concrete class.
+    ErrorMessagePresence { set: bool },
     /// `nts_bigint_box` / `nts_bigint_unbox`: identity, since a bigint is
     /// already an immutable `NtsBigInt` reference on this lane.
     BigIntBox,
+    /// This runtime has no native host landing or C callback boundary.
+    UncaughtReportsToProcess,
 }
 
 /// The runtime names this lane renders inline: the one derivation, read by
@@ -1767,10 +1771,14 @@ pub enum Inline {
 /// counted these as refused because no runtime table names them.
 #[must_use]
 pub fn inline(name: &str) -> Option<Inline> {
-    if name.starts_with("nts_presence_") {
-        return Some(Inline::Presence);
+    match name {
+        "nts_presence_has_error_message" => Some(Inline::ErrorMessagePresence { set: false }),
+        "nts_presence_set_error_message" => Some(Inline::ErrorMessagePresence { set: true }),
+        name if name.starts_with("nts_presence_") => Some(Inline::Presence),
+        "nts_bigint_box" | "nts_bigint_unbox" => Some(Inline::BigIntBox),
+        "nts_uncaught_reports_to_process" => Some(Inline::UncaughtReportsToProcess),
+        _ => None,
     }
-    matches!(name, "nts_bigint_box" | "nts_bigint_unbox").then_some(Inline::BigIntBox)
 }
 
 #[must_use]
@@ -3496,7 +3504,14 @@ impl Emitter<'_> {
     ) -> Option<Result<Placed, Diagnostic>> {
         Some(match inline(name)? {
             Inline::Presence => self.presence(code, pool, name, args, origin),
+            Inline::ErrorMessagePresence { set } => {
+                self.error_message_presence(code, pool, set, args, origin)
+            }
             Inline::BigIntBox => self.bigint_box_identity(code, pool, name, args),
+            Inline::UncaughtReportsToProcess => {
+                code.const_int(origin, pool, 1);
+                Ok(Placed::OnStack)
+            }
         })
     }
 
@@ -8941,6 +8956,51 @@ impl Emitter<'_> {
             &format!("({accepts}){want}"),
         );
         true
+    }
+
+    /// Error message presence lives on the actual class, which can differ
+    /// from the static receiver's JVM class. Its field uses the same runtime
+    /// presence interface and the bit above the portable property range.
+    fn error_message_presence(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        set: bool,
+        args: &[ValueId],
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<Placed, Diagnostic> {
+        let [object] = args else {
+            return Err(refuse(
+                self.func,
+                "an Error message presence call with the wrong arity",
+            ));
+        };
+        self.load(code, pool, *object)?;
+        code.const_int(
+            origin,
+            pool,
+            i32::try_from(nts_core::hir::presence::BITS).expect("presence bit fits i32"),
+        );
+        if set {
+            code.const_int(origin, pool, 1);
+            code.invoke_static(
+                origin,
+                pool,
+                RUNTIME,
+                "presenceMark",
+                "(Ljava/lang/Object;IZ)V",
+            );
+            Ok(Placed::Stored)
+        } else {
+            code.invoke_static(
+                origin,
+                pool,
+                RUNTIME,
+                "presenceHas",
+                "(Ljava/lang/Object;I)Z",
+            );
+            Ok(Placed::OnStack)
+        }
     }
 
     /// The optional-property presence bits, emitted inline.

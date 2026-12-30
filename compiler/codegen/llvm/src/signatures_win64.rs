@@ -2724,6 +2724,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_presence_has_error_message",
+        returns: "zeroext i1",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_presence_has_fn",
         returns: "zeroext i1",
         params: &["ptr", "i32"],
@@ -2739,6 +2745,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_presence_init_fn",
         returns: "void",
         params: &["ptr", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_presence_set_error_message",
+        returns: "void",
+        params: &["ptr"],
         attributes: &[],
     },
     Signature {
@@ -3951,6 +3963,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         returns: "void",
         params: &["ptr align 8 dead_on_return", "ptr"],
         attributes: &["noreturn"],
+    },
+    Signature {
+        name: "nts_uncaught_reports_to_process",
+        returns: "zeroext i1",
+        params: &[],
+        attributes: &[],
     },
     Signature {
         name: "nts_unit_fn",

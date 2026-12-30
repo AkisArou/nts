@@ -2851,7 +2851,7 @@ mod parameters;
 mod places;
 mod primitive_conversion;
 mod printed;
-pub(in crate::hir) use printed::errors_can_refuse;
+pub(in crate::hir) use printed::{errors_can_refuse, is_accessor_error_printer};
 mod project_semantics;
 mod promise_combinators;
 mod promise_reactions;

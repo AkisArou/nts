@@ -3741,6 +3741,10 @@ pub struct Program {
     /// several layouts, each with its own `toString`.
     pub printed_classes:
         std::collections::BTreeMap<String, std::collections::BTreeMap<u32, Printed>>,
+    /// Concrete Error types whose constructor can install an own message
+    /// that hides a prototype getter. The JVM gives only these types storage
+    /// for the presence bit when their superclass supplies no presence word.
+    pub error_message_owners: std::collections::BTreeSet<TypeId>,
     /// The signature layouts, by name, whose calls take the typed entry
     /// (`closure_slot`): every layout extending one is a closure class whose
     /// `#call` takes exactly the signature's parameter representations and
