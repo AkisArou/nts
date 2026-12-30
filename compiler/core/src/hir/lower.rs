@@ -895,7 +895,7 @@ impl Shared {
         #[cfg(test)]
         context_scaling::context();
         let ProgramPlan {
-            hierarchy,
+            mut hierarchy,
             naming,
             mut structural,
             mut closures,
@@ -926,6 +926,7 @@ impl Shared {
         // how a layout's table and the slot a site names came to be different lengths.
         // After every variant, so that none is made of these: a job and its
         // resolving functions capture nothing a copy could re-type.
+        let authored = closures.len();
         let thenables = std::rc::Rc::new(thenables(
             snapshot,
             &probe,
@@ -933,6 +934,11 @@ impl Shared {
             &naming.raising_then,
             &mut closures,
         ));
+        // Resolving functions enter the same erased dispatch as authored
+        // callbacks. Include them once the thenable census has made them.
+        hierarchy.erased_call_arity = hierarchy
+            .erased_call_arity
+            .max(widest_closure(snapshot, &closures[authored..]));
         // And for the same reason: a reaction captures nothing a copy could re-type.
         reactions(&probe, &mut closures);
         promise_combinators::gatherings(&probe, &mut closures);
