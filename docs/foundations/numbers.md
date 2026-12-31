@@ -213,7 +213,7 @@ measures what ships.
 | `-ffp-contract=off`                                                                 | every native compile                             | JavaScript arithmetic is one IEEE-754 operation at a time. Fusing a multiply into an add (FMA) rounds once where the program rounds twice; FMA comes with x86-64-v3, and this keeps it out of the program's arithmetic |
 | `-fno-math-errno`                                                                   | every native compile                             | no JavaScript program can read `errno`, and while `sqrt` may set it, clang cannot inline it                                                                                                                            |
 | `-march=x86-64-v3`                                                                  | x86-64, unless the target says `cpu: "baseline"` | AVX2, BMI2 and FMA (Intel from Haswell, AMD from Zen). The program checks the CPU before anything else runs, in code built for the baseline, and stops with a sentence naming `cpu: "baseline"`                        |
-| `-falign-loops=32`                                                                  | x86-64, at every CPU level                       | every loop starts on a 32-byte boundary, so a loop's speed does not depend on where it happens to land                                                                                                                 |
+| `-falign-loops=32`                                                                  | x86-64, at every CPU level                       | every loop starts on a 32-byte boundary, so where it lands moves its speed less. The linker still chooses which half of a 64-byte line that is, and a few loops run at two speeds (below)                              |
 | `-flto=thin`                                                                        | builds whose compiler is clang                   | ThinLTO inlines the runtime's small helpers (a typed-array read, a bounds check, the string helpers) into the program across translation units                                                                         |
 | `-ffunction-sections`, `-fdata-sections`, `--gc-sections` (`-dead_strip` on Mach-O) | every native link                                | only the parts of the runtime and its tables a program reaches are linked                                                                                                                                              |
 
@@ -228,6 +228,11 @@ and host keep `-w`. `nts build` does not apply the policy, by design: a user's
 build does not stop on a warning in C the user did not write. A gate route that
 still compiles emitted C under its own flags reads the policy once a census of
 its population comes out clean.
+
+Loops stay at 32 bytes because 64 is not a clear win: it steadies the loops that
+the linker's choice moves, but holds `dispatch` at the slower of its two speeds
+in every link and grows the code by about 6%
+([loop alignment](../records/loop-alignment-1978.md)).
 
 Array elements start on a 32-byte boundary, one AVX2 register, whatever the
 CPU level ([objects](objects.md#arrays)). Cross toolchains build without

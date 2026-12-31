@@ -7253,3 +7253,14 @@ warning about an unsettled `await` is printed without the source line, which the
 program does not carry.
 
 See [Modules](../../language/modules.md#decisions).
+### Loops stay on 32-byte boundaries (12-31)
+
+For #1978, decided by the coordinator. On a 64-byte boundary a function keeps
+its place within the line in every link, and `printer-erased`, `node-utf8` and
+`str-join` lose their slow links. Over every native row that is worth 0.5% of
+the time. It costs 5.7% more code, 166 columns with a higher count, all of it
+executed padding, and `dispatch` at the slower of its two speeds in every link.
+Aligning only innermost loops, and bounding the padding, each left a row slow.
+
+See [Numbers](../../foundations/numbers.md#how-native-code-is-built) and
+[the measurements](../loop-alignment-1978.md).
