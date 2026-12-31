@@ -54,6 +54,7 @@ use super::memory::outcomes::{self, DirectEffects, Exit};
 use super::{BlockId, Func, HirType, Layout, ManagedType, OpKind, Program, ValueId};
 
 pub(super) mod entries;
+pub(super) mod taken_slots;
 pub use entries::{EntryDecision, EntryDecisionKind, source_name};
 
 /// What one value holds.
@@ -661,6 +662,8 @@ fn can_raise_past_frame(func: &Func, effects: &DirectEffects<'_>) -> bool {
 pub struct Map {
     of: Vec<Ownership>,
     settled: rustc_hash::FxHashSet<ValueId>,
+    /// How each settled store's slot is kept from a collection.
+    closings: taken_slots::Closings,
     initializing: rustc_hash::FxHashSet<ValueId>,
     nulls: Vec<rustc_hash::FxHashSet<ValueId>>,
     inert: rustc_hash::FxHashSet<(ValueId, u32)>,
@@ -695,6 +698,13 @@ impl Map {
     #[must_use]
     pub fn settles(&self, store: ValueId) -> bool {
         self.settled.contains(&store)
+    }
+
+    /// How the slots loads were taken out of are kept from a collection
+    /// until their stores.
+    #[must_use]
+    pub(super) const fn closings(&self) -> &taken_slots::Closings {
+        &self.closings
     }
 
     /// Whether a store writes over a zero, and so owes no load and no release
@@ -974,6 +984,37 @@ fn classify(
     }
 }
 
+/// The parameters its callers were told it takes over (`Summaries::consumes`),
+/// so the callee and every caller answer from one derivation.
+fn kept_parameters(func: &Func, summaries: &Summaries) -> rustc_hash::FxHashSet<ValueId> {
+    let parameters = func.parameter_values().unwrap_or_default();
+    summaries
+        .consumes
+        .get(&func.name)
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| parameters.get(*slot as usize).copied().flatten())
+        .collect()
+}
+
+/// Hold each anchor live as long as anything may lean on it: through its
+/// call's region where it has one, or to every exit.
+fn hold_anchors(
+    func: &Func,
+    anchors: &rustc_hash::FxHashSet<ValueId>,
+    regions: &mut CallRegions<'_>,
+    live: &mut liveness::Liveness,
+) {
+    for &anchor in anchors {
+        match regions.value_held_through(anchor) {
+            Some(through) if !func.blocks[0].ops.contains(&anchor) => {
+                live.hold_through(func, anchor, |block| through.contains(&block));
+            }
+            _ => live.hold_to_every_exit(func, anchor),
+        }
+    }
+}
+
 /// Work out who owns what.
 ///
 /// Takes liveness by `&mut` because it changes it: an anchor has to outlive
@@ -982,22 +1023,14 @@ fn classify(
 /// agreeing about it. Two rules disagreeing about one value is how a reference
 /// gets consumed twice, and this file exists because that happened three times.
 #[must_use]
-pub fn analyze(
+pub(super) fn analyze(
     func: &Func,
     layouts: &[Layout],
     summaries: &Summaries,
+    quiet: &taken_slots::Quiet,
     live: &mut liveness::Liveness,
 ) -> Map {
-    // What its callers were told it takes over (`Summaries::consumes`), so
-    // the callee and every caller answer from one derivation.
-    let parameters = func.parameter_values().unwrap_or_default();
-    let owns: rustc_hash::FxHashSet<ValueId> = summaries
-        .consumes
-        .get(&func.name)
-        .into_iter()
-        .flatten()
-        .filter_map(|slot| parameters.get(*slot as usize).copied().flatten())
-        .collect();
+    let owns = kept_parameters(func, summaries);
     let mut regions = CallRegions::of(func);
     let held = owned_for_the_call(func, layouts, &mut regions);
     let vouched = summaries
@@ -1034,16 +1067,21 @@ pub fn analyze(
     }
     let SlotOwnership {
         borrows,
-        take_pairs,
+        mut take_pairs,
     } = slot_ownership(func, layouts, summaries, &held, &initializing, &owns, live);
-    for anchor in anchors(func, &borrows, &held) {
-        match regions.value_held_through(anchor) {
-            Some(through) if !func.blocks[0].ops.contains(&anchor) => {
-                live.hold_through(func, anchor, |block| through.contains(&block));
-            }
-            _ => live.hold_to_every_exit(func, anchor),
-        }
-    }
+    hold_anchors(func, &anchors(func, &borrows, &held), &mut regions, live);
+    // Last, since an anchor held to an exit holds its count past any store.
+    let closings = taken_slots::settle(
+        func,
+        live,
+        &taken_slots::Around {
+            quiet,
+            exit: summaries.exit,
+            foreign_counts: summaries.foreign_counts,
+            initializing: &initializing,
+        },
+        &mut take_pairs,
+    );
 
     let live = &*live;
     let hands_over = handing_over(func, summaries);
@@ -1100,6 +1138,7 @@ pub fn analyze(
     Map {
         of,
         settled,
+        closings,
         initializing,
         nulls: absent,
         inert: inert.clone(),
@@ -5310,6 +5349,16 @@ impl LastReads {
         }
     }
 
+    /// The same, where a store that ends a take reads the value held for it.
+    pub(super) fn closing(mut self, ops: &[ValueId], closings: &taken_slots::Closings) -> Self {
+        for (at, op) in ops.iter().enumerate() {
+            if let Some(held) = closings.held_until(*op) {
+                self.last.insert(held, at);
+            }
+        }
+        self
+    }
+
     /// Whether an op after position `at`, or the terminator, reads `value`.
     pub(super) fn read_after(&self, at: usize, value: ValueId) -> bool {
         self.by_terminator.contains(&value) || self.last.get(&value).is_some_and(|last| *last > at)
@@ -5678,7 +5727,14 @@ mod tests {
         let func = &program.funcs[0];
         let summaries = super::summarize(program, &program.layouts);
         let mut live = super::liveness::analyze(func).expect("liveness");
-        super::analyze(func, &program.layouts, &summaries, &mut live).of(value)
+        super::analyze(
+            func,
+            &program.layouts,
+            &summaries,
+            &super::taken_slots::Quiet::default(),
+            &mut live,
+        )
+        .of(value)
     }
 
     #[test]
@@ -6414,7 +6470,13 @@ mod tests {
         assert!(!summaries.hands_back("inert"));
         let inert = &program.funcs[0];
         let mut live = super::liveness::analyze(inert).expect("complete liveness");
-        let ownership = super::analyze(inert, &program.layouts, &summaries, &mut live);
+        let ownership = super::analyze(
+            inert,
+            &program.layouts,
+            &summaries,
+            &super::taken_slots::Quiet::default(),
+            &mut live,
+        );
         // The unused Param is outside executable block ops, so its local map
         // needs no ownership at all. The borrowed calling convention is the
         // consumes(None) assertion above; neither side takes a reference.
@@ -6650,7 +6712,13 @@ mod tests {
                 .find(|func| func.name == name)
                 .expect("a caller in the summary fixture");
             let mut live = super::liveness::analyze(func).expect("complete liveness");
-            let ownership = super::analyze(func, &program.layouts, &summaries, &mut live);
+            let ownership = super::analyze(
+                func,
+                &program.layouts,
+                &summaries,
+                &super::taken_slots::Quiet::default(),
+                &mut live,
+            );
             assert_eq!(ownership.of(super::ValueId(1)), want, "{name}");
         }
         assert!(!summaries.mutates.contains("read"));

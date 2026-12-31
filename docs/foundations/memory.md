@@ -436,21 +436,53 @@ bytes, regions kept alive, heap bytes held through region fields) must not
 grow faster than the counted heap's live bytes. A speedup at one size proves
 nothing about space.
 
+### Taken slots
+
+A load from a slot that a later store overwrites takes the slot's reference:
+the count moves into the loaded value, and the store loads and releases
+nothing. Until that store the slot names an object it does not count, and the
+cycle collector walks slots.
+
+**A collection never sees a slot that nothing counts.** While the loaded value
+holds the count, a walk is safe. The container is alive for the store, so
+something outside the walk holds it, and restoring the counts from there
+reaches the object. Between the operation where the count leaves the value and
+the store, the first of these that holds keeps every collection out
+(`compiler/core/src/hir/own/taken_slots.rs`):
+
+| answer | when | what counting does |
+|---|---|---|
+| undisturbed | no operation on the way can start a collection, and only strings and scalars are read, made or replaced, across any blocks | nothing |
+| quiet | the way lies in one block, and no operation in it can start a collection by itself | the releases that belong there follow the store |
+| held | otherwise | the value keeps its count to the store |
+
+Every release of anything but a string can start a collection, an acyclic
+object's included, since a destruction drain ends by asking for one. A string's
+release and an allocation cannot. A call can, unless the callee is a function
+already counted that holds none of these, or a runtime helper listed as
+releasing nothing but strings. Functions are therefore counted callees first,
+and an unlisted helper or operation counts as one that collects.
+
+A take exists only where every way out of the window reaches the store, finds
+the slot null, or ends the program. A block that ends the program gives no count
+back. A program that counts foreign handles takes only where the window is
+undisturbed: a release of a handle can run program code, and moving it past its
+value's last use would run that code where nothing expects it.
+
 ### Closed pairs
 
 A release that leaves one count can reclaim a fixed-layout self edge or a
 pair of reciprocal owned fields. The tested edges must account for the whole
 count of each member. The native emitters generate bounded tests from the
-same physical field plan. RC insertion excludes layouts with fields whose
-references can be taken while the slot still names the previous value, and
-the frames of suspended functions, which the runtime writes. Every operation
-that can store into an object is named in the plan
-(`compiler/core/src/hir/closed_pairs.rs`), so one it does not know leaves the
-program without tests. Foreign ownership and a collection in progress also
-leave the release on the ordinary path.
+same physical field plan. The plan excludes the frames of suspended
+functions, which the runtime writes. Every operation that can store into an
+object is named in the plan (`compiler/core/src/hir/closed_pairs.rs`), so one
+it does not know leaves the program without tests. Foreign ownership and a
+collection in progress also leave the release on the ordinary path.
 
 The tests trust what the cycle collector trusts: each traced field of a live
-object is one count. A candidate release can start a collection, so an
+object is one count, held by the slot or by the value a load
+[took it into](#taken-slots). A candidate release can start a collection, so an
 uncounted pointer that a closed pair could leave dangling is already an error
 at that release. During a destruction drain the collector waits, and a closed
 pair only joins the drain's list.

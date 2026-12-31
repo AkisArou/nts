@@ -1031,6 +1031,44 @@ mod tests {
         );
     }
 
+    /// Guard: a take's slot may stay uncounted across a helper only while that
+    /// helper cannot start a cycle collection
+    /// ([`super::super::runtime::polls_no_collector`]). The call closure of
+    /// `runtime/c` answers which can, so a listed helper that starts giving
+    /// references back fails here by name.
+    #[test]
+    fn helpers_listed_as_polling_nothing_reach_no_collection() {
+        // The one path into a poll that is not one: it hands the slow release
+        // a string, which is no candidate and frees without a drain.
+        const RELEASES_ONLY_A_STRING: &[&str] = &["nts_str_retire"];
+        let (_, calls) = scan();
+        let mut callers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (caller, callees) in &calls {
+            for callee in callees {
+                callers.entry(callee).or_default().push(caller);
+            }
+        }
+        let mut reaching: BTreeSet<&str> = BTreeSet::new();
+        let mut work = vec!["nts_maybe_collect", "nts_collect_cycles", "nts_release"];
+        while let Some(name) = work.pop() {
+            if !RELEASES_ONLY_A_STRING.contains(&name) && reaching.insert(name) {
+                work.extend(callers.get(name).into_iter().flatten().copied());
+            }
+        }
+        assert!(
+            reaching.contains("nts_array_pop_ref") || reaching.contains("nts_map_delete"),
+            "the closure reaches a helper that gives a reference back"
+        );
+        let polling: Vec<&str> = super::super::runtime::helper_names()
+            .filter(|name| reaching.contains(name))
+            .filter(|name| super::super::runtime::polls_no_collector(name))
+            .collect();
+        assert!(
+            polling.is_empty(),
+            "these helpers are listed as starting no collection and can: {polling:?}"
+        );
+    }
+
     /// `nts_array_shape` writes the storage of whatever array it is handed,
     /// so it is exempt only while its callers hand it one they have just
     /// allocated: a third caller, which might hand it one a program holds,

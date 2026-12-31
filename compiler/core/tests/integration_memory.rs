@@ -52,5 +52,8 @@ mod region_sites;
 #[path = "table_write_borrows.rs"]
 mod table_write_borrows;
 
+#[path = "taken_slots.rs"]
+mod taken_slots;
+
 #[path = "written_storage.rs"]
 mod written_storage;

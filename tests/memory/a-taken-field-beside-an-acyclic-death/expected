@@ -1,0 +1,15 @@
+ideal 15
+allocated 9
+
+No cycle passes through a Box or its array of numbers, yet the box that dies at
+the first store gives a link up, and the drain that frees it ends by asking for
+a collection. The child's count and the box's are both given back after
+parent.child is overwritten, so that collection finds no slot that names what
+it does not count.
+
+Two operations above the control: the child gives back the overwritten slot's
+count, and the parent dies by a release of its own, where the control's two die
+as one closed pair. Nine allocations: two pairs, two boxes and three arrays.
+
+Operations are what this program's counted edges cost today. The case is about
+the collection in between, not about elision.

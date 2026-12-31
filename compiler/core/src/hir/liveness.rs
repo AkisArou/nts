@@ -110,6 +110,29 @@ impl Liveness {
         }
     }
 
+    /// Hold a value live from its definition to the block `until`, through
+    /// every way there, as a read in that block would.
+    pub(super) fn hold_until(
+        &mut self,
+        func: &Func,
+        incoming: &[Vec<(BlockId, Vec<ValueId>)>],
+        value: ValueId,
+        until: BlockId,
+    ) {
+        let mut pending = vec![until];
+        while let Some(at) = pending.pop() {
+            let index = at.0 as usize;
+            if func.blocks[index].ops.contains(&value) || !self.live_in[index].insert(value) {
+                continue;
+            }
+            self.available[index].insert(value);
+            for (from, _) in &incoming[index] {
+                self.live_out[from.0 as usize].insert(value);
+                pending.push(*from);
+            }
+        }
+    }
+
     /// Whether a value's last read is inside this block.
     ///
     /// True when it is available in the block — defined there, or arriving live

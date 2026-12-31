@@ -1,6 +1,6 @@
 //! Which layouts may test for a closed pair at a release, and what loses them
-//! the test: a slot whose reference is taken, a suspended frame, a writer the
-//! plan does not know. Each case is one source with one line changed.
+//! the test: a suspended frame, a writer the plan does not know. Each case is
+//! one source with one line changed.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use nts_core::hir::{self, closed_pairs::Test};
@@ -88,7 +88,7 @@ fn an_ordinary_pair_is_tested_from_either_member() {
 }
 
 #[test]
-fn a_field_whose_reference_is_taken_loses_its_layout_the_test() {
+fn a_field_whose_reference_is_taken_keeps_its_layout_the_test() {
     let detach = |store: &str| {
         format!(
             "{LINK}function detach(held: Link, slots: Link[], next: Link): number {{
@@ -110,8 +110,12 @@ export function work(n: number): number {{
         )
     };
     let (kept, taken) = (detach(""), detach("\n  parent.child = null;"));
+    // Wherever a test runs, the value that took the slot's reference holds it.
     assert_ne!(tests("kept", &kept, "child"), []);
-    assert_eq!(tests("taken", &taken, "child"), []);
+    assert_eq!(
+        tests("taken", &taken, "child"),
+        tests("kept", &kept, "child")
+    );
 }
 
 #[test]

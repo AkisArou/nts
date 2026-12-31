@@ -4903,6 +4903,27 @@ pub fn stores_nothing(name: &str) -> bool {
         || name == "nts_refused"
 }
 
+/// Helpers that put a reference they are handed into an array and give none
+/// back.
+const APPENDS_A_REFERENCE: &[&str] = &[
+    "nts_array_push_ref",
+    "nts_array_push_ref_in",
+    "nts_array_push_value",
+    "nts_array_push_value_in",
+    "nts_array_unshift_ref",
+    "nts_array_unshift_value",
+];
+
+/// Whether a helper is known to start no cycle collection: it releases nothing
+/// but a string, whose release never polls, and allocation polls nothing. An
+/// unlisted helper may. A region's calls are left out: closing one gives up
+/// what it kept.
+pub(super) fn polls_no_collector(name: &str) -> bool {
+    (stores_nothing(name) && !REGION_CALLS.contains(&name))
+        || matches!(memory_effect(name), Some(MemoryEffect::FreshAllocation))
+        || APPENDS_A_REFERENCE.contains(&name)
+}
+
 /// Helpers whose operands already have their native representation and whose
 /// execution cannot call an authored function or assign an authored binding.
 /// Allocation writes a fresh object, and the raise helpers write runtime

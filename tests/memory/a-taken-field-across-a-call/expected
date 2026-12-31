@@ -1,0 +1,14 @@
+ideal 10
+allocated 4
+
+The load of item.next takes the slot's reference, because the store of null
+overwrites the slot. The value is last read before the call, and the call gives
+the item up. The value keeps its count across the call: released at its last
+read, it would leave item.next naming a freed object, and a collection inside
+the callee would walk to it.
+
+The count only moves, so the case costs what its control costs. Four
+allocations: three items and the array.
+
+Operations are what this program's counted edges cost today. The case is about
+the collection in between, not about elision.

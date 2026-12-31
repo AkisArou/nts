@@ -206,23 +206,27 @@ fn a_loop_latch_forwards_captured_cells() {
 #[test]
 fn a_store_before_the_last_read_still_ends_the_borrow() {
     let prepared = counted_at("programs", "a-borrow-read-around-the-store-that-ends-it");
-    for (after, before, kept, copied) in [
-        // `beforeBranches`, `beforeLoop` and `beforeCarried` count fewer than
-        // they did (14, 10 and 9): an edge into a throw that ends the process
-        // gives nothing back (#1711). `beforeBranches`, `beforeLoop` and
+    let expected = [
+        // A throw that ends the process gives nothing back, in its block or on
+        // the edge into it. `beforeBranches`, `beforeLoop` and
         // `beforeThrow` take the slot's reference across `chain`, which
         // reaches no array element, rather than retaining what they read and
         // releasing what the store replaced (#1591).
-        ("afterBranches", "beforeBranches", 5, 11),
-        ("afterCall", "beforeCall", 2, 5),
+        ("afterBranches", "beforeBranches", 2, 8),
+        ("afterCall", "beforeCall", 1, 5),
         // `before`'s exit where `next.next` is null releases nothing: its
         // own test proves the reference null on that edge.
-        ("afterEarlyExit", "beforeEarlyExit", 4, 9),
-        ("afterLoop#whole", "beforeLoop#whole", 4, 6),
-        ("afterCarried#whole", "beforeCarried#whole", 3, 8),
-        ("afterThrow", "beforeThrow", 4, 7),
-    ] {
-        assert_eq!(counting_in(&prepared, after), kept, "{after}");
-        assert_eq!(counting_in(&prepared, before), copied, "{before}");
-    }
+        ("afterEarlyExit", "beforeEarlyExit", 3, 8),
+        ("afterLoop#whole", "beforeLoop#whole", 2, 6),
+        ("afterCarried#whole", "beforeCarried#whole", 2, 8),
+        ("afterThrow", "beforeThrow", 3, 6),
+    ];
+    let counted = expected.map(|(after, before, ..)| {
+        let (kept, copied) = (
+            counting_in(&prepared, after),
+            counting_in(&prepared, before),
+        );
+        (after, before, kept, copied)
+    });
+    assert_eq!(counted, expected);
 }

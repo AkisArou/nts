@@ -1,0 +1,12 @@
+ideal 11
+allocated 5
+
+The last read of the child is the null test, and the store that overwrites
+parent.child is in the block after it, behind a store that gives the other pair
+up. The value keeps its count into that block and to its store.
+
+The count only moves, so the case costs what its control costs. Five
+allocations: two pairs and the array.
+
+Operations are what this program's counted edges cost today. The case is about
+the collection in between, not about elision.

@@ -1,0 +1,14 @@
+ideal 16
+allocated 6
+
+The store that overwrites parent.child is not on every way out: when check
+throws, the slot is read again. So the load takes nothing, the slot keeps its
+own count, and the collection the handler's store may start finds every edge
+counted.
+
+Counted at the argument 1, where check throws: the case costs what its control
+costs, the overwrite never being reached. Six allocations: two pairs, the
+array and the error.
+
+Operations are what this program's counted edges cost today. The case is about
+the collection in between, not about elision.

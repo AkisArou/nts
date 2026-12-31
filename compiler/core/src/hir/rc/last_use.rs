@@ -464,6 +464,12 @@ pub(in crate::hir) fn reads_of(
     for operand in crate::hir::operands_of(kind) {
         held.extend(leaning.of(operand).iter().copied());
     }
+    // A store that ends a take reads what is held for it.
+    if let Holding::Settled { map, .. } = leaning.holding
+        && let Some(taken) = map.closings().held_until(op)
+    {
+        held.extend(leaning.of(taken).iter().copied());
+    }
     for value in held {
         read.push(value);
         read.extend(frame_names.get(&value).into_iter().flatten().copied());

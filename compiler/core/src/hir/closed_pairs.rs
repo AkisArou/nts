@@ -3,12 +3,12 @@
 //! The generated probe decides whether a particular cycle is closed from
 //! live counts and reciprocal fields. This plan only licenses the reads:
 //! the slots are ordinary owning slots, including while RC moves references.
+//! A slot whose reference a load took is one too wherever a probe can run: the
+//! value that took the count still holds it there (`own::taken_slots`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Callee, EntryUnwind, Func, HirType, Layout, OpKind, Program, ValueId, fields, own};
-
-type Slot = (super::PropertyKey, Option<super::TypeId>);
+use super::{Callee, EntryUnwind, Func, HirType, OpKind, Program, ValueId, fields, own};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Test {
@@ -41,9 +41,7 @@ type Writers = BTreeMap<(usize, usize), BTreeSet<usize>>;
 /// The writer evidence limits where a probe is worth emitting. It does not
 /// license any instance or claim that two stores ever run together.
 pub(super) struct Inputs {
-    layouts: fields::LayoutIndex,
     writes: Writers,
-    taken: BTreeSet<Slot>,
     /// Layouts the program allocates. No instance of another can be a member.
     made: BTreeSet<usize>,
     /// Suspended bodies: the runtime and a resumption name a frame, and write
@@ -99,56 +97,22 @@ impl Inputs {
             }
         }
         Some(Self {
-            layouts,
             writes,
-            taken: BTreeSet::new(),
             made,
             frames,
         })
     }
 
-    /// A taken slot can physically name a pointer after transferring its
-    /// count. Disqualify its whole layout, including outgoing slots the
-    /// ordinary destruction callback would read, through every storage alias.
-    pub(super) fn takes(&mut self, func: &Func, layouts: &[Layout], map: &own::Map) -> Option<()> {
-        for &id in func.blocks.iter().flat_map(|block| &block.ops) {
-            if map.of(id) != own::Ownership::Taken {
-                continue;
-            }
-            match func.value(id).kind {
-                OpKind::FieldGet { object, field } => {
-                    let at = self.layouts.of(&func.value(object).ty)?;
-                    self.taken
-                        .insert(storage(layouts[at].fields.get(field as usize)?));
-                }
-                OpKind::ArrayGet { .. } | OpKind::GlobalGet(_) => {}
-                _ => return None,
-            }
-        }
-        Some(())
-    }
-
-    pub(super) fn finish(self, layouts: &[Layout]) -> Plan {
-        let eligible: Vec<bool> = layouts
-            .iter()
-            .enumerate()
-            .map(|(at, layout)| {
-                self.made.contains(&at)
-                    && !self.frames.contains(&at)
-                    && layout
-                        .fields
-                        .iter()
-                        .all(|field| !self.taken.contains(&storage(field)))
-            })
-            .collect();
+    pub(super) fn finish(self) -> Plan {
+        let eligible = |at: usize| self.made.contains(&at) && !self.frames.contains(&at);
         let mut plan = Plan::default();
         for (&(layout, field), peers) in &self.writes {
-            if !eligible[layout] {
+            if !eligible(layout) {
                 continue;
             }
             let tests = plan.0.entry(layout).or_default();
             for &peer in peers {
-                if !eligible[peer] {
+                if !eligible(peer) {
                     continue;
                 }
                 if layout == peer {
@@ -311,11 +275,6 @@ fn add_test(tests: &mut Vec<Test>, test: Test) {
         tests.insert(at, test);
         tests.truncate(LIMIT);
     }
-}
-
-fn storage(field: &super::Field) -> Slot {
-    let (key, owner) = super::memory::field_storage(field);
-    (key.clone(), owner)
 }
 
 fn may_reach_object(ty: &HirType) -> bool {

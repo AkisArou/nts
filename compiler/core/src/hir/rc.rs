@@ -112,6 +112,8 @@
 pub(in crate::hir) mod last_use;
 
 use super::liveness;
+use super::memory::outcomes::Exit;
+use super::own::taken_slots::Quiet;
 use super::own::{self, Ownership};
 use super::{ArrayFill, BlockId, Func, HirType, Layout, ManagedType, Op, OpKind, Program, ValueId};
 
@@ -139,12 +141,14 @@ pub(super) fn insert_summarized(
     summaries: &own::Summaries,
 ) -> Result<Report, nts_diagnostics::Diagnostic> {
     let mut report = Report::default();
-    let mut pairs = super::closed_pairs::Inputs::of(program);
+    let pairs = super::closed_pairs::Inputs::of(program);
     let layouts = program.layouts.clone();
     // The *declared* type of each global, which is not the type of whatever is
     // stored into it -- see `load_slot`.
     let globals: Vec<HirType> = program.globals.iter().map(|held| held.ty.clone()).collect();
-    for func in &mut program.funcs {
+    let mut quiet = Quiet::default();
+    for at in callees_first(program) {
+        let func = &mut program.funcs[at];
         // A region's clone counts nothing: what it makes is the region's,
         // immortal, and everything else it only reads (`regions`).
         if super::regions::is_clone(&func.name) {
@@ -162,18 +166,59 @@ pub(super) fn insert_summarized(
                     globals: &globals,
                 },
                 summaries,
-                &mut pairs,
+                &quiet,
             )
             .map_err(|failure| failure.diagnostic(func))?
         };
+        quiet.record(func, summaries.exit);
         report.retains += one.retains;
         report.releases += one.releases;
         report.moves += one.moves;
         report.borrows += one.borrows;
         report.move_budget_exhaustions += one.move_budget_exhaustions;
     }
-    program.closed_pairs = pairs.map_or_else(Default::default, |pairs| pairs.finish(&layouts));
+    program.closed_pairs = pairs
+        .map(super::closed_pairs::Inputs::finish)
+        .unwrap_or_default();
     Ok(report)
+}
+
+/// The functions in an order that counts a callee before its callers, where no
+/// cycle of calls prevents it: whether a call can start a collection is read
+/// off the callee's own counts ([`Quiet`]).
+fn callees_first(program: &Program) -> Vec<usize> {
+    let index: rustc_hash::FxHashMap<&str, usize> = program
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(at, func)| (func.name.as_str(), at))
+        .collect();
+    let calls: Vec<Vec<usize>> = program
+        .funcs
+        .iter()
+        .map(|func| {
+            let mut callees: Vec<usize> = func
+                .blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .filter_map(|&op| match &func.value(op).kind {
+                    OpKind::Call {
+                        callee: super::Callee::Direct(name),
+                        ..
+                    } => index.get(name.as_str()).copied(),
+                    _ => None,
+                })
+                .collect();
+            callees.sort_unstable();
+            callees.dedup();
+            callees
+        })
+        .collect();
+    // Tarjan numbers a component after every component it reaches.
+    let component = super::strongly_connected(&calls);
+    let mut order: Vec<usize> = (0..program.funcs.len()).collect();
+    order.sort_by_key(|&at| component[at]);
+    order
 }
 
 /// A deterministic ordering, so one compiler on one input emits one program.
@@ -261,7 +306,7 @@ fn insert_into(
     func: &mut Func,
     declared: Declared<'_>,
     summaries: &own::Summaries,
-    pairs: &mut Option<super::closed_pairs::Inputs>,
+    quiet: &Quiet,
 ) -> Result<Report, liveness::Failure> {
     let layouts = declared.layouts;
     let mut report = Report::default();
@@ -274,22 +319,17 @@ fn insert_into(
         .collect();
     let stores = |callee: &super::Callee| summaries.stores_of(callee);
     let mut live = liveness::analyze_with(func, &stores)?;
-    let map = own::analyze(func, layouts, summaries, &mut live);
-    if let Some(inputs) = pairs
-        && inputs.takes(func, layouts, &map).is_none()
-    {
-        *pairs = None;
-    }
+    let map = own::analyze(func, layouts, summaries, quiet, &mut live);
     let grown = super::appended_results::consumed_left_sides(func);
     let arriving = last_use::arriving(func);
     let frame_names = last_use::frame_names(func, &stores)?;
-    // Which blocks end the process in a terminal call (`terminal_call` below).
+    // Which blocks end the process in a terminal call (`ends_the_program`).
     // Read before the blocks are taken out, because an edge asks it of the
     // block it lands in.
     let terminal: Vec<bool> = func
         .blocks
         .iter()
-        .map(|block| terminal_call(func, summaries, block).is_some())
+        .map(|block| ends_the_program(func, summaries.exit, block))
         .collect();
     let blocks = std::mem::take(&mut func.blocks);
     let mut rebuilt = Vec::with_capacity(blocks.len());
@@ -300,7 +340,7 @@ fn insert_into(
 
     for (index, block) in blocks.into_iter().enumerate() {
         let at = BlockId(u32::try_from(index).unwrap_or(0));
-        let terminal_call = terminal_call(func, summaries, &block);
+        let ends = terminal[index];
         let Counted {
             mut ops,
             moved,
@@ -319,33 +359,36 @@ fn insert_into(
             &mut report,
         );
 
-        let early = release_at_last_use(
-            func,
-            &Settled {
-                map: &map,
-                live: &live,
-                grown: &grown,
-            },
-            &Block {
-                at,
-                terminator: &block.terminator,
-                terminal_call,
-                moved: &moved,
-                repackaged: &repackaged,
-                arriving: &arriving,
-                frame_names: &frame_names,
-                layouts,
-            },
-            &mut ops,
-            &mut report,
-        );
+        let early = if ends {
+            rustc_hash::FxHashSet::default()
+        } else {
+            release_at_last_use(
+                func,
+                &Settled {
+                    map: &map,
+                    live: &live,
+                    grown: &grown,
+                },
+                &Block {
+                    at,
+                    terminator: &block.terminator,
+                    moved: &moved,
+                    repackaged: &repackaged,
+                    arriving: &arriving,
+                    frame_names: &frame_names,
+                    layouts,
+                },
+                &mut ops,
+                &mut report,
+            )
+        };
 
         let edges = edges_of(&block.terminator);
         let mut terminator = block.terminator.clone();
 
         // A terminal reporter reads its arguments before ending the process.
         // Counts still held there need no cleanup after that call.
-        if edges.is_empty() && terminal_call.is_none() {
+        if edges.is_empty() && !ends {
             // Leaving the function. What is returned is handed to the caller and
             // everything else is dropped -- and a value that is both is moved.
             let mut dying = ordered(func, layouts, &map, live.available(at));
@@ -357,6 +400,7 @@ fn insert_into(
                     && !matches!(map.of(*value), Ownership::Unowned)
                     // Nothing to give back. See `own::Map::null_in`.
                     && !here.is_some_and(|proven| proven.contains(value))
+                    && !map.closings().abandons(at, *value)
             });
             // Nothing is handed over where the caller holds the result on its
             // stack (`own::Summaries::returns_from_the_stack`): a count this
@@ -398,6 +442,7 @@ fn insert_into(
                     .filter(|value| {
                         !ends
                             && !live.live_in(successor).contains(value)
+                            && !map.closings().abandons(successor, *value)
                             && !moved.contains(value)
                             && !early.contains(value)
                             && !map.borrowed(*value)
@@ -542,7 +587,6 @@ fn only_erased(func: &Func, value: ValueId) -> bool {
 struct Block<'a> {
     at: BlockId,
     terminator: &'a super::Terminator,
-    terminal_call: Option<ValueId>,
     /// Values a store or a consuming call claimed the death of.
     moved: &'a rustc_hash::FxHashSet<ValueId>,
     /// Values an erasure took the reference of, with the erased value now
@@ -585,6 +629,7 @@ fn release_at_last_use(
                 && !map.borrowed(*value)
                 && !matches!(map.of(*value), Ownership::Unowned)
                 && !proven_null.is_some_and(|proven| proven.contains(value))
+                && !map.closings().abandons(at, *value)
         })
         .collect();
     if pending.is_empty() {
@@ -612,12 +657,17 @@ fn release_at_last_use(
             }
         }
     }
+    let stretches = map.closings().stretches(ops);
     let mut after: rustc_hash::FxHashMap<usize, Vec<ValueId>> = rustc_hash::FxHashMap::default();
     for (index, read) in last_use::last_uses(&mut leaning, block.frame_names, ops, &mut pending) {
-        after
-            .entry(last_use::released_after(func, ops, index))
-            .or_default()
-            .extend(read);
+        let index = last_use::released_after(func, ops, index);
+        for value in read {
+            let ty = &func.values[value.0 as usize].ty;
+            after
+                .entry(stretches.after(index, ty))
+                .or_default()
+                .push(value);
+        }
     }
     // What is left arrived live and is read nowhere here: dead on entry.
     let mut released: rustc_hash::FxHashSet<ValueId> = pending.iter().copied().collect();
@@ -629,9 +679,7 @@ fn release_at_last_use(
     }
     for (index, op) in std::mem::take(ops).into_iter().enumerate() {
         rebuilt.push(op);
-        if Some(op) != block.terminal_call
-            && let Some(mut dying) = after.remove(&index)
-        {
+        if let Some(mut dying) = after.remove(&index) {
             sort_releases(func, &mut dying);
             for value in dying {
                 released.insert(value);
@@ -643,21 +691,23 @@ fn release_at_last_use(
     released
 }
 
+/// Whether a block ends the process: its last op is a terminal call
+/// (`outcomes::Exit::terminates`), before `Unreachable`. Nothing runs after it,
+/// so no count is given back in it, nor on an edge into it.
+pub(super) fn ends_the_program(func: &Func, exit: Exit, block: &super::Block) -> bool {
+    matches!(block.terminator, super::Terminator::Unreachable)
+        && block
+            .ops
+            .last()
+            .is_some_and(|last| exit.terminates(&func.value(*last).kind))
+}
+
 /// The edges leaving a block, each with the arguments it carries.
 ///
 /// Arguments belong to an edge and not to the terminator: a branch's two arms
 /// pass different things, and where a value's reference goes depends on which
 /// arm runs. A `Branch` condition is a `bool` and so is never counted, which is
 /// why it does not appear here.
-/// The call a block ends the process with, where it does: its last op, a
-/// terminal call (`outcomes::Exit::terminates`), before `Unreachable`.
-fn terminal_call(func: &Func, summaries: &own::Summaries, block: &super::Block) -> Option<ValueId> {
-    block.ops.last().copied().filter(|id| {
-        matches!(block.terminator, super::Terminator::Unreachable)
-            && summaries.exit.terminates(&func.value(*id).kind)
-    })
-}
-
 fn edges_of(terminator: &super::Terminator) -> Vec<(BlockId, Vec<ValueId>)> {
     match terminator {
         super::Terminator::Jump { target, args } => vec![(*target, args.clone())],
@@ -677,6 +727,56 @@ fn edges_of(terminator: &super::Terminator) -> Vec<(BlockId, Vec<ValueId>)> {
     }
 }
 
+/// The old values of stores, by the store each is given back after: its own,
+/// or, inside a stretch where a slot names what it does not count, the store
+/// that ends it.
+struct Replaced(
+    rustc_hash::FxHashMap<usize, Vec<ValueId>>,
+    own::taken_slots::Stretches,
+);
+
+impl Replaced {
+    fn of(stretches: own::taken_slots::Stretches) -> Self {
+        Self(rustc_hash::FxHashMap::default(), stretches)
+    }
+
+    /// What is given back after the store at `at`, which replaced `previous`.
+    fn at(&mut self, func: &Func, at: usize, previous: Option<ValueId>) -> Vec<ValueId> {
+        if let Some(previous) = previous {
+            let after = self.1.after(at, &func.value(previous).ty);
+            self.0.entry(after).or_default().push(previous);
+        }
+        self.0.remove(&at).unwrap_or_default()
+    }
+}
+
+/// Count what an operation made.
+///
+/// The whole decision, read rather than made. `own::analyze` has already
+/// settled what every value in this function holds, and the four predicates
+/// that used to be consulted here -- each at its own site, each free to
+/// disagree with the others -- are one answer now.
+fn count_result(
+    func: &mut Func,
+    ops: &mut Vec<ValueId>,
+    value: ValueId,
+    holds: Ownership,
+    report: &mut Report,
+) {
+    match holds {
+        // Takes a reference of its own, here.
+        Ownership::Copied => retain(func, ops, value, report),
+        // Took one out of a slot instead of copying it, and the store that
+        // overwrote the slot gives nothing back.
+        Ownership::Taken => report.moves += 1,
+        // Holds none: something else keeps it alive for as long as it is
+        // used, so nothing releases this either.
+        Ownership::Borrowed => report.borrows += 1,
+        // Already holds one, or has no count to change.
+        Ownership::Produced | Ownership::Unowned => {}
+    }
+}
+
 /// One block's operations, with counting inserted around them.
 fn count_ops(
     func: &mut Func,
@@ -691,7 +791,8 @@ fn count_ops(
     let Settled { map, live, .. } = settled;
     // Read the original operations before rewriting them. A counted array
     // overwrite can replace its scalar index but still reads the same owners.
-    let reads = own::LastReads::of(func, original, terminator);
+    let reads = own::LastReads::of(func, original, terminator).closing(original, map.closings());
+    let mut replaced = Replaced::of(map.closings().stretches(original));
     let mut ops = Vec::with_capacity(original.len());
     let mut moved = rustc_hash::FxHashSet::default();
     let mut repackaged = rustc_hash::FxHashMap::default();
@@ -852,6 +953,9 @@ fn count_ops(
                 // the one that was left, and the answer came out 4 where node
                 // says 9.
                 && !map.borrowed(*stored)
+                // A value held for the store that ends its take keeps its
+                // count until there.
+                && !map.closings().holds(*stored)
                 && live.dies_in(at, *stored)
                 && transfers.take(func, layouts, &kind, *stored, &mut moved, report)
             {
@@ -860,7 +964,7 @@ fn count_ops(
                 retain(func, &mut ops, *stored, report);
             }
             ops.push(*value);
-            if let Some(previous) = previous {
+            for previous in replaced.at(func, index, previous) {
                 release(func, &mut ops, previous, report);
             }
             continue;
@@ -903,23 +1007,9 @@ fn count_ops(
             continue;
         }
 
-        // The whole decision, read rather than made. `own::analyze` has already
-        // settled what every value in this function holds, and the four
-        // predicates that used to be consulted here -- each at its own site,
-        // each free to disagree with the others -- are one answer now.
-        match map.of(*value) {
-            // Takes a reference of its own, here.
-            Ownership::Copied => retain(func, &mut ops, *value, report),
-            // Took one out of a slot instead of copying it, and the store that
-            // overwrote the slot gives nothing back.
-            Ownership::Taken => report.moves += 1,
-            // Holds none: something else keeps it alive for as long as it is
-            // used, so nothing releases this either.
-            Ownership::Borrowed => report.borrows += 1,
-            // Already holds one, or has no count to change.
-            Ownership::Produced | Ownership::Unowned => {}
-        }
+        count_result(func, &mut ops, *value, map.of(*value), report);
     }
+    debug_assert!(replaced.0.is_empty(), "a stretch ended at no store");
     Counted {
         ops,
         moved,

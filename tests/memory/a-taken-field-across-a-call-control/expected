@@ -1,0 +1,9 @@
+ideal 10
+allocated 4
+
+The slot is overwritten before the call, so no operation lies between the last
+read and the store, and a collection inside the callee finds item.next null.
+Four allocations: three items and the array.
+
+Operations are what this program's counted edges cost today. The case is about
+the collection in between, not about elision.

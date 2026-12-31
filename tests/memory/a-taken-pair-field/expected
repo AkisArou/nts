@@ -1,12 +1,17 @@
 ideal 11
 allocated 5
 candidates 3
-pair-deaths 0
+pair-deaths 2
 
 The load of parent.child takes the slot's reference, because a later store
-overwrites the slot. Between the two, the slot names the child without
-counting it. A pair test there would free a child its caller still holds, so
-the layout has no test in this program and every parent goes to the collector.
+overwrites the slot. The child's count and the first pair's are both given back
+after that store. Given back before it, the first would leave parent.child
+naming a child it does not count, and the pair test at the second would free a
+child its caller still holds.
+
+A taken slot names nothing uncounted where a test can run, so the layout keeps
+its test. The first pair is cut open and dies by counting; the second dies as a
+pair, which is the two objects of pair-deaths.
 
 Operations are what this program's counted edges cost today. The case is about
 which way each object dies, not about elision.
