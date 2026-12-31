@@ -1015,6 +1015,12 @@ impl FuncBuilder<'_> {
             // and `xs: T[] = []` is how a class declares a list.
             //
             // Last, so this can only decide what was previously refused.
+            //
+            // **A slot of `any` or `unknown` first.** It says what the array
+            // holds: values of any type. `f([])` for `f(v: any)` was refused as
+            // "an array literal that is not an array", because the slot's
+            // representation is all `contextual_type` answers with.
+            .or_else(|| self.array_of_anything(id))
             .or_else(|| self.contextual_type(id, 0))
             // **And where every source above is silent because there is nothing
             // to say**, which is what `never` means rather than a gap.

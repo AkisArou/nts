@@ -128,25 +128,7 @@ impl FuncBuilder<'_> {
                             Some(syntax::ARRAY_BINDING_PATTERN | syntax::OBJECT_BINDING_PATTERN)
                         ) =>
                 {
-                    // **The same derivation module scope uses**, rather than
-                    // a shorter one spelled out again here.
-                    //
-                    // This was `type_of(name).or_else(|| evolved_type(name))`,
-                    // which is what `settled_declaration_type` was before its
-                    // own first bug: `var xs = []` types the declaration
-                    // `never[]`, and a `Some` means the `or_else` beside it
-                    // never runs. So the settled type the writes had already
-                    // proven was never consulted, and
-                    //
-                    //     function f() { var xs = []; xs[0] = 7; xs[1] = 8; }
-                    //
-                    // refused *an empty array of unrepresentable type* where
-                    // the module-scope spelling of the identical program
-                    // lowered and ran. Found by writing the same construct
-                    // twice, once in each placement, and diffing the verdicts.
-                    let declared = settled_declaration_type(self, name)
-                        .ok_or_else(|| self.unrepresentable(declaration, "an empty array"))?;
-                    self.lower_empty_array(initializer, declared)?
+                    self.lower_declared_empty_array(initializer, name, declaration)?
                 }
                 // **At the annotation, the way module scope has always done it.**
                 // `lower_module_binding` lowers a deferred initializer
@@ -256,6 +238,40 @@ impl FuncBuilder<'_> {
             self.mark_initialized(declaration, symbol.0);
         }
         Ok(())
+    }
+
+    /// `const xs: T[] = []`, whose declaration says what the literal cannot.
+    fn lower_declared_empty_array(
+        &mut self,
+        initializer: NodeId,
+        name: NodeId,
+        declaration: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        // **The same derivation module scope uses**, rather than
+        // a shorter one spelled out again here.
+        //
+        // This was `type_of(name).or_else(|| evolved_type(name))`,
+        // which is what `settled_declaration_type` was before its
+        // own first bug: `var xs = []` types the declaration
+        // `never[]`, and a `Some` means the `or_else` beside it
+        // never runs. So the settled type the writes had already
+        // proven was never consulted, and
+        //
+        //     function f() { var xs = []; xs[0] = 7; xs[1] = 8; }
+        //
+        // refused *an empty array of unrepresentable type* where
+        // the module-scope spelling of the identical program
+        // lowered and ran. Found by writing the same construct
+        // twice, once in each placement, and diffing the verdicts.
+        let declared = settled_declaration_type(self, name)
+            .ok_or_else(|| self.unrepresentable(declaration, "an empty array"))?;
+        // `const slot: any = []`: the slot's representation is no
+        // array, and its type says what the array holds.
+        let declared = match declared {
+            HirType::Erased => self.array_of_anything(initializer).unwrap_or(declared),
+            _ => declared,
+        };
+        self.lower_empty_array(initializer, declared)
     }
 
     fn bind_local_pattern(

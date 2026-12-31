@@ -10,6 +10,7 @@ use super::{
     dead_zone_reads, declares_a_class, dynamic_import_target, imports_dynamically, initialization,
     is_declaration_file, rejects_its_options, spell, syntax,
 };
+use crate::hir::unset_bindings::Stale;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Whether a class declaration has a `static` field to initialize at evaluation.
@@ -932,7 +933,22 @@ pub(super) struct StatementCut {
 
 impl StatementCut {
     pub(super) fn report(&self, lowered: &mut Lowered, diagnostic: Diagnostic, calls: &[String]) {
-        lowered.stale_globals.extend(self.assigned.iter().copied());
+        for &global in &self.assigned {
+            // The earliest skipped statement is where the binding goes stale. A
+            // binding that evaluation lost some other way is stale throughout.
+            let stale = lowered
+                .stale_globals
+                .entry(global)
+                .or_insert_with(|| Stale {
+                    reason: diagnostic.message.clone(),
+                    from: Some(self.location),
+                });
+            if let Some(from) = stale.from
+                && (from.file != self.location.file || self.location.span.start < from.span.start)
+            {
+                stale.from = (from.file == self.location.file).then_some(self.location);
+            }
+        }
         lowered.diagnostics.push(diagnostic);
         let reassigned: Vec<String> = self
             .assigned

@@ -14,7 +14,8 @@
 // through its iterator, so this no longer stops at *"a rest element over a value that is not an
 // array"* -- it gets as far as **"an array of Erased where an array of Float is wanted"**, which is
 // this fixture's own subject: an untyped tail passed where a `number[]` is wanted. The artefact
-// still segfaults for the reason the header gives, so the category is unchanged.
+// stopped at a segmentation fault then. Since #1955 it stops by name where it reads `f`, whose
+// assignment is the refused statement.
 
 function lengthOf(xs: number[]): number {
   return xs.length;

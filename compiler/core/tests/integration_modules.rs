@@ -55,5 +55,8 @@ mod settled_globals;
 #[path = "test_scratch.rs"]
 mod test_scratch;
 
+#[path = "unset_bindings.rs"]
+mod unset_bindings;
+
 #[path = "../../test-support/self_test.rs"]
 mod self_test;

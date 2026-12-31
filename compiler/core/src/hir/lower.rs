@@ -547,7 +547,10 @@ pub struct Lowered {
     /// readers. A static initializer does not save one -- `export let actual =
     /// 0` reassigned by a cut `try { actual = early(3) } catch { actual = 7 }`
     /// answered 0 where node answers 3.
-    pub stale_globals: rustc_hash::FxHashSet<u32>,
+    pub stale_globals: rustc_hash::FxHashMap<u32, super::unset_bindings::Stale>,
+    /// The files of the program's entry modules: those nothing imports, or the
+    /// ones the project names.
+    pub(super) entry_sources: rustc_hash::FxHashSet<nts_diagnostics::SourceId>,
     /// Literal-null slots and whether an export needs their storage. A raw
     /// read of one may have the representation of the null at its use.
     pub(super) null_globals: rustc_hash::FxHashMap<u32, bool>,

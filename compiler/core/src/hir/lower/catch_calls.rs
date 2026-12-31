@@ -105,6 +105,16 @@ pub(in crate::hir) fn has_raising_checks(lowered: &Lowered) -> bool {
         .any(|sites| sites.values().any(Option::is_some))
 }
 
+/// Whether a source catch owns the call `value` of `func`, so that losing its
+/// callee stops the call rather than refusing the function ([`stop_missing`]).
+pub(in crate::hir) fn owns(lowered: &Lowered, func: &str, value: ValueId) -> bool {
+    lowered
+        .arrivals
+        .catch_calls
+        .get(func)
+        .is_some_and(|sites| sites.contains_key(&value))
+}
+
 /// A missing direct dependency in a catch is a terminal call-site refusal.
 /// Process the first one in each block and remove newly unreachable tails
 /// before the ordinary cascade inspects them.

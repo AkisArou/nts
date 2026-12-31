@@ -220,6 +220,23 @@ impl<'s> FuncBuilder<'s> {
         Ok(found)
     }
 
+    /// An array of values of any type, where `any` or `unknown` is what the
+    /// array literal `id` is written for.
+    ///
+    /// Asked of the checker's type: a union no single layout holds is erased
+    /// too, and `string[] | number[]` does not take an array of anything.
+    pub(super) fn array_of_anything(&self, id: NodeId) -> Option<HirType> {
+        let destinations = self.destinations(id, 0);
+        let [slot] = destinations.as_slice() else {
+            return None;
+        };
+        matches!(
+            self.snapshot.types.get(slot.0 as usize).map(|r| &r.kind),
+            Some(TypeKind::Any | TypeKind::Unknown)
+        )
+        .then(|| HirType::Managed(ManagedType::Array(Box::new(HirType::Erased))))
+    }
+
     fn contextual_tuple_literal(
         &mut self,
         literal: NodeId,

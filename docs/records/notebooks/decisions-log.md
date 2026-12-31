@@ -9,6 +9,20 @@ is in [the records](..).
 
 Dates are 2026.
 
+## A refused statement at module scope (12-31)
+
+For #1955, the coordinator approved what a program does after a module
+statement is refused. The statement is skipped. No function that reads a
+binding it would have assigned is compiled, followed through every binding
+that is lost in turn. An executable's own module statement that reads one for
+an effect stops the program there, with the refusal's words. An imported
+module, a library or an addon goes on without its statement: stopping there
+would end every program that imports `node:process`, whose last statement
+reads the `process` its refused constructor never made. Stopping at the
+refused statement itself was rejected, because 77 of `tests/programs` have one
+and run usefully past it.
+[Boundaries](../../language/boundaries.md#a-refused-statement-at-module-scope)
+
 ## Read-only builtin objects (12-29)
 
 For #1861 and #1490, the coordinator approved extending the compiler's builtin

@@ -45,6 +45,40 @@ all stops by name.
 
 Every other function is compiled and reported whether or not something calls it.
 
+## A refused statement at module scope
+
+A refused function takes its callers with it. A module's statements are
+independent, so evaluation loses only the ones that need what was refused, and
+each is reported where it stands. Skipping one does not stop the program:
+modules whose exports work would otherwise be lost to a statement they never
+need.
+
+A skipped statement leaves the bindings it would have assigned **unset**, from
+that statement on. No read of an unset binding is ever compiled, so a program
+never runs on a value nothing computed:
+
+- **A function that reads one is refused**, and so is what calls it. Where that
+  costs evaluation another assignment, such as a `const` holding the function,
+  that binding is unset too, and the rule applies to it in turn.
+- **A module statement that reads one** and only assigns bindings is skipped,
+  and they are unset in turn. What fills an object while it is made is part of
+  making it, so `const o = { a: total }` leaves `o` unset, never half made. A
+  store after the making, such as `o.a = total`, is a statement of its own.
+- **A module statement that reads one for an effect**, such as
+  `console.log(total)`, stops the program at the read, with the refusal that
+  left the binding unset: `nts: refused at run time: reading ...`. So does one
+  whose control flow the read decides. This holds in an executable's entry
+  modules, whose evaluation is what the program is for.
+
+A statement of an imported module, or of a library or an addon, does not stop
+the program that uses it: the statement is skipped, and only the compiler's
+report says so. So is a call to a refused function, in any module.
+
+An object given a refused function while it is made is kept, because a table of
+functions is useful without one of them: `const api = { f, g }` with `g`
+refused still answers `api.f()`. Calling the refused one is a gap: it does not
+stop by name yet.
+
 ## The object model
 
 Most of what nts refuses today follows from how an object is represented. Each
@@ -199,6 +233,10 @@ a boundary:
 
 ## Decisions
 
+- A program stops by name where it reads a module binding whose assignment was
+  refused, not at the refused statement; an imported module, a library or an
+  addon goes on without the statement (12-31,
+  [log](../records/notebooks/decisions-log.md#a-refused-statement-at-module-scope-12-31)).
 - There are three permanent boundaries, and nothing else is one: code made
   from text while the program runs, changing an existing object's prototype,
   and sloppy mode, `with` included. Everything else JavaScript defines is in

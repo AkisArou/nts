@@ -61,6 +61,7 @@ pub mod globals;
 mod separate_copies;
 mod widened_arrays;
 use global_stores::{StoreDuty, drop_unread_global_stores};
+use unset_bindings::{Stale, Unset};
 pub mod guards;
 pub mod holes;
 pub mod instantiate;
@@ -97,6 +98,7 @@ pub mod tags;
 pub mod templates;
 pub mod unerase;
 mod unmade_classes;
+pub mod unset_bindings;
 pub mod validation;
 pub mod written_roots;
 pub mod written_scalar;
@@ -7407,14 +7409,16 @@ fn materialize_null_globals(lowered: &mut lower::Lowered) {
         return;
     }
     loop {
-        let unwritten = unwritten_globals(lowered);
+        let unset = Unset::of(lowered, &rustc_hash::FxHashSet::default());
         let has_unwritten_read = lowered.program.funcs.iter().any(|func| {
             func.blocks
                 .iter()
                 .flat_map(|block| &block.ops)
-                .any(|&value| {
-                    matches!(func.value(value).kind, OpKind::GlobalGet(global)
-                    if lowered.null_globals.contains_key(&global) && unwritten.contains(&global))
+                .map(|&value| func.value(value))
+                .any(|op| {
+                    matches!(op.kind, OpKind::GlobalGet(global)
+                    if lowered.null_globals.contains_key(&global)
+                        && unset.reads(&func.name, global, &op.origin))
                 })
         });
         if !has_unwritten_read {
@@ -7491,12 +7495,11 @@ fn unwritten_globals(lowered: &lower::Lowered) -> rustc_hash::FxHashSet<u32> {
         .filter(|at| !written.contains(at))
         // And every global a skipped statement would have assigned, written
         // elsewhere or not: see `Lowered::stale_globals`.
-        .chain(lowered.stale_globals.iter().copied())
+        .chain(lowered.stale_globals.keys().copied())
         .collect()
 }
 
 fn drop_readers_of_unwritten_globals(lowered: &mut lower::Lowered) {
-    let settle = |lowered: &mut lower::Lowered| drop_callers_of_refused(lowered);
     // What the surviving initializer actually assigns, rather than whether
     // there is one at all.
     //
@@ -7516,38 +7519,60 @@ fn drop_readers_of_unwritten_globals(lowered: &mut lower::Lowered) {
     // writes its globals as `module#init` writes the eager ones. Asked of
     // `module#init` only, every read of a lazy module's `const` was refused as a
     // read of a global nothing writes.
-    // **Module evaluation's own reads first**, cut with their statements: a
-    // statement reading a binding evaluation does not assign runs on its zero,
-    // and `const label = made.label` after a cut `const made = make()` was a
-    // SIGSEGV while the module loaded. Each round cuts what reads the last
-    // round's losses; it ends when the initializer holds no such read, or when
-    // one decides control flow and `excise_from_initializer` declines -- and
-    // then the reader loop below refuses module evaluation whole, loudly.
-    let unwritten = loop {
-        let unwritten = unwritten_globals(lowered);
-        let reads = lowered.program.funcs.iter().find(|func| func.name == lower::MODULE_INIT).is_some_and(|init| {
-            init.blocks.iter().flat_map(|block| block.ops.iter()).any(|value| {
-                matches!(init.values[value.0 as usize].kind, OpKind::GlobalGet(global) if unwritten.contains(&global))
-            })
-        });
+    //
+    // **Until no read of an unset binding is left.** Refusing a reader can lose
+    // evaluation another assignment, so `all_unset` follows that first, and the
+    // passes below normally run once on its answer.
+    let mut unset = rustc_hash::FxHashSet::default();
+    loop {
+        unset.extend(unset_bindings::all_unset(lowered));
+        cut_reads_in_evaluation(lowered, &unset);
+        unset.extend(unwritten_globals(lowered));
+        refuse_readers(lowered, &unset);
+        // A function dropped here may have been the only caller of another,
+        // which `drop_callers_of_refused` settles -- and it runs whether or not
+        // anything was dropped.
+        drop_callers_of_refused(lowered);
+        if unwritten_globals(lowered).is_subset(&unset) {
+            return;
+        }
+    }
+}
+
+/// Module evaluation's own reads, cut with their statements: a statement
+/// reading a binding evaluation does not assign runs on its zero, and `const
+/// label = made.label` after a cut `const made = make()` was a SIGSEGV while the
+/// module loaded. Each round cuts what reads the last round's losses; it ends
+/// when the initializer holds no such read, or when one decides control flow
+/// and `excise_from_initializer` declines -- and then [`refuse_readers`] refuses
+/// module evaluation whole, loudly.
+fn cut_reads_in_evaluation(lowered: &mut lower::Lowered, more: &rustc_hash::FxHashSet<u32>) {
+    loop {
+        let unset = Unset::of(lowered, more);
+        let reads = !unset.is_empty()
+            && lowered
+                .program
+                .funcs
+                .iter()
+                .find(|func| func.name == lower::MODULE_INIT)
+                .is_some_and(|init| unset.read_in(init).is_some());
         if !reads {
-            break unwritten;
+            return;
         }
         let present = present_names(lowered);
         let uncallable = uncallable_closures(lowered, &present);
-        if !excise_from_initializer(lowered, &present, &uncallable, &unwritten) {
-            break unwritten;
+        if !excise_from_initializer(lowered, &present, &uncallable, &unset) {
+            return;
         }
-    };
-    if unwritten.is_empty() {
-        settle(lowered);
+    }
+}
+
+/// Refuse every function that reads a binding evaluation does not assign.
+fn refuse_readers(lowered: &mut lower::Lowered, more: &rustc_hash::FxHashSet<u32>) {
+    let unset = Unset::of(lowered, more);
+    if unset.is_empty() {
         return;
     }
-
-    // One pass, not a fixed point: refusing a reader creates no new readers,
-    // because what makes a global unwritten is the module initializer being
-    // absent and that does not change here. The transitive half is a matter of
-    // *calls*, which `drop_callers_of_refused` settles below.
     let mut refused = Vec::new();
     for func in &lowered.program.funcs {
         // Module evaluation included: its own reads were cut with their
@@ -7559,23 +7584,11 @@ fn drop_readers_of_unwritten_globals(lowered: &mut lower::Lowered) {
         // Over the ops the blocks still hold, as `drop_callers_of_refused`
         // scans: an excised read stays in `func.values` and is in no block, so
         // it cannot run.
-        let read = func
-            .blocks
-            .iter()
-            .flat_map(|block| block.ops.iter())
-            .find_map(|value| {
-                let op = &func.values[value.0 as usize];
-                match op.kind {
-                    OpKind::GlobalGet(at) if unwritten.contains(&at) => {
-                        Some((at, op.origin.clone()))
-                    }
-                    _ => None,
-                }
-            });
-        if let Some((at, origin)) = read {
+        if let Some((at, origin)) = unset.read_in(func) {
             refused.push((func.name.clone(), at, origin));
         }
     }
+    let mut gone = rustc_hash::FxHashSet::default();
     for (name, at, origin) in refused {
         let global = &lowered.program.globals[at as usize];
         // **"See the refusal above that says which" was a claim about the output,
@@ -7597,7 +7610,7 @@ fn drop_readers_of_unwritten_globals(lowered: &mut lower::Lowered) {
         //
         // Zero occurrences across `runtime/node` and `runtime/web-platform`, so the
         // population is the shape React found and whatever shares it.
-        let why = if lowered.stale_globals.contains(&at) {
+        let why = if lowered.stale_globals.contains_key(&at) {
             format!(
                 "it reads `{}`, which a module statement evaluation skips would have assigned",
                 global.name
@@ -7622,12 +7635,12 @@ fn drop_readers_of_unwritten_globals(lowered: &mut lower::Lowered) {
             .program
             .uncompiled
             .push(crate::hir::Uncompiled::refused(name.clone(), why));
-        lowered.program.funcs.retain(|func| func.name != name);
+        gone.insert(name);
     }
-    // A function dropped here may have been the only caller of another, which
-    // `drop_callers_of_refused` settles -- and it runs whether or not anything
-    // was dropped, which is why the two early returns above call it too.
-    drop_callers_of_refused(lowered);
+    lowered
+        .program
+        .funcs
+        .retain(|func| !gone.contains(&func.name));
 }
 
 /// Everything that has to happen to a freshly lowered program before any
@@ -8466,7 +8479,7 @@ fn doomed_values(
     present: &rustc_hash::FxHashSet<String>,
     uncallable: &rustc_hash::FxHashMap<TypeId, String>,
     (unwritten, fields): (
-        &rustc_hash::FxHashSet<u32>,
+        &Unset,
         (&interface_access::Plan, &rustc_hash::FxHashMap<u32, String>),
     ),
     global_names: &[String],
@@ -8512,7 +8525,9 @@ fn doomed_values(
                 .map(str::to_owned),
         };
         let cause = match op.kind {
-            OpKind::GlobalGet(global) if unwritten.contains(&global) => Some(read(global)),
+            OpKind::GlobalGet(global) if unwritten.reads(&func.name, global, &op.origin) => {
+                Some(read(global))
+            }
             _ => absent.map(Doom::Calls),
         };
         if let Some(cause) = cause {
@@ -8537,37 +8552,23 @@ fn doomed_values(
                 grew = true;
             }
         }
-        // **And the object a doomed constructor would have built.** The rule
-        // above leaves a seed's arguments standing, and for a constructor call
-        // its first is the allocation it was to fill: `const held = new
-        // Holder(refused)` kept `held = ObjectNew` and lost only the call, so
-        // the global held an object no constructor wrote -- `held.callback(1)`
-        // read a null callback and the program died of SIGSEGV. Doomed with
-        // its constructor, the store is cut and `held` is a stale global whose
-        // readers are refused. Re-derived from Codex 3e0d29f34.
-        for (index, op) in func.values.iter().enumerate() {
-            let OpKind::Call {
-                callee: Callee::Direct(name),
-                args,
-                ..
-            } = &op.kind
-            else {
-                continue;
-            };
-            let Some(&receiver) = args.first() else {
-                continue;
-            };
-            let Some(cause) = doomed.get(&ValueId(u32::try_from(index).unwrap_or(u32::MAX))) else {
-                continue;
-            };
-            if name.ends_with("#constructor")
-                && !doomed.contains_key(&receiver)
-                && matches!(
-                    func.values[receiver.0 as usize].kind,
-                    OpKind::ObjectNew { .. }
-                )
+        // **And the object a doomed store or constructor would have filled.**
+        // The rule above leaves a seed's arguments standing, and for a
+        // constructor call its first is the allocation it was to fill: `const
+        // held = new Holder(refused)` kept `held = ObjectNew` and lost only the
+        // call, so the global held an object no constructor wrote --
+        // `held.callback(1)` read a null callback and the program died of
+        // SIGSEGV. Doomed with what was to fill it, the store is cut and `held`
+        // is a stale global whose readers are refused. (Re-derived from Codex
+        // 3e0d29f34; a literal's own stores since #1955.)
+        for value in (0..func.values.len()).map(|at| ValueId(u32::try_from(at).unwrap_or(u32::MAX)))
+        {
+            if let Some(cause) = doomed.get(&value).cloned()
+                && let Some(made) =
+                    unset_bindings::unmakes(func, value, |at| doomed.contains_key(&at))
+                && !doomed.contains_key(&made)
             {
-                doomed.insert(receiver, cause.clone());
+                doomed.insert(made, cause);
                 grew = true;
             }
         }
@@ -8615,12 +8616,14 @@ fn doomed_values(
 /// second list is what was missing -- the report used to be per global, so a
 /// statement whose value nothing stores was cut in silence.
 struct Cuts {
+    /// The lost values those assignments speak for.
+    covered: rustc_hash::FxHashSet<ValueId>,
     /// A global that loses its assignment: which one, why, and where the
     /// assignment was written.
     globals: Vec<(u32, Doom, nts_semantic_schema::Origin)>,
     /// A statement whose value nothing stores: why, which additional call was
     /// removed, and where.
-    statements: Vec<(Doom, Option<String>, nts_semantic_schema::Origin)>,
+    statements: Vec<(Doom, Option<String>, ValueId)>,
 }
 
 fn cuts_to_report(func: &Func, doomed: &rustc_hash::FxHashMap<ValueId, Doom>) -> Cuts {
@@ -8734,11 +8737,12 @@ fn cuts_to_report(func: &Func, doomed: &rustc_hash::FxHashMap<ValueId, Doom>) ->
                     }
                     _ => None,
                 };
-                dropped.push((cause.clone(), additional_call, op.origin.clone()));
+                dropped.push((cause.clone(), additional_call, *value));
             }
         }
     }
     Cuts {
+        covered,
         globals: lost,
         statements: dropped,
     }
@@ -8748,7 +8752,7 @@ fn excise_from_initializer(
     lowered: &mut lower::Lowered,
     present: &rustc_hash::FxHashSet<String>,
     uncallable: &rustc_hash::FxHashMap<TypeId, String>,
-    unwritten: &rustc_hash::FxHashSet<u32>,
+    unwritten: &Unset,
 ) -> bool {
     let global_names: Vec<String> = lowered
         .program
@@ -8765,13 +8769,14 @@ fn excise_from_initializer(
         funcs,
         interface_access,
         ..
-    } = &mut lowered.program;
-    let Some(func) = funcs
-        .iter_mut()
-        .find(|func| func.name == lower::MODULE_INIT)
+    } = &lowered.program;
+    let Some(at) = funcs
+        .iter()
+        .position(|func| func.name == lower::MODULE_INIT)
     else {
         return false;
     };
+    let func = &funcs[at];
 
     // Forward from every call to something that is no longer defined: an op
     // that reads a doomed value is doomed, to a fixpoint. The call's own
@@ -8791,57 +8796,169 @@ fn excise_from_initializer(
     // Control flow is the one thing this cannot cut. A terminator reading a
     // doomed value, or a block parameter carrying one, is a statement whose
     // *shape* depends on the refusal rather than only its value.
-    // **Why it could not be cut, at the line that stopped it.**
-    //
-    // This used to `return false` three times in silence, and the caller then
-    // drops the whole initializer -- so every deferred global goes unwritten
-    // and every function reading one cascades. In `http` that is nearly the
-    // module: `no function of that name was compiled` for `createServer`, and
-    // the refusal it points at is `unicodeEscape reads SHORT_ESCAPES, whose
-    // initializer was not compiled -- see the refusal above that says which`,
-    // where **there is no refusal above**. Two of fourteen modules lose their
-    // initializer this way and neither said so.
-    //
-    // A whole-program consequence with no diagnostic is the shape record 0271
-    // is about. This does not fix it -- cutting a statement whose *shape*
-    // depends on a refusal is a different piece of work -- but it names the
-    // statement that costs a module its surface, which is what anyone fixing it
-    // has to find first.
-    let mut blame = |func: &Func, value: ValueId, what: &str| {
-        let origin = func.values[value.0 as usize].origin.clone();
-        let depends = match doomed.get(&value) {
-            Some(Doom::Calls(callee)) => format!("depends on `{callee}`, which was refused above"),
-            Some(cause @ Doom::Reads(_)) => cause.because(),
-            None => "depends on a refused call".to_owned(),
-        };
-        // The drop that follows is the cut (`drop_callers_of_refused`).
-        lowered.diagnostics.push(nts_diagnostics::Diagnostic::error(
-            "NTS1003",
-            format!(
-                "module evaluation was dropped whole rather than cut here: this \
-                 statement's {what} {depends}, so cutting it would change the shape of \
-                 the evaluation rather than its value -- every module-scope binding is \
-                 left unwritten and every function reading one is refused with it"
-            ),
-            origin.location,
-        ));
-    };
     if let Some((value, what)) = uncuttable(func, &doomed) {
-        blame(func, value, what);
-        return false;
+        let stopped = stop_where_it_decides(lowered, at, &doomed, value);
+        if !stopped {
+            blame_the_uncuttable(lowered, at, &doomed, value, what);
+        }
+        return stopped;
     }
 
     let cuts = cuts_to_report(func, &doomed);
+    // Before the stops, whose words name the refusal behind each binding.
+    record_lost(lowered, &cuts);
+    let func = &lowered.program.funcs[at];
+    let stops = unset_bindings::stops(lowered, func, &doomed, &cuts.covered);
+    let messages: Vec<String> = stops
+        .reads
+        .iter()
+        .map(|(_, global)| unset_bindings::message(lowered, *global))
+        .collect();
+    let func = &mut lowered.program.funcs[at];
+    for ((read, _), message) in stops.reads.iter().zip(messages) {
+        unset_bindings::stop_before(func, *read, message);
+    }
     if !cut(func, &doomed) {
         return false;
     }
+    report_cuts(lowered, at, cuts, &stops);
+    true
+}
 
+/// End module evaluation by name at the reads of unset bindings that `value`,
+/// which decides control flow, rests on. Answers whether there was one the
+/// program may stop at ([`unset_bindings::deciding`]).
+fn stop_where_it_decides(
+    lowered: &mut lower::Lowered,
+    at: usize,
+    doomed: &rustc_hash::FxHashMap<ValueId, Doom>,
+    value: ValueId,
+) -> bool {
+    let reads = unset_bindings::deciding(lowered, &lowered.program.funcs[at], doomed, value);
+    if reads.is_empty() {
+        return false;
+    }
+    for (read, global) in reads {
+        let message = unset_bindings::message(lowered, global);
+        let location = lowered.program.funcs[at].value(read).origin.location;
+        if unset_bindings::stop_at(&mut lowered.program.funcs[at], read, message) {
+            let because = doomed.get(&read).map(Doom::because).unwrap_or_default();
+            lowered.cut_module_evaluation(dropped_statement(&because, true, "", location));
+        }
+    }
+    lower::catch_calls::prune_unreachable(lowered);
+    true
+}
+
+/// The report of a module-scope statement evaluation loses: what the program
+/// does where it stood, and why.
+fn dropped_statement(
+    because: &str,
+    stops: bool,
+    more: &str,
+    location: nts_diagnostics::Location,
+) -> nts_diagnostics::Diagnostic {
+    let after = if stops {
+        "the program this builds stops here by name when it runs"
+    } else {
+        "the rest of the module's evaluation still runs, so the program this builds does less \
+         than its source says"
+    };
+    nts_diagnostics::Diagnostic::error(
+        "NTS1003",
+        format!("this module-scope statement was dropped because it {because}; {after}{more}"),
+        location,
+    )
+}
+
+/// **Why it could not be cut, at the line that stopped it.**
+///
+/// This used to be three silent `return false`s, and the caller then drops the
+/// whole initializer -- so every deferred global goes unwritten and every
+/// function reading one cascades. In `http` that is nearly the module: `no
+/// function of that name was compiled` for `createServer`, and the refusal it
+/// points at is `unicodeEscape reads SHORT_ESCAPES, whose initializer was not
+/// compiled -- see the refusal above that says which`, where **there is no
+/// refusal above**. Two of fourteen modules lose their initializer this way and
+/// neither said so.
+///
+/// A whole-program consequence with no diagnostic is the shape record 0271 is
+/// about. This names the statement that costs a module its surface, which is
+/// what anyone fixing it has to find first.
+fn blame_the_uncuttable(
+    lowered: &mut lower::Lowered,
+    at: usize,
+    doomed: &rustc_hash::FxHashMap<ValueId, Doom>,
+    value: ValueId,
+    what: &str,
+) {
+    let location = lowered.program.funcs[at].value(value).origin.location;
+    let depends = match doomed.get(&value) {
+        Some(Doom::Calls(callee)) => format!("depends on `{callee}`, which was refused above"),
+        Some(cause @ Doom::Reads(_)) => cause.because(),
+        None => "depends on a refused call".to_owned(),
+    };
+    // The drop that follows is the cut (`drop_callers_of_refused`).
+    lowered.diagnostics.push(nts_diagnostics::Diagnostic::error(
+        "NTS1003",
+        format!(
+            "module evaluation was dropped whole rather than cut here: this \
+             statement's {what} {depends}, so cutting it would change the shape of \
+             the evaluation rather than its value -- every module-scope binding is \
+             left unwritten and every function reading one is refused with it"
+        ),
+        location,
+    ));
+}
+
+/// The refusal behind `cause`, for the program to name when it stops at what
+/// the cut left unset. `named` is every global by its name.
+fn refusal_behind(
+    lowered: &lower::Lowered,
+    named: &rustc_hash::FxHashMap<String, u32>,
+    cause: &Doom,
+) -> String {
+    match cause {
+        Doom::Calls(callee) => format!(
+            "it calls `{callee}`, {}",
+            why_a_callee_is_missing(&lowered.program, callee)
+        ),
+        Doom::Reads(name) => named
+            .get(name)
+            .and_then(|global| lowered.stale_globals.get(global))
+            .map_or_else(
+                || format!("it {}", cause.because()),
+                |stale| stale.reason.clone(),
+            ),
+    }
+}
+
+/// Record the bindings an excision leaves stale, with the refusal behind each.
+///
+/// A store cut out of evaluation leaves the global stale, whatever else still
+/// writes it: `try { actual = early(3) } catch { actual = 7 }` keeps the catch's
+/// store and loses the one that runs. See `Lowered::stale_globals`.
+fn record_lost(lowered: &mut lower::Lowered, cuts: &Cuts) {
+    let named = lowered
+        .program
+        .globals
+        .iter()
+        .zip(0..)
+        .map(|(global, at)| (global.name.clone(), at))
+        .collect();
+    for (global, cause, _) in &cuts.globals {
+        let reason = refusal_behind(lowered, &named, cause);
+        lowered
+            .stale_globals
+            .entry(*global)
+            .or_insert(Stale { reason, from: None })
+            .from = None;
+    }
+}
+
+/// Say what an excision took out of module evaluation.
+fn report_cuts(lowered: &mut lower::Lowered, at: usize, cuts: Cuts, stops: &unset_bindings::Stops) {
     for (global, cause, origin) in cuts.globals {
-        // A store cut out of evaluation leaves the global stale, whatever else
-        // still writes it: `try { actual = early(3) } catch { actual = 7 }` keeps
-        // the catch's store and loses the one that runs. See
-        // `Lowered::stale_globals`.
-        lowered.stale_globals.insert(global);
         let name = lowered
             .program
             .globals
@@ -8858,22 +8975,29 @@ fn excise_from_initializer(
         ));
     }
 
-    for (cause, additional_call, origin) in cuts.statements {
+    let location = |lowered: &lower::Lowered, value: ValueId| {
+        lowered.program.funcs[at].value(value).origin.location
+    };
+    let mut said = rustc_hash::FxHashSet::default();
+    for (cause, additional_call, value) in cuts.statements {
         let additional_call = additional_call
             .map(|name| format!(". The cut includes calls to `{name}`."))
             .unwrap_or_default();
-        lowered.cut_module_evaluation(nts_diagnostics::Diagnostic::error(
-            "NTS1003",
-            format!(
-                "this module-scope statement was dropped because it {}; the rest of the \
-                 module's evaluation still runs, so the program this builds does less than \
-                 its source says{additional_call}",
-                cause.because()
-            ),
-            origin.location,
-        ));
+        let place = location(lowered, value);
+        let stopped = stops.effects.contains(&value);
+        let dropped = dropped_statement(&cause.because(), stopped, &additional_call, place);
+        // A lost table loses a store for each of its entries, all written by one
+        // expression: the reader is told once.
+        if said.insert((place, dropped.message.clone())) {
+            lowered.cut_module_evaluation(dropped);
+        }
     }
-    true
+    for &(value, global) in &stops.stores {
+        let place = location(lowered, value);
+        let name = lowered.program.globals[global as usize].name.clone();
+        let because = Doom::Reads(name).because();
+        lowered.cut_module_evaluation(dropped_statement(&because, true, "", place));
+    }
 }
 
 /// What to say about a callee that is not in the program, for a cascade to carry.
@@ -9146,7 +9270,7 @@ fn drop_callers_of_refused(lowered: &mut lower::Lowered) {
                     lowered,
                     &present_names(lowered),
                     &uncallable,
-                    &lowered.stale_globals.clone(),
+                    &Unset::stale(lowered),
                 )
             {
                 continue;
@@ -9847,6 +9971,7 @@ fn prepare_early(
     settle(&mut lowered);
     settle_host_handles(&mut lowered, options.provider);
     materialize_null_globals(&mut lowered);
+    unset_bindings::end_at_stops(&mut lowered);
     let mut program = lowered.program;
 
     // Before prune clears absent method names: a refused override is not an

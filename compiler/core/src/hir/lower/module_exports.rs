@@ -772,6 +772,12 @@ pub(super) fn publish_surface(
     let (api, namespaces, functions, unpublished, opaque, optional) =
         public_api(snapshot, naming, module);
     record_unstorable_exports(lowered, snapshot, module, &api);
+    lowered.entry_sources = snapshot
+        .modules
+        .iter()
+        .zip(entry_modules(snapshot))
+        .filter_map(|(module, is_entry)| is_entry.then_some(module.file))
+        .collect();
     // Only the ones that are not functions: a name in `functions` is published
     // by calling something, and a global that happens to share it is a
     // different thing.
