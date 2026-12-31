@@ -372,10 +372,14 @@ fn boundary_type(
         writer.line(origin, format!("typedef struct {} {alias};", layout.name));
         return Ok(format!("{alias} *"));
     }
-    if !matches!(ty, HirType::Managed(ManagedType::Object(_))) {
+    // An alias names a struct, and a type laid out nowhere has none: it crosses
+    // as the opaque pointer its value is.
+    let HirType::Managed(ManagedType::Object(id)) = ty else {
         return return_c_type(program, ty, origin);
-    }
-    let layout = layout_of(program, ty, origin)?;
+    };
+    let Some(layout) = program.layout(*id) else {
+        return return_c_type(program, ty, origin);
+    };
     let alias = unique_name(names, preferred);
     writer.line(
         origin,

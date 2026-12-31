@@ -1,15 +1,14 @@
-// expect: emit-c --napi -> an object type with no layout
+// expect: emit-c --napi -> a property `value` of unrepresentable type (the type parameter `T`)
 //
 // Two of the web-platform blocker's six backend declines, reduced
 // (2026-10-27): streams/fifo.ts:56, in Fifo#compactIfNeeded. The queue
 // holds ValueWithSize<T> records inside a generic QueueWithSizes<T>
 // inside a generic owner, so the copies the backend must emit still
-// have T as an uninstantiated parameter and the record type has no
-// layout (two such types in the platform, one per generic layer).
-// Unlike the other declines in this family nothing here is refused in
-// lowering first: the layout is simply never materialised. The JVM is
-// the exception measured at record time: it materialises the record and
-// this program agrees there. The concrete-specialised control agrees
+// have T as an uninstantiated parameter, and no layout can be made for
+// the record. The members that read one are refused in lowering, on every
+// backend. compactIfNeeded only moves the records, which needs no layout,
+// so it is emitted: until #1962 the C backend refused it as well, for
+// want of a name for its values. The concrete-specialised control agrees
 // everywhere: a-fifo-of-concrete-records-inside-a-concrete-queue.
 
 export class Fifo<T extends object> {

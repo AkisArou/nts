@@ -783,6 +783,103 @@ fn a_function_this_backend_refuses_takes_its_callers_with_it() {
     );
 }
 
+/// A value whose type has no layout is an opaque pointer, and only that.
+///
+/// It is taken, counted and handed on, which needs no struct: `takes` is
+/// emitted, and its header entry agrees with its definition. `reads` differs
+/// in the one operation that does need one, and is refused by the type's name.
+#[test]
+fn a_value_of_a_type_with_no_layout_is_a_pointer_nothing_reads_through() {
+    use nts_core::hir::{Block, Op, Param, Terminator};
+    use nts_diagnostics::{Location, SourceId, Span};
+    use nts_semantic_schema::{Origin, TypeId};
+
+    let origin = Origin::source(Location {
+        file: SourceId(0),
+        span: Span::new(0, 1),
+    });
+    let ty = HirType::Managed(ManagedType::Object(TypeId(31)));
+    let op = |kind, ty: &HirType| Op {
+        kind,
+        ty: ty.clone(),
+        origin: origin.clone(),
+    };
+    let func = |name: &str, last: Op, returned: u32| Func {
+        name: name.to_owned(),
+        params: vec![Param {
+            name: "one".to_owned(),
+            ty: ty.clone(),
+            origin: origin.clone(),
+            shape: nts_core::hir::ParamShape::Ordinary,
+            known: nts_core::hir::facts::Facts::TOP,
+            written: None,
+        }],
+        return_type: if returned == 0 {
+            ty.clone()
+        } else {
+            last.ty.clone()
+        },
+        blocks: vec![Block {
+            params: Vec::new(),
+            ops: (0..3).map(ValueId).collect(),
+            terminator: Terminator::Return(Some(ValueId(returned))),
+        }],
+        values: vec![
+            op(OpKind::Param(0), &ty),
+            op(OpKind::Retain(ValueId(0)), &HirType::Void),
+            last,
+        ],
+        origin: origin.clone(),
+        exported: true,
+        raises: false,
+        initializes_receiver: false,
+        async_result: None,
+        frame: None,
+        abstract_declaration: false,
+        obligations: Vec::new(),
+        exact: nts_core::hir::ExactArithmetic::default(),
+        written_return: None,
+        result_absent: nts_core::hir::Absent::Impossible,
+        validation: None,
+        written_return_elements: Vec::new(),
+    };
+    let number = HirType::Float { bits: 64 };
+    let read = OpKind::FieldGet {
+        object: ValueId(0),
+        field: 0,
+    };
+    let program = Program {
+        funcs: vec![
+            func("takes", op(OpKind::Release(ValueId(0)), &HirType::Void), 0),
+            func("reads", op(read, &number), 2),
+        ],
+        public_api: ["takes", "reads"]
+            .into_iter()
+            .map(|name| (name.to_owned(), name.to_owned()))
+            .collect(),
+        ..Program::default()
+    };
+    let emitted = emit(&program, NativeAbi::LP64);
+    let text = emitted.writer.text();
+
+    assert!(text.contains("void * takes(void * "), "{text}");
+    assert!(
+        emitted.header.contains("void * takes(void * "),
+        "{}",
+        emitted.header
+    );
+    assert!(!text.contains("reads("), "{text}");
+    let refusals: Vec<_> = emitted
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect();
+    assert_eq!(
+        refusals,
+        [("NTS2006", "an object type with no layout: type 31")]
+    );
+}
+
 /// A dropped body's case-conversion calls select no tables.
 ///
 /// Recording happens as each call is written, per body, and the union

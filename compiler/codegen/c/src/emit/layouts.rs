@@ -227,17 +227,13 @@ pub(super) fn emit_object_types(
             // whatever its layout, the reference map wants an offset and a
             // pointer has one, and nothing here can dereference it: reading
             // through the field would have called `layout_of` and there would
-            // be a layout. So it is emitted opaque.
+            // be a layout. So `c_type_of` spells it opaque.
             //
             // Which is also where LLVM already is -- it has had none but opaque
             // pointers since 17 -- so this is the C backend agreeing with the
             // one that comes next rather than a concession.
             let ty = match c_type_of(program, &field.ty, origin) {
                 Ok(ty) => ty,
-                Err(problem) if field.ty.is_managed() => {
-                    let _ = problem;
-                    "void *".to_owned()
-                }
                 Err(problem) => {
                     diagnostics.push(problem);
                     continue;

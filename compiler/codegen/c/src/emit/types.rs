@@ -1,11 +1,17 @@
 use super::context::Emission;
-use super::layouts::layout_of;
 use nts_codegen_common::publication::object_type_name;
 use nts_core::hir::{HirType, ManagedType};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
 
 /// The C spelling of a type, including the object types this program declares.
+///
+/// **An object type with no layout is an opaque pointer.** The program lays a
+/// type out where it reads a member through it, so a value of one laid out
+/// nowhere is only taken, retained, released or handed on: every managed object
+/// is one pointer, and a release goes by the object's own header. Reading
+/// through it still asks `layout_of`, which refuses it by name. LLVM's `ty_of`
+/// and the JVM's `descriptor` answer the same.
 pub(super) fn c_type_of(
     program: &Emission<'_>,
     ty: &HirType,
@@ -14,9 +20,11 @@ pub(super) fn c_type_of(
     if let HirType::NativePointer(name) = ty {
         return Ok(name.pointer_type());
     }
-    if let HirType::Managed(ManagedType::Object(_)) = ty {
-        let layout = layout_of(program, ty, origin)?;
-        return Ok(format!("{} *", object_type_name(layout)));
+    if let HirType::Managed(ManagedType::Object(id)) = ty {
+        return Ok(program.layout(*id).map_or_else(
+            || "void *".to_owned(),
+            |layout| format!("{} *", object_type_name(layout)),
+        ));
     }
     Ok(c_type(ty, origin)?.to_owned())
 }
