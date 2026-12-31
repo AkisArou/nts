@@ -1,5 +1,5 @@
 import {exitCommand,registerCommandCloser, exitAfterOutput} from '../differential/command-entry/main.ts';
-import {dataDirectory} from "../gate/reader-inputs/main.ts";
+import {dataDirectory, fileInput} from "../gate/reader-inputs/main.ts";
 // Is what `nts types` prints a consistent table?
 //
 //   node tooling/conformance/types-check.mjs [project ...]   (default: runtime/node/*, runtime/web-platform)
@@ -42,7 +42,7 @@ import {dataDirectory} from "../gate/reader-inputs/main.ts";
 // project not measured. Exit 2: the tool could not start.
 
 import {scopedSpawn as spawn} from '../gate/case-spawn.ts';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -65,7 +65,24 @@ const SIG_LINE = /^sig#(\d+)(?: <\[([^\]]*)\]>)? \((.*)\) -> #(\d+)$/;
  * whose kind is not one of these was not understood, however well it parsed:
  * a new variant is a table this reader has not been taught to check.
  */
-const KINDS = new Set(["Any", "Evolving", "Unknown", "Never", "Void", "Undefined", "Null", "Boolean", "Number", "BigInt", "String", "Symbol", "UniqueSymbol", "NonPrimitive", "Literal", "Object", "Array", "Tuple", "Union", "Intersection", "Function", "TypeParameter", "Conditional", "IndexedAccess", "TemplateLiteral", "Structured", "Unsupported"]);
+const KINDS = new Set(["Any", "Evolving", "Unknown", "Never", "Void", "Undefined", "Null", "Boolean", "Number", "BigInt", "String", "Symbol", "UniqueSymbol", "NonPrimitive", "Literal", "Object", "Array", "Tuple", "Union", "Intersection", "Function", "TypeParameter", "Conditional", "IndexedAccess", "KeyOf", "TemplateLiteral", "Structured", "Unsupported"]);
+const SCHEMA = fileInput(new URL("../../compiler/semantic-schema/src/schema.rs", import.meta.url));
+
+function checkKinds() {
+  const source = readFileSync(SCHEMA, "utf8");
+  const body = /^pub enum TypeKind \{\n([\s\S]*?)^\}/m.exec(source)?.[1];
+  if (body === undefined) return "could not read the schema's TypeKind enum";
+  // In rustfmt output, variants start four spaces in and their fields start
+  // eight spaces in. Match only variant names, excluding comments and attributes.
+  const declared = new Set([...body.matchAll(/^ {4}[A-Za-z_]\w*\b/gm)].map((match) => match[0].trimStart()));
+  const missing = [...declared].filter((kind) => !KINDS.has(kind));
+  const extra = [...KINDS].filter((kind) => !declared.has(kind));
+  if (missing.length || extra.length) {
+    return `TypeKind list differs from the schema (missing: ${missing.join(", ") || "none"}; extra: ${extra.join(", ") || "none"})`;
+  }
+  return null;
+}
+
 const ids = (text, re) => [...(text ?? "").matchAll(re)].map((m) => Number(m[1]));
 const TYPE_REF = /TypeId\((\d+)\)/g;
 const SIG_REF = /SignatureId\((\d+)\)/g;
@@ -272,6 +289,7 @@ function selfTest() {
     "#3 `Box` args[TypeId(0)] Object { properties: [PropertyRecord { name: Name(\"v\"), ty: TypeId(0), readonly: false, optional: false, declaration: None, kind: Field, own: true }] }",
     "#4 Function(SignatureId(0))",
     "#5 `Sub` Object { properties: [] }",
+    "#6 KeyOf(TypeId(1))",
     "base #5 -> [3]",
     "sig#0 (x: #0) -> #3",
   ];
@@ -286,11 +304,12 @@ function selfTest() {
   const arms = [
     [good.map((l) => l.replace("TypeId(1), readonly", "TypeId(9), readonly")), "resolves", "a property naming a type that does not exist"],
     [good.map((l) => l.replace("SignatureId(0)", "SignatureId(3)")), "resolves", "a function naming a signature that does not exist"],
+    [good.map((l) => l.replace("KeyOf(TypeId(1))", "KeyOf(TypeId(9))")), "resolves", "a keyof operand naming a type that does not exist"],
     [good.map((l) => l.replace("-> #3", "-> #8")), "resolves", "a signature returning a type that does not exist"],
     [[...good, "base #3 -> [5]"], "base-acyclic", "two types each the other's base"],
     [good.map((l) => l.replace("base #5 -> [3]", "base #5 -> [0]")), "base-is-object", "a number as a base"],
     [good.map((l) => l.replace("args[TypeId(0)]", "args[TypeId(0), TypeId(0), TypeId(0)]")), "arity", "an instantiation with two extra arguments"],
-    [[...good, "#6 something new"], "read-whole", "a line nothing reads"],
+    [[...good, "#7 something new"], "read-whole", "a line nothing reads"],
     [good.map((l) => l.replace('name: Name(\"v\"), ty: TypeId(0)', 'name: \"w\", ty: TypeId(0)')), "members", "an instantiation whose member is not its declaration's"],
   ];
   for (const [lines, rule, what] of arms) if (!rules(lines).includes(rule)) return `${what} was not caught (${rules(lines).join(", ") || "clean"})`;
@@ -340,13 +359,13 @@ function selfTest() {
 }
 
 const argv = process.argv.slice(2);
-const broken = selfTest();
+const broken = (argv.includes("--self-test") ? checkKinds() : null) ?? selfTest();
 if (broken) {
   console.log(`  NOT MEASURED: self-test failed -- ${broken}`);
   exitCommand(2);
 }
 if (argv.includes("--self-test")) {
-  console.log("  self-test: a clean table clean; each rule caught by its arm; a `this` appendix counted, not failed");
+  console.log("  self-test: TypeKind matches the schema; a clean table clean; each rule caught by its arm; a `this` appendix counted, not failed");
   exitCommand(0);
 }
 
