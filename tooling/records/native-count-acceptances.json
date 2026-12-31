@@ -184,6 +184,32 @@
       "issue": 1886
     },
     {
+      "path": "benchmarks/cases/json-serialize",
+      "backend": "c",
+      "instructions": 101092695,
+      "reps": 780,
+      "source": "6964fbdea0f812d1a6522ac8299ecf62fff008387f9c9a745c0fed97eccebf2d",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "f806fe2670229e0b618e02b71de272144f3b4371",
+      "evidence": "~/.cache/nts-scratch/1958/1958-f806fe267022-count-acceptance.tsv",
+      "sha256": "5c3d62f31bbff3d52ce3621ae941c39971131a877fc925f6c8a1a99d55123644",
+      "decision": "Coordinator acceptance under the owner's sprint rule for count rises. The emitted program and the runtime are unchanged; #1958 finds the cause.",
+      "issue": 1958
+    },
+    {
+      "path": "benchmarks/cases/json-serialize",
+      "backend": "llvm",
+      "instructions": 100971424,
+      "reps": 779,
+      "source": "6964fbdea0f812d1a6522ac8299ecf62fff008387f9c9a745c0fed97eccebf2d",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "f806fe2670229e0b618e02b71de272144f3b4371",
+      "evidence": "~/.cache/nts-scratch/1958/1958-f806fe267022-count-acceptance.tsv",
+      "sha256": "5c3d62f31bbff3d52ce3621ae941c39971131a877fc925f6c8a1a99d55123644",
+      "decision": "Coordinator acceptance under the owner's sprint rule for count rises. The emitted program and the runtime are unchanged; #1958 finds the cause.",
+      "issue": 1958
+    },
+    {
       "path": "benchmarks/cases/str-compare",
       "backend": "llvm",
       "instructions": 100116068,
