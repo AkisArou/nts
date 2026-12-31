@@ -341,17 +341,6 @@ impl FuncBuilder<'_> {
         Ok(view)
     }
 
-    /// The constructor lowers its attachment and range checks in the caller.
-    pub(super) fn data_view_constructor_can_raise(&self, id: NodeId) -> bool {
-        self.kind_of(id) == Some(syntax::NEW_EXPRESSION)
-            && self
-                .invocation(id)
-                .and_then(|site| self.checked_global_reference(site.callee))
-                .is_some_and(|global| {
-                    global.library == nts_semantic_schema::Library::Es && global.name == "DataView"
-                })
-    }
-
     pub(super) fn data_view_property_can_raise(&self, id: NodeId) -> bool {
         if self.kind_of(id) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
             return false;

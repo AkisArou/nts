@@ -56,32 +56,6 @@ impl FuncBuilder<'_> {
             .is_some_and(|site| self.is_standard_array_constructor(site.callee))
     }
 
-    /// The same singleton rule that emits the guard also seeds raising copies.
-    /// Arguments are visited independently for their own throws.
-    pub(super) fn array_constructor_may_raise(&self, id: NodeId) -> bool {
-        if !self.is_array_construction(id) {
-            return false;
-        }
-        let arguments = self.arguments_of(id);
-        if arguments
-            .iter()
-            .any(|arg| self.kind_of(*arg) == Some(syntax::SPREAD_ELEMENT))
-        {
-            return arguments
-                .iter()
-                .filter(|arg| self.kind_of(**arg) != Some(syntax::SPREAD_ELEMENT))
-                .count()
-                < 2;
-        }
-        arguments.len() == 1
-            && self.type_of(arguments[0]).is_none_or(|ty| {
-                matches!(
-                    ty,
-                    HirType::Int { .. } | HirType::Float { .. } | HirType::Erased
-                )
-            })
-    }
-
     /// `Array(...)` called rather than constructed: the same construction.
     pub(super) fn lower_array_call(
         &mut self,
