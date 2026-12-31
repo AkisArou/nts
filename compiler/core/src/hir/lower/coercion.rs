@@ -1144,8 +1144,8 @@ impl FuncBuilder<'_> {
     ///   ([`Self::crossing_regexp_storage`]) -- anything but a `RegExp` where
     ///   one is read back, or a `RegExp` where another managed layout is --
     ///   is refused here by name, as `coerce` refuses it for a typed place.
-    ///   So is one whose fields are not where `element` keeps them
-    ///   ([`Self::stored_in_another_layout`]).
+    ///   So is one whose fields are not where some read of the entry looks
+    ///   for them ([`Self::stored_in_another_layout`]).
     ///
     /// Anything else is stored as erasure already stores it.
     pub(super) fn erased_into(
@@ -1171,6 +1171,12 @@ impl FuncBuilder<'_> {
     /// `element`, would have its fields read where it does not keep them: the
     /// question [`Self::native_field_view`] asks of a typed place. A layout
     /// the face's own accessors carry is read through them.
+    ///
+    /// A typed place is refused for the positions alone, since a read of it is
+    /// what it is for. A table is not: it finds, counts and gives back its
+    /// entries without reading one, so the store is refused only where the
+    /// program reads a field of the entry by its position in a type the object
+    /// is not laid out as ([`super::table_reads`]).
     fn stored_in_another_layout(
         &mut self,
         source: NodeId,
@@ -1187,7 +1193,17 @@ impl FuncBuilder<'_> {
         if owner == face || self.hierarchy.access_families.carries(*owner, *face) {
             return None;
         }
-        let why = self.not_a_prefix(source, *owner, *face)?;
+        // Comparing two layouts makes them, and one made here would become a
+        // class of a program that keeps no object of it: the JVM then declines
+        // the store as one into that class. So the questions are asked of a
+        // copy, which a store between two object types alone pays for.
+        let asked = super::layout_collection::BuilderLayouts::Local(self.layouts.to_vec());
+        let kept = std::mem::replace(&mut self.layouts, asked);
+        let why = self
+            .not_a_prefix(source, *owner, *face)
+            .filter(|_| self.read_as_another_layout(source, *owner, *face));
+        self.layouts = kept;
+        let why = why?;
         // A probe of what module evaluation cuts lowers past a layout refusal,
         // as the typed place's does.
         if self.probing_cut_writes() && !matches!(why, NotAPrefix::Unknown) {
@@ -1197,6 +1213,25 @@ impl FuncBuilder<'_> {
             &self.type_in_a_message(*owner),
             &self.type_in_a_message(*face),
         ))
+    }
+
+    /// Whether some read of an entry kept at `face` takes a field of it by its
+    /// position in a type `owner` is not laid out as.
+    fn read_as_another_layout(&mut self, id: NodeId, owner: TypeId, face: TypeId) -> bool {
+        let snapshot = self.snapshot;
+        let read = snapshot
+            .table_reads
+            .get_or_init(|| {
+                super::table_reads::TableReads::collect(
+                    &FuncBuilder::probe(snapshot),
+                    self.hierarchy,
+                )
+            })
+            .of(&FuncBuilder::probe(snapshot), face);
+        read.is_none_or(|read| {
+            read.into_iter()
+                .any(|at| at != owner && self.not_a_prefix(id, owner, at).is_some())
+        })
     }
 
     pub(super) fn coerce_to_slot(

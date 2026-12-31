@@ -203,6 +203,15 @@ descriptors with identical rows share one table.
   the access tests for each and calls its row directly, which the C compiler
   can inline (`hir::small_dispatch`). Past two, the table: one load at any size.
 
+**An object kept in a table** (a `Map`, a `Set` or a record) is erased, and a
+read gives it back at the table's entry type. An object whose fields that type
+keeps elsewhere may be stored where nothing depends on the difference: finding
+it, counting it, listing its keys and reading it back at its own type all go by
+the object. The store is refused by name where no family carries the object and
+the entry can reach a type some code reads a field of by position
+(`hir::lower::table_reads`). An entry the analysis loses track of counts as
+read.
+
 The JVM writes the inferred `implements` into each class file and calls through
 `invokeinterface`; field families on the JVM are declined by name (`NTS4001`)
 until its stateful interfaces exist. Wasm, by design, dispatches through

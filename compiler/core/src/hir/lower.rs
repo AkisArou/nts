@@ -2973,6 +2973,7 @@ mod suspended_bodies;
 mod symbol_builtins;
 mod table_contents;
 mod table_methods;
+mod table_reads;
 mod thenable_jobs;
 mod tuples;
 mod type_tests;

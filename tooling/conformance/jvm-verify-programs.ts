@@ -43,4 +43,5 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/an-array-pattern-over-any-iterable/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/an-and-in-a-generic-keeps-its-left-side/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-builtin-constructor-throws-into-its-callers-try/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/an-object-of-another-layout-kept-where-nothing-reads-it/tsconfig.json", import.meta.url), "compiled-program"),
 ]);

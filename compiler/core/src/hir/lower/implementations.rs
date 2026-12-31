@@ -44,6 +44,9 @@ pub(super) struct LoweringSnapshot<'a> {
     pub(super) unreached: FxHashSet<NodeId>,
     /// JSON array writers whose storage class was settled to tagged slots.
     pub(super) json_array_writers: super::json::ArrayWriters,
+    /// What the program reads of the objects its tables keep, asked only where
+    /// one of another layout is stored (`table_reads`).
+    pub(super) table_reads: std::cell::OnceCell<super::table_reads::TableReads>,
 }
 
 impl<'a> LoweringSnapshot<'a> {
@@ -70,6 +73,7 @@ impl<'a> LoweringSnapshot<'a> {
             entry_files: Vec::new(),
             unreached: FxHashSet::default(),
             json_array_writers: super::json::ArrayWriters::default(),
+            table_reads: std::cell::OnceCell::new(),
         }
     }
 
