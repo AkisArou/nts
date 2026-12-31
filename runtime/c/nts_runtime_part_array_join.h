@@ -14,16 +14,58 @@ static void nts_copy_units(NtsString *out, uint32_t offset,
   }
 }
 
-/* `join`, on an array whose elements are strings.
- *
- * Two passes, because a string is one allocation of a known length rather than
- * a builder: the first adds up the code units and asks whether any of them
- * needs two bytes, the second writes. Repeated `nts_concat` would reach the
- * same answer in quadratic time, leaving every intermediate behind.
- *
- * node writes an empty string for a `null` or `undefined` element, which a
- * `string[]` cannot hold -- and the compiler calls this only where the element
- * type says as much, so there is no absence to spell here. */
+/* Select the separator copy before the loop. Short separators keep their
+ * head and tail in fixed-size values. The blocks overlap for intermediate
+ * lengths, covering the whole separator without reading past a slice. */
+#define NTS_JOIN_LOOP(copy, advance, write_item)                               \
+  do {                                                                         \
+    for (; at < count; at++) {                                                 \
+      copy;                                                                    \
+      out += (advance);                                                        \
+      out = (write_item);                                                      \
+    }                                                                          \
+  } while (0)
+
+#define NTS_JOIN_FIXED(bytes, write_item)                                      \
+  do {                                                                         \
+    unsigned char part[bytes];                                                 \
+    memcpy(part, separator, bytes);                                            \
+    NTS_JOIN_LOOP(memcpy(out, part, bytes), bytes, write_item);                \
+  } while (0)
+
+#define NTS_JOIN_HEAD_TAIL(bytes, write_item)                                  \
+  do {                                                                         \
+    unsigned char head[bytes], tail[bytes];                                    \
+    size_t tail_offset = separation - (bytes);                                 \
+    memcpy(head, separator, bytes);                                            \
+    memcpy(tail, separator + tail_offset, bytes);                              \
+    NTS_JOIN_LOOP(                                                             \
+        (memcpy(out, head, bytes), memcpy(out + tail_offset, tail, bytes)),    \
+        separation, write_item);                                               \
+  } while (0)
+
+#define NTS_JOIN_REST(write_item)                                              \
+  do {                                                                         \
+    if (separation == 1u) {                                                    \
+      NTS_JOIN_FIXED(1u, write_item);                                          \
+    } else if (separation == 0u) {                                             \
+      NTS_JOIN_LOOP((void)0, 0u, write_item);                                  \
+    } else if (separation == 2u) {                                             \
+      NTS_JOIN_FIXED(2u, write_item);                                          \
+    } else if (separation < 4u) {                                              \
+      NTS_JOIN_HEAD_TAIL(2u, write_item);                                      \
+    } else if (separation < 8u) {                                              \
+      NTS_JOIN_HEAD_TAIL(4u, write_item);                                      \
+    } else if (separation < 16u) {                                             \
+      NTS_JOIN_HEAD_TAIL(8u, write_item);                                      \
+    } else if (separation <= 32u) {                                            \
+      NTS_JOIN_HEAD_TAIL(16u, write_item);                                     \
+    } else {                                                                   \
+      NTS_JOIN_LOOP(memcpy(out, separator, separation), separation,            \
+                    write_item);                                               \
+    }                                                                          \
+  } while (0)
+
 /* Defined with the number formatter further down, and used here: `join` is a
  * string operation and belongs beside the other one, while the digit loop
  * belongs beside `nts_number_to_string`. Moving either to satisfy C's ordering
@@ -56,6 +98,34 @@ static void nts_join_put(NtsString *out, uint32_t offset, const char *from,
   }
 }
 
+/* Write one formatted number at the output width. The formatter can use the
+ * whole scratch buffer, while the result has room for only the written digits.
+ */
+__attribute__((always_inline)) static inline unsigned char *
+nts_join_number(unsigned char *out, char *scratch, double value, bool wide) {
+  uint32_t length = nts_join_one(scratch, value);
+  if (wide) {
+    nts_widen_units((uint16_t *)out, (NtsUnits){scratch, length, false});
+    return out + (size_t)length * 2u;
+  }
+  memcpy(out, scratch, length);
+  return out + length;
+}
+
+/* Instantiate the fill for numeric array and view reads, and for each width.
+ * count is nonzero. A wide numeric join already has a wide separator. */
+#define NTS_JOIN_NUMBERS(value, wide)                                          \
+  do {                                                                         \
+    unsigned char *out = NTS_ELEMENTS(result, unsigned char);                  \
+    uint32_t at = 0;                                                           \
+    out = nts_join_number(out, scratch, value, wide);                          \
+    if (++at < count) {                                                        \
+      const unsigned char *separator = NTS_ELEMENTS(sep, unsigned char);       \
+      const size_t separation = (size_t)sep->length << (wide);                 \
+      NTS_JOIN_REST(nts_join_number(out, scratch, value, wide));               \
+    }                                                                          \
+  } while (0)
+
 /* `join`, on an array of numbers.
  *
  * The same two passes `nts_array_join_str` takes and one difference that
@@ -78,21 +148,18 @@ NtsString *nts_array_join_num_bounded(const NtsArray *a, const NtsString *sep,
     total += nts_join_one(scratch, items[at]);
   }
   int wide = count > 1u && (sep->flags & NTS_TWO_BYTE) != 0;
-  NtsString *out = nts_str_join_allocation(total, wide, limit);
-  if (!out) {
+  NtsString *result = nts_str_join_allocation(total, wide, limit);
+  if (!result) {
     return NTS_REFUSED_STRING;
   }
-  uint32_t written = 0;
-  for (uint32_t at = 0; at < count; at++) {
-    if (at != 0) {
-      nts_copy_units(out, written, sep, wide);
-      written += sep->length;
+  if (count != 0u) {
+    if (wide) {
+      NTS_JOIN_NUMBERS(items[at], true);
+    } else {
+      NTS_JOIN_NUMBERS(items[at], false);
     }
-    uint32_t length = nts_join_one(scratch, items[at]);
-    nts_join_put(out, written, scratch, length, wide);
-    written += length;
   }
-  return out;
+  return result;
 }
 
 NtsString *nts_array_join_num(const NtsArray *a, const NtsString *sep) {
@@ -113,53 +180,81 @@ NtsString *nts_view_join_bounded(const NtsView *view, const NtsString *sep,
     total += nts_join_one(scratch, nts_view_get(view, (double)at));
   }
   int wide = count > 1u && (sep->flags & NTS_TWO_BYTE) != 0;
-  NtsString *out = nts_str_join_allocation(total, wide, limit);
-  if (!out) {
+  NtsString *result = nts_str_join_allocation(total, wide, limit);
+  if (!result) {
     return NTS_REFUSED_STRING;
   }
-  uint32_t written = 0;
-  for (uint32_t at = 0; at < count; at++) {
-    if (at != 0) {
-      nts_copy_units(out, written, sep, wide);
-      written += sep->length;
+  if (count != 0u) {
+    if (wide) {
+      NTS_JOIN_NUMBERS(nts_view_get(view, (double)at), true);
+    } else {
+      NTS_JOIN_NUMBERS(nts_view_get(view, (double)at), false);
     }
-    uint32_t length = nts_join_one(scratch, nts_view_get(view, (double)at));
-    nts_join_put(out, written, scratch, length, wide);
-    written += length;
+  }
+  return result;
+}
+
+#undef NTS_JOIN_NUMBERS
+
+/* A missing slot carries no text. Erased joins own the parts they converted
+ * before filling, and can release each part immediately after copying it. */
+__attribute__((always_inline)) static inline unsigned char *
+nts_join_string(unsigned char *out, NtsString *item, bool wide, bool owned) {
+  if (!owned && item == NULL) {
+    return out;
+  }
+  NtsUnits part = nts_units(item);
+  if (wide) {
+    nts_widen_units((uint16_t *)out, part);
+    out += (size_t)part.length * 2u;
+  } else {
+    nts_copy_narrow_units(out, part.data, part.length);
+    out += part.length;
+  }
+  if (owned) {
+    nts_release(item);
   }
   return out;
 }
 
-/* Advance a cursor in a fresh string of the chosen width. */
-__attribute__((always_inline)) static inline unsigned char *
-nts_join_copy_part(unsigned char *out, NtsUnits part, bool wide) {
-  if (wide) {
-    nts_widen_units((uint16_t *)out, part);
-    return out + (size_t)part.length * 2u;
-  }
-  nts_copy_narrow_units(out, part.data, part.length);
-  return out + part.length;
-}
-
-/* Instantiate one loop per output width, chosen before copying any part. */
+/* The caller chooses the output width before filling. When a narrow
+ * separator needs widening, write its first occurrence and use that span as
+ * the source for every later copy. The remaining destinations follow it. */
 __attribute__((always_inline)) static inline void
-nts_array_join_str_fill(unsigned char *out, const NtsString *const *items,
-                        uint32_t count, NtsUnits separator, bool wide) {
-  for (uint32_t at = 0; at < count; at++) {
-    if (at != 0) {
-      out = nts_join_copy_part(out, separator, wide);
-    }
-    const NtsString *item = items[at];
-    if (item != NULL) {
-      out = nts_join_copy_part(out, nts_units(item), wide);
+nts_array_join_str_fill(unsigned char *out, NtsString *const *items,
+                        uint32_t count, NtsUnits units, bool wide, bool owned) {
+  if (count == 0u) {
+    return;
+  }
+  out = nts_join_string(out, items[0], wide, owned);
+  uint32_t at = 1u;
+  if (at == count) {
+    return;
+  }
+  const unsigned char *separator = units.data;
+  const size_t separation = (size_t)units.length << wide;
+  if (wide && !units.wide && separation != 0u) {
+    nts_widen_units((uint16_t *)out, units);
+    separator = out;
+    out = nts_join_string(out + separation, items[at++], wide, owned);
+    if (at == count) {
+      return;
     }
   }
+  NTS_JOIN_REST(nts_join_string(out, items[at], wide, owned));
 }
 
+#undef NTS_JOIN_REST
+#undef NTS_JOIN_HEAD_TAIL
+#undef NTS_JOIN_FIXED
+#undef NTS_JOIN_LOOP
+
+/* Count the code units and choose their width before allocating the result.
+ * The fill writes one allocation, with no intermediate concatenations. */
 NtsString *nts_array_join_str_bounded(const NtsArray *a, const NtsString *sep,
                                       uint32_t limit) {
   NTS_NOT_REFUSED(sep);
-  const NtsString *const *items = NTS_ITEMS(a, const NtsString *);
+  NtsString *const *items = NTS_ITEMS(a, NtsString *);
   const uint32_t count = a->header.length;
   const NtsUnits separator = count > 1u ? nts_units(sep) : (NtsUnits){0};
   uint64_t total = count > 1u ? (uint64_t)separator.length * (count - 1u) : 0u;
@@ -179,9 +274,9 @@ NtsString *nts_array_join_str_bounded(const NtsArray *a, const NtsString *sep,
   }
   unsigned char *units = (unsigned char *)out + NTS_STRING_UNITS;
   if (wide) {
-    nts_array_join_str_fill(units, items, count, separator, true);
+    nts_array_join_str_fill(units, items, count, separator, true, false);
   } else {
-    nts_array_join_str_fill(units, items, count, separator, false);
+    nts_array_join_str_fill(units, items, count, separator, false, false);
   }
   return out;
 }
@@ -290,15 +385,12 @@ NtsString *nts_array_join_any(NtsHeader *object, const NtsString *separator) {
     return only;
   }
   NtsString *out = nts_str_build(NULL, (uint32_t)total, wide);
-  uint32_t written = 0;
-  for (uint32_t at = 0; at < count; at++) {
-    if (at != 0) {
-      nts_copy_units(out, written, separator, wide);
-      written += separator->length;
-    }
-    nts_copy_units(out, written, parts[at], wide);
-    written += parts[at]->length;
-    nts_release(parts[at]);
+  unsigned char *destination = NTS_ELEMENTS(out, unsigned char);
+  const NtsUnits sep = nts_units(separator);
+  if (wide) {
+    nts_array_join_str_fill(destination, parts, count, sep, true, true);
+  } else {
+    nts_array_join_str_fill(destination, parts, count, sep, false, true);
   }
   nts_heap_free(parts);
   nts_joining[--nts_joining_depth] = NULL;

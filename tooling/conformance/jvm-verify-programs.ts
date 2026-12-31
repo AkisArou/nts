@@ -69,4 +69,5 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/a-throwing-getter-behind-an-interface/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-throwing-static-getter-inside-a-try/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-throw-inside-an-expression-before-a-finally/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/join-separator-copies/tsconfig.json", import.meta.url), "compiled-program"),
 ]);
