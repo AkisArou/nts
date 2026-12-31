@@ -1138,9 +1138,10 @@ impl FuncBuilder<'_> {
     ///   ([`Self::crossing_regexp_storage`]) -- anything but a `RegExp` where
     ///   one is read back, or a `RegExp` where another managed layout is --
     ///   is refused here by name, as `coerce` refuses it for a typed place.
+    ///   So is one whose fields are not where `element` keeps them
+    ///   ([`Self::stored_in_another_layout`]).
     ///
-    /// Anything else is stored as erasure already stores it: a full `coerce`
-    /// to `element` would also refuse object layouts erasure accepts today.
+    /// Anything else is stored as erasure already stores it.
     pub(super) fn erased_into(
         &mut self,
         value: ValueId,
@@ -1149,12 +1150,47 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
         if element.is_managed() {
-            let have = &self.values[value.0 as usize].ty;
-            if let Some(why) = self.crossing_regexp_storage(have, element) {
+            let have = self.values[value.0 as usize].ty.clone();
+            if let Some(why) = self
+                .crossing_regexp_storage(&have, element)
+                .or_else(|| self.stored_in_another_layout(source, &have, element))
+            {
                 return Err(self.unsupported(source, &why));
             }
         }
         Ok(self.erased_from(value, source, origin))
+    }
+
+    /// Why a value of type `have`, stored where its entry is read back at
+    /// `element`, would have its fields read where it does not keep them: the
+    /// question [`Self::native_field_view`] asks of a typed place. A layout
+    /// the face's own accessors carry is read through them.
+    fn stored_in_another_layout(
+        &mut self,
+        source: NodeId,
+        have: &HirType,
+        element: &HirType,
+    ) -> Option<String> {
+        let (
+            HirType::Managed(ManagedType::Object(owner)),
+            HirType::Managed(ManagedType::Object(face)),
+        ) = (have, element)
+        else {
+            return None;
+        };
+        if owner == face || self.hierarchy.access_families.carries(*owner, *face) {
+            return None;
+        }
+        let why = self.not_a_prefix(source, *owner, *face)?;
+        // A probe of what module evaluation cuts lowers past a layout refusal,
+        // as the typed place's does.
+        if self.probing_cut_writes() && !matches!(why, NotAPrefix::Unknown) {
+            return None;
+        }
+        Some(why.spell(
+            &self.type_in_a_message(*owner),
+            &self.type_in_a_message(*face),
+        ))
     }
 
     pub(super) fn coerce_to_slot(
