@@ -4,9 +4,9 @@ use super::interfaces::unfilled_interface_method;
 use super::{
     Branch, Callee, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey,
     MethodAccessor, MethodsOf, NodeId, NumericBuiltin, OpKind, Place, RAISING_SUFFIX, Terminator,
-    TypeId, TypeKind, ValueId, a_declaration_that_can_raise, a_method_with_its_own_instances,
-    access, call_site::MemberReference, callable_fields, interface_family_can_raise,
-    is_static_member, member_dispatch_key, named_representation, syntax,
+    TypeId, ValueId, a_declaration_that_can_raise, a_method_with_its_own_instances, access,
+    call_site::MemberReference, callable_fields, interface_family_can_raise, is_static_member,
+    member_dispatch_key, named_representation, syntax,
 };
 
 /// The raising route of the member on the receiver this copy actually uses.
@@ -816,11 +816,7 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
     ) -> Option<Result<ValueId, Diagnostic>> {
         let member_name = self.called_member_name(member)?;
-        let ty = *self.snapshot.node_types.get(&receiver_node)?;
-        let TypeKind::Union(members) = &self.snapshot.types.get(ty.0 as usize)?.kind else {
-            return None;
-        };
-        let members = members.clone();
+        let members = self.members_read_through(receiver_node)?;
         if members.len() < 2 {
             return None;
         }

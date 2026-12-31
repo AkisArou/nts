@@ -1262,6 +1262,12 @@ impl FuncBuilder<'_> {
             self.values[value.0 as usize].ty,
             HirType::Managed(ManagedType::Array(_) | ManagedType::Template | ManagedType::String)
         );
+        // `length` is a sequence's unless a constraint asked objects for it.
+        let fields = member_name != "length"
+            || self
+                .children(id)
+                .first()
+                .is_some_and(|&object| self.reads_through_a_constraint(object));
         // **A field every arm of a union puts in the same place.** A
         // discriminated union is written with the discriminant declared first
         // in every member -- that is what makes it discriminated -- so `kind`
@@ -1275,7 +1281,7 @@ impl FuncBuilder<'_> {
         // pointer. The first spelling of this was the unerase, and it threw
         // `ClassCastException` on the JVM seventeen times in one example --
         // record 0289.
-        if member_name != "length"
+        if fields
             && self.values[value.0 as usize].ty == HirType::Erased
             && let Some((arms, field, ty)) = self.shared_field(id, member_name)
         {
@@ -1291,7 +1297,7 @@ impl FuncBuilder<'_> {
         // After the shared attempt, never instead of it: agreeing arms cost a
         // pointer read on C and LLVM and this costs a test chain, so the cheaper
         // operation has to be tried first.
-        if member_name != "length"
+        if fields
             && self.values[value.0 as usize].ty == HirType::Erased
             && let Some((arms, ty)) = self.open_field(id, member_name)
         {

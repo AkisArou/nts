@@ -2,7 +2,8 @@
 
 use super::{
     BlockId, Branch, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator,
-    TypeId, TypeKind, ValueId, absence_of_member, callable_fields, readable_back, syntax,
+    TypeId, TypeKind, ValueId, absence_of_member, callable_fields, interfaces, present_parts,
+    readable_back, syntax, tested_parameter,
 };
 
 impl FuncBuilder<'_> {
@@ -709,20 +710,132 @@ impl FuncBuilder<'_> {
             return Some(payload);
         }
         let ty = *self.snapshot.node_types.get(&object)?;
-        let TypeKind::Union(members) = &self.snapshot.types.get(ty.0 as usize)?.kind else {
-            return None;
-        };
+        // The checker reads a member through the constraint of `T`, which says
+        // what a member may be asked for and not how the value holds it: the
+        // copy's own type for `T` does.
+        let ty = self.carried_by_a_parameter(object, ty).unwrap_or(ty);
         let mut shared: Option<HirType> = None;
-        for member in members {
-            if absence_of_member(self.snapshot, *member).is_some() {
-                continue;
-            }
-            let member = self.represent(*member)?;
+        let parts = self.parts_of(ty);
+        let union = matches!(
+            self.snapshot.types.get(ty.0 as usize)?.kind,
+            TypeKind::Union(_)
+        );
+        if !union && !parts.admit_an_absence() {
+            return None;
+        }
+        for member in parts.present {
+            let member = self.represent(member)?;
             match &shared {
                 Some(existing) if *existing != member => return None,
                 _ => shared = Some(member),
             }
         }
         shared.filter(readable_back)
+    }
+
+    /// The types an erased `object` may have, one arm each for a member read
+    /// that asks which arrived: a union's members, or what this copy's calls
+    /// gave the parameter whose constraint the checker answered.
+    pub(super) fn members_read_through(&self, object: NodeId) -> Option<Vec<TypeId>> {
+        let ty = *self.snapshot.node_types.get(&object)?;
+        if let Some(declared) = self.carried_by_a_parameter(object, ty) {
+            return Some(self.parts_of(declared).present);
+        }
+        match &self.snapshot.types.get(ty.0 as usize)?.kind {
+            TypeKind::Union(members) => Some(members.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the checker answered `object` with its parameter's constraint.
+    pub(super) fn reads_through_a_constraint(&self, object: NodeId) -> bool {
+        self.snapshot
+            .node_types
+            .get(&object)
+            .is_some_and(|&ty| self.carried_by_a_parameter(object, ty).is_some())
+    }
+
+    /// The declared type of what `object` reads, where that is a type
+    /// parameter's and the checker answered the parameter's constraint.
+    ///
+    /// The object of a member access is typed by the constraint
+    /// (`getNarrowableTypeForReference`), so `x?.n` of an `x: T` names `T`
+    /// nowhere. A test that told the constraint's own members apart
+    /// (`x instanceof A`) says more than `T` does, and its type stands.
+    fn carried_by_a_parameter(&self, object: NodeId, checked: TypeId) -> Option<TypeId> {
+        let declared = self.declared_type_of_a_read(object)?;
+        let parameter = self.parameter_within(declared)?;
+        if self.parameter_within(checked).is_some() {
+            return None;
+        }
+        let mut constraint = parameter;
+        for _ in 0..8 {
+            match self.snapshot.types.get(constraint.0 as usize)?.kind {
+                TypeKind::TypeParameter {
+                    constraint: Some(outer),
+                    ..
+                } => constraint = outer,
+                _ => break,
+            }
+        }
+        let allowed = present_parts(self.snapshot, constraint);
+        let mut left = present_parts(self.snapshot, checked);
+        left.retain(|part| allowed.contains(part));
+        (left.len() == allowed.len()).then_some(declared)
+    }
+
+    /// The type parameter this copy binds that `ty` is, apart from its
+    /// absences: `T`, `T & {}`, `T | undefined`.
+    fn parameter_within(&self, ty: TypeId) -> Option<TypeId> {
+        match &self.snapshot.types.get(ty.0 as usize)?.kind {
+            TypeKind::TypeParameter { .. } => self.sources.contains_key(&ty).then_some(ty),
+            TypeKind::Union(members) => {
+                let mut present = members
+                    .iter()
+                    .filter(|member| absence_of_member(self.snapshot, **member).is_none());
+                let only = *present.next()?;
+                present.next().is_none().then_some(only)?;
+                self.parameter_within(only)
+            }
+            TypeKind::Intersection(members) => {
+                self.parameter_within(tested_parameter(self.snapshot, members)?)
+            }
+            _ => None,
+        }
+    }
+
+    /// The type a name, a property or an element is declared with, before the
+    /// checker narrows or constrains the read of it.
+    pub(super) fn declared_type_of_a_read(&self, node: NodeId) -> Option<TypeId> {
+        let node = self.through_parentheses(node);
+        match self.kind_of(node)? {
+            syntax::IDENTIFIER => {
+                let symbol = self.node(node).symbol?;
+                let declaration = *self
+                    .snapshot
+                    .symbols
+                    .get(symbol.0 as usize)?
+                    .declarations
+                    .first()?;
+                let named = self.name_node(declaration).unwrap_or(declaration);
+                self.snapshot.node_types.get(&named).copied()
+            }
+            syntax::PROPERTY_ACCESS_EXPRESSION => {
+                let (receiver, member) = self.member_access_key(node)?;
+                let receiver = *self.snapshot.node_types.get(&receiver)?;
+                let receiver = self.present_part(receiver).unwrap_or(receiver);
+                Some(interfaces::property(self.snapshot, self.class_behind(receiver), &member)?.ty)
+            }
+            syntax::ELEMENT_ACCESS_EXPRESSION => {
+                let array = *self.children(node).first()?;
+                let array = *self.snapshot.node_types.get(&array)?;
+                let array = self.present_part(array).unwrap_or(array);
+                match self.snapshot.types.get(array.0 as usize)?.kind {
+                    TypeKind::Array(element) => Some(element),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 }

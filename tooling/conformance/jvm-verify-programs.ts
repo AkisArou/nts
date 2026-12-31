@@ -34,4 +34,5 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/an-array-or-null-written-as-text/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-property-whose-name-is-empty/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-length-no-array-can-have/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/an-optional-member-read-through-a-type-parameter/tsconfig.json", import.meta.url), "compiled-program"),
 ]);

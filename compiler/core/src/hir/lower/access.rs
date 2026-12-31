@@ -956,11 +956,7 @@ impl FuncBuilder<'_> {
         member_name: &str,
     ) -> Option<(Vec<TypeId>, u32, HirType)> {
         let object = self.children(id).first().copied()?;
-        let ty = *self.snapshot.node_types.get(&object)?;
-        let TypeKind::Union(members) = &self.snapshot.types.get(ty.0 as usize)?.kind else {
-            return None;
-        };
-        let members = members.clone();
+        let members = self.members_read_through(object)?;
         if members.len() < 2 {
             return None;
         }
@@ -1029,11 +1025,7 @@ impl FuncBuilder<'_> {
         member_name: &str,
     ) -> Option<(Vec<FieldArm>, HirType)> {
         let object = self.children(id).first().copied()?;
-        let ty = *self.snapshot.node_types.get(&object)?;
-        let TypeKind::Union(members) = &self.snapshot.types.get(ty.0 as usize)?.kind else {
-            return None;
-        };
-        let members = members.clone();
+        let members = self.members_read_through(object)?;
         if members.len() < 2 {
             return None;
         }
