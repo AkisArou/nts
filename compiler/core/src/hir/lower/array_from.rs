@@ -590,17 +590,12 @@ impl FuncBuilder<'_> {
                     origin.clone(),
                 )
             }
-            (Walk::Protocol { value, element, .. }, Some(step)) => {
-                let (value, element) = (*value, element.clone());
-                self.push(
-                    OpKind::FieldGet {
-                        object: step,
-                        field: value,
-                    },
-                    element,
-                    origin.clone(),
-                )
-            }
+            (
+                Walk::Protocol {
+                    answer, element, ..
+                },
+                Some(step),
+            ) => self.step_value(step, (answer, element), origin)?,
             _ => {
                 let mut values = self.read_element(walk, sequence, at, origin)?;
                 values.remove(0)

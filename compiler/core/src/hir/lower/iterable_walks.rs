@@ -1,5 +1,6 @@
 //! Choose an iterator or indexed walk and lower for-in/for-of binding, stepping, and reads across supported representations.
 
+use super::answered_records::Answer;
 use super::for_await::FromSync;
 use super::iterator_calls::Entry;
 use super::{
@@ -212,9 +213,7 @@ pub(super) enum Walk {
         /// `next()` on it, resolved once instead of per iteration.
         next: Next,
         /// What `next()` hands back, and where the two fields sit in it.
-        result: HirType,
-        done: u32,
-        value: u32,
+        answer: Answer,
         element: HirType,
     },
     /// A generator, stepped by its own resumption.
@@ -272,6 +271,16 @@ pub(super) enum Walk {
     Text,
 }
 
+impl Walk {
+    /// How the walk reads what `next()` answers; `None` where it calls none.
+    pub(super) const fn answer(&self) -> Option<&Answer> {
+        match self {
+            Self::Protocol { answer, .. } => Some(answer),
+            _ => None,
+        }
+    }
+}
+
 /// What a step of [`Walk::Protocol`] calls.
 #[derive(Clone)]
 pub(super) enum Next {
@@ -299,9 +308,7 @@ pub(super) struct Acquisition {
 pub(super) struct Stepping {
     next: Entry,
     rest: Option<HirType>,
-    result: HirType,
-    done: u32,
-    value: u32,
+    answer: Answer,
     element: HirType,
 }
 
@@ -673,15 +680,13 @@ impl FuncBuilder<'_> {
         Ok(Walk::Protocol {
             iterator,
             next,
-            result: stepped.result,
-            done: stepped.done,
-            value: stepped.value,
+            answer: stepped.answer,
             element: stepped.element,
         })
     }
 
-    /// How an iterator of type `iterator_id` is stepped, and where its result
-    /// holds `done` and `value`. Emits nothing.
+    /// How an iterator of type `iterator_id` is stepped, and how its
+    /// answers are read. Emits nothing.
     pub(super) fn stepping(
         &mut self,
         sequence: NodeId,
@@ -693,41 +698,19 @@ impl FuncBuilder<'_> {
             Entry::Method(..) => self.implicit_next_rest(sequence, iterator_id, &next_member)?,
             Entry::Held(_) => None,
         };
-        let Some(result) = self
-            .implicit_answer(iterator_id, &next_member)
-            .and_then(|ty| self.represent_result(ty))
-        else {
+        let several = match &next {
+            Entry::Method(..) => self.answers_no_declaration_settles(iterator_id, &next_member),
+            Entry::Held(_) => Vec::new(),
+        };
+        let Some(answer) = self.implicit_answer(iterator_id, &next_member) else {
             return Err(self.unsupported(sequence, "a `next()` whose result has no representation"));
         };
-        // `{ value, done }`, by name and in whatever order the type declares
-        // them. `IteratorResult<T>` from `lib.d.ts` does not reach here: it is a
-        // union of two object types whose `value` is `T` in one and `any` in the
-        // other, so they lay out differently and the union has no layout at all.
-        // A hand-written `{ value: T; done: boolean }` does.
-        let HirType::Managed(ManagedType::Object(result_id)) = result else {
-            return Err(self.unsupported(sequence, "a `next()` that does not return an object"));
-        };
-        let layout = self.layout_of(sequence, result_id)?;
-        let (Some(done), Some(value_at)) = (layout.index_of("done"), layout.index_of("value"))
-        else {
-            return Err(self.unsupported(
-                sequence,
-                "a `next()` result without both `value` and `done`",
-            ));
-        };
-        if layout.fields[done as usize].ty != HirType::Bool {
-            return Err(self.unsupported(
-                sequence,
-                "a `next()` result whose `done` is not always a boolean",
-            ));
-        }
-        let element = layout.fields[value_at as usize].ty.clone();
+        let declared = self.member_return_type(iterator_id, &next_member.key);
+        let (answer, element) = self.read_answers_as(sequence, (declared, answer), &several)?;
         Ok(Stepping {
             next,
             rest,
-            result,
-            done,
-            value: value_at,
+            answer,
             element,
         })
     }
@@ -2194,7 +2177,7 @@ impl FuncBuilder<'_> {
         };
         let cond = self.walk_condition(&walk, at, sequence_value, &origin)?;
         if let Some(from) = &from_sync {
-            let completion = stepped.filter(|_| matches!(walk, Walk::Protocol { .. }));
+            let completion = stepped.zip(walk.answer());
             self.test_from_sync(from, cond, completion, &record, &origin)?;
         } else {
             self.test_loop(cond, &record);

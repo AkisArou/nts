@@ -111,3 +111,5 @@
 ../../tests/programs/a-walk-calls-a-next-held-in-a-field/tsconfig.json
 ../../tests/programs/an-iterable-an-interface-method-answers/tsconfig.json
 ../../tests/programs/a-symbol-member-assigned-to-an-empty-object/tsconfig.json
+../../tests/programs/a-walk-reads-the-record-each-body-returns/tsconfig.json
+../../tests/programs/a-walk-calls-a-next-of-two-classes/tsconfig.json

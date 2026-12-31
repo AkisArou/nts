@@ -901,7 +901,7 @@ impl FuncBuilder<'_> {
     /// (`tests/outcomes/a-union-of-interfaces-read-on-a-class-laid-out-as-neither-arm`).
     /// The arms come first, in their order: the shared index is read off the
     /// first.
-    fn union_holders(&self, members: &[TypeId]) -> Vec<TypeId> {
+    pub(super) fn union_holders(&self, members: &[TypeId]) -> Vec<TypeId> {
         let mut holders = members.to_vec();
         for member in members {
             let structural = class_symbol(self.snapshot, *member).is_none()

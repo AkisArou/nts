@@ -889,14 +889,19 @@ impl FuncBuilder<'_> {
             else_args: Vec::new(),
         });
         self.switch_to(stopping);
+        self.stop_here(&origin, what);
+        self.switch_to(carry_on);
+    }
+
+    /// End the program with `nts: refused at run time: {what}`.
+    pub(super) fn stop_here(&mut self, origin: &Origin, what: &str) {
         let what = self.push(
             OpKind::ConstString(what.to_owned().into()),
             HirType::Managed(ManagedType::String),
             origin.clone(),
         );
-        self.runtime_call("nts_refused", vec![what], HirType::Void, origin);
+        self.runtime_call("nts_refused", vec![what], HirType::Void, origin.clone());
         self.terminate(Terminator::Unreachable);
-        self.switch_to(carry_on);
     }
 }
 

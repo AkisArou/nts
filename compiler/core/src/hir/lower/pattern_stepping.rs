@@ -19,6 +19,7 @@
 
 use nts_semantic_schema::{NodeId, TypeId, TypeKind, syntax};
 
+use super::answered_records::Answer;
 use super::{
     Absent, BinOp, BlockId, Branch, ClassTest, Diagnostic, Exit, FuncBuilder, HirType, ManagedType,
     Native, OpKind, Origin, PatternScope, Place, Step, Terminator, UnOp, ValueId, absent_of_result,
@@ -986,6 +987,12 @@ impl FuncBuilder<'_> {
             ));
         }
         self.stepping(pattern, iterator)?;
+        if self.one_next_for_several_literals(iterator) {
+            return Err(self.unsupported(
+                pattern,
+                "a walk of an iterator type that several object literals write a `next()` for",
+            ));
+        }
         if !self.iterators.steps_at(pattern, iterator) {
             return Err(self.unsupported(
                 pattern,
@@ -1203,9 +1210,10 @@ impl FuncBuilder<'_> {
                 this.no_more(stepped, origin);
                 this.switch_to(going);
                 let element = this.walk_element(walk, step, done, Some(step), origin)?;
-                let absent = this
-                    .element_of_a_source(source)
-                    .map_or(Absent::Undefined, |ty| absent_of_result(this.snapshot, ty));
+                let absent = walk.answer().and_then(Answer::absent).unwrap_or_else(|| {
+                    this.element_of_a_source(source)
+                        .map_or(Absent::Undefined, |ty| absent_of_result(this.snapshot, ty))
+                });
                 let element = this.erased(element, absent, origin);
                 this.terminate(Terminator::Jump {
                     target: stepped,

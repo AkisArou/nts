@@ -17,6 +17,7 @@
 //! Each one more is a microtask with no promise made for it
 //! ([`crate::hir::settled`]).
 
+use super::answered_records::Answer;
 use super::exceptions::Exit;
 use super::generator_iteration::GeneratorClose;
 use super::iterable_walks::{Head, Walk};
@@ -113,11 +114,8 @@ impl FuncBuilder<'_> {
         walk: &Walk,
         origin: &Origin,
     ) -> Result<(ValueId, ValueId), Diagnostic> {
-        if let Walk::Protocol { result, .. } = walk {
-            let HirType::Managed(ManagedType::Object(ty)) = result else {
-                return Err(self.unknown_iterator_result(from.at));
-            };
-            self.check_iterator_result_fields(from.at, *ty)?;
+        for ty in walk.answer().map(Answer::records).unwrap_or_default() {
+            self.check_iterator_result_fields(from.at, ty)?;
         }
         self.across(vec![Exit::Tick(from.at)], |this| {
             this.protocol_step(from.at, walk, origin)
@@ -142,7 +140,7 @@ impl FuncBuilder<'_> {
         &mut self,
         from: &FromSync,
         cond: ValueId,
-        completion: Option<ValueId>,
+        completion: Option<(ValueId, &Answer)>,
         record: &Loop,
         origin: &Origin,
     ) -> Result<(), Diagnostic> {
@@ -155,9 +153,12 @@ impl FuncBuilder<'_> {
             else_args: Vec::new(),
         });
         self.switch_to(finished);
-        if let Some(result) = completion {
-            self.across(vec![Exit::Tick(from.at)], |this| {
-                this.await_iterator_result(from.at, result, true)
+        if let Some((result, answer)) = completion {
+            self.across(vec![Exit::Tick(from.at)], |this| match answer {
+                Answer::Record { .. } => this.await_iterator_result(from.at, result, true),
+                Answer::Records(_) => {
+                    this.await_erased_iterator_return(from.at, result, &answer.records())
+                }
             })?;
         } else {
             self.await_nothing(origin);
@@ -429,7 +430,7 @@ impl FuncBuilder<'_> {
             (Some(step), done)
         };
         let cond = self.walk_condition(&walk, at, sequence, &origin)?;
-        let completion = stepped.filter(|_| matches!(walk, Walk::Protocol { .. }));
+        let completion = stepped.zip(walk.answer());
         self.test_from_sync(&from, cond, completion, &record, &origin)?;
         self.switch_to(record.body);
         let element = self.walk_element(&walk, sequence, at, stepped, &origin)?;

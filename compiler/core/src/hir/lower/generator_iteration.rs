@@ -225,14 +225,13 @@ impl FuncBuilder<'_> {
         let Walk::Protocol {
             iterator,
             next,
-            result,
-            done,
+            answer,
             ..
         } = walk
         else {
             return Err(self.unsupported(id, "a `for...of` with no cursor and no iterator"));
         };
-        let (iterator, done) = (*iterator, *done);
+        let iterator = *iterator;
         let step = match next {
             Next::Method {
                 callee,
@@ -249,7 +248,7 @@ impl FuncBuilder<'_> {
                         args,
                         frame: None,
                     },
-                    result.clone(),
+                    answer.ty().clone(),
                     origin.clone(),
                 );
                 if *raises {
@@ -257,17 +256,9 @@ impl FuncBuilder<'_> {
                 }
                 step
             }
-            Next::Held(function) => self.call_held(id, iterator, *function, result)?,
+            Next::Held(function) => self.call_held(id, iterator, *function, answer.ty())?,
         };
-        let answered = self.push(
-            OpKind::FieldGet {
-                object: step,
-                field: done,
-            },
-            HirType::Bool,
-            origin.clone(),
-        );
-        Ok((step, answered))
+        Ok((step, self.step_is_done(step, answer, origin)?))
     }
 
     /// Resumption returns `done`. Check the raise before the caller can

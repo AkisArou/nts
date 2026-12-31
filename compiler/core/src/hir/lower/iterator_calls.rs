@@ -3,7 +3,7 @@
 //! share these identities; a loop or an operator has no call expression from
 //! which either could recover them later.
 
-use nts_semantic_schema::{NodeId, TypeId};
+use nts_semantic_schema::{NodeId, TypeId, TypeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
@@ -129,32 +129,94 @@ fn holds_the_member(probe: &FuncBuilder<'_>, receiver: TypeId, key: &super::Memb
         )
 }
 
-/// What calling `key` on a `receiver` answers, as the checker's type.
+/// What calling `key` on a `receiver` answers, as the checker's type: what the
+/// function the call names was built to answer.
 ///
-/// The one body `method` can reach says so better than the member's declaration
-/// where nothing annotates it and it answers an object literal. The literal has
-/// a record of its own: `next() { return { value: 1, done: false } }` written
-/// for an `Iterator<number>` answers `{ value, done }`, not the
-/// `IteratorResult<number>` that lists them the other way round, and a method of
-/// a class answers a literal whose record there is a copy no body is built for.
+/// That is the member's declared type where the declaration is what the function
+/// was built from, a class's or an interface's of the program. Elsewhere the
+/// body's own type says it ([`answers_as_written`]): `next() { return { value: 1,
+/// done: false } }` written for an `Iterator<number>` answers a record laid out
+/// `{ value, done }`, not the `IteratorResult<number>` that lists them the other
+/// way round.
 pub(super) fn answer_of(
     probe: &FuncBuilder<'_>,
     receiver: TypeId,
     key: &super::MemberKey,
     method: Option<&Method>,
 ) -> Option<TypeId> {
-    let written = method.and_then(|method| match method.targets.as_slice() {
-        [only] if probe.has_a_body(only.declaration) => {
-            probe.declared_result_type(only.declaration)
-        }
-        _ => None,
-    });
-    written
-        .filter(|ty| {
-            crate::hir::instantiate::is_an_anonymous_record(probe.snapshot, *ty)
-                && !crate::hir::instantiate::mentions_a_parameter(probe.snapshot, *ty)
+    method
+        .and_then(|method| match written_answers(probe, method).as_slice() {
+            [only] if answers_as_written(probe, receiver, key, method, *only) => Some(*only),
+            _ => None,
         })
         .or_else(|| probe.member_return_type(receiver, &key.key))
+}
+
+/// The types the bodies of `method` answer, each once.
+fn written_answers(probe: &FuncBuilder<'_>, method: &Method) -> Vec<TypeId> {
+    let mut written: Vec<_> = method
+        .targets
+        .iter()
+        .filter(|target| probe.has_a_body(target.declaration))
+        .filter_map(|target| probe.declared_result_type(target.declaration))
+        .collect();
+    written.sort_unstable();
+    written.dedup();
+    written
+}
+
+/// Whether a call of `key` on a `receiver` answers `written`, the type of every
+/// body it can reach, whatever the member's declaration says.
+///
+/// - A record no name declares is the body's alone. In a class too: the record
+///   the class's type gives the method is a copy no body is built for.
+/// - A library's interface has no declaration to build a function from, so the
+///   one its call names is built from a body ([`declared_by_a_body`]).
+fn answers_as_written(
+    probe: &FuncBuilder<'_>,
+    receiver: TypeId,
+    key: &super::MemberKey,
+    method: &Method,
+    written: TypeId,
+) -> bool {
+    if crate::hir::instantiate::mentions_a_parameter(probe.snapshot, written) {
+        return false;
+    }
+    let is_a_record = |ty| crate::hir::instantiate::is_an_anonymous_record(probe.snapshot, ty);
+    let records = match probe
+        .snapshot
+        .types
+        .get(written.0 as usize)
+        .map(|ty| &ty.kind)
+    {
+        Some(TypeKind::Union(members)) => members.iter().any(|member| is_a_record(*member)),
+        _ => is_a_record(written),
+    };
+    records || declared_by_a_body(probe, receiver, key, method)
+}
+
+/// Whether the function a call of `key` on a `receiver` names is one of the
+/// bodies, or a declaration made from one: a literal's method, and a member of an
+/// interface that states no contract, as `Iterator<number>`'s `next` does.
+fn declared_by_a_body(
+    probe: &FuncBuilder<'_>,
+    receiver: TypeId,
+    key: &super::MemberKey,
+    method: &Method,
+) -> bool {
+    if !probe.hierarchy.faces.contains(&receiver) {
+        return false;
+    }
+    let literal = probe
+        .hierarchy
+        .literal_methods
+        .method_declarations(probe, receiver, key);
+    method
+        .targets
+        .iter()
+        .all(|target| literal.contains(&target.declaration))
+        || super::interfaces::property(probe.snapshot, receiver, &key.key)
+            .is_none_or(|member| super::interfaces::contract(probe, member).is_none())
 }
 
 /// The implicit calls of one node.
@@ -1055,6 +1117,31 @@ impl FuncBuilder<'_> {
             .known_method(receiver, key)
             .filter(|_| !holds_the_member(self, receiver, key));
         answer_of(self, receiver, key, method.as_deref())
+    }
+
+    /// Whether several literals of type `iterator` each write a `next()`, for the
+    /// one function a walk of it calls: all but the first are refused where they
+    /// are written, and a walk of theirs would call that one.
+    pub(super) fn one_next_for_several_literals(&self, iterator: TypeId) -> bool {
+        let next = super::MemberKey::named("next");
+        let literals = &self.hierarchy.literal_methods;
+        literals.has_multiple_allocations(iterator)
+            && literals.method_declarations(self, iterator, &next).len() > 1
+            && !holds_the_member(self, iterator, &next)
+    }
+
+    /// The types the bodies of `key` on a `receiver` answer, where there are
+    /// several and no declaration says which of them a call reads; else none.
+    pub(super) fn answers_no_declaration_settles(
+        &self,
+        receiver: TypeId,
+        key: &super::MemberKey,
+    ) -> Vec<TypeId> {
+        self.known_method(receiver, key)
+            .filter(|method| declared_by_a_body(self, receiver, key, method))
+            .map(|method| written_answers(self, &method))
+            .filter(|written| written.len() > 1)
+            .unwrap_or_default()
     }
 
     fn known_method(&self, receiver: TypeId, key: &super::MemberKey) -> Option<Rc<Method>> {

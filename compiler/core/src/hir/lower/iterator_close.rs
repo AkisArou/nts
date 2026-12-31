@@ -190,6 +190,7 @@ impl Contract {
         let returns = if literals.known_absent(probe, receiver, "return")
             || literals.made_for_each_walk(probe, receiver)
                 && literals.written_without(probe, receiver, "return")
+                && !probe.one_next_for_several_literals(receiver)
         {
             Return::Absent
         } else if let Some(property) = properties
