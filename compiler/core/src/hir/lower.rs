@@ -898,7 +898,7 @@ impl Shared {
     /// was supposed to be in belonged to the other hierarchy.
     fn whole_program(
         snapshot: &LoweringSnapshot<'_>,
-        module: ModuleScope,
+        mut module: ModuleScope,
         plan: ProgramPlan,
     ) -> Self {
         #[cfg(test)]
@@ -926,6 +926,7 @@ impl Shared {
                 .map(|instance| (instance.ty, instance))
                 .collect(),
         );
+        generic_results::settle_globals(snapshot, &mut module, &generics, &class_instances);
         // **The hierarchy this program's bodies see is the caller's**, which already
         // carries what `collect_hierarchy` could not know -- `closures_carry` and the
         // raising member slots, both of which come from `raising_copies` -- because
@@ -2831,6 +2832,7 @@ mod foreign_values;
 mod function_names;
 mod generator_iteration;
 mod generic_copies;
+mod generic_results;
 mod gobject;
 mod gobject_class;
 mod gobject_templates;

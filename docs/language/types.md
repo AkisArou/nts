@@ -223,6 +223,12 @@ Until each case meets the policy, a wrong answer that runs is recorded under
   A generic non-null assertion at a slot that cannot carry its value
   stops by name and skips handlers
   ([log](../records/notebooks/decisions-log.md#generic-non-null-assertions-12-30)).
+- **A call of a generic is typed by the copy it runs,** not by the checker's
+  reduction of the result, which can leave out an absence `T` brings: a call
+  and the name holding its value admit what the copy may answer, and each use
+  takes it as it takes any claim that can be false. A member read off a value
+  of type `T` reads the copy's own type for `T`, not its constraint (12-31,
+  [log](../records/notebooks/decisions-log.md#generic-results-and-receivers-12-31)).
 - **A literal type is tested where an erased value enters it, and is never a
   proof:** an erased value asserted to a literal type or an `enum` tests its
   value as well as its tag, and a mismatch is the same catchable `TypeError`. A

@@ -28,6 +28,9 @@ pub(super) struct LoweringSnapshot<'a> {
     /// (`dictionary_member_names`). Built in one pass over the types on the
     /// first question; reading them per question rescanned every type.
     dictionary_members: OnceLock<FxHashMap<SymbolId, Vec<String>>>,
+    /// What each body with an unwritten generic result returns, read once
+    /// however many calls ask (`generic_results`).
+    pub(super) returned: std::cell::RefCell<FxHashMap<NodeId, super::generic_results::Returned>>,
     /// The longest string the program may build (`Options::string_limit`).
     pub(super) string_limit: crate::hir::string_limit::StringLimit,
     /// The files the project names as its product, by `SourceFile::uri`; none
@@ -54,6 +57,7 @@ impl<'a> LoweringSnapshot<'a> {
             mentions: OnceLock::new(),
             written: OnceLock::new(),
             dictionary_members: OnceLock::new(),
+            returned: std::cell::RefCell::default(),
             string_limit: crate::hir::string_limit::StringLimit::default(),
             entry_files: Vec::new(),
             json_array_writers: super::json::ArrayWriters::default(),

@@ -11,6 +11,11 @@ pub(in crate::hir::lower) fn parameter(probe: &FuncBuilder<'_>, at: NodeId) -> O
         .snapshot
         .node_types
         .get(&probe.through_parentheses(at))?;
+    parameter_of(probe, ty)
+}
+
+/// The same, of a type.
+pub(in crate::hir::lower) fn parameter_of(probe: &FuncBuilder<'_>, ty: TypeId) -> Option<TypeId> {
     let TypeKind::Intersection(members) = &probe.snapshot.types.get(ty.0 as usize)?.kind else {
         return None;
     };

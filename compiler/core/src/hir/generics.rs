@@ -1044,8 +1044,15 @@ fn unify_through_a_union(
                 left.retain(|m| !is_function(m));
                 right.retain(|m| !is_function(m));
             }
-            if let ([ours], [theirs]) = (left.as_slice(), right.as_slice()) {
-                unify(templates, *ours, *theirs, pinned, depth + 1);
+            if let ([ours_left], [theirs_left]) = (left.as_slice(), right.as_slice()) {
+                let shared: Vec<TypeId> = ours
+                    .iter()
+                    .copied()
+                    .filter(|member| theirs.contains(member))
+                    .collect();
+                if !already_bound_with(snapshot, pinned, *ours_left, (*theirs_left, &shared)) {
+                    unify(templates, *ours_left, *theirs_left, pinned, depth + 1);
+                }
             }
             return;
         }
@@ -1071,6 +1078,35 @@ fn unify_through_a_union(
             pinned.deferred.absorb_concrete(mine.deferred);
         }
     }
+}
+
+/// Whether `parameter` is bound already, to `rest` and some of the members a
+/// union pairing dropped from both sides.
+///
+/// `T | undefined` is `number | undefined` for a `T` of `number` and for one of
+/// `number | undefined`, so the pairing cannot tell which. An argument of type
+/// `T[]` could, and what it said stands: the call would name a copy made for a
+/// type its argument is not.
+fn already_bound_with(
+    snapshot: &SemanticSnapshot,
+    pinned: &Pinned,
+    parameter: TypeId,
+    (rest, shared): (TypeId, &[TypeId]),
+) -> bool {
+    let bound = pinned
+        .sources
+        .get(&parameter)
+        .or_else(|| pinned.deferred.get(&parameter));
+    let Some(TypeKind::Union(members)) = bound
+        .and_then(|bound| snapshot.types.get(bound.0 as usize))
+        .map(|record| &record.kind)
+    else {
+        return false;
+    };
+    members.contains(&rest)
+        && members
+            .iter()
+            .all(|member| *member == rest || shared.contains(member))
 }
 
 fn unify(
@@ -1163,6 +1199,25 @@ fn unify(
         {
             for (ours, theirs) in ours.iter().zip(theirs) {
                 unify(templates, *ours, *theirs, pinned, depth + 1);
+            }
+        }
+    }
+    // **And through a written object type's members**: `{ ok?: { v: T } }` has no
+    // name to compare and no arguments to pair. Its instantiation keeps the
+    // member declarations it was written with, so two records with the same
+    // ones are the same written type, member for member.
+    if let (TypeKind::Object { properties: ours }, TypeKind::Object { properties: theirs }) =
+        (&generic.kind, &actual.kind)
+        && generic.symbol.is_none()
+        && actual.symbol.is_none()
+        && ours.len() == theirs.len()
+        && ours.iter().zip(theirs).all(|(ours, theirs)| {
+            ours.declaration.is_some() && ours.declaration == theirs.declaration
+        })
+    {
+        for (ours, theirs) in ours.iter().zip(theirs) {
+            if mentions_a_parameter(snapshot, ours.ty) {
+                unify(templates, ours.ty, theirs.ty, pinned, depth + 1);
             }
         }
     }

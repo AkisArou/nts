@@ -209,13 +209,16 @@ impl CallSite {
             .collect()
     }
 
-    /// Source child position used by fallback layout inference. Preserve the
-    /// projection of the checked syntax, including type arguments and optional
-    /// tokens. Reindexing it as a runtime argument list changes which layouts
-    /// fallback inference offers to ordinary calls and constructors.
+    /// Which parameter an argument fills, for the layout its context gives it.
+    /// `f<string>(x)` and `f?.(x)` write a type or a token between the callee
+    /// and `x`, which fills no parameter: `x` is the first.
     pub(super) fn contextual_argument(self, probe: &FuncBuilder, operand: NodeId) -> Option<usize> {
-        let children = probe.children(self.id);
-        let operands = children.get(1..)?;
+        let operands: Vec<NodeId> = probe
+            .children(self.id)
+            .into_iter()
+            .skip(1)
+            .filter(|&child| is_an_argument(probe.kind_of(child)))
+            .collect();
         if let Some(template) = self.template {
             let start = operands.iter().position(|&node| node == template)?;
             let offset = self

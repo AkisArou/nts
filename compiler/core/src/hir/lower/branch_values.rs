@@ -1326,9 +1326,7 @@ impl FuncBuilder<'_> {
         // `&&` keeps its first operand where it is *falsy*, and `undefined` is
         // falsy -- so that arm is `Value` and not `Present`.
         let (then_branch, else_branch) = if and {
-            let first = if self
-                .unassigned_read(self.through_parentheses(left))
-                .is_some()
+            let first = if self.short_circuits_on_an_absence(self.through_parentheses(left))
                 && self.type_of(id) == Some(HirType::Erased)
             {
                 self.coerce(first, &HirType::Erased, left)?

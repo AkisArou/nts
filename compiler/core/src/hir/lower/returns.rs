@@ -463,6 +463,12 @@ impl FuncBuilder<'_> {
         if let Some(returned) = self.contextual_return(id) {
             return Some(returned);
         }
+        if let Some(returned) = self
+            .declared_result_type(id)
+            .and_then(|returned| self.shallow_result(id, returned))
+        {
+            return Some(returned);
+        }
 
         // No decomposed signature. That does not happen under the frontend
         // configuration the compiler uses, and does happen under a lighter one,

@@ -158,7 +158,7 @@ impl FuncBuilder<'_> {
     /// Whether `node` is an optional chain whose `?.` stands right after a
     /// read of a binding that might still hold its initial undefined.
     pub(super) fn reads_through_an_unassigned_link(&self, node: NodeId) -> bool {
-        if !self.has_unassigned_bindings() {
+        if !self.has_unassigned_bindings() && !self.reaches_a_generic_copy() {
             return false;
         }
         let mut link = node;
@@ -177,9 +177,7 @@ impl FuncBuilder<'_> {
             };
             if optional
                 && !self.chain_present.contains_key(&link)
-                && self
-                    .unassigned_read(self.through_parentheses(receiver))
-                    .is_some()
+                && self.absent_past_its_type(self.through_parentheses(receiver))
             {
                 return true;
             }
@@ -188,11 +186,41 @@ impl FuncBuilder<'_> {
         false
     }
 
+    /// Whether a read may be absent although the checker's type for it is not:
+    /// a binding that can still hold its initial `undefined`, a parameter a
+    /// type-only `!` kept, or what a generic copy answered.
+    fn absent_past_its_type(&self, read: NodeId) -> bool {
+        // The receiver of a member read has its parameter's constraint, so the
+        // declared type is the one that names the parameter.
+        self.unassigned_read(read).is_some()
+            || self
+                .declared_type_of_a_read(read)
+                .and_then(|ty| super::assertions::forwarded::parameter_of(self, ty))
+                .is_some()
+            || super::assertions::forwarded::parameter(self, read).is_some()
+            || self.copy_answer(read).is_some()
+    }
+
+    /// Whether the left operand of `&&`, `||` or `??` may be an absence the
+    /// checker's type for the whole expression leaves out.
+    pub(super) fn short_circuits_on_an_absence(&self, left: NodeId) -> bool {
+        self.unassigned_read(left).is_some() || self.copy_answer(left).is_some()
+    }
+
+    /// Whether this body is a generic copy or can call one.
+    fn reaches_a_generic_copy(&self) -> bool {
+        !self.sources.is_empty()
+            || self
+                .calls
+                .generic
+                .is_some_and(|generic| !generic.copies.is_empty())
+    }
+
     /// Whether a checked result type leaves out a reachable arm of an optional
     /// chain or short-circuit expression, because a binding read can be undefined.
     /// An inferred local constant keeps the resulting representation.
     pub(super) fn erases_an_unassigned_result(&self, at: NodeId, checked: &HirType) -> bool {
-        if !self.has_unassigned_bindings() {
+        if !self.has_unassigned_bindings() && !self.reaches_a_generic_copy() {
             return false;
         }
         let at = self.through_parentheses(at);
@@ -207,7 +235,7 @@ impl FuncBuilder<'_> {
             return false;
         };
         let left = self.through_parentheses(left);
-        let unassigned = self.unassigned_read(left).is_some();
+        let unassigned = self.short_circuits_on_an_absence(left);
         match self.kind_of(operator) {
             Some(syntax::AMPERSAND_AMPERSAND_TOKEN | syntax::AMPERSAND_AMPERSAND_EQUALS_TOKEN) => {
                 unassigned && super::claimed_reads::and_accepts_absence(self, expr)

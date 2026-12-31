@@ -170,7 +170,7 @@ impl FuncBuilder<'_> {
                 .first_authored_overload(declaration)
                 .unwrap_or(declaration);
             return crate::hir::generics::own_signature(self.snapshot, contract)
-                .map(|signature| signature.return_type);
+                .map(|signature| self.inferred_result(declaration, signature.return_type));
         }
         let ty = self
             .snapshot
@@ -184,7 +184,8 @@ impl FuncBuilder<'_> {
             })?;
         match self.snapshot.types.get(ty.0 as usize).map(|t| &t.kind) {
             Some(TypeKind::Function(signature)) => {
-                Some(self.snapshot.signatures[signature.0 as usize].return_type)
+                let result = self.snapshot.signatures[signature.0 as usize].return_type;
+                Some(self.inferred_result(declaration, result))
             }
             _ => None,
         }

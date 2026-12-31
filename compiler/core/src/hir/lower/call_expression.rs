@@ -743,14 +743,21 @@ impl FuncBuilder<'_> {
         let array_view = matches!(callee, Callee::Direct(_))
             .then(|| self.generic_result_array_view(id, declaration?))
             .flatten();
-        let returns = array_view.as_ref().map(|(stored, _)| stored.clone());
+        let returns = array_view
+            .as_ref()
+            .map(|(stored, _)| stored.clone())
+            .or_else(|| {
+                matches!(callee, Callee::Direct(_))
+                    .then(|| self.answered_type(id))
+                    .flatten()
+            });
         let answer = self.finish_call_typed(id, callee, args, lent, declaration, returns)?;
         if refusing {
             self.guard_refusal(id, answer)?;
         }
         match array_view {
             Some((_, view)) => self.coerce(answer, &view, id),
-            None => Ok(answer),
+            None => self.take_answer(id, answer),
         }
     }
 

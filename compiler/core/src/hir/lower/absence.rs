@@ -301,6 +301,16 @@ impl FuncBuilder<'_> {
         if crate::hir::tags::payload_is_a_reference(have) && self.is_nullable_method_this(id) {
             return Absent::Undefined;
         }
+        if crate::hir::tags::payload_is_a_reference(have)
+            && let Some(answer) = self.copy_answer(id)
+        {
+            let parts = Parts {
+                present: Vec::new(),
+                null: answer.null,
+                undefined: answer.undefined,
+            };
+            return pointer_absence(parts, undefined_is_the_other_arm);
+        }
         let Some(&ty) = self.snapshot.node_types.get(&id) else {
             return Absent::Impossible;
         };
@@ -744,6 +754,11 @@ impl FuncBuilder<'_> {
     fn declared_absences_of(&self, node: NodeId) -> Option<Vec<u32>> {
         if let Some(read) = self.actual_field_read(node) {
             return read.absences(self);
+        }
+        if let Some(answer) = self.copy_answer(node) {
+            let undefined = answer.undefined.then_some(crate::hir::tags::UNDEFINED);
+            let null = answer.null.then_some(crate::hir::tags::NULL);
+            return Some(undefined.into_iter().chain(null).collect());
         }
         let ty = self.read_type(node)?;
         if self.hierarchy.cast_faces.contains(&ty) {

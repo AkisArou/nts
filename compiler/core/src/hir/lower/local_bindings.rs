@@ -286,6 +286,9 @@ impl FuncBuilder<'_> {
             .or_else(|| self.view_binding_storage(symbol))
             .or_else(|| self.type_of(name))
             .or_else(|| self.evolving_storage(symbol))?;
+        if let Some(stored) = self.answer_storage(symbol) {
+            return Some(stored);
+        }
         Some(if claimed_reads::holds_a_claim(self, declaration) {
             HirType::Erased
         } else {
@@ -919,7 +922,8 @@ impl FuncBuilder<'_> {
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
         if self.values[value.0 as usize].ty != HirType::Erased {
-            return self.narrowed(id, value);
+            let read = self.narrowed(id, value)?;
+            return self.take_answer(id, read);
         }
         if self.is_erased_view_read(value) || self.view_binding_storage(symbol.0).is_some() {
             if matches!(
@@ -941,6 +945,9 @@ impl FuncBuilder<'_> {
         }
         if claimed_reads::names_a_claim(self, symbol) {
             return claimed_reads::narrowed(self, id, value);
+        }
+        if self.copy_answer(id).is_some() {
+            return self.take_answer(id, value);
         }
         self.narrowed(id, value)
     }
@@ -1193,6 +1200,9 @@ impl FuncBuilder<'_> {
             let read = self.push(OpKind::GlobalGet(*global), ty, origin);
             if let Some(unassigned) = self.unassigned_read(id) {
                 return self.unassigned_value(id, unassigned, read);
+            }
+            if self.copy_answer(id).is_some() {
+                return self.take_answer(id, read);
             }
             return self.narrowed(id, read);
         }

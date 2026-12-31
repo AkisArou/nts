@@ -64,6 +64,10 @@ pub(super) struct ModuleScope {
     /// A module binding some read can find before anything stored it, by its
     /// global: how such a read tells the `undefined` it holds apart.
     pub(super) unassigned: rustc_hash::FxHashMap<u32, Unassigned>,
+    /// Bindings holding what a generic copy answered, tagged because the
+    /// checker's type leaves an absence out
+    /// ([`settle_globals`](super::generic_results::settle_globals)).
+    pub(super) answers: FxHashSet<u32>,
     /// Symbol to value, for a `const` this could evaluate.
     pub(super) constants: rustc_hash::FxHashMap<u32, f64>,
     /// Symbol to text, for a declared `const` whose type is a string literal

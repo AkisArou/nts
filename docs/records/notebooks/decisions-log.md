@@ -7172,3 +7172,16 @@ with storage for its statics and the identities reached from its instances.
 A proof that the class can run at most once preserves the existing static
 representation, including direct calls and static slots.
 [Objects](../../foundations/objects.md#class-evaluation)
+
+### Generic results and receivers (12-31)
+
+For #1935 and #1931. The checker types `f<number | null>(xs)` as `number`
+where nobody wrote `f`'s result and its body returns `xs[1]!`, and it types the
+`x` of `x?.n` as the constraint of `x`'s type parameter. Both answers are about
+what a program may write, not about what the copy holds. One projection asks
+the copy's bindings instead: the result of a call, the binding it fills and the
+receiver of a member read. An unwritten result the checker leaves unexpanded is
+the type of the body's one `return`, and a tagged value where several `return`s
+differ.
+
+See [Types](../../language/types.md#decisions).

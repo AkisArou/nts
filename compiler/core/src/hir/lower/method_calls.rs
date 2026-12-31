@@ -706,7 +706,7 @@ impl FuncBuilder<'_> {
                     )
                 })?
         } else {
-            expected.clone()
+            self.answered_type(id).unwrap_or(expected)
         };
         self.materialize(id, &ty)?;
         // **A bound static, selected the way an instance call already is.**
@@ -755,7 +755,7 @@ impl FuncBuilder<'_> {
             let access = self.call_site(id).map_or(id, |site| site.callee);
             return self.computed_static_result(id, access, value, member);
         }
-        Ok(value)
+        self.take_answer(id, value)
     }
 
     /// `receiver.member(args)` on an **erased** receiver whose type is a union of
@@ -1283,6 +1283,7 @@ impl FuncBuilder<'_> {
             .map(|index| HirType::Managed(ManagedType::Object(crate::hir::generator_frame(index))))
             .or(provided_result)
             .or(declared_result)
+            .or_else(|| self.answered_type(id))
             .or_else(|| self.call_result_type(id))
             .ok_or_else(|| {
                 if callee.is_some() {
@@ -1320,6 +1321,9 @@ impl FuncBuilder<'_> {
         // first version of the net for this lived in `test_for_a_raise` and never
         // fired for a method for exactly this reason.
         self.test_for_a_raise(id);
+        if reserved.is_none() {
+            return self.take_answer(id, call);
+        }
         Ok(self.note_generator_call(call, reserved))
     }
 

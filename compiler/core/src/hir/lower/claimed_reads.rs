@@ -69,6 +69,10 @@ pub(super) fn narrowed(
     if use_ == Use::Asks || passes_held_receiver_as_erased(builder, at) {
         return Ok(read);
     }
+    let answer = builder.copy_answer(at);
+    if answer.is_some() && keeps_an_absence(builder, at, answer.as_ref()) {
+        return Ok(read);
+    }
     let Some(null_is) = use_.null_reads_as(tag) else {
         let held = tag_of(builder, at, read);
         let other = compare(builder, at, held, BinOp::Ne, tag);
@@ -80,6 +84,59 @@ pub(super) fn narrowed(
         Some(want @ HirType::Int { .. }) => builder.coerce(number, &want, at),
         _ => Ok(number),
     }
+}
+
+/// Whether the consumer of `at` has room for the absences of `answer`, what a
+/// generic copy handed back: it asks, or writes the value's text, or puts it
+/// where a type admits what the copy may have answered.
+pub(super) fn keeps_an_absence(
+    builder: &FuncBuilder<'_>,
+    at: NodeId,
+    answer: Option<&super::generic_results::Answer>,
+) -> bool {
+    let expected = builder.expecting_at == Some(builder.through_parentheses(at))
+        && builder.expecting == Some(HirType::Erased);
+    expected
+        || matches!(use_of(builder, at), Use::Asks | Use::Text)
+        || builder.discards_result(at)
+        || builder.fills_an_answer(at)
+        || prints(builder, at)
+        || answer
+            .is_some_and(|answer| builder.destination_admits(at, (answer.null, answer.undefined)))
+}
+
+/// Whether only the text of `at` is taken: it is joined to a string, or is an
+/// argument of `console.log(v)` or `String(v)`.
+fn prints(builder: &FuncBuilder<'_>, at: NodeId) -> bool {
+    let mut argument = at;
+    while let Some(parent) = builder.syntactic_parent(argument) {
+        if builder.kind_of(parent) == Some(syntax::PARENTHESIZED_EXPRESSION) {
+            argument = parent;
+            continue;
+        }
+        if builder.kind_of(parent) == Some(syntax::BINARY_EXPRESSION) {
+            let [left, operator, right] = builder.children(parent)[..] else {
+                return false;
+            };
+            let other = if left == argument { right } else { left };
+            let string = HirType::Managed(ManagedType::String);
+            return matches!(
+                builder.kind_of(operator),
+                Some(syntax::PLUS_TOKEN | syntax::PLUS_EQUALS_TOKEN)
+            ) && builder.type_of(other) == Some(string);
+        }
+        if builder.kind_of(parent) != Some(syntax::CALL_EXPRESSION) {
+            return false;
+        }
+        return builder.invocation(parent).is_some_and(|site| {
+            site.callee != argument
+                && (builder.console_method(site.callee).is_some()
+                    || builder
+                        .builtin_global_reference(site.callee)
+                        .is_some_and(|global| global.name == "String"))
+        });
+    }
+    false
 }
 
 /// A cast-family value remains tagged until its consumer needs a native
@@ -248,7 +305,11 @@ pub(super) fn stays_erased(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
         };
         read = inner;
     }
-    ((claimed(builder, read) || super::assertions::forwarded::parameter(builder, read).is_some())
+    ((claimed(builder, read)
+        || builder
+            .answered_type(read)
+            .is_some_and(|stored| stored == HirType::Erased)
+        || super::assertions::forwarded::parameter(builder, read).is_some())
         && asks(builder, read))
         || builder.asks_an_unassigned_binding(read)
 }
@@ -380,11 +441,16 @@ fn passes_held_receiver_as_erased(builder: &FuncBuilder<'_>, at: NodeId) -> bool
 }
 
 /// The tag a read at `at` must carry and the stop's words, where its type is
-/// a scalar with no room for an absence.
+/// a scalar with no room for an absence. A generic copy's answer has none at a
+/// reference either: its pointer could not say which absence it was.
 fn scalar(builder: &FuncBuilder<'_>, at: NodeId) -> Option<(u32, &'static str)> {
-    match builder.type_of(at)? {
+    let claimed = builder.type_of(at)?;
+    match claimed {
         HirType::Float { .. } | HirType::Int { .. } => Some((tags::NUMBER, declined(tags::NUMBER))),
         HirType::Bool => Some((tags::BOOLEAN, declined(tags::BOOLEAN))),
+        _ if builder.answered_type(at) == Some(HirType::Erased) => {
+            crate::hir::claims::claimed_tag(&claimed).map(|tag| (tag, declined(tag)))
+        }
         _ => None,
     }
 }

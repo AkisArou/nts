@@ -1042,6 +1042,8 @@ struct LookupIndex {
     functions: FxHashMap<(Option<SymbolId>, SignatureId), TypeId>,
     unions: FxHashMap<(Option<SymbolId>, Vec<UnionMember>), TypeId>,
     composites: FxHashMap<(Option<SymbolId>, CompositeBucket), Vec<TypeId>>,
+    /// The records [`respelled`] chooses from.
+    holding_arrays: FxHashMap<(Option<SymbolId>, usize), Vec<TypeId>>,
 }
 
 impl LookupIndex {
@@ -1066,6 +1068,13 @@ impl LookupIndex {
         }
         for (at, record) in snapshot.types.iter().enumerate() {
             let id = TypeId(u32::try_from(at).unwrap_or(u32::MAX));
+            if let Some(size) = size_holding_an_array(snapshot, &record.kind) {
+                index
+                    .holding_arrays
+                    .entry((record.symbol, size))
+                    .or_default()
+                    .push(id);
+            }
             match &record.kind {
                 // **The type carrying the canonical signature itself wins over
                 // a duplicate that only matches it.** Anonymous `() => number`
@@ -1135,14 +1144,20 @@ impl LookupIndex {
                 .copied(),
             _ => self
                 .composites
-                .get(&(symbol, CompositeBucket::from(wanted)))?
-                .iter()
+                .get(&(symbol, CompositeBucket::from(wanted)))
+                .into_iter()
+                .flatten()
                 .copied()
                 .find(|id| {
                     snapshot
                         .types
                         .get(id.0 as usize)
                         .is_some_and(|record| record.kind == *wanted)
+                })
+                .or_else(|| {
+                    let size = size_holding_an_array(snapshot, wanted)?;
+                    let records = self.holding_arrays.get(&(symbol, size))?;
+                    respelled(snapshot, wanted, records.iter().copied())
                 }),
         }
     }
@@ -1829,6 +1844,102 @@ fn find_record(
         .iter()
         .position(|record| record.symbol == symbol && record.kind == *wanted)
         .map(|at| TypeId(u32::try_from(at).unwrap_or(u32::MAX)))
+        .or_else(|| {
+            size_holding_an_array(snapshot, wanted)?;
+            let records = snapshot.types.iter().enumerate();
+            let named = records.filter(|(_, record)| record.symbol == symbol);
+            respelled(
+                snapshot,
+                wanted,
+                named.map(|(at, _)| TypeId(u32::try_from(at).unwrap_or(u32::MAX))),
+            )
+        })
+}
+
+/// How many members `kind` has, zero for an array's own element, where one of
+/// them is an array or a union holding one: a record [`respelled`] can match.
+fn size_holding_an_array(snapshot: &SemanticSnapshot, kind: &TypeKind) -> Option<usize> {
+    let kind_of = |ty: TypeId| snapshot.types.get(ty.0 as usize).map(|record| &record.kind);
+    let is_an_array = |ty: TypeId| matches!(kind_of(ty), Some(TypeKind::Array(_)));
+    let holds_one = |ty: TypeId| match kind_of(ty) {
+        Some(TypeKind::Array(_)) => true,
+        Some(TypeKind::Union(members)) => members.iter().any(|member| is_an_array(*member)),
+        _ => false,
+    };
+    match kind {
+        TypeKind::Array(element) => holds_one(*element).then_some(0),
+        TypeKind::Object { properties } => properties
+            .iter()
+            .any(|property| holds_one(property.ty))
+            .then_some(properties.len()),
+        _ => None,
+    }
+}
+
+/// The first of `records` that `wanted` is, where it names an array the table
+/// holds twice.
+///
+/// The checker records the type of the literal `[1]` beside the `number[]`
+/// someone wrote: one type under two ids. A record substituted from the one
+/// matches no id of a record holding the other, so a generic copy built its
+/// result under a layout of its own while its call read the checker's.
+fn respelled(
+    snapshot: &SemanticSnapshot,
+    wanted: &TypeKind,
+    mut records: impl Iterator<Item = TypeId>,
+) -> Option<TypeId> {
+    let respells = |record: &TypeKind| match (record, wanted) {
+        (TypeKind::Array(left), TypeKind::Array(right)) => same_type(snapshot, *left, *right, 0),
+        (TypeKind::Object { properties: left }, TypeKind::Object { properties: right }) => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(left, right)| {
+                    same_type(snapshot, left.ty, right.ty, 0)
+                        && *left
+                            == PropertyRecord {
+                                ty: left.ty,
+                                ..right.clone()
+                            }
+                })
+        }
+        _ => false,
+    };
+    records.find(|id| {
+        snapshot
+            .types
+            .get(id.0 as usize)
+            .is_some_and(|record| respells(&record.kind))
+    })
+}
+
+/// Whether two ids are one type, or two records of one array type or of a
+/// union holding one.
+fn same_type(snapshot: &SemanticSnapshot, left: TypeId, right: TypeId, depth: u32) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some(a), Some(b)) = (
+        snapshot.types.get(left.0 as usize),
+        snapshot.types.get(right.0 as usize),
+    ) else {
+        return false;
+    };
+    if depth > DEPTH || a.symbol != b.symbol {
+        return false;
+    }
+    match (&a.kind, &b.kind) {
+        (TypeKind::Array(left), TypeKind::Array(right)) => {
+            same_type(snapshot, *left, *right, depth + 1)
+        }
+        (TypeKind::Union(left), TypeKind::Union(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|&left| {
+                    right
+                        .iter()
+                        .any(|&right| same_type(snapshot, left, right, depth + 1))
+                })
+        }
+        _ => false,
+    }
 }
 
 fn find_signature(snapshot: &SemanticSnapshot, wanted: &SignatureRecord) -> Option<SignatureId> {

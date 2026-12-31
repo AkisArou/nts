@@ -756,6 +756,20 @@ impl<'s> FuncBuilder<'s> {
         })
     }
 
+    /// Whether every type a value at `id` is put at admits `null` where
+    /// `null` is asked and `undefined` where `undefined` is, or is held with
+    /// its tag, which says any of them.
+    pub(super) fn destination_admits(&self, id: NodeId, (null, undefined): (bool, bool)) -> bool {
+        self.destination_types(id, 0).is_some_and(|types| {
+            !types.is_empty()
+                && types.iter().all(|ty| {
+                    let parts = self.parts_of(*ty);
+                    self.represent(*ty) == Some(HirType::Erased)
+                        || (parts.null || !null) && (parts.undefined || !undefined)
+                })
+        })
+    }
+
     fn destination_types(&self, id: NodeId, depth: u32) -> Option<Vec<TypeId>> {
         if depth > DEPTH {
             return None;
