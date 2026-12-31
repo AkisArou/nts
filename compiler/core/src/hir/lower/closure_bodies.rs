@@ -379,6 +379,7 @@ pub(super) fn lower_wanted_closures(
     json::lower_writers(layout_collector, snapshot, shared, lowered, wanted);
     super::json_parse::lower_readers(layout_collector, snapshot, shared, lowered, wanted);
     super::array_sort::lower_helpers(layout_collector, snapshot, shared, lowered, wanted);
+    super::key_answers::lower_answers(layout_collector, snapshot, shared, lowered, wanted);
     super::async_generators::lower_queue_functions(
         layout_collector,
         snapshot,

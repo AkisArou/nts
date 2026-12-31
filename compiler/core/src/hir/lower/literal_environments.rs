@@ -434,6 +434,7 @@ impl Resolver<'_> {
         let mut builder = self.shared.builder(self.snapshot, self.foreign, copy);
         builder.capture_resolver = Some(self);
         builder.sort_helpers = super::array_sort::Registry::default();
+        builder.key_answers = super::key_answers::Registry::default();
         builder
     }
 

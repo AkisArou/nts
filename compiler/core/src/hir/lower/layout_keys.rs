@@ -71,6 +71,7 @@ pub(super) struct Kind<T> {
 }
 
 /// The objects a value may be.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Reach {
     /// Those held as one of these types.
     Held(Vec<TypeId>),
@@ -170,8 +171,13 @@ impl FuncBuilder<'_> {
             let (tested, _) = self.keys_test(class);
             self.join_a_class(&mut kinds, tested, keys);
         }
+        let in_generics = if plains.is_empty() {
+            Vec::new()
+        } else {
+            self.written_in_generics()
+        };
         for plain in &plains {
-            let keys = self.keys_of_plain_objects(plain, question);
+            let keys = self.keys_of_plain_objects(plain, &in_generics, question);
             match kinds
                 .iter_mut()
                 .find(|kind| kind.test == ClassTest::Layout && kind.keys == keys)
@@ -248,6 +254,10 @@ impl FuncBuilder<'_> {
         if an_error_may_be {
             owners.extend(errors);
         }
+        let mut owners: Vec<TypeId> = owners
+            .into_iter()
+            .flat_map(|owner| self.hierarchy.made_at(owner))
+            .collect();
         owners.sort_unstable();
         owners.dedup();
         owners
@@ -296,7 +306,8 @@ impl FuncBuilder<'_> {
                 .next()
                 .is_some_and(|home| home != owner && class_symbol(probe.snapshot, home).is_some())
         };
-        let is_face = matches!(reach, Reach::Held(faces) if faces.contains(&owner));
+        let is_face = matches!(reach, Reach::Held(faces)
+            if faces.iter().any(|face| self.hierarchy.made_at(*face).any(|at| at == owner)));
         let built = added.literals.built_as(self, owner);
         if (class || !is_face) && built.is_empty() {
             return;
@@ -461,7 +472,12 @@ impl FuncBuilder<'_> {
     }
 
     /// The keys of objects no class makes.
-    fn keys_of_plain_objects(&mut self, plain: &Plain, question: Question) -> Keys {
+    fn keys_of_plain_objects(
+        &self,
+        plain: &Plain,
+        in_generics: &[(NodeId, Written)],
+        question: Question,
+    ) -> Keys {
         let fields: Vec<(Enumerated, String)> = plain
             .layout
             .fields
@@ -500,7 +516,21 @@ impl FuncBuilder<'_> {
                     .cloned(),
             );
         }
-        unsure.extend(self.written_in_generics(plain, &fields));
+        // A copy of a generic's literal that writes every field may make its
+        // object here.
+        unsure.extend(
+            in_generics
+                .iter()
+                .filter(|(literal, _)| !plain.literals.contains(literal))
+                .filter(|(_, written)| {
+                    fields
+                        .iter()
+                        .all(|(_, field)| written.always.contains(field))
+                })
+                .flat_map(|(_, written)| &written.always)
+                .filter(|name| !of_the_layout(name))
+                .cloned(),
+        );
         unsure.retain(|name| !always.contains(name));
         if question == Question::Member {
             always.extend(
@@ -513,33 +543,15 @@ impl FuncBuilder<'_> {
         keys
     }
 
-    /// The names a literal in a generic declaration writes beside the fields of
-    /// `plain`: a copy of it may make its object there.
-    fn written_in_generics(
-        &mut self,
-        plain: &Plain,
-        fields: &[(Enumerated, String)],
-    ) -> BTreeSet<String> {
-        let added = self.added_keys.clone();
-        let mut names = BTreeSet::new();
-        for literal in added.literals.in_generics(self) {
-            if plain.literals.contains(literal) {
-                continue;
-            }
-            let written = self.written_by_a_literal(*literal);
-            if fields
-                .iter()
-                .all(|(_, field)| written.always.contains(field))
-            {
-                names.extend(
-                    written
-                        .always
-                        .into_iter()
-                        .filter(|name| fields.iter().all(|(_, field)| field != name)),
-                );
-            }
-        }
-        names
+    /// What each literal of a generic declaration says of its object's keys,
+    /// where a copy may build it at a type that is not its own.
+    fn written_in_generics(&self) -> Vec<(NodeId, Written)> {
+        self.added_keys
+            .literals
+            .for_another_type_in_generics(self)
+            .iter()
+            .map(|literal| (*literal, self.written_by_a_literal(*literal)))
+            .collect()
     }
 
     /// The names the object `literal` makes has in JavaScript.
@@ -581,13 +593,11 @@ impl FuncBuilder<'_> {
         if self.snapshot.index_signatures.contains_key(&face) {
             written.open = true;
         }
-        let mut required = FxHashSet::default();
         for property in self.properties_of(face) {
             if let Some(name) = property.name.public_name()
                 && self.may_be_own(property)
             {
                 if sole && !property.optional && property.kind == MemberKind::Field {
-                    required.insert(name);
                     written.always.insert(name.to_owned());
                 } else {
                     written.unsure.insert(name.to_owned());

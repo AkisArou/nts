@@ -75,3 +75,4 @@
 ../../tests/programs/a-table-walk-keeps-absent-elements/tsconfig.json
 ../../tests/programs/a-key-asked-of-an-object-at-run-time/tsconfig.json
 ../../tests/programs/a-key-asked-of-an-object-at-run-time-control/tsconfig.json
+../../tests/programs/has-own-property-of-a-signature-method/tsconfig.json

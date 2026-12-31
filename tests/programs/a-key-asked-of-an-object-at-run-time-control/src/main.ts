@@ -32,3 +32,10 @@ export function written(n: number): string {
     Object.hasOwn(loose, "b"),
   ].join();
 }
+
+// The generic's literals, at the one type each is written at here.
+export function optional(n: number): string {
+  const source: { a?: number } = n > 1 ? { a: n } : {};
+  const copy = { ...source };
+  return [Object.hasOwn(source, "a"), Object.hasOwn(copy, "a"), "a" in source].join();
+}

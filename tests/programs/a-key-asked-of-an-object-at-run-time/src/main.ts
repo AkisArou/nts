@@ -115,6 +115,68 @@ export function symbols(n: number): string {
   return `${keys.map((k) => String(Object.hasOwn({ a: n }, k))).join()}${Object.hasOwn(marked, tag)}${Object.hasOwn(marked, other)}${tag in marked}`;
 }
 
+// Each copy of a generic lays its literal out for itself, and the object is
+// asked as it is laid out there.
+function copied<T>(present: boolean, value: T, k: string): string {
+  const source: { p?: T } = present ? { p: value } : {};
+  const copy = { ...source };
+  const own = { value, pq: 1 };
+  return [Object.hasOwn(source, "p"), Object.hasOwn(source, k), Object.hasOwn(copy, "p"), Object.hasOwn(copy, k), k in source, Object.hasOwn(own, `${k}q`)]
+    .map((has) => (has ? 1 : 0))
+    .join("");
+}
+export function copies(n: number): string {
+  const object: { id: number } | undefined = n > 1 ? { id: n } : undefined;
+  const rows: string[] = [];
+  for (const present of [true, false]) {
+    for (const k of ["p", "", "none"]) {
+      rows.push(copied(present, n, k), copied(present, "s", k), copied(present, n > 1, k), copied(present, object, k));
+    }
+  }
+  return rows.join();
+}
+
+// A generic class that asks its own objects: each copy holds a state of its own
+// types, so a question in one says nothing of how another is laid out.
+const brand: unique symbol = Symbol("brand");
+class Queue<T> {
+  readonly held: T[] = [];
+}
+class Ends<I, O> {
+  readonly into = new Queue<I>();
+  readonly out = new Queue<O>();
+}
+class Pipe<I, O> {
+  readonly [brand] = true;
+  #ends = new Ends<I, O>();
+  get into(): Queue<I> {
+    if (!(brand in this) || this[brand] !== true) throw new TypeError("not a pipe");
+    return this.#ends.into;
+  }
+  get out(): Queue<O> {
+    if (!(brand in this)) throw new TypeError("not a pipe");
+    return this.#ends.out;
+  }
+  asked(k: string): string {
+    return `${k in this}${Object.hasOwn(this, k)}`;
+  }
+}
+export function branded(n: number): string {
+  const encode = new Pipe<string, { size: number }>();
+  const decode = new Pipe<{ size: number }, string>();
+  const same = new Pipe<number, number>();
+  encode.into.held.push("a", "b");
+  encode.out.held.push({ size: n });
+  decode.into.held.push({ size: n + 1 });
+  decode.out.held.push("c");
+  same.out.held.push(n);
+  const k = n > 1 ? "into" : "none";
+  return [
+    encode.into.held.join(""), encode.out.held[0].size, decode.into.held[0].size, decode.out.held[0], same.out.held[0],
+    encode.asked(k), decode.asked(k), same.asked("#ends"),
+  ].join();
+}
+
 // What is asked is no object: `in` and the borrowed method throw, into the
 // handler of a caller too.
 function borrowed(o: { a: number } | undefined, k: string): boolean {

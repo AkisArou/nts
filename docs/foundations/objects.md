@@ -278,12 +278,21 @@ spellings, and `k in o`. All of them are one question with one lowering
 - **The key becomes a position in that list,** by the same `OpKind::KeyIndex`
   that chooses a field. Names every object of the kind has are answered by the
   position; an optional one's position is its presence bit's, which is read.
+- **The tests are a function's,** one for each question and set of objects, which
+  every site that asks it calls (`hir/lower/key_answers.rs`): they grow with the
+  program's types, not with those times its questions. The function runs none of
+  the program's code and writes nothing. What needs no test is answered in place.
 - **An array, a typed array or a string** is asked for an index where the key is
   a number's own text, and otherwise for `length` and, by `in`, for its
-  prototype's members. A dictionary is asked its table.
+  prototype's members. A dictionary is asked its table. An index is refused
+  where the elements may be `undefined` and a slot has no room for a hole.
+- **An object of a generic is listed at the types its copies make,** a class's
+  and a literal's alike, never at the one it is written as: each copy lays that
+  one out as its own, so naming it in two copies would make their layouts one.
 - **What the object does not record stops by name:** a getter that only some of
   the literals of one layout write, a property a copy left behind, a key past the
-  room for presence bits.
+  room for presence bits. A function or a class, whose own names no layout
+  lists, is refused.
 - **A key the source writes** folds to a constant or a presence bit, as its type
   says. A kind of object the type is wrong about, such as a wider literal behind
   an interface, is tested for first, and only where the program has one.

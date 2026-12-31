@@ -579,6 +579,7 @@ impl<'a> Effects<'a> {
             return Some(());
         }
         match callee {
+            Callee::Direct(name) if super::key_answers::is_an_answer(name) => Some(()),
             Callee::Direct(name) => {
                 if let Some(func) = self
                     .lowered
@@ -638,6 +639,16 @@ impl<'a> Effects<'a> {
             // A refusal stub is a missing source operation, even though its
             // implementation does not write program storage.
             Callee::External(name) if name == "nts_refused" => None,
+            // An object's record of the optional members it has is a part of it,
+            // as its fields are.
+            Callee::External(name)
+                if matches!(
+                    name.as_str(),
+                    "nts_presence_init" | "nts_presence_set" | "nts_presence_clear"
+                ) =>
+            {
+                Some(())
+            }
             // Pending-raise plumbing and the terminal lowering of a source
             // throw do not write module bindings. The probe separately places
             // the handler that would receive the throw from the ordinary call.

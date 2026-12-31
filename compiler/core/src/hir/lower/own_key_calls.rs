@@ -10,7 +10,9 @@
 use rustc_hash::FxHashSet;
 
 use super::held_members::HeldMembers;
-use super::{FuncBuilder, NodeId, SemanticSnapshot, TypeId, TypeKind, syntax};
+use super::{
+    FuncBuilder, HirType, ManagedType, NodeId, SemanticSnapshot, TypeId, TypeKind, syntax,
+};
 use crate::hir::presence::BITS;
 
 /// What is asked of a key.
@@ -135,9 +137,7 @@ impl FuncBuilder<'_> {
                 && self
                     .absences_of(receiver)
                     .is_none_or(|absent| !absent.is_empty());
-            nullable
-                || self.key_is_computed(key)
-                    && self.type_of(receiver) == Some(super::HirType::Erased)
+            nullable || self.key_is_computed(key) && self.type_of(receiver) == Some(HirType::Erased)
         })
     }
 }
@@ -159,7 +159,13 @@ pub(super) fn questioned_keys(probe: &FuncBuilder, keys: &mut FxHashSet<String>)
             continue;
         };
         if probe.key_is_computed(key) {
-            asked.push(receiver);
+            // A dictionary, an array or a string is asked itself, and reads no bit.
+            if matches!(
+                probe.type_of(receiver),
+                None | Some(HirType::Erased | HirType::Managed(ManagedType::Object(_)))
+            ) {
+                asked.push(receiver);
+            }
         } else if let Some(super::PropertyKey::Name(name)) = probe.checked_expression_key(key) {
             keys.insert(name);
         }

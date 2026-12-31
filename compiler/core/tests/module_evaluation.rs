@@ -3456,6 +3456,44 @@ fn module_cut_replays_only_reachable_writes() {
         assert_replayed_reader(&config, &name, writes);
     }
 }
+
+/// Whether an object has a key is asked by a function no body of the program
+/// wrote, and the question writes nothing.
+#[test]
+fn module_cut_passes_a_question_about_a_key() {
+    let root = crate::scratch::ScratchDir::in_target("module-cut-key-question");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","allowJs":true,"checkJs":false,"types":[]},"files":["main.js"]}"#,
+    )
+    .unwrap();
+    for (object, argument) in [("o", "{ a: 1 }"), ("o = { a: 1 }", "")] {
+        for question in [
+            "Object.prototype.hasOwnProperty.call(o, typeof o)",
+            "Object.hasOwn(o, typeof o)",
+            "Object.prototype.propertyIsEnumerable.call(o, typeof o)",
+            "typeof o in o",
+        ] {
+            for write in ["", r#"Object.defineProperty(C, "field", { value: 7 });"#] {
+                std::fs::write(
+                    root.join("main.js"),
+                    format!(
+                        "class C {{ static field = 1; }}\n\
+                         function ask({object}) {{ {write} return {question}; }}\n\
+                         {{ ask({argument}); new WeakRef([]); }}\n\
+                         console.log(42);\n\
+                         export function read() {{ return C.field; }}\n"
+                    ),
+                )
+                .unwrap();
+                let name = format!("({object}) {write} {question}");
+                assert_replayed_reader(&config, &name, !write.is_empty());
+            }
+        }
+    }
+}
+
 #[test]
 fn module_cut_respects_execution_and_completion_boundaries() {
     let root = crate::scratch::ScratchDir::in_target("module-cut-execution-boundaries");

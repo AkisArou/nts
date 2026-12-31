@@ -672,7 +672,7 @@ impl<'s> FuncBuilder<'s> {
     ///
     /// A union held as one object -- `T | undefined`, an `IteratorResult`, whose
     /// object is the union's own -- is that object, so there is no choice.
-    fn destinations(&self, id: NodeId, depth: u32) -> Vec<TypeId> {
+    pub(super) fn destinations(&self, id: NodeId, depth: u32) -> Vec<TypeId> {
         let mut members = Vec::new();
         for ty in self.destination_types(id, depth).unwrap_or_default() {
             match self.represent(ty) {

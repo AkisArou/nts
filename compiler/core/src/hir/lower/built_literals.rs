@@ -18,6 +18,9 @@ pub(super) struct BuiltLiterals {
     /// Those written in a generic declaration, each copy of which builds them
     /// at types of its own.
     in_generics: Vec<NodeId>,
+    /// Those of `in_generics` that are written for a type other than their own,
+    /// which only a copy may know.
+    for_another_type: Vec<NodeId>,
 }
 
 impl BuiltLiterals {
@@ -31,7 +34,7 @@ impl BuiltLiterals {
         };
         let mut index = Self::default();
         for &literal in literals {
-            for ty in program.built_at(literal) {
+            for ty in program.built_in_any_copy(literal) {
                 index.at.entry(ty).or_default().push(literal);
             }
             if let Some(names) = program.own_names(literal) {
@@ -44,6 +47,14 @@ impl BuiltLiterals {
                 .any(|at| generics.contains(&at))
             {
                 index.in_generics.push(literal);
+                let own = program.snapshot.node_types.get(&literal);
+                if program
+                    .destinations(literal, 0)
+                    .iter()
+                    .any(|ty| Some(ty) != own)
+                {
+                    index.for_another_type.push(literal);
+                }
             }
         }
         index
@@ -130,10 +141,10 @@ impl Literals {
         self.built(asker).built_as(asker, owner)
     }
 
-    /// Those written in a generic declaration, whose copies build them at types
-    /// of their own.
-    pub(super) fn in_generics(&self, asker: &FuncBuilder) -> &[NodeId] {
-        &self.built(asker).in_generics
+    /// Those written in a generic declaration for a type other than their own:
+    /// a copy may build one where no question finds it.
+    pub(super) fn for_another_type_in_generics(&self, asker: &FuncBuilder) -> &[NodeId] {
+        &self.built(asker).for_another_type
     }
 
     fn built(&self, asker: &FuncBuilder) -> &BuiltLiterals {
@@ -167,16 +178,28 @@ impl<'a> FuncBuilder<'a> {
     /// The types the object `literal` makes may be built at: its context's and
     /// its own.
     pub(super) fn built_at(&self, literal: NodeId) -> impl Iterator<Item = TypeId> {
-        let context = self.contextual_union_member(literal).or_else(|| {
-            match self.contextual_type(literal, 0) {
-                Some(HirType::Managed(ManagedType::Object(ty))) => Some(ty),
+        let object = |ty: Option<HirType>| match ty {
+            Some(HirType::Managed(ManagedType::Object(ty))) => Some(ty),
+            _ => None,
+        };
+        let context = self
+            .contextual_union_member(literal)
+            .or_else(|| object(self.contextual_type(literal, 0)))
+            .or_else(|| match self.destinations(literal, 0).as_slice() {
+                &[ty] => object(self.represent(ty)),
                 _ => None,
-            }
-        });
-        let own = self.snapshot.node_types.get(&literal).copied();
+            });
+        let own = object(self.type_of(literal))
+            .or_else(|| self.snapshot.node_types.get(&literal).copied());
         context
             .into_iter()
             .chain(own.filter(|own| context != Some(*own)))
+    }
+
+    /// [`Self::built_at`] in each copy of the generic `literal` is written in.
+    fn built_in_any_copy(&self, literal: NodeId) -> impl Iterator<Item = TypeId> {
+        self.built_at(literal)
+            .flat_map(|ty| self.hierarchy.made_at(ty))
     }
 
     /// The names of the properties of `literal`'s own type, sorted, where all

@@ -287,6 +287,41 @@ fn only_a_computed_key_is_looked_up() {
     assert_eq!(questions(&format!("{program}-control"), "written"), 0);
 }
 
+/// Two sites that ask one question of `object`, which may be anything of the
+/// program's, call one function: written out at each, the tests would grow with
+/// the types times the questions.
+#[test]
+fn sites_that_ask_one_question_share_its_answer() {
+    let lowered = lowered("a-key-asked-of-an-object-at-run-time");
+    let mut asked: Vec<(&str, &str)> = Vec::new();
+    for func in &lowered.program.funcs {
+        for op in &func.values {
+            if let OpKind::Call {
+                callee: hir::Callee::Direct(name),
+                ..
+            } = &op.kind
+                && name.starts_with("¢has")
+            {
+                asked.push((name, &func.name));
+            }
+        }
+    }
+    let answers = lowered
+        .program
+        .funcs
+        .iter()
+        .filter(|func| func.name.starts_with("¢has"))
+        .count();
+    assert!(
+        answers > 0,
+        "an object of several kinds is asked by a function"
+    );
+    assert!(
+        answers < asked.len(),
+        "{answers} functions for the sites {asked:?}"
+    );
+}
+
 /// `"k" in value` where the value is `object` and nothing narrower.
 ///
 /// The shape every duck-typing site is written in — `value !== null && typeof
@@ -464,4 +499,49 @@ fn a_function_is_answered_by_its_tag_and_a_class_is_not() {
         0,
         "and a name nothing has is neither"
     );
+}
+
+/// A dictionary answers from its table, so asking one records no optional
+/// property of the program's other objects; asking one of those does.
+#[test]
+fn a_question_of_a_dictionary_records_no_presence() {
+    let root = crate::scratch::ScratchDir::in_target("dictionary-question");
+    let config = root.join("tsconfig.json");
+    std::fs::write(
+        &config,
+        r#"{"compilerOptions":{"target":"ESNext","strict":true,"types":[]},"files":["main.ts"]}"#,
+    )
+    .unwrap();
+    let presence = |receiver: &str| {
+        std::fs::write(
+            root.join("main.ts"),
+            format!(
+                "interface Options {{ a?: number; b?: number }}\n\
+                 export function ask(k: string, n: number): boolean {{\n\
+                 const table: Record<string, number> = {{ x: n }};\n\
+                 const options: Options = n > 1 ? {{ a: n }} : {{ b: n }};\n\
+                 return k in {receiver} || Object.hasOwn({receiver}, k) || options.a === table[k];\n\
+                 }}\n"
+            ),
+        )
+        .unwrap();
+        let snapshot = Frontend::new(env!("CARGO_MANIFEST_DIR"))
+            .with_checkers(std::num::NonZeroU16::MIN)
+            .snapshot(&config)
+            .expect("snapshot should succeed");
+        let lowered = hir::lower::lower(&snapshot);
+        assert!(lowered.diagnostics.is_empty(), "{:?}", lowered.diagnostics);
+        lowered
+            .program
+            .funcs
+            .iter()
+            .flat_map(|func| &func.values)
+            .filter(|op| {
+                matches!(&op.kind, OpKind::Call { callee: hir::Callee::External(name), .. }
+                    if name.starts_with("nts_presence"))
+            })
+            .count()
+    };
+    assert_eq!(presence("table"), 0);
+    assert!(presence("options") > 0);
 }

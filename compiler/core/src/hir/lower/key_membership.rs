@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use super::key_answers::{Asked, Inquiry};
 use super::keyed_fields::POSITION;
 use super::layout_keys::{Has, Keys, Kind, Reach};
 use super::own_key_calls::{OwnKeyCall, Question};
@@ -49,6 +50,23 @@ enum Key {
 struct Subject {
     node: NodeId,
     value: ValueId,
+}
+
+/// The kinds of object an answer tells apart.
+enum Kinds {
+    /// Each with its names, one of which the run asks for.
+    Listed(Vec<Kind<Keys>>),
+    /// Each with whether it has the key the source writes.
+    Settled(Vec<Kind<Has>>),
+}
+
+impl Kinds {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Listed(kinds) => kinds.is_empty(),
+            Self::Settled(kinds) => kinds.is_empty(),
+        }
+    }
 }
 
 impl FuncBuilder<'_> {
@@ -151,6 +169,13 @@ impl FuncBuilder<'_> {
             let key = self.lower_expecting(call.key, &HirType::Erased)?;
             let key = property_keys::capture(self, call.key, key)?;
             return property_keys::apply(self, id, subject.value, key, property_keys::Action::Has);
+        }
+        // A function has a `name`, a class its statics, and no layout lists them.
+        if call.borrowed
+            && matches!(self.values[subject.value.0 as usize].ty,
+                HirType::Managed(ManagedType::Object(ty)) if crate::hir::is_closure_type(ty))
+        {
+            return Err(self.no_list_of_keys(id, subject));
         }
         let key = self.evaluated_key(call.key)?;
         if call.borrowed && self.values[subject.value.0 as usize].ty != HirType::Erased {
@@ -302,6 +327,24 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
+    /// The same, of a value only the run knows.
+    fn require_a_value(&mut self, id: NodeId, value: ValueId) -> Result<(), Diagnostic> {
+        let origin = self.origin(id);
+        let tag = self.primitive_tag(id, value);
+        let missing = self.new_block();
+        for absent in [tags::UNDEFINED, tags::NULL] {
+            let is = self.compare_tag(tag, BinOp::Eq, absent, &origin);
+            let next = self.new_block();
+            self.branch_empty(is, missing, next);
+            self.switch_to(next);
+        }
+        let there = self.current;
+        self.switch_to(missing);
+        self.throw_missing(id)?;
+        self.switch_to(there);
+        Ok(())
+    }
+
     fn throw_missing(&mut self, id: NodeId) -> Result<(), Diagnostic> {
         self.throw_provided_error(
             id,
@@ -359,55 +402,185 @@ impl FuncBuilder<'_> {
         question: Question,
     ) -> Result<ValueId, Diagnostic> {
         let reach = self.reach_of(subject.node, subject.value);
-        if let Key::Name(name) = &key {
-            let kinds = self.kinds_by_name(id, subject, &reach, name, question);
-            let text = self.text(id, name);
-            return self.over_kinds(
-                id,
-                subject,
-                kinds,
-                |builder, has| Ok(builder.said(id, subject.value, *has)),
-                |builder| builder.of_no_known_kind(id, subject, Some(text), question),
-            );
+        let of = |asked| Inquiry {
+            question,
+            asked,
+            reach: reach.clone(),
+        };
+        if let Key::Name(name) = key {
+            return self.answer_inquiry(id, subject, &of(Asked::Name(name)), None);
         }
         self.by_key(
             id,
             key,
-            |builder, text| {
-                let kinds = builder.kinds_of_object(id, subject.value, &reach, question);
-                builder.over_kinds(
-                    id,
-                    subject,
-                    kinds,
-                    |builder, keys| builder.look_up(id, subject.value, text, keys),
-                    |builder| builder.of_no_known_kind(id, subject, Some(text), question),
-                )
-            },
-            |builder, symbol| {
-                let kinds = builder.kinds_by_symbol(id, subject.value, &reach, question, symbol);
-                builder.over_kinds(
-                    id,
-                    subject,
-                    kinds,
-                    |builder, has| Ok(builder.said(id, subject.value, *has)),
-                    |builder| builder.of_no_known_kind(id, subject, None, question),
-                )
+            |builder, text| builder.answer_inquiry(id, subject, &of(Asked::Text), Some(text)),
+            |builder, symbol| builder.answer_inquiry(id, subject, &of(Asked::Symbol(symbol)), None),
+        )
+    }
+
+    /// Answer `inquiry` by the function its sites share
+    /// ([`super::key_answers`]), but where nothing is tested to answer it: of an
+    /// object just made here, and of a name the type `subject` is held at
+    /// answers for every kind of object it may be.
+    fn answer_inquiry(
+        &mut self,
+        id: NodeId,
+        subject: Subject,
+        inquiry: &Inquiry,
+        text: Option<ValueId>,
+    ) -> Result<ValueId, Diagnostic> {
+        let object = subject.value;
+        if self.values[object.0 as usize].ty == HirType::Erased
+            && inquiry.question != Question::Member
+        {
+            self.require_a_value(id, object)?;
+        }
+        if self.known_allocation(object).is_some() {
+            return self.answer_here(id, object, inquiry, text);
+        }
+        if let Asked::Name(name) = &inquiry.asked
+            && let Some(ty) = self.says_of_names(object, inquiry)
+            && !self.is_answered(inquiry, object)
+            && self.kinds_asked(id, object, inquiry)?.is_empty()
+        {
+            return self.own_as_held(id, object, ty, name);
+        }
+        Ok(self.call_an_answer(id, inquiry, object, text))
+    }
+
+    /// Write the whole of an answer.
+    pub(super) fn answer_here(
+        &mut self,
+        id: NodeId,
+        object: ValueId,
+        inquiry: &Inquiry,
+        text: Option<ValueId>,
+    ) -> Result<ValueId, Diagnostic> {
+        let kinds = self.kinds_asked(id, object, inquiry)?;
+        self.answer_by_kinds(id, object, inquiry, kinds, text)
+    }
+
+    /// The type `object` is held at, where the type says most of whether an
+    /// object has the name asked for.
+    fn says_of_names(&self, object: ValueId, inquiry: &Inquiry) -> Option<TypeId> {
+        match self.values[object.0 as usize].ty {
+            HirType::Managed(ManagedType::Object(ty)) if inquiry.question != Question::Member => {
+                Some(ty)
+            }
+            _ => None,
+        }
+    }
+
+    /// The kinds of object that have to be told apart to answer `inquiry`.
+    fn kinds_asked(
+        &mut self,
+        id: NodeId,
+        object: ValueId,
+        inquiry: &Inquiry,
+    ) -> Result<Kinds, Diagnostic> {
+        let Inquiry {
+            question,
+            asked,
+            reach,
+        } = inquiry;
+        Ok(match asked {
+            Asked::Text => Kinds::Listed(self.kinds_of_object(id, object, reach, *question)),
+            Asked::Symbol(symbol) => {
+                Kinds::Settled(self.kinds_by_symbol(id, object, reach, *question, *symbol))
+            }
+            Asked::Name(name) => {
+                let says = self.says_of_names(object, inquiry);
+                if let Some(ty) = says {
+                    self.require_layout_property_names(id, ty)?;
+                }
+                let mut kinds = self.kinds_by_name(id, object, reach, name, *question);
+                if let Some(ty) = says {
+                    let held = self.held_as_says(ty, name, *question);
+                    for at in (0..kinds.len()).rev() {
+                        if Some(kinds[at].keys) == held && !self.told_from_a_later(&kinds, at) {
+                            kinds.remove(at);
+                        }
+                    }
+                }
+                Kinds::Settled(kinds)
+            }
+        })
+    }
+
+    fn answer_by_kinds(
+        &mut self,
+        id: NodeId,
+        object: ValueId,
+        inquiry: &Inquiry,
+        kinds: Kinds,
+        text: Option<ValueId>,
+    ) -> Result<ValueId, Diagnostic> {
+        let question = inquiry.question;
+        if let (Asked::Name(name), Kinds::Settled(kinds)) = (&inquiry.asked, &kinds)
+            && let Some(ty) = self.says_of_names(object, inquiry)
+        {
+            return self.answer_as_held(id, (object, ty), name, question, kinds.clone());
+        }
+        let text = match &inquiry.asked {
+            Asked::Name(name) => Some(self.text(id, name)),
+            Asked::Text | Asked::Symbol(_) => text,
+        };
+        let otherwise = |builder: &mut Self| builder.of_no_known_kind(id, object, text, question);
+        match kinds {
+            Kinds::Listed(kinds) => {
+                let text = text.expect("a key only the run knows is given");
+                let each =
+                    |builder: &mut Self, keys: &Keys| builder.look_up(id, object, text, keys);
+                self.over_kinds(id, object, kinds, each, otherwise)
+            }
+            Kinds::Settled(kinds) => {
+                let each = |builder: &mut Self, has: &Has| Ok(builder.said(id, object, *has));
+                self.over_kinds(id, object, kinds, each, otherwise)
+            }
+        }
+    }
+
+    /// Answer as the type `object` is held at says, but for `kinds`, of which it
+    /// is wrong.
+    fn answer_as_held(
+        &mut self,
+        id: NodeId,
+        (object, ty): (ValueId, TypeId),
+        name: &str,
+        question: Question,
+        kinds: Vec<Kind<Has>>,
+    ) -> Result<ValueId, Diagnostic> {
+        if kinds.is_empty() {
+            return self.own_as_held(id, object, ty, name);
+        }
+        let held = self.held_as_says(ty, name, question);
+        self.over_kinds(
+            id,
+            object,
+            kinds,
+            |builder, has| Ok(builder.said(id, object, *has)),
+            |builder| {
+                if held.is_none() {
+                    builder.stop_at_an_unknown_kind(id);
+                    return Ok(None);
+                }
+                builder.own_as_held(id, object, ty, name).map(Some)
             },
         )
     }
 
-    /// The kinds of object `subject` may be, each with whether it has `name`.
+    /// The kinds of object `object` may be, each with whether it has `name`.
     fn kinds_by_name(
         &mut self,
         id: NodeId,
-        subject: Subject,
+        object: ValueId,
         reach: &Reach,
         name: &str,
         question: Question,
     ) -> Vec<Kind<Has>> {
         let required = self.required_by(reach, name);
         let mut found: Vec<Kind<Has>> = Vec::new();
-        for kind in self.kinds_of_object(id, subject.value, reach, question) {
+        for kind in self.kinds_of_object(id, object, reach, question) {
             let mut has = kind.keys.has(name);
             // Its type says that it is there, whatever its bit is kept for.
             if required && matches!(has, Has::Bit(_)) {
@@ -454,31 +627,12 @@ impl FuncBuilder<'_> {
         if question == Question::Own && name == "name" && self.hierarchy.names_an_error(ty) {
             return self.an_error_has_its_own_name(id, subject.value, ty);
         }
-        self.require_layout_property_names(id, ty)?;
-        let reach = self.reach_of(subject.node, subject.value);
-        let held = self.held_as_says(ty, name, question);
-        let mut kinds = self.kinds_by_name(id, subject, &reach, name, question);
-        for at in (0..kinds.len()).rev() {
-            if Some(kinds[at].keys) == held && !self.told_from_a_later(&kinds, at) {
-                kinds.remove(at);
-            }
-        }
-        if kinds.is_empty() {
-            return self.own_as_held(id, subject.value, ty, name);
-        }
-        self.over_kinds(
-            id,
-            subject,
-            kinds,
-            |builder, has| Ok(builder.said(id, subject.value, *has)),
-            |builder| {
-                if held.is_none() {
-                    builder.stop_at_an_unknown_kind(id);
-                    return Ok(None);
-                }
-                builder.own_as_held(id, subject.value, ty, name).map(Some)
-            },
-        )
+        let inquiry = Inquiry {
+            question,
+            asked: Asked::Name(name.to_owned()),
+            reach: self.reach_of(subject.node, subject.value),
+        };
+        self.answer_inquiry(id, subject, &inquiry, None)
     }
 
     /// Whether the test of a kind after the one at `at` may pass its objects.
@@ -527,17 +681,17 @@ impl FuncBuilder<'_> {
         (!signature).then_some(Has::Constant(false))
     }
 
-    /// Test which kind of object `subject` is, and answer `each` for it.
+    /// Test which kind of object `object` is, and answer `each` for it.
     /// `otherwise` answers for an object that is none of them, or stops.
     fn over_kinds<T>(
         &mut self,
         id: NodeId,
-        subject: Subject,
+        object: ValueId,
         kinds: Vec<Kind<T>>,
         mut each: impl FnMut(&mut Self, &T) -> Result<ValueId, Diagnostic>,
         otherwise: impl FnOnce(&mut Self) -> Result<Option<ValueId>, Diagnostic>,
     ) -> Result<ValueId, Diagnostic> {
-        if self.known_allocation(subject.value).is_some()
+        if self.known_allocation(object).is_some()
             && let [only] = kinds.as_slice()
         {
             return each(self, &only.keys);
@@ -547,7 +701,7 @@ impl FuncBuilder<'_> {
         for kind in kinds {
             let is = self.push(
                 OpKind::InstanceOf {
-                    value: subject.value,
+                    value: object,
                     classes: kind.classes,
                     test: kind.test,
                 },
@@ -606,7 +760,7 @@ impl FuncBuilder<'_> {
         self.call_runtime(helper, vec![object, index], HirType::Bool, &self.origin(id))
     }
 
-    fn position(&mut self, id: NodeId, text: ValueId, names: Vec<&str>) -> ValueId {
+    fn place_among(&mut self, id: NodeId, text: ValueId, names: Vec<&str>) -> ValueId {
         let names = Arc::new(KeyNames::new(names.into_iter().map(Into::into)));
         self.push(
             OpKind::KeyIndex { key: text, names },
@@ -636,7 +790,7 @@ impl FuncBuilder<'_> {
         let count = |names: usize| i128::try_from(names).unwrap_or(i128::MAX);
         let recorded = count(keys.recorded.len());
         let sure = recorded + count(keys.always.len());
-        let position = self.position(id, text, names);
+        let position = self.place_among(id, text, names);
         if keys.open {
             let other = self.compare_position(id, BinOp::Lt, position, 0);
             self.stop_when(id, other, NOT_RECORDED);
@@ -702,21 +856,21 @@ impl FuncBuilder<'_> {
     fn of_no_known_kind(
         &mut self,
         id: NodeId,
-        subject: Subject,
+        object: ValueId,
         text: Option<ValueId>,
         question: Question,
     ) -> Result<Option<ValueId>, Diagnostic> {
-        if self.values[subject.value.0 as usize].ty != HirType::Erased {
+        if self.values[object.0 as usize].ty != HirType::Erased {
             self.stop_at_an_unknown_kind(id);
             return Ok(None);
         }
         let join = self.new_block();
         let answer = self.push_block_param(join, HirType::Bool, self.origin(id));
         if let Some(text) = text {
-            self.of_a_table(id, subject.value, text, question, join);
+            self.of_a_table(id, object, text, question, join);
         }
         if question != Question::Member {
-            self.of_a_primitive(id, subject, text, question, join)?;
+            self.of_a_primitive(id, object, text, question, join)?;
         }
         self.stop_at_an_unknown_kind(id);
         self.switch_to(join);
@@ -745,7 +899,7 @@ impl FuncBuilder<'_> {
             let (missing, there) = (self.new_block(), self.new_block());
             self.branch_empty(has, there, missing);
             self.switch_to(missing);
-            let inherited = self.position(id, text, OBJECT_PROTOTYPE_MEMBERS.to_vec());
+            let inherited = self.place_among(id, text, OBJECT_PROTOTYPE_MEMBERS.to_vec());
             let inherited = self.compare_position(id, BinOp::Ge, inherited, 0);
             self.stop_when(id, inherited, NOT_RECORDED);
             self.terminate(Terminator::Jump {
@@ -758,25 +912,17 @@ impl FuncBuilder<'_> {
         self.switch_to(other);
     }
 
-    /// `Object.hasOwn` of a string, a number, or nothing at all.
+    /// `Object.hasOwn` of a string or a number.
     fn of_a_primitive(
         &mut self,
         id: NodeId,
-        subject: Subject,
+        object: ValueId,
         text: Option<ValueId>,
         question: Question,
         join: BlockId,
     ) -> Result<(), Diagnostic> {
         let origin = self.origin(id);
-        let tag = self.primitive_tag(id, subject.value);
-        for absent in [tags::UNDEFINED, tags::NULL] {
-            let is = self.compare_tag(tag, BinOp::Eq, absent, &origin);
-            let (missing, next) = (self.new_block(), self.new_block());
-            self.branch_empty(is, missing, next);
-            self.switch_to(missing);
-            self.throw_missing(id)?;
-            self.switch_to(next);
-        }
+        let tag = self.primitive_tag(id, object);
         for primitive in [tags::NUMBER, tags::BOOLEAN, tags::BIGINT, tags::SYMBOL] {
             let is = self.compare_tag(tag, BinOp::Eq, primitive, &origin);
             let (here, next) = (self.new_block(), self.new_block());
@@ -792,12 +938,12 @@ impl FuncBuilder<'_> {
         self.switch_to(here);
         let has = if let Some(text) = text {
             let string = self.push(
-                OpKind::unerase(subject.value),
+                OpKind::unerase(object),
                 HirType::Managed(ManagedType::String),
                 origin,
             );
             let string = Subject {
-                node: subject.node,
+                node: id,
                 value: string,
             };
             self.sequence_has(id, string, text, question)?
@@ -828,6 +974,8 @@ impl FuncBuilder<'_> {
                 let index = self.push(OpKind::ConstFloat(index), HirType::NUMBER, self.origin(id));
                 return self.has_element(id, subject.node, subject.value, index);
             }
+            let text = self.text(id, name);
+            return Ok(self.sequence_has_name(id, subject.value, text, question));
         }
         self.by_key(
             id,
@@ -907,7 +1055,7 @@ impl FuncBuilder<'_> {
             signed: false,
         };
         if view == Some(bytes) {
-            let position = self.position(id, text, BYTE_VIEW_MEMBERS.to_vec());
+            let position = self.place_among(id, text, BYTE_VIEW_MEMBERS.to_vec());
             let either = self.compare_position(id, BinOp::Ge, position, 0);
             self.stop_when(
                 id,
@@ -921,7 +1069,7 @@ impl FuncBuilder<'_> {
             .copied()
             .filter(|name| question == Question::Member && !names.contains(name));
         let names = names.iter().copied().chain(inherited).collect();
-        let position = self.position(id, text, names);
+        let position = self.place_among(id, text, names);
         self.compare_position(id, BinOp::Ge, position, 0)
     }
 
@@ -1019,7 +1167,7 @@ impl FuncBuilder<'_> {
             self.switch_to(next);
         }
         let there = match element {
-            Some(element) => self.holds_a_reference(id, node, value, index, &element),
+            Some(element) => self.holds_a_reference(id, node, value, index, &element)?,
             None => self.truth(id, true),
         };
         self.answer_with(join, there);
@@ -1032,8 +1180,9 @@ impl FuncBuilder<'_> {
     }
 
     /// Whether the slot at `index`, inside an array of references, is no hole.
-    /// One that holds nothing may be a hole or a stored `undefined` where the
-    /// elements may be that, and stops by name.
+    /// One that holds nothing may be a hole or a stored `undefined`: refused where
+    /// the array's type says its elements may be that, and a stop by name where
+    /// only the run knows.
     fn holds_a_reference(
         &mut self,
         id: NodeId,
@@ -1041,7 +1190,22 @@ impl FuncBuilder<'_> {
         array: ValueId,
         index: ValueId,
         element: &HirType,
-    ) -> ValueId {
+    ) -> Result<ValueId, Diagnostic> {
+        let held = self
+            .snapshot
+            .node_types
+            .get(&node)
+            .and_then(|ty| self.snapshot.types.get(ty.0 as usize));
+        let always_there = match held.map(|record| &record.kind) {
+            Some(TypeKind::Array(element)) if self.parts_of(*element).undefined => {
+                return Err(self.unsupported(
+                    id,
+                    "whether an array has an index, over elements with no room for a hole",
+                ));
+            }
+            Some(TypeKind::Array(_)) => true,
+            _ => false,
+        };
         let origin = self.origin(id);
         let value = self.push(
             OpKind::ArrayGet {
@@ -1062,14 +1226,6 @@ impl FuncBuilder<'_> {
         } else {
             self.truth(id, false)
         };
-        let held = self
-            .snapshot
-            .node_types
-            .get(&node)
-            .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
-            .map(|record| &record.kind);
-        let always_there =
-            matches!(held, Some(TypeKind::Array(element)) if !self.parts_of(*element).undefined);
         if !always_there {
             let (settled, slot) = (self.new_block(), self.new_block());
             self.branch_empty(hole, settled, slot);
@@ -1088,14 +1244,14 @@ impl FuncBuilder<'_> {
             });
             self.switch_to(settled);
         }
-        self.push(
+        Ok(self.push(
             OpKind::Unary {
                 op: UnOp::Not,
                 operand: hole,
             },
             HirType::Bool,
             origin,
-        )
+        ))
     }
 }
 

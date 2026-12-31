@@ -302,6 +302,20 @@ pub(super) enum Written {
 }
 
 impl Hierarchy {
+    /// The types objects of `ty` are made at: the instances of one a generic body
+    /// names, and any other type itself. The type as the generic writes it is an
+    /// object's own only where no copy has an instance. Elsewhere each copy lays
+    /// it out as its own, so a test of it passes another copy's objects, and
+    /// asking two copies for its layout makes theirs one.
+    pub(super) fn made_at(&self, ty: TypeId) -> impl Iterator<Item = TypeId> {
+        let instances = self
+            .template_instances
+            .get(&ty)
+            .map_or(&[][..], Vec::as_slice);
+        let written = instances.is_empty().then_some(ty);
+        written.into_iter().chain(instances.iter().copied())
+    }
+
     /// Capture immutable symbol/declaration facts before hierarchy inference or
     /// any raising query. The resulting index is initialized exactly once.
     fn with_declaration_symbols(snapshot: &SemanticSnapshot) -> Self {
