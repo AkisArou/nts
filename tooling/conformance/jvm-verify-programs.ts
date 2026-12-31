@@ -60,4 +60,5 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/a-getter-a-key-chooses/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-getter-a-key-chooses-control/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-long-list-of-names-read-at-several-places/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-dictionary-a-generic-returns/tsconfig.json", import.meta.url), "compiled-program"),
 ]);

@@ -368,7 +368,7 @@ pub struct Report {
     pub folded: usize,
 }
 
-fn block_id(at: usize) -> BlockId {
+pub(super) fn block_id(at: usize) -> BlockId {
     BlockId(u32::try_from(at).expect("HIR block limit"))
 }
 
@@ -795,7 +795,7 @@ fn require_a_primitive(
         );
     }
     build.end(block, branch(primitive, rest, stop));
-    build.stop(stop, tag);
+    build.stop(stop, declined(tag));
     rest
 }
 
@@ -866,7 +866,7 @@ fn project(
     let carries = carries.expect("a claimed tag accepts itself");
     build.end(block, branch(carries, present, other));
 
-    build.stop(stop, tag);
+    build.stop(stop, declined(tag));
 
     let Some(null_is) = null_reads_as else {
         return (payload, present);
@@ -912,12 +912,12 @@ fn project(
     (projected, rest)
 }
 
-const TAG: HirType = HirType::Int {
+pub(super) const TAG: HirType = HirType::Int {
     bits: 32,
     signed: false,
 };
 
-fn branch(cond: ValueId, then_target: BlockId, else_target: BlockId) -> Terminator {
+pub(super) fn branch(cond: ValueId, then_target: BlockId, else_target: BlockId) -> Terminator {
     Terminator::Branch {
         cond,
         then_target,
@@ -928,13 +928,13 @@ fn branch(cond: ValueId, then_target: BlockId, else_target: BlockId) -> Terminat
 }
 
 /// Appends a projection's operations, each with the read's origin.
-struct Build<'f> {
-    func: &'f mut Func,
-    origin: super::Origin,
+pub(super) struct Build<'f> {
+    pub(super) func: &'f mut Func,
+    pub(super) origin: super::Origin,
 }
 
 impl Build<'_> {
-    fn block(&mut self) -> BlockId {
+    pub(super) fn block(&mut self) -> BlockId {
         self.func.blocks.push(Block {
             params: Vec::new(),
             ops: Vec::new(),
@@ -953,7 +953,7 @@ impl Build<'_> {
         id
     }
 
-    fn push(&mut self, block: BlockId, kind: OpKind, ty: HirType) -> ValueId {
+    pub(super) fn push(&mut self, block: BlockId, kind: OpKind, ty: HirType) -> ValueId {
         let id = self.value(kind, ty);
         self.func.blocks[block.0 as usize].ops.push(id);
         id
@@ -961,7 +961,7 @@ impl Build<'_> {
 
     /// Move what `block` holds from `position` on, with its terminator, into
     /// the block `rest`, after any operations already there.
-    fn split(&mut self, block: BlockId, position: usize, rest: BlockId) {
+    pub(super) fn split(&mut self, block: BlockId, position: usize, rest: BlockId) {
         let from = &mut self.func.blocks[block.0 as usize];
         let ops = from.ops.split_off(position);
         let terminator = std::mem::replace(&mut from.terminator, Terminator::Unreachable);
@@ -970,12 +970,12 @@ impl Build<'_> {
         rest.terminator = terminator;
     }
 
-    /// Fill `block` with the named stop for a value claimed to carry `tag`: a
-    /// native stop is not a JavaScript completion, as in `claimed_reads`.
-    fn stop(&mut self, block: BlockId, tag: u32) {
+    /// Fill `block` with a stop that says `why`: a native stop is not a
+    /// JavaScript completion, as in `claimed_reads`.
+    pub(super) fn stop(&mut self, block: BlockId, why: &str) {
         let reason = self.push(
             block,
-            OpKind::ConstString(declined(tag).to_owned().into()),
+            OpKind::ConstString(why.to_owned().into()),
             HirType::Managed(ManagedType::String),
         );
         self.push(
@@ -990,7 +990,7 @@ impl Build<'_> {
         self.end(block, Terminator::Unreachable);
     }
 
-    fn compare(&mut self, block: BlockId, held: ValueId, tag: u32) -> ValueId {
+    pub(super) fn compare(&mut self, block: BlockId, held: ValueId, tag: u32) -> ValueId {
         let expected = self.push(block, OpKind::ConstInt(i128::from(tag)), TAG);
         self.push(
             block,
@@ -1003,7 +1003,7 @@ impl Build<'_> {
         )
     }
 
-    fn end(&mut self, block: BlockId, terminator: Terminator) {
+    pub(super) fn end(&mut self, block: BlockId, terminator: Terminator) {
         self.func.blocks[block.0 as usize].terminator = terminator;
     }
 }

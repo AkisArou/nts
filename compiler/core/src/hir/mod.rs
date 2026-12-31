@@ -95,6 +95,7 @@ mod string_storage;
 pub mod string_units;
 pub mod string_width;
 pub mod suspend;
+mod table_results;
 pub mod tables;
 pub mod tags;
 pub mod templates;
@@ -8295,6 +8296,7 @@ fn settle(lowered: &mut lower::Lowered) {
     for (at, value, why) in dispatch::check(&lowered.program)
         .into_iter()
         .chain(bridges::check(&lowered.program))
+        .chain(table_results::check(&lowered.program))
     {
         let func = &lowered.program.funcs[at];
         lowered.diagnostics.push(nts_diagnostics::Diagnostic::error(
@@ -9979,6 +9981,7 @@ fn prepare_early(
     // checks (`holes::settle`).
     holes::settle(&mut lowered.program);
     settle(&mut lowered);
+    table_results::guard(&mut lowered.program);
     settle_host_handles(&mut lowered, options.provider);
     materialize_null_globals(&mut lowered);
     unset_bindings::end_at_stops(&mut lowered);
