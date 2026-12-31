@@ -5,7 +5,7 @@ use nts_frontend_tsrs::{
 };
 use nts_semantic_schema::{
     AmbientAccess, AmbientGlobal, AmbientMember, AmbientValue, Library, NodeId, NodeKind,
-    PropertyKey, SnapshotError, SymbolFlags, SymbolId, SymbolRecord, ValueDeclaration,
+    PropertyKey, SnapshotError, SymbolFlags, SymbolId, SymbolRecord, TypeId, ValueDeclaration,
     ValueProvenance, syntax,
 };
 use rustc_hash::FxHashSet;
@@ -292,6 +292,40 @@ impl<'p> Capture<'p, '_> {
             }
         }
         self.resolve_symbol_edges()
+    }
+
+    /// The type of each exported class as a value, where these files supply a
+    /// library namespace: a program names the class through the library, so no
+    /// node of it need be a use of the files' own class.
+    pub(super) fn capture_supplied_classes(&mut self) -> Result<Vec<TypeId>, SnapshotError> {
+        let mut types = Vec::new();
+        if self.supplied.is_none() {
+            return Ok(types);
+        }
+        for index in 0..self.files.len() {
+            let Some(module) = self.files[index].0.module_symbol() else {
+                continue;
+            };
+            for exported in module.exports() {
+                let symbol = exported.symbol.alias_target().unwrap_or(exported.symbol);
+                let id = self.intern_symbol(symbol)?;
+                let declares_a_class = |node: &NodeId| {
+                    self.snapshot.nodes[node.0 as usize].kind
+                        == NodeKind::Syntax(syntax::CLASS_DECLARATION)
+                };
+                if self.snapshot.symbols[id.0 as usize].ty.is_none()
+                    && self.snapshot.symbols[id.0 as usize]
+                        .declarations
+                        .iter()
+                        .any(declares_a_class)
+                {
+                    let ty = self.intern_type(symbol.ty())?;
+                    self.snapshot.symbols[id.0 as usize].ty = Some(ty);
+                    types.push(ty);
+                }
+            }
+        }
+        Ok(types)
     }
 
     /// An ambient read in a key still belongs to that expression. Record the

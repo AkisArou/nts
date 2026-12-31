@@ -1,7 +1,9 @@
 //! Erased adapters for descriptor-based `OrdinaryToPrimitive`.
 
 use super::super::primitive_wrapper::Wrapper;
-use super::super::{Copy, FuncBuilder, LayoutCollector, Lowered, LoweringSnapshot, Shared};
+use super::super::{
+    CONVERSION_HOOK, Copy, FuncBuilder, LayoutCollector, Lowered, LoweringSnapshot, Shared,
+};
 use super::edges::{ClassTarget, Target};
 use super::{Body, Facts, Hierarchy, Naming};
 use crate::hir::{
@@ -121,7 +123,7 @@ fn lower_hook(
     };
     builder.terminate(Terminator::Return(Some(answer)));
     Ok(builder.finish(
-        format!("{name}@primitive"),
+        format!("{name}{CONVERSION_HOOK}"),
         vec![param],
         HirType::Erased,
         origin,
@@ -298,7 +300,7 @@ fn declare_wrapper(
 ) -> (PrimitiveMethods, Printed) {
     let value = wrapper_method(layout, ty, wrapper, false);
     let string = wrapper_method(layout, ty, wrapper, true);
-    let value_of = format!("{}@primitive", value.name);
+    let value_of = format!("{}{CONVERSION_HOOK}", value.name);
     let printed = Printed::By(string.name.clone());
     adapters.insert(value_of.clone(), adapter(&value, &value_of));
     adapters.insert(value.name.clone(), value);
@@ -371,7 +373,7 @@ fn ensure_adapter(
     functions: &BTreeMap<&str, &Func>,
     adapters: &mut BTreeMap<String, Func>,
 ) -> String {
-    let entry = format!("{name}@primitive");
+    let entry = format!("{name}{CONVERSION_HOOK}");
     if functions.contains_key(entry.as_str()) {
         return entry;
     }

@@ -848,6 +848,10 @@ fn walk_entries<'p>(
 struct Reached<'p> {
     bodies: FxHashSet<&'p str>,
     declarations: FxHashSet<&'p str>,
+    /// What an edge names and the program does not hold: a refused body.
+    missing: FxHashSet<String>,
+    /// The layouts, by index, that the runtime can be asked to print.
+    printed: FxHashSet<usize>,
 }
 
 /// Edges where the operation names a function definition. Indirect dispatch
@@ -883,6 +887,16 @@ fn walk<'p>(
     slots: dispatch::Slots,
     edge: &mut dyn FnMut(&'p str, bool),
 ) -> Reached<'p> {
+    walk_from(program, roots, Vec::new(), slots, edge)
+}
+
+fn walk_from<'p>(
+    program: &'p Program,
+    roots: Roots<'_>,
+    kept: Vec<&'p str>,
+    slots: dispatch::Slots,
+    edge: &mut dyn FnMut(&'p str, bool),
+) -> Reached<'p> {
     // Both indexes read the program once for questions this walk asks per
     // name and per external call: which function answers to a name, and which
     // layouts a value's own can be at run time. Searched instead, each is a
@@ -899,6 +913,7 @@ fn walk<'p>(
     let mut reached = Reached::default();
     let mut pending: Vec<&str> = walk_entries(program, roots, &by_name, &hierarchy.layouts);
     pending.extend(dispatch.held());
+    pending.extend(kept);
     // **And what the outside calls through a function it is handed.** A
     // library whose surface carries a function type gives a caller this
     // program cannot see a value to call, or a slot to fill, and that caller
@@ -917,21 +932,22 @@ fn walk<'p>(
     }
     // Enter the function `target` names, by a direct call written in the
     // program or not.
-    let mut follow = |target: &str,
-                      written: bool,
-                      reached: &mut FxHashSet<&'p str>,
-                      pending: &mut Vec<&'p str>| {
-        let Some(callee) = by_name
-            .get(target)
-            .map(|at| program.funcs[*at].name.as_str())
-        else {
-            return;
+    let mut follow =
+        |target: &str, written: bool, reached: &mut Reached<'p>, pending: &mut Vec<&'p str>| {
+            let Some(callee) = by_name
+                .get(target)
+                .map(|at| program.funcs[*at].name.as_str())
+            else {
+                if !reached.missing.contains(target) {
+                    reached.missing.insert(target.to_owned());
+                }
+                return;
+            };
+            edge(callee, written);
+            if reached.bodies.insert(callee) {
+                pending.push(callee);
+            }
         };
-        edge(callee, written);
-        if reached.insert(callee) {
-            pending.push(callee);
-        }
-    };
 
     while let Some(name) = pending.pop() {
         let Some(func) = by_name.get(name).map(|at| &program.funcs[*at]) else {
@@ -967,7 +983,7 @@ fn walk<'p>(
             // explicitly reached entries together with the used slots.
             symbol_edges(&op.kind, |target, direct| {
                 if direct {
-                    follow(target, true, &mut reached.bodies, &mut pending);
+                    follow(target, true, &mut reached, &mut pending);
                 } else {
                     targets.push(target);
                 }
@@ -981,9 +997,10 @@ fn walk<'p>(
             }
         }
         for target in targets {
-            follow(target, false, &mut reached.bodies, &mut pending);
+            follow(target, false, &mut reached, &mut pending);
         }
     }
+    reached.printed = printers.reached;
     reached
 }
 
@@ -1016,6 +1033,41 @@ pub(super) fn entered_only_directly(program: &Program, roots: Roots<'_>) -> FxHa
         .collect()
 }
 
+/// What the roots reach by name: the functions the program holds, and the
+/// names of those it does not.
+pub(super) struct Names {
+    pub held: FxHashSet<String>,
+    pub missing: FxHashSet<String>,
+    /// The layouts, by index, whose instances the runtime can be asked to
+    /// print, whether or not anything says how they do.
+    pub printed: FxHashSet<usize>,
+}
+
+/// Reached from the roots and from each function `kept` names.
+pub(super) fn names(program: &Program, roots: Roots<'_>, kept: Vec<&str>) -> Names {
+    let Reached {
+        bodies,
+        declarations,
+        missing,
+        printed,
+    } = walk_from(
+        program,
+        roots,
+        kept,
+        dispatch::Slots::Called,
+        &mut |_, _| {},
+    );
+    Names {
+        held: bodies
+            .into_iter()
+            .chain(declarations)
+            .map(str::to_owned)
+            .collect(),
+        missing,
+        printed,
+    }
+}
+
 /// Remove every function the roots cannot reach, and report how many.
 pub fn prune(program: &mut Program, roots: Roots<'_>) -> usize {
     prune_with_slots(program, roots, dispatch::Slots::Called)
@@ -1037,6 +1089,7 @@ fn prune_with_slots(program: &mut Program, roots: Roots<'_>, slots: dispatch::Sl
     let Reached {
         bodies,
         declarations,
+        ..
     } = walk(program, roots, slots, &mut |_, _| {});
     let mut signatures = FxHashSet::default();
     let mut keep = FxHashSet::default();

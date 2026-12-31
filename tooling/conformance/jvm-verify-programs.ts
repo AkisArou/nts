@@ -44,4 +44,9 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/an-and-in-a-generic-keeps-its-left-side/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-builtin-constructor-throws-into-its-callers-try/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/an-object-of-another-layout-kept-where-nothing-reads-it/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/temporal-plain-time/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/temporal-plain-time-as-a-class/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/temporal-a-class-implementing-plain-time/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/temporal-names-a-program-declares/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-class-constructed-through-a-namespace/tsconfig.json", import.meta.url), "compiled-program"),
 ]);

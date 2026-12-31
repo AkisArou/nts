@@ -16,7 +16,8 @@ implementation of a builtin is [builtins](builtins.md).
 | local time: `getFullYear`, `getHours`, `getTimezoneOffset`, ... | refused by name (`NTS1001`): they need a time-zone database | node's pinned time-zone data, only in programs that use local time (G13) |
 | `Date.UTC`, UTC getters, `toISOString` and `toUTCString` | `runtime/ecmascript` on C, LLVM and JVM | |
 | parsing and setters | refused | `runtime/ecmascript`'s `Date` |
-| `Temporal` | refused: not a provided global (`NTS1100`) | `runtime/ecmascript`'s, where the host has none (G15) |
+| `Temporal.PlainTime`, `Temporal.Duration` | `runtime/ecmascript` on C, LLVM and JVM, with the ISO calendar | localized strings through the shared Intl |
+| the rest of `Temporal` | refused: not a provided global (`NTS1100`) | `runtime/ecmascript`'s, where the host has none (G15) |
 | `Intl` | refused: not a provided global (`NTS1100`) | per target: [below](#intl) |
 
 **The compiler's `Date`** is a header and a double: the specification calls a
@@ -115,10 +116,12 @@ from the ICU providers, and all calendar-bearing values share one calendar
 context. Every `Temporal` value localizes through the shared Intl, and keeps
 the specified fallback when Intl is absent.
 
-The pinned node has no `Temporal`. nts is to provide it wherever the host
-lacks it, node included, as it does any feature the specification has and
-node lacks ([Decisions](#decisions)); it is not bound yet. Whether browsers
-provide it to Wasm is still to be researched (G15 in
+The pinned node has `Temporal`, so compiled programs are compared with it. nts
+is to provide it wherever the host lacks it, as it does any feature the
+specification has ([Decisions](#decisions)). `PlainTime` and `Duration` are
+bound, as [source classes](builtins.md#resolution-at-build-time); the other
+classes and `Now` are not yet. Whether browsers provide it to Wasm is still to
+be researched (G15 in
 [open questions](../open-questions.md#2-builtins-and-globals)).
 
 ## Testing
@@ -152,7 +155,7 @@ provide it to Wasm is still to be researched (G15 in
 - **`Temporal`, and any builtin node lacks, is provided wherever the host
   lacks it,** node included (G15; 10-28,
   [log](../records/notebooks/decisions-log.md#builtins-and-globals-10-28)).
-  Not built.
+  Built for two of `Temporal`'s classes ([above](#temporal)).
 - **ICU is bundled, never the platform's,** for exactness (D2, D3); the
   choice is revisited for mobile size (D-3; 10-28,
   [log](../records/notebooks/decisions-log.md#products-toolchains-and-dependencies-10-28)).

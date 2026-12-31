@@ -70,6 +70,7 @@ mod interface_identities;
 pub mod interprocedural;
 pub mod layout;
 pub mod linearize;
+mod linked_sources;
 pub mod literal_data;
 pub mod liveness;
 pub mod loops;
@@ -4240,6 +4241,8 @@ pub struct Uncompiled {
     pub name: String,
     pub reason: String,
     pub kind: UncompiledKind,
+    /// Where the diagnostic that refused the body points, where one did.
+    pub refused_at: Option<nts_diagnostics::Location>,
 }
 
 impl Uncompiled {
@@ -4249,6 +4252,16 @@ impl Uncompiled {
             name,
             reason,
             kind: UncompiledKind::RefusedBody,
+            refused_at: None,
+        }
+    }
+
+    /// The body `name`, which `diagnostic` refused.
+    #[must_use]
+    pub fn by(name: String, diagnostic: &nts_diagnostics::Diagnostic) -> Self {
+        Self {
+            refused_at: Some(diagnostic.primary),
+            ..Self::refused(name, diagnostic.message.clone())
         }
     }
 
@@ -4258,6 +4271,7 @@ impl Uncompiled {
             name,
             reason,
             kind: UncompiledKind::ExplanationOnly,
+            refused_at: None,
         }
     }
 }
@@ -7213,6 +7227,13 @@ impl<'snapshot> RawProgram<'snapshot> {
         &self.lowered.program.native_packages
     }
 
+    /// Keep of each source provider what `roots` reach, which preparation does
+    /// first ([`linked_sources`]): the raw program is then the application's
+    /// and what it uses, with no refusal in a library body it never enters.
+    pub fn settle_linked_sources(&mut self, roots: reachable::Roots<'_>) {
+        linked_sources::settle(&mut self.lowered, roots);
+    }
+
     /// Inspect raw lowering before transferring it to preparation.
     #[must_use]
     pub fn lowered(&self) -> &lower::Lowered {
@@ -9806,6 +9827,7 @@ fn prepare_early(
     lowered.program.roots = Some(options.roots.to_owned());
     lowered.program.backend = Some(options.backend);
     lowered.program.entry_unwind = Some(options.entry_unwind);
+    linked_sources::settle(&mut lowered, options.roots);
     // On the program the lowering produced, before any pass renumbers a value
     // the lowering recorded an obligation about.
     let mut rejected = std::mem::take(&mut lowered.rejected);

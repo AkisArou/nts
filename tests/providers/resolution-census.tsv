@@ -30,6 +30,7 @@ android	android	jvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+android	android	jvm	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 android	android	jvm	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -83,6 +84,7 @@ chromium	linux	c	es:Set	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:String	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Symbol	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:SyntaxError	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	c	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 2	-	experimental
 chromium	linux	c	es:TypeError	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:URIError	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Uint16Array	@nts/compiler	compiler	preference 1	-	experimental
@@ -135,6 +137,7 @@ chromium	linux	llvm	es:Set	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:String	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Symbol	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:SyntaxError	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	llvm	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 2	-	experimental
 chromium	linux	llvm	es:TypeError	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:URIError	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Uint16Array	@nts/compiler	compiler	preference 1	-	experimental
@@ -188,6 +191,7 @@ gtk	linux	c	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:String	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	c	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 gtk	linux	c	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -240,6 +244,7 @@ gtk	linux	llvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	llvm	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 gtk	linux	llvm	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -292,6 +297,7 @@ jvm	jvm	jvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+jvm	jvm	jvm	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 jvm	jvm	jvm	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -345,6 +351,7 @@ macos	macos	c	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:String	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	c	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 macos	macos	c	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -397,6 +404,7 @@ macos	macos	llvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	llvm	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 macos	macos	llvm	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -449,6 +457,7 @@ native	linux	c	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:String	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	c	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 native	linux	c	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -501,6 +510,7 @@ native	linux	llvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	llvm	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 native	linux	llvm	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -553,6 +563,7 @@ node-addon	linux	c	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:String	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	c	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 node-addon	linux	c	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -605,6 +616,7 @@ node-addon	linux	llvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	llvm	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 node-addon	linux	llvm	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -661,6 +673,7 @@ windows	windows	c	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:String	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	c	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 windows	windows	c	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
@@ -713,6 +726,7 @@ windows	windows	llvm	es:Set	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:String	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Symbol	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:SyntaxError	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	llvm	es:Temporal	@nts/ecmascript	source ./src/temporal/provider.ts	preference 1	-	experimental
 windows	windows	llvm	es:TypeError	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental

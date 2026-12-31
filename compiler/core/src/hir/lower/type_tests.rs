@@ -807,7 +807,7 @@ impl FuncBuilder<'_> {
         // The layout answers the test, but the RHS is still an evaluated read.
         if let Some(operand) = &ambient {
             self.read_ambient_constructor_operand(operand)?;
-        } else if let Some(reference) = self.referenced_value(rhs) {
+        } else if let Some(reference) = self.constructor_reference(rhs) {
             self.read_constructor_binding(self.through_assertions(rhs), &reference)?;
         }
         let origin = self.origin(id);

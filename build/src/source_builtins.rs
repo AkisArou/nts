@@ -6,7 +6,8 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::features::{
-    Builtins, Demand, FeatureId, Platform, Profile, ProviderKind, ResolutionError, Target, Use,
+    Builtins, Demand, FeatureId, Platform, Profile, ProviderKey, ProviderKind, Requirements,
+    ResolutionError, Target, Use,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -16,8 +17,9 @@ use nts_frontend_ts::{
     planning::{BundledProject, BundledSource},
 };
 use nts_semantic_schema::{
-    ModuleId, NodeId, SemanticSnapshot, SymbolFlags, SymbolId, schema::SourceBuiltinCall, syntax,
-    walk,
+    ModuleId, NodeId, SemanticSnapshot, SymbolFlags, SymbolId,
+    schema::{SourceBuiltinCall, SourceBuiltinModule},
+    syntax, walk,
 };
 
 macro_rules! ecmascript_source {
@@ -35,6 +37,64 @@ const ECMASCRIPT_DATE: &[(&str, &str)] = &[
     ecmascript_source!("src/date/format.ts"),
 ];
 
+/// The entry module of the `Temporal` namespace and its import closure, which
+/// the frontend checks whole: a file missing here is a capture error.
+const ECMASCRIPT_TEMPORAL: &[(&str, &str)] = &[
+    ecmascript_source!("src/temporal/provider.ts"),
+    ecmascript_source!("src/date/calendar.ts"),
+    ecmascript_source!("src/date/format.ts"),
+    ecmascript_source!("src/temporal/arithmetic-calendar.ts"),
+    ecmascript_source!("src/temporal/calendar-context.ts"),
+    ecmascript_source!("src/temporal/calendar-data.ts"),
+    ecmascript_source!("src/temporal/calendar-date.ts"),
+    ecmascript_source!("src/temporal/calendar-environment.ts"),
+    ecmascript_source!("src/temporal/calendar-eras.ts"),
+    ecmascript_source!("src/temporal/calendar-id.ts"),
+    ecmascript_source!("src/temporal/calendar-identifier.ts"),
+    ecmascript_source!("src/temporal/calendar-month-code.ts"),
+    ecmascript_source!("src/temporal/calendar-month-index.ts"),
+    ecmascript_source!("src/temporal/calendar-year.ts"),
+    ecmascript_source!("src/temporal/date-duration.ts"),
+    ecmascript_source!("src/temporal/date-fields.ts"),
+    ecmascript_source!("src/temporal/date-time-duration.ts"),
+    ecmascript_source!("src/temporal/date-time-fields.ts"),
+    ecmascript_source!("src/temporal/duration.ts"),
+    ecmascript_source!("src/temporal/exact.ts"),
+    ecmascript_source!("src/temporal/hebrew-calendar.ts"),
+    ecmascript_source!("src/temporal/instant-object.ts"),
+    ecmascript_source!("src/temporal/instant.ts"),
+    ecmascript_source!("src/temporal/iso-date.ts"),
+    ecmascript_source!("src/temporal/iso-fields.ts"),
+    ecmascript_source!("src/temporal/iso-parser.ts"),
+    ecmascript_source!("src/temporal/iso-time.ts"),
+    ecmascript_source!("src/temporal/lunisolar-calendar.ts"),
+    ecmascript_source!("src/temporal/lunisolar-cycle.ts"),
+    ecmascript_source!("src/temporal/lunisolar-data.ts"),
+    ecmascript_source!("src/temporal/lunisolar-table.ts"),
+    ecmascript_source!("src/temporal/month-code.ts"),
+    ecmascript_source!("src/temporal/month-day-reference.ts"),
+    ecmascript_source!("src/temporal/options.ts"),
+    ecmascript_source!("src/temporal/plain-calendar.ts"),
+    ecmascript_source!("src/temporal/plain-date-time.ts"),
+    ecmascript_source!("src/temporal/plain-date.ts"),
+    ecmascript_source!("src/temporal/plain-month-day.ts"),
+    ecmascript_source!("src/temporal/plain-time.ts"),
+    ecmascript_source!("src/temporal/plain-year-month.ts"),
+    ecmascript_source!("src/temporal/relative-calendar.ts"),
+    ecmascript_source!("src/temporal/umalqura-calendar.ts"),
+    ecmascript_source!("src/temporal/zone-id.ts"),
+    ecmascript_source!("src/temporal/zone-like.ts"),
+    ecmascript_source!("src/temporal/zoned-arithmetic.ts"),
+    ecmascript_source!("src/temporal/zoned-date-time.ts"),
+    ecmascript_source!("src/temporal/zoned-difference.ts"),
+    ecmascript_source!("src/temporal/zoned-time.ts"),
+    ecmascript_source!("src/time/locale-source.ts"),
+    ecmascript_source!("src/time/offset-zone-id.ts"),
+    ecmascript_source!("src/time/provider.ts"),
+    ecmascript_source!("src/time/zone-data.ts"),
+    ecmascript_source!("src/time/zone-rules.ts"),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry {
     package: String,
@@ -45,6 +105,41 @@ struct Entry {
 
 type Calls = BTreeMap<NodeId, Entry>;
 
+/// The entry module that supplies a library namespace, and what it claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Namespace {
+    package: String,
+    path: String,
+    members: Vec<String>,
+}
+
+/// What one round of selection binds: calls to source functions, and library
+/// namespaces, by their global symbol, to source modules.
+#[derive(Debug, Default)]
+struct Chosen {
+    calls: Calls,
+    namespaces: BTreeMap<SymbolId, Namespace>,
+}
+
+impl Chosen {
+    fn is_empty(&self) -> bool {
+        self.calls.is_empty() && self.namespaces.is_empty()
+    }
+
+    /// The entry modules this round needs captured.
+    fn entries(&self) -> BTreeSet<(&str, &str)> {
+        let calls = self
+            .calls
+            .values()
+            .map(|entry| (entry.package.as_str(), entry.path.as_str()));
+        let namespaces = self
+            .namespaces
+            .values()
+            .map(|entry| (entry.package.as_str(), entry.path.as_str()));
+        calls.chain(namespaces).collect()
+    }
+}
+
 struct Selection<'a> {
     builtins: &'a Builtins,
     features: BTreeMap<&'a str, Vec<&'a FeatureId>>,
@@ -54,7 +149,7 @@ struct Selection<'a> {
 
 struct ProviderPlan {
     root: Utf8PathBuf,
-    pending: Calls,
+    pending: Chosen,
     implementations: BTreeMap<FeatureId, (String, String)>,
     exports: BTreeSet<(ModuleId, SymbolId)>,
     first_provider_node: usize,
@@ -199,40 +294,23 @@ impl Selection<'_> {
         };
         let evaluation = ModuleEvaluation::of(snapshot);
         let mut implementations = BTreeMap::new();
-        let calls = self.select(
+        let chosen = self.select(
             snapshot,
             roots.symbols(snapshot),
             &evaluation,
             evaluation.startup().iter().copied(),
             &mut implementations,
         )?;
-        let Some(first) = calls.keys().next() else {
+        if chosen.is_empty() {
             return Ok(None);
-        };
-        let caller =
-            &snapshot.sources[snapshot.nodes[first.0 as usize].origin.location.file.0 as usize];
-        let root = snapshot
-            .sources
-            .iter()
-            .find(|source| {
-                source.root
-                    && source.bundled.is_none()
-                    && !nts_core::reachability::is_declaration_file(&source.uri)
-            })
-            .unwrap_or(caller)
-            .display_path
-            .parent()
-            .context("builtin call has no source directory")?
-            .join(".nts/builtin-providers");
-        let sources = self.bundled(&root, &calls)?;
+        }
+        let root = provider_root(snapshot)?;
+        let project = self.bundled(&root, &chosen, snapshot)?;
         Ok(Some((
-            BundledProject {
-                root: root.clone(),
-                sources,
-            },
+            project,
             ProviderPlan {
                 root,
-                pending: calls,
+                pending: chosen,
                 implementations,
                 exports: BTreeSet::new(),
                 first_provider_node: snapshot.nodes.len(),
@@ -259,20 +337,14 @@ impl Selection<'_> {
             if plan.pending.is_empty() {
                 return Ok(None);
             }
-            let sources = self.bundled(&plan.root, &plan.pending)?;
-            if sources.keys().any(|path| {
+            let project = self.bundled(&plan.root, &plan.pending, snapshot)?;
+            if project.sources.keys().any(|path| {
                 !snapshot
                     .sources
                     .iter()
                     .any(|s| s.bundled.is_some() && s.display_path == *path)
             }) {
-                return Ok(Some((
-                    BundledProject {
-                        root: plan.root.clone(),
-                        sources,
-                    },
-                    plan,
-                )));
+                return Ok(Some((project, plan)));
             }
         }
     }
@@ -295,7 +367,7 @@ impl Selection<'_> {
         evaluation: &ModuleEvaluation,
         nodes: impl IntoIterator<Item = NodeId>,
         implementations: &mut BTreeMap<FeatureId, (String, String)>,
-    ) -> Result<Calls> {
+    ) -> Result<Chosen> {
         let profile = self
             .builtins
             .profile(self.target.profile)
@@ -307,7 +379,7 @@ impl Selection<'_> {
         // Redeclared library values stay with lowering, which diagnoses their
         // uses independently of source-provider selection.
         let reached = reached_requirements(snapshot, roots, evaluation, nodes)?;
-        let mut calls = BTreeMap::new();
+        let mut chosen = Chosen::default();
         for reached in &reached {
             let name = &reached.feature.name;
             let key = feature_name(&reached.feature);
@@ -318,29 +390,40 @@ impl Selection<'_> {
             else {
                 continue;
             };
+            let catalogue = (self.builtins, &target, profile);
+            if let Some(global) = library_namespace(snapshot, &reached.feature) {
+                if !implementations.contains_key(feature)
+                    && let Some(namespace) = source_namespace(catalogue, feature)?
+                    && takes_a_member(&reached.demand(snapshot).members, &namespace.members)
+                {
+                    implementations.insert(
+                        feature.clone(),
+                        (namespace.package.clone(), namespace.path.clone()),
+                    );
+                    chosen.namespaces.insert(global, namespace);
+                }
+                continue;
+            }
             collect_calls(
                 snapshot,
                 reached,
-                (self.builtins, &target, profile),
+                catalogue,
                 feature,
                 implementations,
-                &mut calls,
+                &mut chosen.calls,
             )?;
         }
-        Ok(calls)
+        Ok(chosen)
     }
 
     fn bundled(
         &self,
         root: &Utf8Path,
-        calls: &Calls,
-    ) -> Result<BTreeMap<Utf8PathBuf, BundledSource>> {
-        let entries: BTreeSet<_> = calls
-            .values()
-            .map(|entry| (entry.package.as_str(), entry.path.as_str()))
-            .collect();
+        chosen: &Chosen,
+        snapshot: &SemanticSnapshot,
+    ) -> Result<BundledProject> {
         let mut sources = BTreeMap::new();
-        for (package, path) in entries {
+        for (package, path) in chosen.entries() {
             let closure = (self.sources)(package, path).with_context(|| {
                 format!("source provider {package} has no bundled closure for {path}")
             })?;
@@ -354,8 +437,87 @@ impl Selection<'_> {
                 );
             }
         }
-        Ok(sources)
+        let namespaces = chosen
+            .namespaces
+            .keys()
+            .chain(snapshot.source_builtin_modules.keys())
+            .filter_map(|global| snapshot.symbols[global.0 as usize].name.public_name())
+            .map(str::to_owned)
+            .collect();
+        Ok(BundledProject {
+            root: root.to_owned(),
+            sources,
+            namespaces,
+        })
     }
+}
+
+/// Where the bundled sources sit in the captured program: beside its first
+/// own root, under a folder no disk holds.
+fn provider_root(snapshot: &SemanticSnapshot) -> Result<Utf8PathBuf> {
+    let own = |source: &&nts_diagnostics::SourceFile| {
+        source.bundled.is_none() && !nts_core::reachability::is_declaration_file(&source.uri)
+    };
+    let source = snapshot
+        .sources
+        .iter()
+        .filter(own)
+        .find(|source| source.root)
+        .or_else(|| snapshot.sources.iter().find(own))
+        .context("a program with a builtin use has no source of its own")?;
+    Ok(source
+        .display_path
+        .parent()
+        .context("builtin use has no source directory")?
+        .join(".nts/builtin-providers"))
+}
+
+/// The global symbol of a feature the library declares as a namespace, as
+/// `Temporal`: its members are classes and functions of their own, not
+/// operations over a value the compiler lays out.
+fn library_namespace(
+    snapshot: &SemanticSnapshot,
+    feature: &nts_core::hir::features::FeatureId,
+) -> Option<SymbolId> {
+    let at = snapshot.symbols.iter().position(|symbol| {
+        symbol.flags.contains(SymbolFlags::MODULE)
+            && symbol.flags.contains(SymbolFlags::GLOBAL_VALUE)
+            && symbol.name.is_name(&feature.name)
+            && symbol.value_library() == Some(&feature.library)
+    })?;
+    u32::try_from(at).ok().map(SymbolId)
+}
+
+/// Whether a program takes one of the claimed members of a namespace. A use
+/// of any other member, or of the namespace alone, needs nothing of it.
+fn takes_a_member(taken: &BTreeSet<String>, claimed: &[String]) -> bool {
+    taken
+        .iter()
+        .any(|member| claimed.iter().any(|claimed| claimed == member))
+}
+
+/// The module that supplies `feature`, a library namespace, for this target.
+fn source_namespace(
+    (builtins, target, profile): (&Builtins, &Target, &Profile),
+    feature: &FeatureId,
+) -> Result<Option<Namespace>> {
+    let requirements = BTreeMap::from([(feature.clone(), Demand::default())]);
+    let Some((package, path, key)) =
+        selected_source(builtins, target, profile, feature, &requirements)?
+    else {
+        return Ok(None);
+    };
+    let members = builtins
+        .candidates
+        .iter()
+        .find(|candidate| candidate.key == key)
+        .and_then(|candidate| candidate.claim.members.clone())
+        .with_context(|| format!("the source provider of {feature} claims no members"))?;
+    Ok(Some(Namespace {
+        package,
+        path,
+        members: members.into_iter().collect(),
+    }))
 }
 
 /// A reached feature's identity, as manifests name it.
@@ -447,7 +609,28 @@ fn source_entry(
         format!("{global}${}", member.replace('.', "$"))
     };
     let requirements = BTreeMap::from([(feature.clone(), demand)]);
-    let plan = match builtins.resolve(target, profile, &requirements) {
+    Ok(
+        selected_source(builtins, target, profile, feature, &requirements)?.map(
+            |(package, path, _)| Entry {
+                package,
+                path,
+                export,
+                instance: member.starts_with("prototype."),
+            },
+        ),
+    )
+}
+
+/// The package and entry path of the source provider these requirements
+/// choose, or `None` where the target has none for them.
+fn selected_source(
+    builtins: &Builtins,
+    target: &Target,
+    profile: &Profile,
+    feature: &FeatureId,
+    requirements: &Requirements,
+) -> Result<Option<(String, String, ProviderKey)>> {
+    let plan = match builtins.resolve(target, profile, requirements) {
         Ok(plan) => plan,
         Err(ResolutionError::NoSolution { .. } | ResolutionError::UnsupportedTarget { .. }) => {
             return Ok(None);
@@ -458,15 +641,15 @@ fn source_entry(
     let ProviderKind::Source(path) = &selected.implementation else {
         return Ok(None);
     };
-    Ok(Some(Entry {
-        package: selected.provider.package.clone(),
-        path: path
-            .strip_prefix("./")
-            .context("source provider path must be package-relative")?
-            .to_owned(),
-        export,
-        instance: member.starts_with("prototype."),
-    }))
+    let path = path
+        .strip_prefix("./")
+        .context("source provider path must be package-relative")?
+        .to_owned();
+    Ok(Some((
+        selected.provider.package.clone(),
+        path,
+        selected.provider.clone(),
+    )))
 }
 
 fn source_path(root: &Utf8Path, package: &str, path: &str) -> Utf8PathBuf {
@@ -478,6 +661,7 @@ type SourceClosure = &'static [(&'static str, &'static str)];
 fn source_closure(package: &str, path: &str) -> Option<SourceClosure> {
     match (package, path) {
         ("@nts/ecmascript", "src/date/provider.ts") => Some(ECMASCRIPT_DATE),
+        ("@nts/ecmascript", "src/temporal/provider.ts") => Some(ECMASCRIPT_TEMPORAL),
         _ => None,
     }
 }
@@ -485,7 +669,7 @@ fn source_closure(package: &str, path: &str) -> Option<SourceClosure> {
 fn install(
     snapshot: &mut SemanticSnapshot,
     root: &Utf8Path,
-    calls: Calls,
+    chosen: Chosen,
 ) -> Result<BTreeSet<(ModuleId, SymbolId)>> {
     let modules: BTreeMap<_, _> = snapshot
         .modules
@@ -501,7 +685,7 @@ fn install(
     let mut exports = BTreeMap::new();
     let mut imports = BTreeSet::new();
     let mut roots = BTreeSet::new();
-    for (node, binding) in calls {
+    for (node, binding) in chosen.calls {
         let (module, function, export) = if let Some(&entry) = exports.get(&binding) {
             entry
         } else {
@@ -527,6 +711,36 @@ fn install(
             },
         );
     }
+    let mut namespaces = Vec::new();
+    for (global, namespace) in chosen.namespaces {
+        let path = source_path(root, &namespace.package, &namespace.path);
+        let module = *modules
+            .get(&path)
+            .with_context(|| format!("source provider omitted {path}"))?;
+        let entry_module = ModuleId(u32::try_from(module)?);
+        for member in &namespace.members {
+            let class = exported_class(snapshot, module, member)
+                .with_context(|| format!("source provider {path} exports no class for {member}"))?;
+            roots.insert((entry_module, class));
+        }
+        // The namespace is a global: any module of the program can name it
+        // while it is evaluated, so its classes are evaluated before them all.
+        for (caller, record) in snapshot.modules.iter().enumerate() {
+            let source = &snapshot.sources[record.file.0 as usize];
+            if source.bundled.is_none() && !nts_core::reachability::is_declaration_file(&source.uri)
+            {
+                imports.insert((caller, entry_module));
+            }
+        }
+        namespaces.push((
+            global,
+            SourceBuiltinModule {
+                module: entry_module,
+                members: namespace.members,
+            },
+        ));
+    }
+    snapshot.source_builtin_modules.extend(namespaces);
     for (caller, module) in imports.into_iter().rev() {
         let imports = &mut snapshot.modules[caller].imports;
         if !imports.contains(&module) {
@@ -557,6 +771,20 @@ fn provider_initializers(
         }
     }
     roots
+}
+
+/// The class a provider's entry module exports as `name`.
+fn exported_class(snapshot: &SemanticSnapshot, module: usize, name: &str) -> Option<SymbolId> {
+    let (_, symbol) = snapshot.modules[module]
+        .exports
+        .iter()
+        .find(|(export, _)| export == name)?;
+    let class = walk::denoted(snapshot, *symbol);
+    snapshot.symbols[class.0 as usize]
+        .declarations
+        .iter()
+        .any(|&node| walk::kind_of(snapshot, node) == Some(syntax::CLASS_DECLARATION))
+        .then_some(class)
 }
 
 fn resolve_export(

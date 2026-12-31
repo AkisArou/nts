@@ -1228,16 +1228,17 @@ impl FuncBuilder<'_> {
     }
 
     /// Keep the bypass of a guarded source statement until its raising checks
-    /// settle. The incoming block still belongs to the previous statement.
+    /// settle, and of a linked provider's constant until its readers are known. The incoming block still belongs to the previous statement.
     fn lower_owned_module_statement(
         &mut self,
         statement: NodeId,
         refused: &rustc_hash::FxHashSet<u32>,
         pending: &FxHashMap<NodeId, StatementCut>,
     ) -> Result<(), Diagnostic> {
-        let Some(cut) = pending.get(&statement) else {
+        let cut = pending.get(&statement);
+        if cut.is_none() && !self.is_unobserved_constant(statement) {
             return self.lower_module_statement(statement, refused);
-        };
+        }
         let entry = self.new_block();
         self.terminate(Terminator::Jump {
             target: entry,
@@ -1252,14 +1253,28 @@ impl FuncBuilder<'_> {
             args: Vec::new(),
         });
         self.switch_to(continuation);
-        self.catch
-            .module_statements
-            .push(super::catch_calls::ModuleStatement {
-                entry,
-                continuation,
-                values: first..self.values.len(),
-                cut: cut.clone(),
-            });
+        let values = first..self.values.len();
+        match cut {
+            Some(cut) => {
+                self.catch
+                    .module_statements
+                    .push(super::catch_calls::ModuleStatement {
+                        entry,
+                        continuation,
+                        values,
+                        cut: cut.clone(),
+                    });
+            }
+            None => {
+                self.catch
+                    .unobserved_constants
+                    .push(crate::hir::linked_sources::Constant {
+                        entry,
+                        continuation,
+                        values,
+                    });
+            }
+        }
         Ok(())
     }
 

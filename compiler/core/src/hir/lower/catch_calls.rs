@@ -24,6 +24,7 @@ pub(super) struct Context {
     pub(super) raising_check: Option<Diagnostic>,
     pub(super) guarded_calls: Vec<FxHashMap<NodeId, Diagnostic>>,
     pub(super) module_statements: Vec<ModuleStatement>,
+    pub(super) unobserved_constants: Vec<crate::hir::linked_sources::Constant>,
     pub(super) module_raising_sites: FxHashSet<Location>,
 }
 

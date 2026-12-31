@@ -435,10 +435,9 @@ pub(super) fn note_uncompiled(
             .map(|entry| (&entry.name, &entry.reason))
             .any(|(had, _)| *had == at)
         {
-            program.uncompiled.push(crate::hir::Uncompiled::refused(
-                at,
-                diagnostic.message.clone(),
-            ));
+            program
+                .uncompiled
+                .push(crate::hir::Uncompiled::by(at, diagnostic));
         }
     };
     // **The emitted name first, because that is the one every asker uses.** A

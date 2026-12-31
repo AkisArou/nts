@@ -24,6 +24,13 @@
           "prototype.toUTCString"
         ],
         "limits": "UTC calendar and formatting over the compiler's Date time value."
+      },
+      "es:Temporal": {
+        "source": "./src/temporal/provider.ts",
+        "backends": ["c", "llvm", "jvm"],
+        "members": ["Duration", "PlainTime"],
+        "extracted": ["Duration", "PlainTime"],
+        "limits": "ISO calendar; no locale or time-zone data."
       }
     }
   }

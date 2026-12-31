@@ -769,6 +769,32 @@ impl FuncBuilder<'_> {
         None
     }
 
+    /// The binding a `new` or a class test reads its constructor from: a name,
+    /// or a class exported by a namespace (`ns.Class`), through the bindings
+    /// that hold one. A bracket key the program computes is an evaluation of
+    /// its own, which no reference stands for.
+    pub(super) fn constructor_reference(&self, at: NodeId) -> Option<ReferencedValue> {
+        let named = self.referenced_value(at);
+        let is_a_class = |reference: &ReferencedValue| {
+            self.referenced_declaration(reference.symbol)
+                .and_then(|declaration| self.kind_of(declaration))
+                .is_some_and(declares_a_class)
+        };
+        if named.as_ref().is_some_and(is_a_class) {
+            return named;
+        }
+        let at = self.through_assertions(at);
+        if self
+            .value_receiver_chain(at)
+            .any(|link| self.computed_member_key(link).is_some())
+        {
+            return named;
+        }
+        self.static_class_reference(at)
+            .map(|(_, reference)| reference)
+            .or(named)
+    }
+
     fn class_supplies_static_member(
         &self,
         mut class: NodeId,
@@ -950,7 +976,7 @@ impl FuncBuilder<'_> {
         id: NodeId,
         callee: NodeId,
     ) -> Option<Result<ValueId, Diagnostic>> {
-        let reference = self.referenced_value(callee)?;
+        let reference = self.constructor_reference(callee)?;
         if let Some(global) = self.checked_global_reference(callee) {
             if global.library != Library::Es {
                 return None;
@@ -1075,7 +1101,7 @@ impl FuncBuilder<'_> {
     /// has no body. `None` where the callee references no source class.
     pub(super) fn referenced_constructor(&self, site: NodeId) -> Option<NodeId> {
         let callee = self.invocation(site)?.callee;
-        let reference = self.referenced_value(callee)?;
+        let reference = self.constructor_reference(callee)?;
         if self.checked_global_reference(callee).is_some() {
             return None;
         }
@@ -1836,7 +1862,7 @@ impl FuncBuilder<'_> {
                 return true;
             }
         }
-        self.referenced_value(callee)
+        self.constructor_reference(callee)
             .and_then(|reference| self.referenced_declaration(reference.symbol))
             .filter(|declaration| self.kind_of(*declaration).is_some_and(declares_a_class))
             .and_then(|declaration| instance_type_of(self.snapshot, declaration))

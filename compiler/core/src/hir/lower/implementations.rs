@@ -42,6 +42,10 @@ pub(super) struct LoweringSnapshot<'a> {
     pub(super) entry_files: Vec<String>,
     /// The declarations whose code nothing reaches (`unreached`).
     pub(super) unreached: FxHashSet<NodeId>,
+    /// The files of the providers the program links (`library_classes`).
+    pub(super) linked_files: FxHashSet<nts_diagnostics::SourceId>,
+    /// How many arguments an application may give each provider body.
+    pub(super) linked_arities: super::library_classes::Arities,
     /// JSON array writers whose storage class was settled to tagged slots.
     pub(super) json_array_writers: super::json::ArrayWriters,
     /// What the program reads of the objects its tables keep, asked only where
@@ -70,6 +74,8 @@ impl<'a> LoweringSnapshot<'a> {
             generic_ands: std::cell::OnceCell::new(),
             unresolved_falsy: std::cell::OnceCell::new(),
             string_limit: crate::hir::string_limit::StringLimit::default(),
+            linked_files: FxHashSet::default(),
+            linked_arities: super::library_classes::Arities::default(),
             entry_files: Vec::new(),
             unreached: FxHashSet::default(),
             json_array_writers: super::json::ArrayWriters::default(),

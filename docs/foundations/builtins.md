@@ -29,7 +29,7 @@ What this costs:
 - **A target cannot add what its host has, or say what it lacks.** Wasm in a
   browser refuses `JSON.parse`, although the host has it.
 - **Source provider bindings are still missing.** Intl, dynamic RegExp
-  construction and Temporal refuse at their use sites.
+  construction and most of Temporal's classes refuse at their use sites.
 - **Duplicates have no rule choosing between them:** two Dates, two
   `URLSearchParams`, and two each of `Blob` and `File`.
 - **A helper a backend lacks fails late,** in that backend's own words. Each
@@ -104,7 +104,8 @@ A package that provides features declares them in one manifest:
   checked against that declaration.
 - **`members` narrows a claim** to part of a global: their calls and reads.
   A method taken as a value, `const f = Math.floor`, is claimed apart, by
-  listing it in `extracted` too.
+  listing it in `extracted` too. A namespace's class listed there may be held
+  as a value, with its static methods.
 - **A feature has one identity:** a re-export names where the canonical copy
   lives. Decision 10 makes web-platform's `URLSearchParams`, `Blob` and `File`
   canonical; `runtime/node` re-exports them.
@@ -212,6 +213,41 @@ operations on a compiler-owned layout the module exports qualified functions
 such as `Date$UTC` or `Date$prototype$getUTCDay`. Instance entries receive the
 layout's representation before the written arguments. A selected call lowers
 to an ordinary direct call, with the source function's effects.
+
+**Source classes.** A library class that a source provider supplies is the
+provider's class. Where a reached use names a member of a library namespace
+(`Temporal.PlainTime`) that the manifest claims, the namespace's global is
+linked to the provider's module, whose exports carry the members' names.
+Before lowering makes any layout, its copy of the snapshot is rewritten into
+what the checker would have answered had the program imported that module:
+
+- **Types:** the library's interface of the class, its constructor's type and
+  each call's selected signature are the class's own, so construction, statics,
+  methods, getters, `instanceof`, subclasses, unions and containers are an
+  ordinary class's. There is no box, no second representation and no rule per
+  class.
+- **Identity is the declaration's:** a library type is recognized by its library
+  file and its place there, never by name or shape. A program's own `Temporal`,
+  or its own `OverflowOptions`, stays its own.
+- **The provider's own tests narrow:** the provider is checked against the
+  library's interfaces, so an `instanceof` of its class also removes that
+  interface from what a name can be.
+- **The checker's view of the application stays the library's.** Parameters a
+  provider adds after the library's are never filled from a call's arguments.
+- **An argument is one the parameter declares.** The provider's body tells its
+  parameter's arms apart by class and `typeof`, and reads a record at the layout
+  the parameter's type has. An application's record of another layout, an `any`
+  or a function in such a place is refused by name; a literal written in place
+  and a variable of the declared type take that layout.
+- **A class the manifest does not claim** has its type linked and its name
+  refused: another class can return one, and the program can hold it.
+
+A provider's code is in the program only where something reaches it, by the
+call graph's own walk. An unreached body goes before any pass pays for it, a
+module constant made of literals is evaluated only if something reads it, and a
+body lowering refuses is reported only where something reaches it: a call, a
+dispatch row, a printer or a conversion the runtime calls. The application's
+own functions and refusals are unaffected.
 
 `nts providers` prints each provider in the catalogue and what each profile
 chooses for every feature, and why. `nts providers <project>` prints, per

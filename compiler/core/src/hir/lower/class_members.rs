@@ -72,7 +72,7 @@ pub(super) fn an_inlined_construction(
 ) -> Option<InlinedConstruction> {
     let site = probe.invocation(call)?;
     if site.construct {
-        let reference = probe.referenced_value(site.callee)?;
+        let reference = probe.constructor_reference(site.callee)?;
         return the_inlined_chain(probe, probe.referenced_declaration(reference.symbol)?);
     }
     if probe.kind_of(site.callee) != Some(syntax::SUPER_KEYWORD) {

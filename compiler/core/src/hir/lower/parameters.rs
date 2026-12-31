@@ -272,6 +272,9 @@ impl FuncBuilder<'_> {
         let Some(undefined) = undefined else {
             return Ok(value);
         };
+        let slot = self
+            .parameter_representation(call, before.len())
+            .filter(|slot| ty == HirType::Erased && *slot != HirType::Erased);
         let branch = Branch::ParameterDefault {
             call,
             default,
@@ -279,7 +282,40 @@ impl FuncBuilder<'_> {
             before: before.to_vec(),
             receiver,
         };
-        self.lower_branching_value_at(argument, ty, undefined, branch, Branch::Value(value))
+        let (ty, supplied) = match slot {
+            Some(slot) => (slot.clone(), Branch::Unerased(value, slot)),
+            None => (ty, Branch::Value(value)),
+        };
+        self.lower_branching_value_at(argument, ty, undefined, branch, supplied)
+    }
+
+    /// Whether `value`, the argument at `at` of `call`, waits for its default's
+    /// test before it has the slot's representation `want`: an optional
+    /// number passed to `v: number = 1` is a tagged value, and only where it
+    /// is not `undefined` is it a number ([`Self::unless_undefined`]).
+    pub(super) fn its_default_decides(
+        &self,
+        (call, at): (NodeId, usize),
+        argument: NodeId,
+        value: ValueId,
+        want: &HirType,
+    ) -> bool {
+        if *want == HirType::Erased
+            || self.values[value.0 as usize].ty != HirType::Erased
+            || self.declared_default(call, at).is_none()
+        {
+            return false;
+        }
+        let kind = |ty: TypeId| &self.snapshot.types[ty.0 as usize].kind;
+        let Some(TypeKind::Union(parts)) = self.read_type(argument).map(kind) else {
+            return false;
+        };
+        let absent = |part: &TypeId| matches!(kind(*part), TypeKind::Undefined | TypeKind::Void);
+        parts.iter().any(absent)
+            && parts
+                .iter()
+                .filter(|part| !absent(part))
+                .all(|part| self.represent(*part).as_ref() == Some(want))
     }
 
     pub(super) fn is_the_undefined_literal(&self, node: NodeId) -> bool {
@@ -735,7 +771,21 @@ impl FuncBuilder<'_> {
         {
             return None;
         }
-        Some(self.parameter_shapes(call).len())
+        let arity = self.parameter_shapes(call).len();
+        Some(
+            self.linked_arity(call)
+                .map_or(arity, |limit| limit.min(arity)),
+        )
+    }
+
+    /// How many arguments an application's call may give a provider's body:
+    /// the library's parameters, where the body has further ones of its own
+    /// (`library_classes`).
+    pub(super) fn linked_arity(&self, call: NodeId) -> Option<usize> {
+        let callee = self.snapshot.call_targets.get(&call)?.callee?;
+        let arity = self.snapshot.linked_arities.get(&callee)?;
+        let file = self.node(call).origin.location.file;
+        (!self.snapshot.linked_files.contains(&file)).then_some(*arity)
     }
 
     pub(super) fn parameter_type_id(&self, call: NodeId, at: usize) -> Option<TypeId> {

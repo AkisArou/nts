@@ -294,6 +294,9 @@ impl FuncBuilder<'_> {
             .module_statements
             .extend(self.arrivals.module_statements.drain());
         arrivals
+            .unobserved_constants
+            .extend(self.arrivals.unobserved_constants.drain());
+        arrivals
             .indexed_absence
             .extend(self.arrivals.indexed_absence.drain());
         arrivals
@@ -352,6 +355,8 @@ pub struct Arrivals {
     /// Placed direct calls owned by a source catch. See `catch_calls`.
     pub(super) catch_calls: rustc_hash::FxHashMap<String, catch_calls::Sites>,
     pub(super) module_statements: rustc_hash::FxHashMap<String, Vec<catch_calls::ModuleStatement>>,
+    /// See [`super::linked_sources::LinkedSources::constants`].
+    unobserved_constants: rustc_hash::FxHashMap<String, Vec<super::linked_sources::Constant>>,
     /// Parameter prefixes to hand to one body after all source bodies exist.
     parameter_entries: Vec<parameter_entries::Split>,
     /// Every closure admitted into a signature slot. See [`Arrival`].
@@ -546,6 +551,8 @@ pub struct Lowered {
     /// Literal-null slots and whether an export needs their storage. A raw
     /// read of one may have the representation of the null at its use.
     pub(super) null_globals: rustc_hash::FxHashMap<u32, bool>,
+    /// The library providers this program links.
+    pub(super) linked: super::linked_sources::LinkedSources,
 }
 
 impl Lowered {
@@ -571,6 +578,10 @@ impl Lowered {
 /// `#` cannot appear in a TypeScript identifier, which is why the qualified
 /// names use it: no program can declare something that collides with this.
 pub const MODULE_INIT: &str = "module#init";
+
+/// Ends the name of the function a class's descriptor converts an instance
+/// with, after the method or getter it calls.
+pub(super) const CONVERSION_HOOK: &str = "@primitive";
 
 /// Why this method cannot be used as a value, if it cannot.
 #[derive(Default)]
@@ -1228,6 +1239,10 @@ pub fn lower_within(
     if !snapshot.source_builtin_calls.is_empty() {
         source_builtins::rebind_calls(rebound.get_or_insert_with(|| snapshot.clone()));
     }
+    let mut linked_arities = library_classes::Arities::default();
+    if !snapshot.source_builtin_modules.is_empty() {
+        linked_arities = library_classes::bind(rebound.get_or_insert_with(|| snapshot.clone()));
+    }
     // Before anything collects a closure, a copy or a name from it.
     let cut = unreached::find(rebound.as_ref().unwrap_or(snapshot), entry);
     if !cut.is_empty() {
@@ -1249,6 +1264,8 @@ pub fn lower_within(
     indexed.string_limit = limit;
     indexed.entry_files = entry.to_vec();
     indexed.unreached = cut;
+    indexed.linked_files = library_classes::constants::files(&indexed);
+    indexed.linked_arities = linked_arities;
     loop {
         let lowered = lower_indexed(&indexed, original_types, foreign);
         if !indexed.json_array_writers.observe(&lowered) {
@@ -1614,6 +1631,10 @@ fn lower_indexed(
     }
     prune_class_tests(&mut lowered.program);
     settle_widened_arrays(&mut lowered);
+    lowered.linked = super::linked_sources::LinkedSources {
+        files: snapshot.linked_files.clone(),
+        constants: std::mem::take(&mut lowered.arrivals.unobserved_constants),
+    };
     report_unaccounted(
         snapshot,
         &mut lowered,
@@ -2534,6 +2555,12 @@ impl<'a> FuncBuilder<'a> {
                 std::mem::take(&mut self.catch.module_statements),
             );
         }
+        if !self.catch.unobserved_constants.is_empty() {
+            self.arrivals.unobserved_constants.insert(
+                name.clone(),
+                std::mem::take(&mut self.catch.unobserved_constants),
+            );
+        }
         let blocks = std::mem::take(&mut self.blocks)
             .into_iter()
             .map(|block| Block {
@@ -2889,6 +2916,7 @@ mod json_parse;
 mod kept_falsy;
 mod layout_collection;
 mod layout_slots;
+mod library_classes;
 mod literal_context;
 mod literal_environments;
 mod literal_methods;

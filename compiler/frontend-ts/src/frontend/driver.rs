@@ -341,6 +341,7 @@ fn load_provider(
         &rustc_hash::FxHashSet::default(),
         snapshot,
     )
+    .map(|capture| capture.supplying(&bundled.namespaces))
     .and_then(Capture::finish);
     let finished = checked.finish();
     let project = finished.projects().next().ok_or_else(missing)?;

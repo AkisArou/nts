@@ -3636,7 +3636,10 @@ fn print_raw_hir(
     snapshot: &nts_semantic_schema::SemanticSnapshot,
     locations: &mut SourceLocations<'_>,
 ) -> Result<()> {
-    let raw = hir::RawProgram::lower(snapshot, &[], &hir::runtime::ForeignTable::default());
+    let options =
+        hir::PreparationOptions::new(hir_preparation()?.0, Shape::from_flags().entry_unwind());
+    let mut raw = hir::RawProgram::lower(snapshot, &[], &hir::runtime::ForeignTable::default());
+    raw.settle_linked_sources(options.roots);
     let lowered = raw.lowered();
     print_hir(
         &lowered.program,
@@ -3645,8 +3648,6 @@ fn print_raw_hir(
     );
     // Verify what survives preparation. Unreachable raw bodies can still
     // contain calls to refused functions.
-    let options =
-        hir::PreparationOptions::new(hir_preparation()?.0, Shape::from_flags().entry_unwind());
     match raw.into_prepared(&options) {
         Ok(prepared) => println!(
             "  all of it verifies ({} after pruning unreachable functions)",

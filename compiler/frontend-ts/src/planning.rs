@@ -89,6 +89,10 @@ pub struct BundledSource {
 pub struct BundledProject {
     pub root: Utf8PathBuf,
     pub sources: std::collections::BTreeMap<Utf8PathBuf, BundledSource>,
+    /// The library namespaces these sources supply. The sources' own view of
+    /// such a namespace holds the members of its option and field records,
+    /// which the application's program names without its providers' sources.
+    pub namespaces: std::collections::BTreeSet<String>,
 }
 
 /// One selection, followed by at most one final-world verification. A changed

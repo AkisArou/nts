@@ -7146,7 +7146,7 @@ tests/typescript/proofs/bounds-call-nested-splice.ts	{"kind":"runtime-abort","fa
 tests/typescript/proofs/bounds-call-recursive-shrink.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 3 is outside [0, 1)"}}
 tests/typescript/proofs/bounds-call-returned-closure-shrink.ts	{"kind":"runtime-abort","failure":{"exit":null,"signal":"SIGABRT","output":"nts: refused: index 3 is outside [0, 3)"}}
 tests/typescript/proofs/bounds-call-static-this-compound-assignment.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"}]}
-tests/typescript/proofs/bounds-call-static-this-default-parameter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/bounds-call-static-this-default-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/proofs/bounds-call-static-this-destructuring-default.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/proofs/bounds-call-static-this-generator-resume.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/bounds-call-string-index-writer.ts	{"kind":"pass"}
@@ -7361,7 +7361,7 @@ tests/typescript/proofs/capture-call-recursive-writer.ts	{"kind":"pass"}
 tests/typescript/proofs/capture-call-returned-writer.ts	{"kind":"pass"}
 tests/typescript/proofs/capture-call-sibling-writer.ts	{"kind":"pass"}
 tests/typescript/proofs/capture-call-static-this-compound-assignment.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
-tests/typescript/proofs/capture-call-static-this-default-parameter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/capture-call-static-this-default-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/proofs/capture-call-static-this-destructuring-default.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/proofs/capture-call-static-this-generator-resume.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/capture-call-two-level-factory-writer.ts	{"kind":"pass"}
@@ -7456,7 +7456,7 @@ tests/typescript/proofs/element-kind-call-set-wide-integer-recursive-writer.ts	{
 tests/typescript/proofs/element-kind-call-splice-fraction.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/element-kind-call-splice-int32-minimum.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/element-kind-call-static-this-compound-assignment.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
-tests/typescript/proofs/element-kind-call-static-this-default-parameter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/element-kind-call-static-this-default-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/proofs/element-kind-call-static-this-destructuring-default.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/proofs/element-kind-call-static-this-generator-resume.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/element-kind-call-typed-array-signed-store.ts	{"kind":"pass"}
@@ -7573,7 +7573,7 @@ tests/typescript/proofs/length-call-nested-pop.ts	{"kind":"pass"}
 tests/typescript/proofs/length-call-new-array-index-append.ts	{"kind":"pass"}
 tests/typescript/proofs/length-call-recursive-push.ts	{"kind":"pass"}
 tests/typescript/proofs/length-call-static-this-compound-assignment.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
-tests/typescript/proofs/length-call-static-this-default-parameter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/length-call-static-this-default-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/proofs/length-call-static-this-destructuring-default.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/proofs/length-call-static-this-generator-resume.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/length-call-typed-array-buffer-transfer.ts	{"kind":"pass"}
@@ -7645,7 +7645,7 @@ tests/typescript/proofs/negative-zero-call-nested-parameter-sign.ts	{"kind":"pas
 tests/typescript/proofs/negative-zero-call-recursive-return-sign.ts	{"kind":"pass"}
 tests/typescript/proofs/negative-zero-call-returned-closure-sign.ts	{"kind":"pass"}
 tests/typescript/proofs/negative-zero-call-static-this-compound-assignment.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
-tests/typescript/proofs/negative-zero-call-static-this-default-parameter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/negative-zero-call-static-this-default-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/proofs/negative-zero-call-static-this-destructuring-default.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/proofs/negative-zero-call-static-this-generator-resume.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/negative-zero-callback-for-each-sign.ts	{"kind":"pass"}
@@ -7707,7 +7707,7 @@ tests/typescript/proofs/whole-number-call-later-caller-uint32-overflow.ts	{"kind
 tests/typescript/proofs/whole-number-call-nested-parameter-fraction.ts	{"kind":"pass"}
 tests/typescript/proofs/whole-number-call-recursive-parameter-fraction.ts	{"kind":"pass"}
 tests/typescript/proofs/whole-number-call-static-this-compound-assignment.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
-tests/typescript/proofs/whole-number-call-static-this-default-parameter.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/proofs/whole-number-call-static-this-default-parameter.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/proofs/whole-number-call-static-this-destructuring-default.ts	{"kind":"wrong","errorClass":"Test262Error","failure":{"exit":1,"signal":null,"output":"nts: uncaught Test262Error: sameValue"}}
 tests/typescript/proofs/whole-number-call-static-this-generator-resume.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/proofs/whole-number-call-truncated-sum-callee-fraction.ts	{"kind":"pass"}

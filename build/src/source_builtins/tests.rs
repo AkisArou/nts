@@ -2,6 +2,8 @@ use super::*;
 use crate::scratch::ScratchDir;
 use nts_core::hir::{self, lower, verify};
 
+mod namespaces;
+
 fn application(folder: &ScratchDir, text: &str) -> Utf8PathBuf {
     let path = folder.join("tsconfig.json");
     std::fs::write(
@@ -239,12 +241,14 @@ fn source_calls_share_runtime_representations_with_the_application() {
         linked.program.uncompiled
     );
     verify::verify(&linked.program).expect("verify the linked provider calls");
+    // The application run by Node, with the original builtin implementations.
     #[cfg(target_os = "linux")]
-    assert_same_runtime_values(&folder, &snapshot);
+    assert_eq!(run_natively(&folder, &snapshot), "-7 13\n");
 }
 
+/// What `run(-5)` and `run(5)` answer, compiled through C.
 #[cfg(target_os = "linux")]
-fn assert_same_runtime_values(folder: &ScratchDir, snapshot: &SemanticSnapshot) {
+fn run_natively(folder: &ScratchDir, snapshot: &SemanticSnapshot) -> String {
     let options = hir::Options::new(hir::backend::Backend::C, hir::EntryUnwind::Terminal);
     let prepared = hir::prepare_with(snapshot, &options).expect("prepare the source ABI fixture");
     let emitted = nts_codegen_c::emit(&prepared.program, hir::native::NativeAbi::LP64);
@@ -299,6 +303,5 @@ int main(void) {
         "{}",
         String::from_utf8_lossy(&actual.stderr)
     );
-    // The application run by Node, with the original builtin implementations.
-    assert_eq!(actual.stdout, b"-7 13\n");
+    String::from_utf8(actual.stdout).expect("the harness prints text")
 }

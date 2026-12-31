@@ -83,7 +83,8 @@ use crate::origin::Origin;
 /// 64: `SourceFile::bundled_by`, the compiler provider that supplied a source no disk holds.
 /// 65: `SourceFile::bundled` replaces it, with that provider and the text it supplied.
 /// 66: `source_builtin_calls`, the checked source function that supplies a call through the builtin surface.
-pub const SCHEMA_VERSION: u32 = 66;
+/// 67: `source_builtin_modules`, the checked source module whose classes supply a library namespace's.
+pub const SCHEMA_VERSION: u32 = 67;
 
 /// A TypeScript symbol, as the checker resolved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -258,6 +259,11 @@ pub struct SemanticSnapshot {
     pub call_targets: FxHashMap<NodeId, CallTarget>,
     /// Source entries selected for builtins, indexed by the original call site.
     pub source_builtin_calls: std::collections::BTreeMap<NodeId, SourceBuiltinCall>,
+    /// Source modules selected for library namespaces, indexed by the
+    /// namespace's global symbol in the application's program. The checker's
+    /// facts keep the library's declarations; lowering reads each class of the
+    /// namespace as the module's export of that name.
+    pub source_builtin_modules: std::collections::BTreeMap<SymbolId, SourceBuiltinModule>,
     /// The checked source implementation selected for the Node timer globals.
     pub node_timers: Option<NodeTimerProvider>,
     /// What the checker said about this program.
@@ -505,6 +511,16 @@ pub struct SourceBuiltinCall {
     pub function: NodeId,
     /// The function takes the receiver's representation before written arguments.
     pub instance: bool,
+}
+
+/// A source module supplying a library namespace, as `Temporal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceBuiltinModule {
+    pub module: ModuleId,
+    /// The namespace members the provider claims, sorted. A program can hold a
+    /// value of another member's type, which one of these returned; it cannot
+    /// name that member as a value.
+    pub members: Vec<String>,
 }
 
 /// Entries and layout from the same checked source provider revision.
@@ -1875,6 +1891,10 @@ impl SemanticSnapshot {
             self.check_node(call.0)?;
             self.check_node(binding.function.0)?;
         }
+        for (&global, supplied) in &self.source_builtin_modules {
+            check(global.0, "symbol", self.symbols.len())?;
+            check(supplied.module.0, "module", self.modules.len())?;
+        }
         if let Some(timers) = self.node_timers {
             check(timers.timeout.0, "type", self.types.len())?;
             self.check_node(timers.schedule.0)?;
@@ -2028,6 +2048,7 @@ impl SemanticSnapshot {
             constants,
             call_targets,
             source_builtin_calls,
+            source_builtin_modules,
             node_timers,
             diagnostics,
             node_types,
@@ -2056,6 +2077,7 @@ impl SemanticSnapshot {
         encode(&mut bytes, &by_key(constants))?;
         encode(&mut bytes, &by_key(call_targets))?;
         encode(&mut bytes, source_builtin_calls)?;
+        encode(&mut bytes, source_builtin_modules)?;
         encode(&mut bytes, node_timers)?;
         encode(&mut bytes, &by_key(node_types))?;
         encode(&mut bytes, &by_key(declared_signatures))?;

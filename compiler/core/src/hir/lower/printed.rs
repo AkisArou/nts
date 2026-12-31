@@ -82,7 +82,7 @@ fn settle_checks(
                 .primitive_descriptors
                 .values()
                 .flat_map(crate::hir::PrimitiveMethods::entries)
-                .filter_map(|name| name.strip_suffix("@primitive")),
+                .filter_map(|name| name.strip_suffix(crate::hir::lower::CONVERSION_HOOK)),
         )
         .collect();
     let has_complex_string_hook = program

@@ -239,6 +239,12 @@ impl FuncBuilder<'_> {
                 if let Some(needed) = needed {
                     self.argument_sources.insert(call, needed);
                 }
+                for (at, (&position, &value)) in positions.iter().zip(&values).enumerate() {
+                    let at = args.len() + at;
+                    let want = self.parameter_representation(call, at);
+                    let given = (operand, Some(position), value);
+                    self.library_argument((call, at), want.as_ref(), Some(given))?;
+                }
                 sources.extend(
                     positions[..values.len()]
                         .iter()
@@ -310,8 +316,20 @@ impl FuncBuilder<'_> {
                     (None, None) => self.lower_expression(argument.node)?,
                 }
             };
+            if defaulted_undefined.is_none() {
+                let given = (argument.node, self.read_type(argument.node), value);
+                self.library_argument((call, args.len()), want.as_ref(), Some(given))?;
+            }
             let value = match &want {
-                Some(want) if defaulted_undefined.is_none() => {
+                Some(want)
+                    if defaulted_undefined.is_none()
+                        && !self.its_default_decides(
+                            (call, args.len()),
+                            argument.node,
+                            value,
+                            want,
+                        ) =>
+                {
                     self.coerce(value, want, argument.node)?
                 }
                 _ => value,
@@ -347,7 +365,10 @@ impl FuncBuilder<'_> {
                     Omitted::Default(node, callee) => {
                         self.lower_parameter_default(call, node, callee, &args, receiver)?
                     }
-                    Omitted::Absent => self.absent_argument(call, args.len())?,
+                    Omitted::Absent => {
+                        self.library_argument((call, args.len()), None, None)?;
+                        self.absent_argument(call, args.len())?
+                    }
                 };
                 args.push(value);
             }

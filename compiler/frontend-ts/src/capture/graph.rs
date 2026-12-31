@@ -362,7 +362,7 @@ impl<'p> Capture<'p, '_> {
         if let Some(signature) = self.callable(ty, work)? {
             return Ok(TypeKind::Function(signature));
         }
-        if boundary == MemberBoundary::Library {
+        if boundary == MemberBoundary::Library && !self.supplied_record(ty) {
             return Ok(TypeKind::Structured);
         }
         let bases = self.reached_types(ty.bases(), work)?;
@@ -399,9 +399,11 @@ impl<'p> Capture<'p, '_> {
             .flat_map(nts_frontend_tsrs::Symbol::declarations)
             .collect();
         let mut properties = Vec::new();
-        let carried = self.snapshot.types[id.0 as usize]
-            .symbol
-            .is_some_and(|symbol| carries_members(&self.snapshot.symbols[symbol.0 as usize]));
+        // Only a supplied record passes the library boundary to here.
+        let carried = boundary == MemberBoundary::Library
+            || self.snapshot.types[id.0 as usize]
+                .symbol
+                .is_some_and(|symbol| carries_members(&self.snapshot.symbols[symbol.0 as usize]));
         for property in ty.properties() {
             let name = self.property_key(property.name)?;
             let demanded = members.demands(id, &name, &self.snapshot);
@@ -576,6 +578,28 @@ impl<'p> Capture<'p, '_> {
         } else {
             MemberBoundary::Expand
         }
+    }
+
+    /// Whether `ty` is a record of a library namespace these files supply: an
+    /// interface of it with data members alone, as `Temporal.OverflowOptions`.
+    /// Its values are the program's own objects. An interface with methods is
+    /// a class's instance or constructor, which the files' class stands for.
+    fn supplied_record(&self, ty: Type<'p>) -> bool {
+        let Some(namespaces) = self.supplied else {
+            return false;
+        };
+        let Some(symbol) = ty.symbol() else {
+            return false;
+        };
+        let owner = std::iter::successors(symbol.owner(), |owner| owner.owner()).last();
+        owner.is_some_and(|owner| {
+            owner.global_bindings().value
+                && matches!(owner.name(), native::SymbolName::Plain(name)
+                    if name.utf8().is_some_and(|name| namespaces.contains(name)))
+        }) && ty
+            .properties()
+            .iter()
+            .all(|property| property.kind == native::PropertyKind::Field)
     }
 
     fn declares_form(&self, id: TypeId, ty: Type<'p>) -> bool {

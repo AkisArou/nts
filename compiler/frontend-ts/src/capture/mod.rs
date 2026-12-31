@@ -53,6 +53,9 @@ pub(crate) struct Capture<'p, 'r> {
     reused_well_known: FxHashSet<nts_semantic_schema::WellKnownSymbol>,
     signatures: FxHashMap<(Signature<'p>, bool), SignatureId>,
     type_budget_exhausted: bool,
+    /// The library namespaces the captured files supply
+    /// ([`crate::planning::BundledProject::namespaces`]).
+    supplied: Option<&'r std::collections::BTreeSet<String>>,
     #[cfg(test)]
     type_query_trace: Vec<graph::TypeQuery>,
 }
@@ -127,6 +130,7 @@ impl<'p, 'r> Capture<'p, 'r> {
             reused_well_known: FxHashSet::default(),
             signatures: FxHashMap::default(),
             type_budget_exhausted: false,
+            supplied: None,
             #[cfg(test)]
             type_query_trace: Vec::new(),
         };
@@ -152,6 +156,13 @@ impl<'p, 'r> Capture<'p, 'r> {
         capture.queries =
             queries::for_nodes(&capture.snapshot, capture.first_node, &capture.native_nodes);
         Ok(capture)
+    }
+
+    /// These files supply the library's `namespaces`, so the members of the
+    /// namespaces' records are captured with them.
+    pub(crate) fn supplying(mut self, namespaces: &'r std::collections::BTreeSet<String>) -> Self {
+        self.supplied = (!namespaces.is_empty()).then_some(namespaces);
+        self
     }
 
     fn add_file(
@@ -256,12 +267,13 @@ impl<'p, 'r> Capture<'p, 'r> {
         crate::link::modules_from(&mut self.snapshot, self.first_module);
         self.capture_node_types()?;
         self.capture_calls_and_constants()?;
-        let seeds = nts_semantic_schema::reachability::for_frontend_modules(
+        let mut seeds = nts_semantic_schema::reachability::for_frontend_modules(
             &self.snapshot,
             self.first_module,
             self.first_node,
         )
         .seeds();
+        seeds.extend(self.capture_supplied_classes()?);
         self.expand_types(seeds)?;
         self.resolve_symbol_edges()?;
         let bound =

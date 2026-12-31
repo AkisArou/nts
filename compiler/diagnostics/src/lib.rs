@@ -152,7 +152,7 @@ impl Span {
 }
 
 /// A span paired with the file it belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Location {
     pub file: SourceId,
     pub span: Span,
