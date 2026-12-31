@@ -765,7 +765,7 @@ pub fn borrowed_names(program: &Program) -> FxHashSet<&str> {
     let converted = program
         .funcs
         .iter()
-        .flat_map(placed)
+        .flat_map(Func::placed)
         .filter_map(|op| {
             if let OpKind::NativeBridge { bridging, .. } = &op.kind {
                 Some(bridging)
@@ -829,7 +829,7 @@ fn walk_entries<'p>(
     let made: FxHashSet<usize> = program
         .funcs
         .iter()
-        .flat_map(placed)
+        .flat_map(Func::placed)
         .filter_map(super::made_class)
         .filter_map(|ty| layouts.of_class(ty))
         .collect();
@@ -842,21 +842,6 @@ fn walk_entries<'p>(
     );
     names.extend(surface.faces);
     names
-}
-
-/// What can run in a function: the operations placed in its blocks.
-///
-/// The arena also keeps operations a pass took out of every block -- `dce`
-/// leaves values alone -- and a call that cannot run reaches nothing. Walking
-/// the arena kept `Queens#placeQueen#whole` alive after `guards::retract`
-/// dropped the one block that called it, and C, which emits every function the
-/// program keeps, refused the uncalled static function under `-Werror`
-/// (`-Wunneeded-internal-declaration`).
-fn placed(func: &Func) -> impl Iterator<Item = &super::Op> {
-    func.blocks
-        .iter()
-        .flat_map(|block| &block.ops)
-        .map(|id| &func.values[id.0 as usize])
 }
 
 #[derive(Default)]
@@ -953,7 +938,7 @@ fn walk<'p>(
             continue;
         };
         let mut targets = dispatch.enter(func);
-        for op in placed(func) {
+        for op in func.placed() {
             targets.extend(called_by_the_runtime(
                 program,
                 &hierarchy,
@@ -1086,7 +1071,7 @@ pub(super) fn called_signatures(program: &Program) -> Vec<&str> {
     let mut names = walk(program, roots, dispatch::Slots::Held, &mut |_, _| {}).bodies;
     // A prepared body is eligible for emission even if a subsequent rewrite
     // removed its last caller. Check its explicit symbol references as well.
-    for op in program.funcs.iter().flat_map(placed) {
+    for op in program.funcs.iter().flat_map(Func::placed) {
         match &op.kind {
             OpKind::Call {
                 callee: Callee::Direct(name),
@@ -1129,7 +1114,7 @@ fn dropped_references<'p>(
         .iter()
         .filter(|func| keep.contains(&func.name) && !signatures.contains(&func.name))
         .flat_map(|func| {
-            placed(func).flat_map(|op| -> Vec<&str> {
+            func.placed().flat_map(|op| -> Vec<&str> {
                 match &op.kind {
                     OpKind::Call {
                         callee: Callee::Direct(name) | Callee::Virtual { declared: name, .. },

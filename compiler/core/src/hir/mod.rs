@@ -94,6 +94,7 @@ pub mod tables;
 pub mod tags;
 pub mod templates;
 pub mod unerase;
+mod unmade_classes;
 pub mod validation;
 pub mod written_roots;
 pub mod written_scalar;
@@ -972,6 +973,21 @@ impl Func {
     #[must_use]
     pub fn value(&self, id: ValueId) -> &Op {
         &self.values[id.0 as usize]
+    }
+
+    /// The operations its blocks hold: what its body can run, and what a
+    /// backend emits.
+    ///
+    /// The value arena also keeps each operation a pass took out of every
+    /// block, since a `ValueId` is an index and nothing renumbers. Such an
+    /// operation calls, makes and posts nothing: a scan of the arena kept
+    /// `Queens#placeQueen#whole` after the one block that called it was gone,
+    /// and refused a closure for an entry only a removed arm would have used.
+    pub fn placed(&self) -> impl Iterator<Item = &Op> {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .map(|&id| self.value(id))
     }
 
     /// The entry block.
@@ -9874,6 +9890,17 @@ fn prepare_early(
         bounds::expand_presence_tests(func);
     }
     let mut simplified = simplify_and_decide(&mut program, options.roots) + forwarded;
+    // A class test whose classes nothing makes any more is decided too, and the
+    // arm it rules out can hold the only maker of another class: to a fixpoint,
+    // which ends because each round takes a test away. An allocation taken
+    // apart above is collected first, so that it makes nothing.
+    while unmade_classes::asks(&program) {
+        collect_orphans(&mut program);
+        if unmade_classes::settle_tests(&mut program) == 0 {
+            break;
+        }
+        simplified += simplify_and_decide(&mut program, options.roots);
+    }
 
     // Reconcile *after* the passes that rewrite operands, not before.
     //

@@ -30,18 +30,6 @@ use rustc_hash::FxHashSet;
 /// What is added is one narrow, deliberate hole per published class: a factory
 /// that allocates and returns the header, so the wrapper can construct without
 /// being handed a layout it could then misread.
-/// The operations a function's blocks hold, which are the ones its body
-/// emits. The value arena also keeps every operation a fold, `dce` or
-/// `scalarize` took out of the blocks -- a `ValueId` is an index, so nothing
-/// renumbers -- and a declaration only such an operation named is one no
-/// emitted line reads.
-pub(super) fn placed(func: &Func) -> impl Iterator<Item = &nts_core::hir::Op> {
-    func.blocks
-        .iter()
-        .flat_map(|block| block.ops.iter())
-        .map(|id| func.value(*id))
-}
-
 /// The descriptors named by the settled emission view.
 pub(super) struct Demand<'a> {
     pub(super) classes: &'a FxHashSet<nts_core::hir::ClassId>,

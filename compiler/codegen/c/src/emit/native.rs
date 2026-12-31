@@ -1,10 +1,9 @@
 use super::context::Emission;
-use super::layouts::placed;
 use super::support::{FFC_HEADER, RUNTIME_HEADER, STRING_VIEW_HEADER, UNICODE_HEADER, ZMIJ_HEADER};
 use super::{com, gobject, header, native_memory, objc};
 use nts_codegen_common::CodeWriter;
 use nts_core::hir::native::{Convention, Function, NativeAbi};
-use nts_core::hir::{Callee, Op, OpKind};
+use nts_core::hir::{Callee, Func, Op, OpKind};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
 
@@ -289,13 +288,16 @@ fn data_model_assertion(abi: NativeAbi) -> String {
 }
 
 fn placed_calls<'a>(program: &'a Emission<'_>) -> impl Iterator<Item = (&'a Op, &'a Callee)> {
-    program.native_funcs().flat_map(placed).filter_map(|op| {
-        if let OpKind::Call { callee, .. } = &op.kind {
-            Some((op, callee))
-        } else {
-            None
-        }
-    })
+    program
+        .native_funcs()
+        .flat_map(Func::placed)
+        .filter_map(|op| {
+            if let OpKind::Call { callee, .. } = &op.kind {
+                Some((op, callee))
+            } else {
+                None
+            }
+        })
 }
 
 fn foreign_target(callee: &Callee) -> Option<&Function> {

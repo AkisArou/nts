@@ -65,7 +65,7 @@ pub(super) fn settle_species_tests(program: &mut Program) -> bool {
         return false;
     }
     let mut supplied = FxHashSet::default();
-    for class in view_constructions(program) {
+    for class in constructions(program) {
         let mut current = Some(class);
         while let Some(class) = current.filter(|class| supplied.insert(*class)) {
             current = program.view_classes.get(class).and_then(|view| view.base);
@@ -85,15 +85,13 @@ pub(super) fn settle_species_tests(program: &mut Program) -> bool {
     true
 }
 
-fn view_constructions(program: &Program) -> impl Iterator<Item = TypeId> + '_ {
+/// The view classes a reachable operation, or a host, makes an instance of.
+pub(super) fn constructions(program: &Program) -> impl Iterator<Item = TypeId> + '_ {
     let made = program.funcs.iter().flat_map(|func| {
-        func.blocks
-            .iter()
-            .flat_map(|block| &block.ops)
-            .filter_map(move |&at| match func.value(at).kind {
-                OpKind::ViewOfClass { class, .. } => Some(class),
-                _ => None,
-            })
+        func.placed().filter_map(|op| match op.kind {
+            OpKind::ViewOfClass { class, .. } => Some(class),
+            _ => None,
+        })
     });
     let open = super::reachable::host_may_reenter_after_uncaught(program);
     let published = program

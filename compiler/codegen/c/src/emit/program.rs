@@ -602,7 +602,7 @@ pub fn emit_planned_for_census<'p>(
     };
     let matcher_ids = reached
         .bodies()
-        .flat_map(super::layouts::placed)
+        .flat_map(nts_core::hir::Func::placed)
         .filter_map(|op| match &op.kind {
             OpKind::RegExpMatcher(matcher) => Some(program.regexps.index(matcher)),
             _ => None,

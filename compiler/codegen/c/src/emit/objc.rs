@@ -19,7 +19,6 @@
 //! and not required to be: every send runs on the program's owner thread, as
 //! every other call does.
 
-use super::layouts::placed;
 use super::{CodeWriter, Diagnostic, Emission as Program, Origin, c_type_of};
 use nts_codegen_common::objc::{
     block_descriptor_symbol, block_encoding, block_invoke_symbol, block_signatures_in,
@@ -34,7 +33,7 @@ pub(super) fn declarations(writer: &mut CodeWriter, origin: &Origin, program: &P
     if !program.objc {
         return;
     }
-    let found = lookups_in(program.native_funcs().flat_map(placed));
+    let found = lookups_in(program.native_funcs().flat_map(nts_core::hir::Func::placed));
     writer.line(
         origin,
         "/* The Objective-C runtime, declared rather than included: see `emit/objc.rs`. */",
@@ -365,7 +364,8 @@ pub(super) fn classes(
 
 #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 pub(super) fn blocks(writer: &mut CodeWriter, origin: &Origin, program: &Program) {
-    let signatures = block_signatures_in(program.native_funcs().flat_map(placed));
+    let signatures =
+        block_signatures_in(program.native_funcs().flat_map(nts_core::hir::Func::placed));
     if signatures.is_empty() {
         return;
     }

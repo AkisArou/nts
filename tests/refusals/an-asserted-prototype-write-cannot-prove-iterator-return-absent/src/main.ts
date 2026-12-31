@@ -19,6 +19,8 @@ export function subjectWalk(source:SubjectSource):number {
  for(const value of source){break;}
  return source.closed*10+source.count;
 }
+// Compiled whatever is refused below, so that an object reaches the walk.
+export function subjectMade(n:number):number { return subjectWalk(subjectLiteral()); }
 interface Unrelated { unrelated:number; }
 export function subject(n:number):number {
  const source=subjectLiteral();

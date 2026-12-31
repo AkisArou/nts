@@ -39,3 +39,6 @@ mod prefix_receivers;
 
 #[path = "receivers.rs"]
 mod receivers;
+
+#[path = "unmade_classes.rs"]
+mod unmade_classes;

@@ -1192,7 +1192,7 @@ fn constructed_interfaces<'a>(
         .enumerate()
         .filter(|(_, layout)| hierarchy::is_interface(program, layout))
         .filter(|(_, layout)| {
-            program.funcs.iter().flat_map(|func| &func.values).any(|op| {
+            program.funcs.iter().flat_map(nts_core::hir::Func::placed).any(|op| {
                 matches!(op.kind, nts_core::hir::OpKind::ObjectNew { .. })
                     && matches!(&op.ty, nts_core::hir::HirType::Managed(nts_core::hir::ManagedType::Object(id))
                         if layout.types.contains(id) && hierarchy::identity_of(program, *id).is_none())
@@ -1468,7 +1468,7 @@ fn callable_root(
 fn reaction_types(program: &JvmProgram<'_>) -> rustc_hash::FxHashSet<nts_semantic_schema::TypeId> {
     let mut found = rustc_hash::FxHashSet::default();
     for func in &program.funcs {
-        for op in &func.values {
+        for op in func.placed() {
             let posted = match &op.kind {
                 nts_core::hir::OpKind::PromiseSubscribe { reaction, .. } => Some(*reaction),
                 nts_core::hir::OpKind::Call {
@@ -1603,7 +1603,7 @@ fn closure_interfaces(
         })
         .collect();
     for func in &program.funcs {
-        for op in &func.values {
+        for op in func.placed() {
             let nts_core::hir::OpKind::Call {
                 callee: nts_core::hir::Callee::External(key),
                 args,
@@ -4514,7 +4514,7 @@ fn resumes(
 ) -> Option<String> {
     let wanted = types::class_name(package, layout);
     for func in &program.funcs {
-        for op in &func.values {
+        for op in func.placed() {
             let nts_core::hir::OpKind::Suspend { frame, resume, .. } = &op.kind else {
                 continue;
             };

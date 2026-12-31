@@ -20,6 +20,8 @@ export function assignWalk(source:AssignSource):number {
  for(const value of source){break;}
  return source.closed*10+source.count;
 }
+// Compiled whatever is refused below, so that an object reaches the walk.
+export function assignMade(n:number):number { return assignWalk(assignLiteral()); }
 export function subject(n:number):number {
  const source=assignLiteral();
  Object.assign(source,{return:() => {source.closed=1;return {value:0,done:true};}});

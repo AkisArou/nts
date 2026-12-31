@@ -1,6 +1,5 @@
-// A class `instanceof` tests and nothing makes. Its descriptor is what the
-// test compares against, so the test stays and answers false; its methods
-// have no instance to run on and can go.
+// A class `instanceof` tests and nothing makes. The test answers false, and
+// its methods have no instance to run on: both can go.
 //
 // `Made` is the control: the same shape, made, so the test answers true and
 // its method runs.

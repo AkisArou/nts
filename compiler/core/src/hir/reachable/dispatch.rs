@@ -216,7 +216,7 @@ impl<'p> Dispatch<'p> {
         // from the arena it kept `namedAlpha`'s closure frame -- and its
         // `#call` -- after `namedAlpha.name` folded to a string.
         frames.extend(
-            super::placed(func)
+            func.placed()
                 .filter_map(crate::hir::made_class)
                 .filter_map(|ty| self.layouts.of_class(ty)),
         );

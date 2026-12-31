@@ -88,8 +88,9 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   made it or read through it on every path to the test, and where a missing one
   would be read through next, before anything else could be noticed. An erased
   value, or an object that may be null, is asked through `nts_is_class`, which
-  answers `false` for a value with no class. *Designed, not built:* a single
-  class-id range test.
+  answers `false` for a value with no class. A class nothing makes is not
+  asked for: a test left with none is `false`, and its arm is not compiled
+  (`hir::unmade_classes`). *Designed, not built:* a single class-id range test.
 - **Own keys** (`Object.keys`, `values`, `entries`, `for...in`) are the
   layout's fields in the order the program's literals write them. A literal
   with a spread writes its source's keys, then its own new ones; that is the

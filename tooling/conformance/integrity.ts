@@ -85,8 +85,9 @@ import {FIXED_AMBIENT} from '../gate/host-environment.ts';
 //                      runtime/node/punycode had four.
 //   unerase-is-built   in a whole program, every `unerase` to an object type
 //                      targets a layout some `object.new` builds, or one a
-//                      built class descends from -- or is guarded by an
-//                      `instanceof` of the same value. Otherwise nothing that
+//                      built class descends from, or an interface each built
+//                      class implementing it begins with the fields of -- or is
+//                      guarded by an `instanceof` of the same value. Otherwise nothing that
 //                      could be there has that layout: a conditional of two
 //                      classes returned at an interface unerased to the
 //                      interface's own layout, whose table nothing fills (a
@@ -252,7 +253,7 @@ export function readLayouts(text) {
   for (const line of text.split("\n")) {
     const head = /^(\S.*?) \[([\d ]+)\]$/.exec(line);
     if (head) {
-      current = { name: head[1], base: null, methods: [], implements: [], fields: 0, ids: head[2].split(" ") };
+      current = { name: head[1], base: null, methods: [], implements: [], fields: [] as string[], ids: head[2].split(" ") };
       byName.set(head[1], current);
       for (const id of head[2].split(" ")) byId.set(id, current);
       continue;
@@ -272,7 +273,7 @@ export function readLayouts(text) {
     // Typed symbol and quoted field labels can contain spaces. Classify a
     // method-table row first: its target label may also contain ` : `.
     if (table) current.methods.push(table[1]);
-    else if (/^ {2}.+ : /.test(line)) current.fields += 1;
+    else if (/^ {2}.+ : /.test(line)) current.fields.push(line.trim());
   }
   return { byName, byId, byType };
 }
@@ -690,21 +691,28 @@ export function unbuiltUnerases(prepared, { byName, byId, byType }) {
   // its actual type id. Join through the renderer's explicit alias: neither
   // the frame's name nor an independent copy of its synthetic-id bands.
   const madeLayouts = new Set(allocations.map((type) => byType.get(type) ?? byId.get(/^managed<obj#(\d+)>$/.exec(type)?.[1])).filter(Boolean));
-  const covered = new Set();
+  const covered = new Set(), implemented = new Map<string, boolean>();
   for (const layout of madeLayouts) {
     for (let at = layout, seen = 0; at && seen < 64; at = byName.get(at.base), seen++) {
       covered.add(at.name);
-      // **An interface a built class implements, if it declares no fields.**
-      // Unerased to it, a value is only dispatched on, and dispatch reads the
-      // object's own descriptor -- so nothing lands at a wrong offset. The case
-      // this rule was first written for, a conditional of two classes unerased
-      // to their interface, was not that defect after all: its segfault was a
-      // frame escape (be4e79d81). An interface *with* fields is still judged,
-      // since a field read at its offsets is the record-misread this rule exists
-      // for (`pendingProps as SuspenseProps`).
-      for (const name of at.implements) if ((byName.get(name)?.fields ?? 1) === 0) covered.add(name);
+      // **An interface built classes implement, if each of them begins with its
+      // fields.** Then a read at the interface's offset is a read of the same
+      // field whichever of them the value is, as it is through a base. With no
+      // fields a value is only dispatched on, and dispatch reads the object's
+      // own descriptor. The case this rule was first written for, a conditional
+      // of two classes unerased to their interface, was not that defect after
+      // all: its segfault was a frame escape (be4e79d81). One built implementor
+      // that holds a field elsewhere, and the interface is still judged: a read
+      // at its offsets is the record-misread this rule exists for (`pendingProps
+      // as SuspenseProps`; `Channel` in
+      // `outcomes/a-field-through-an-interface-its-classes-order-differently`).
+      for (const name of at.implements) {
+        const begins = byName.get(name)?.fields.every((field: string, place: number) => field === at.fields[place]) ?? false;
+        implemented.set(name, begins && (implemented.get(name) ?? true));
+      }
     }
   }
+  for (const [name, each] of implemented) if (each) covered.add(name);
   const fns = new Map();
   let duplicateFunctions = false;
   for (const chunk of prepared.split(/\n(?=(?:export )?(?:declare )?func )/)) {
@@ -1086,7 +1094,7 @@ function selfTest() {
     "  [symbol #0] : Erased", "  two words : Erased", "  methods : Erased",
     "  methods Fields#set has : colon", "  methods Fields#get plain", "",
   ].join("\n")).byName.get("Fields");
-  if (fieldRows.fields !== 5) return `field labels were lost or tables counted as fields: ${fieldRows.fields}`;
+  if (fieldRows.fields.length !== 5) return `field labels were lost or tables counted as fields: ${fieldRows.fields.join("; ")}`;
   if (JSON.stringify(fieldRows.methods) !== JSON.stringify(["Fields#set has : colon", "Fields#get plain"])) return "field labels attached as method-table rows";
   // Count raw rows independently of block boundaries: resetting too early
   // must not make a dropped table look like a clean, smaller program.
@@ -1425,10 +1433,27 @@ function selfTest() {
     `  %3 = unerase %0 : managed<obj#${target}>`, "}",
   ].join("\n");
   // `Shape` is field-free and implemented by the built `Square`: dispatch only,
-  // so accepted. With a field, or with no built implementor, it is judged.
+  // so accepted. With a field the class has not, or with no built implementor,
+  // it is judged.
   if (unbuiltUnerases(unerase(10), lay).length !== 0) return "an unerase to a field-free interface a built class implements was caught";
   const withField = readLayouts(shapes.replace("Shape [10]\n", "Shape [10]\n  width : Int { bits: 32, signed: true }\n"));
   if (unbuiltUnerases(unerase(10), withField).length !== 1) return "an unerase to an interface with fields was not caught";
+  // The built `Square` with that field: first, where the interface has it, it
+  // is read right; behind another, or of another type, it is not.
+  const squareWith = (...fields: string[]) => readLayouts(shapes
+    .replace("Shape [10]\n", "Shape [10]\n  width : Int { bits: 32, signed: true }\n")
+    .replace("Square [13]\n", `Square [13]\n${fields.map((field) => `  ${field}\n`).join("")}`));
+  const width = "width : Int { bits: 32, signed: true }", side = "side : Float { bits: 64 }";
+  if (unbuiltUnerases(unerase(10), squareWith(width, side)).length !== 0) return "an unerase to an interface whose fields a built class begins with was caught";
+  if (unbuiltUnerases(unerase(10), squareWith(side, width)).length !== 1) return "an unerase to an interface whose field its built class holds elsewhere was not caught";
+  // `Square` lines up and the other built implementor does not: the value can be
+  // either, so one that lines up vouches for nothing.
+  const twoWays = readLayouts(shapes
+    .replace("Shape [10]\n", `Shape [10]\n  ${width}\n`)
+    .replace("Square [13]\n", `Square [13]\n  ${width}\n`) + `Tilted [14]\n  ${side}\n  ${width}\n  implements Shape\n`);
+  if (unbuiltUnerases(unerase(10), twoWays).length !== 0) return "an implementor nothing builds decided an interface read";
+  if (unbuiltUnerases(unerase(10).replace("managed<obj#13>", "managed<obj#13>\n  %4 = object.new heap : managed<obj#14>"), twoWays).length !== 1) return "an unerase to an interface whose field one of two built classes holds elsewhere was not caught";
+  if (unbuiltUnerases(unerase(10), squareWith("width : Float { bits: 64 }")).length !== 1) return "an unerase to an interface whose field its built class holds at another type was not caught";
   const unbuiltImplementor = readLayouts(shapes.replace("  implements Shape\n", ""));
   if (unbuiltUnerases(unerase(10), unbuiltImplementor).length !== 1) return "an unerase to an interface nothing built implements was not caught";
   if (unbuiltUnerases(unerase(10, true), withField).length !== 0) return "an instanceof-guarded unerase was caught";

@@ -2,7 +2,7 @@ use super::context::{BodyUses, Emission, HelperName};
 use super::dispatch_abi;
 use super::fields::c_member_at;
 use super::layouts::{
-    Demand, a_closure_with_nothing_to_call, placed, published_class_layouts, static_closure_name,
+    Demand, a_closure_with_nothing_to_call, published_class_layouts, static_closure_name,
 };
 use super::literals::{c_string, literal_name};
 use super::memory::{array_element_kind, descriptor_name};
@@ -818,7 +818,7 @@ pub(super) fn typed_array_elements(
 ) -> Vec<usize> {
     let mut found = Vec::new();
     for func in bodies.iter().map(|(_, _, func, _)| *func) {
-        for op in placed(func) {
+        for op in func.placed() {
             if let (OpKind::ArrayNew { .. }, HirType::Managed(ManagedType::Array(element))) =
                 (&op.kind, &op.ty)
                 && let Some(at) = typed_array_element(typed, cycles, element)
@@ -981,7 +981,7 @@ pub(super) fn descriptors_reached(
 ) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = Vec::new();
     for func in bodies.iter().map(|(_, _, func, _)| *func) {
-        for op in placed(func) {
+        for op in func.placed() {
             if !matches!(op.kind, OpKind::ArrayNew { .. }) {
                 continue;
             }

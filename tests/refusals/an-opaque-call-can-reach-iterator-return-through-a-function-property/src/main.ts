@@ -21,6 +21,8 @@ export function wrappedWalk(source:WrappedSource):number {
  for(const value of source){break;}
  return source.closed*10+source.count;
 }
+// Compiled whatever is refused below, so that an object reaches the walk.
+export function wrappedMade(n:number):number { return wrappedWalk(wrappedLiteral()); }
 declare function mutateWrapped(value:()=>number):void;
 export function wrapped(n:number):number {
  const source=wrappedLiteral();

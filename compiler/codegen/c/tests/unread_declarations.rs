@@ -1675,10 +1675,8 @@ type ExpectedRefusals = &'static [(&'static str, &'static str)];
 
 enum PartialCheck<'a> {
     Exports(ExpectedRefusals, &'a str, &'a str),
-    FieldOwner {
-        unused: &'static str,
-        keeps_accessor: bool,
-    },
+    /// The names of an unmade field owner the emitted C must not hold.
+    FieldOwner(&'static [&'static str]),
 }
 
 #[test]
@@ -1737,7 +1735,7 @@ fn backend_refusals_leave_no_unused_declarations() {
     for (project, check) in exports.chain(field_owner_fixtures()) {
         let (providers, unwind): (&[hir::Memory], _) = match check {
             PartialCheck::Exports(..) => (&[hir::Memory::NoGc], hir::EntryUnwind::Resuming),
-            PartialCheck::FieldOwner { .. } => (&LANES, hir::EntryUnwind::Terminal),
+            PartialCheck::FieldOwner(_) => (&LANES, hir::EntryUnwind::Terminal),
         };
         let config = camino::Utf8PathBuf::from_path_buf(project.join("tsconfig.json")).unwrap();
         for &provider in providers {
@@ -1755,52 +1753,39 @@ fn backend_refusals_leave_no_unused_declarations() {
     }
 }
 
-/// A field family at an owner nothing makes keeps its accessor entries (#1795).
-/// Only the refused `g` makes an `A`. Its other method and refused stub go.
+/// Only the refused `g` makes an `A`, so nothing does: its method, its refused
+/// stub and, where a field read had an accessor row at it, the class test and
+/// accessor behind that row are not emitted (#1795, #1954).
 fn field_owner_fixtures() -> [(std::path::PathBuf, PartialCheck<'static>); 6] {
-    [
+    let unmade: [(std::path::PathBuf, &'static [&'static str]); 6] = [
         (
             crate::repo_input::project("tests/refusals/c-unmade-field-owner-refused-method"),
-            "nts$refused$A$",
-            false,
+            &["nts$refused$A$"],
         ),
         (
             crate::repo_input::project(
                 "tests/refusals/c-unmade-field-owner-refused-method-control",
             ),
-            "nts$refused$A$",
-            false,
+            &["nts$refused$A$"],
         ),
         (
             crate::repo_input::project("tests/refusals/c-unmade-field-owner-method"),
-            "A__m_",
-            false,
+            &["A__m_"],
         ),
         (
             crate::repo_input::project("tests/refusals/c-unmade-field-owner-method-control"),
-            "A__m_",
-            false,
+            &["A__m_"],
         ),
         (
             crate::repo_input::project("tests/refusals/c-unmade-field-owner-accessor-row"),
-            "A__m_",
-            true,
+            &["A__m_", "__nts_desc_NtsObj_A"],
         ),
         (
             crate::repo_input::project("tests/refusals/c-unmade-field-owner-accessor-row-control"),
-            "A__m_",
-            false,
+            &["A__m_"],
         ),
-    ]
-    .map(|(project, unused, keeps_accessor)| {
-        (
-            project,
-            PartialCheck::FieldOwner {
-                unused,
-                keeps_accessor,
-            },
-        )
-    })
+    ];
+    unmade.map(|(project, unused)| (project, PartialCheck::FieldOwner(unused)))
 }
 
 fn check_partial_fixture(
@@ -1824,20 +1809,12 @@ fn check_partial_fixture(
             }
             check_surviving_exports(project, dir, emitted, c_calls, node_calls);
         }
-        PartialCheck::FieldOwner {
-            unused,
-            keeps_accessor,
-        } => {
+        PartialCheck::FieldOwner(unused) => {
             let text = emitted.writer.text();
-            assert!(
-                !text.contains(unused),
-                "{}: an unmade owner keeps no `{unused}`:\n{text}",
-                project.display(),
-            );
-            if keeps_accessor {
+            for name in unused {
                 assert!(
-                    text.contains("&__nts_desc_NtsObj_A") && text.contains("I__get_u0020_p"),
-                    "{}: the interface read keeps its descriptor and accessor:\n{text}",
+                    !text.contains(name),
+                    "{}: an unmade owner keeps no `{name}`:\n{text}",
                     project.display(),
                 );
             }
