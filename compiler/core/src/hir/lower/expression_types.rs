@@ -139,6 +139,52 @@ impl FuncBuilder<'_> {
         )
     }
 
+    /// The operand of a guard: `typeof v`, `v === null`, `Array.isArray(v)`,
+    /// `v instanceof C`.
+    ///
+    /// **A value held erased is asked, whatever the checker narrowed it to.**
+    /// It may have come from `any`, and `if (v === null || typeof v !==
+    /// "object") throw ...` is how a program checks one: read at the narrowed
+    /// type, the guard would test the very claim it was written to test, and
+    /// fold to the claim's answer. So the read keeps its tag, and the guard
+    /// answers from it. A value in a concrete representation is lowered as it
+    /// always is and its guard folds: the conversion into that representation
+    /// is where a value of another kind stops.
+    ///
+    /// `(v as unknown) === null` asks `v`: an assertion changes no value, so a
+    /// name that holds a tag is read through one.
+    pub(super) fn lower_tested(&mut self, operand: NodeId) -> Result<ValueId, Diagnostic> {
+        let operand = if self.names_a_tagged_slot(operand) {
+            self.through_assertions(operand)
+        } else {
+            self.through_parentheses(operand)
+        };
+        let saved = self.tested.replace(operand);
+        let value = self.lower_expression(operand);
+        self.tested = saved;
+        value
+    }
+
+    /// Whether `value`, read at `id`, is a guard's operand held erased.
+    pub(super) fn keeps_its_tag(&self, id: NodeId, value: ValueId) -> bool {
+        self.tested == Some(id) && self.values[value.0 as usize].ty == HirType::Erased
+    }
+
+    /// Whether `node` names storage that holds a tag: a binding, a captured
+    /// name's cell or a variable at module scope.
+    pub(super) fn names_a_tagged_slot(&self, node: NodeId) -> bool {
+        let name = self.through_assertions(node);
+        let cell = self.node(name).symbol.and_then(|symbol| {
+            let index = self.cell_of(symbol.0)?;
+            self.opened_cell(symbol.0, index)
+        });
+        let held = match cell {
+            Some(cell) => self.cell_payload_type(cell),
+            None => self.bound_type(name),
+        };
+        held == Some(HirType::Erased)
+    }
+
     /// A read of an erased binding at the type the checker narrowed it to.
     ///
     /// This is the whole of `Unerase`, and it is one function on purpose. The
@@ -156,6 +202,9 @@ impl FuncBuilder<'_> {
     /// [`FuncBuilder::present_of`] is the one read-back that does *not* come
     /// from here, because its licence is different -- see it for why.
     pub(super) fn narrowed(&mut self, id: NodeId, value: ValueId) -> Result<ValueId, Diagnostic> {
+        if self.keeps_its_tag(id, value) {
+            return Ok(value);
+        }
         if let Some(want @ HirType::NativePointer(_)) = self.type_of(id)
             && self.values[value.0 as usize].ty != want
         {

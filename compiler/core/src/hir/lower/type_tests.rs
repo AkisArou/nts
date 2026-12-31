@@ -803,7 +803,7 @@ impl FuncBuilder<'_> {
         classes.sort_unstable_by_key(|ty| ty.0);
         classes.dedup();
 
-        let value = self.lower_expression(lhs)?;
+        let value = self.lower_tested(lhs)?;
         // The layout answers the test, but the RHS is still an evaluated read.
         if let Some(operand) = &ambient {
             self.read_ambient_constructor_operand(operand)?;
@@ -915,7 +915,7 @@ impl FuncBuilder<'_> {
         if matches!(wanted, Builtin::Array) {
             return self.decide_is_array(id, lhs).map(Some);
         }
-        let value = self.lower_expression(lhs)?;
+        let value = self.lower_tested(lhs)?;
         let ty = self.values[value.0 as usize].ty.clone();
         // A function value is an object with one method, so it is an `Object`
         // as well as a `Function` -- which is what JavaScript says, and is why

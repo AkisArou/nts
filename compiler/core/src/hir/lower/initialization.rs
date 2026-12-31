@@ -114,11 +114,20 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let text = HirType::Managed(ManagedType::String);
-        let initialized = self.push(
-            OpKind::ConstString(spelling.to_owned().into()),
-            text.clone(),
-            origin.clone(),
-        );
+        let initialized = if self.cell_payload_type(cell) == Some(HirType::Erased) {
+            let payload = OpKind::FieldGet {
+                object: cell,
+                field: 0,
+            };
+            let held = self.push(payload, HirType::Erased, origin.clone());
+            self.typeof_erased(at, held)
+        } else {
+            self.push(
+                OpKind::ConstString(spelling.to_owned().into()),
+                text.clone(),
+                origin.clone(),
+            )
+        };
         let undefined = self.push(OpKind::ConstString("undefined".into()), text, origin);
         Some(self.lower_branching_value(
             at,

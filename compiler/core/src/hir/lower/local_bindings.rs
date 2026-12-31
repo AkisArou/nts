@@ -937,6 +937,9 @@ impl FuncBuilder<'_> {
         symbol: nts_semantic_schema::SymbolId,
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
+        if self.keeps_its_tag(id, value) {
+            return Ok(value);
+        }
         if self.values[value.0 as usize].ty != HirType::Erased {
             let read = self.narrowed(id, value)?;
             return self.take_answer(id, read);

@@ -957,7 +957,7 @@ impl FuncBuilder<'_> {
         None
     }
 
-    fn lower_binary_values(
+    pub(super) fn lower_binary_values(
         &mut self,
         id: NodeId,
         operands: [NodeId; 3],

@@ -133,7 +133,7 @@ impl FuncBuilder<'_> {
         Some(self.typeof_erased(id, read))
     }
 
-    fn typeof_erased(&mut self, id: NodeId, value: ValueId) -> ValueId {
+    pub(super) fn typeof_erased(&mut self, id: NodeId, value: ValueId) -> ValueId {
         let origin = self.origin(id);
         let tag = self.push(
             OpKind::TagOf { value },
@@ -498,10 +498,13 @@ impl FuncBuilder<'_> {
         operand: NodeId,
         answer: &str,
     ) -> Result<ValueId, Diagnostic> {
-        let evaluated = if self.operand_has_no_effects(operand) && !self.names_a_binding(operand) {
+        let evaluated = if self.operand_has_no_effects(operand)
+            && !self.names_a_binding(operand)
+            && !self.names_a_tagged_slot(operand)
+        {
             self.bound_to(operand)
         } else {
-            Some(self.lower_expression(operand)?)
+            Some(self.lower_tested(operand)?)
         };
         if let Some(tag) = evaluated.and_then(|value| self.typeof_claim(id, value)) {
             return Ok(tag);
@@ -510,6 +513,11 @@ impl FuncBuilder<'_> {
         let text = HirType::Managed(ManagedType::String);
         if let Some(answer) = evaluated.and_then(|read| self.typeof_array_slot(id, read)) {
             return Ok(answer);
+        }
+        if let Some(held) = evaluated
+            && self.values[held.0 as usize].ty == HirType::Erased
+        {
+            return Ok(self.typeof_erased(id, held));
         }
         Ok(self.push(OpKind::ConstString(answer.to_owned().into()), text, origin))
     }
@@ -563,7 +571,7 @@ impl FuncBuilder<'_> {
         // with `TagOf == constant` -- and it is deliberately not here: it is an
         // optimization over correct code rather than a special case inside the
         // lowering, and doing it here would put the tag table in two places.
-        let value = self.lower_expression(operand)?;
+        let value = self.lower_tested(operand)?;
         if let Some(result) = self.typeof_evaluated(id, operand, value) {
             return result;
         }
@@ -688,7 +696,7 @@ impl FuncBuilder<'_> {
         id: NodeId,
         argument: NodeId,
     ) -> Result<ValueId, Diagnostic> {
-        let subject = self.lower_expression(argument)?;
+        let subject = self.lower_tested(argument)?;
         let origin = self.origin(id);
         let answer = match &self.values[subject.0 as usize].ty {
             HirType::Managed(
@@ -739,7 +747,11 @@ impl FuncBuilder<'_> {
         id: NodeId,
         argument: NodeId,
     ) -> Result<ValueId, Diagnostic> {
-        let subject = self.lower_expression(argument)?;
+        let subject = self.lower_tested(argument)?;
+        // Held with its tag, so the value answers whatever its type says.
+        if self.values[subject.0 as usize].ty == HirType::Erased {
+            return Ok(self.ask_the_runtime_is_array(id, subject));
+        }
         let ty = self
             .snapshot
             .node_types

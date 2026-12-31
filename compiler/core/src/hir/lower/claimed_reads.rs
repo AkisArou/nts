@@ -61,6 +61,9 @@ pub(super) fn narrowed(
     at: NodeId,
     read: ValueId,
 ) -> Result<ValueId, Diagnostic> {
+    if builder.keeps_its_tag(at, read) {
+        return Ok(read);
+    }
     let scalar = scalar(builder, at);
     if builder.values[read.0 as usize].ty == HirType::Erased && keeps_which_absence(builder, at) {
         return Ok(read);

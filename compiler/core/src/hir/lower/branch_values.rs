@@ -954,6 +954,11 @@ impl FuncBuilder<'_> {
             }
             _ => ty,
         };
+        let ty = self.kept_tag_of_a_chain(
+            id,
+            ty,
+            [(then_value, then_absent), (else_value, else_absent)],
+        );
         let merge = self.new_block();
         // A conditional whose arms are two closures has the *signature* as its
         // type, which is the right answer and the one nothing else
@@ -1035,6 +1040,26 @@ impl FuncBuilder<'_> {
             Some(param) => param,
             None => self.push(OpKind::ConstUndefined, ty, origin),
         })
+    }
+
+    /// What the two arms of an optional chain meet at, where the chain is a
+    /// guard's operand: `o?.signal != null`.
+    ///
+    /// The member read keeps its tag for the guard ([`Self::lower_tested`]), so
+    /// the chain does, and its short circuit is `undefined` with one.
+    fn kept_tag_of_a_chain(
+        &mut self,
+        id: NodeId,
+        ty: HirType,
+        arms: [(ValueId, bool); 2],
+    ) -> HirType {
+        if !arms.iter().any(|(value, _)| self.keeps_its_tag(id, *value)) {
+            return ty;
+        }
+        for (value, _) in arms.into_iter().filter(|(_, absent)| *absent) {
+            self.values[value.0 as usize].ty = HirType::Erased;
+        }
+        HirType::Erased
     }
 
     /// Produce a branch's value: either an expression to lower here, or one

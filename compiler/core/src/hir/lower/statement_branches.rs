@@ -190,6 +190,27 @@ pub(super) enum Branch {
 }
 
 impl FuncBuilder<'_> {
+    /// The value a `switch` compares, with its tag where a clause asks for it:
+    /// `case null:` is a guard as `=== null` is.
+    fn lower_switched(
+        &mut self,
+        discriminant: NodeId,
+        clauses: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let tests_an_absence = clauses.iter().any(|&clause| {
+            self.kind_of(clause) == Some(syntax::CASE_CLAUSE)
+                && self.children(clause).first().is_some_and(|&label| {
+                    self.kind_of(label) == Some(syntax::NULL_KEYWORD)
+                        || self.is_the_undefined_literal(label)
+                })
+        });
+        if tests_an_absence {
+            self.lower_tested(discriminant)
+        } else {
+            self.lower_expression(discriminant)
+        }
+    }
+
     /// `switch (x) { case a: .. }`.
     ///
     /// # Two orders, and they are not the same order
@@ -239,7 +260,7 @@ impl FuncBuilder<'_> {
             "a `switch` assigning a name declared outside it",
         )?;
 
-        let subject = self.lower_expression(discriminant)?;
+        let subject = self.lower_switched(discriminant, &clauses)?;
 
         // Every block a clause or the exit needs, with its parameters, before
         // anything is lowered into one -- a fall-through edge is written before

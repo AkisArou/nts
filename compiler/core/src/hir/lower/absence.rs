@@ -1002,7 +1002,9 @@ impl FuncBuilder<'_> {
         value: NodeId,
         written: u32,
     ) -> Option<Result<ValueId, Diagnostic>> {
-        let carried = self.absences_of(value)?;
+        let Some(carried) = self.absences_of(value) else {
+            return self.carried_absence_test(id, operator, value, written);
+        };
         // Three ways the type settles it, and one way it does not.
         //
         // A type that is an absence and *nothing else* is the case the checker
@@ -1041,13 +1043,13 @@ impl FuncBuilder<'_> {
                 }
                 return Some(self.pointer_absence_test(id, operator, value, ty));
             }
-            return None;
+            return self.carried_absence_test(id, operator, value, written);
         };
         // The answer is known; the operand is still evaluated. Folding it away
         // made `next() === undefined` skip the call to `next`, which node
         // makes -- a constant is what the *comparison* is, not what the
         // expression is.
-        let lowered = match self.lower_expression(value) {
+        let lowered = match self.lower_tested(value) {
             Ok(lowered) => lowered,
             Err(diagnostic) => return Some(Err(diagnostic)),
         };
@@ -1061,11 +1063,11 @@ impl FuncBuilder<'_> {
         );
         // A number read out of an array a wider name may have written to: the
         // element answers, once the whole program says what its slots hold. So
-        // does an element with a tag, which may be past the end.
-        if (!equal
-            && (self.reads_a_narrow_slot(lowered)
-                || self.values[lowered.0 as usize].ty == HirType::Erased))
-            || self.reads_a_tagged_slot(lowered)
+        // does a value with a tag, whatever the checker narrowed it to
+        // ([`Self::lower_tested`]).
+        if (!equal && self.reads_a_narrow_slot(lowered))
+            || (self.values[lowered.0 as usize].ty == HirType::Erased
+                && !self.is_a_constant_absence(value))
         {
             return Some(Ok(self.array_slot_absence(
                 id,
@@ -1081,6 +1083,46 @@ impl FuncBuilder<'_> {
             HirType::Bool,
             origin,
         )))
+    }
+
+    /// Whether `value` names a `const` written `= null` or `= undefined`: its
+    /// type is what was written, so no other value stands behind it.
+    fn is_a_constant_absence(&self, value: NodeId) -> bool {
+        self.const_initializer(self.through_parentheses(value))
+            .is_some_and(|(_, written)| {
+                self.kind_of(written) == Some(syntax::NULL_KEYWORD)
+                    || self.is_the_undefined_literal(written)
+            })
+    }
+
+    /// The comparison where the type says the value may be this absence: from
+    /// the tag of a value held erased, and by the comparison every other pair
+    /// of operands gets for one that is not.
+    fn carried_absence_test(
+        &mut self,
+        id: NodeId,
+        operator: u16,
+        value: NodeId,
+        written: u32,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let [lhs, token, rhs] = self.children(id)[..] else {
+            return None;
+        };
+        Some((|| {
+            let mut lower = |operand: NodeId| {
+                if operand == value {
+                    self.lower_tested(operand)
+                } else {
+                    self.lower_expression(operand)
+                }
+            };
+            let (left, right) = (lower(lhs)?, lower(rhs)?);
+            let held = if value == lhs { left } else { right };
+            if self.values[held.0 as usize].ty == HirType::Erased {
+                return Ok(self.tagged_absence_test(id, operator, held, written));
+            }
+            self.lower_binary_values(id, [lhs, token, rhs], left, right)
+        })())
     }
 
     pub(super) fn array_slot_absence(
@@ -1252,7 +1294,7 @@ impl FuncBuilder<'_> {
             return self.absence_the_type_decides(id, operator, value, written);
         }
         Some((|| {
-            let operand = self.lower_expression(value)?;
+            let operand = self.lower_tested(value)?;
             if abstract_operand && self.values[operand.0 as usize].ty != HirType::Erased {
                 return Ok(self.unknown_cut_value(id, HirType::Bool));
             }

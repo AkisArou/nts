@@ -2082,6 +2082,9 @@ struct FuncBuilder<'a> {
     /// [`Self::lower_expecting`] set it: a sub-expression of it is lowered at
     /// its own type, so only this node may answer at that one.
     expecting_at: Option<NodeId>,
+    /// The operand of the guard being lowered, whose read keeps its tag
+    /// ([`Self::lower_tested`]).
+    tested: Option<NodeId>,
     /// How many names this lowering has invented.
     ///
     /// A `for...of` needs an index the source does not name, and the loop
@@ -2310,6 +2313,7 @@ impl<'a> FuncBuilder<'a> {
             closures: SharedClosures::default(),
             expecting: None,
             expecting_at: None,
+            tested: None,
             synthetic: 0,
             breakables: Vec::new(),
             callback_returns: Vec::new(),
