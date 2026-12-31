@@ -11,6 +11,9 @@
 //   closed       a walk left at a bare `yield` runs the `finally`
 //   assigned     `[,] = g()` steps `g`, which it did not: the elision was
 //                skipped as a hole over an array is
+//   built        the control for a literal: it is made as its own type, and
+//                the interface it yields as, whose base has members nts lays
+//                out nowhere, is not asked for
 //   control      the same generator, yielding `n`: right before and after
 let trace = "";
 
@@ -61,6 +64,20 @@ export function besideObjects(n: number): string {
   trace = "";
   for (const value of box(n)) seen(value?.held);
   return trace;
+}
+
+interface Listed extends Intl.ListFormatOptions {
+  locale: string;
+}
+
+function* built(n: number): Generator<Listed, void, unknown> {
+  for (let i = 0; i < n % 4; i++) yield { locale: `l${i}`, type: "unit" };
+}
+
+export function literalsOfALibraryType(n: number): number {
+  let count = 0;
+  for (const _ of built(n)) count += 1;
+  return count;
 }
 
 function* closed(n: number): Generator<undefined, void, unknown> {

@@ -785,8 +785,9 @@ impl FuncBuilder<'_> {
                 let owner = self.enclosing_callable(parent)?;
                 self.declared_return(owner)
             }
-            // `yield undefined` -- whatever the generator hands over.
-            Some(syntax::YIELD_EXPRESSION) => {
+            // `yield undefined` -- whatever the generator hands over. A literal
+            // keeps its own type, which the `yield` converts.
+            Some(syntax::YIELD_EXPRESSION) if super::claimed_reads::absent_literal(self, id) => {
                 self.generator.as_ref().map(|frame| frame.yields.clone())
             }
             // `const x: Element | null = null`, `next: Element | null = null`,

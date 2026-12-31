@@ -1123,11 +1123,8 @@ fn hierarchy_and_naming(
     // which class families the offered raising bodies will actually dispatch on.
     debug_assert!(hierarchy.slots.keys().all(|(_, _, raising)| !raising));
     debug_assert!(hierarchy.field_aliases.is_empty());
-    let structural = structural_instantiations(
-        snapshot,
-        &hierarchy,
-        naming.stepped_parameters.clone(),
-    );
+    let structural =
+        structural_instantiations(snapshot, &hierarchy, naming.stepped_parameters.clone());
     debug_assert!(structural.raising.is_empty());
     let probe = FuncBuilder::probe(snapshot);
     let variants = closure_variants(&probe, closures, &structural);
@@ -1152,6 +1149,7 @@ fn hierarchy_and_naming(
     tests::assert_structural_plan_unchanged(
         snapshot,
         &hierarchy,
+        naming.stepped_parameters.clone(),
         closures,
         &structural,
         &planned_closures,

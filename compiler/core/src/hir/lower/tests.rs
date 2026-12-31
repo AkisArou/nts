@@ -826,11 +826,12 @@ fn the_strict_gate_publishes_only_the_named_raising_body_calls() {
 pub(super) fn assert_structural_plan_unchanged(
     snapshot: &super::LoweringSnapshot<'_>,
     hierarchy: &super::Hierarchy,
+    stepped_parameters: std::rc::Rc<rustc_hash::FxHashSet<super::NodeId>>,
     written: &[super::ClosureInfo],
     early: &super::Structural,
     closures: &[super::ClosureInfo],
 ) {
-    let late = super::structural_instantiations(snapshot, hierarchy);
+    let late = super::structural_instantiations(snapshot, hierarchy, stepped_parameters);
     assert_eq!(early.copies, late.copies, "structural copies moved");
     assert_eq!(early.at_call, late.at_call, "structural call plan moved");
     assert_eq!(
