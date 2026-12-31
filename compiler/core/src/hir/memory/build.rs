@@ -8526,7 +8526,7 @@ impl<'p> Builder<'p> {
     fn collector_roots(
         &self,
         provider: Memory,
-        cycles: Option<&super::super::Cycles>,
+        descriptor_buffers: impl Fn(usize, ValueId) -> bool,
         reasons: &[BTreeSet<Reason>],
         objects: &[Vec<Object>],
     ) -> (Vec<Option<roots::Held>>, roots::RootWork) {
@@ -8535,12 +8535,14 @@ impl<'p> Builder<'p> {
         for (index, allocation) in self.allocations.iter().enumerate() {
             let next = site_of.len();
             let site = *site_of.entry(&allocation.id).or_insert(next);
-            let function = &self.program.funcs[self.contexts[allocation.context].function];
             // Growth storage is its owner's backing, never a header the
             // collector buffers on its own.
             let buffered = self.graph.failure.is_none()
                 && allocation.id.storage != Storage::CallStorage
-                && roots::buffered(provider, cycles, function, ValueId(allocation.id.value));
+                && descriptor_buffers(
+                    self.contexts[allocation.context].function,
+                    ValueId(allocation.id.value),
+                );
             candidates.push(roots::Candidate {
                 objects: &objects[index],
                 site,
@@ -9216,8 +9218,14 @@ impl<'p> Builder<'p> {
                 frontier.interval = Err(format!("unknown: {reason:?}"));
             }
         }
-        let (held, root_work) =
-            self.collector_roots(provider, cycles, &site_reasons, &site_objects);
+        let (mut held, mut root_work) = self.collector_roots(
+            provider,
+            |function, value| {
+                roots::buffered(provider, cycles, &self.program.funcs[function], value)
+            },
+            &site_reasons,
+            &site_objects,
+        );
         // The provisional frame set has no independent buffering root.
         // If a real heap root reaches a site, every context of that site
         // becomes heap. The collector worklist follows any new roots too,
@@ -9289,6 +9297,45 @@ impl<'p> Builder<'p> {
                 report: None,
             };
         }
+        // Placement used the original descriptors as its safety bound. In the
+        // report, seed the same graph with the headers the embedded layout
+        // actually leaves. Counting and frame placement still use the
+        // original conservative proof.
+        let emitted = (!embedded.is_empty()).then(|| {
+            let mut projected = self.program.clone();
+            embedded.clone().apply(&mut projected);
+            projected
+        });
+        let placed = emitted.as_ref().map(|program| {
+            program
+                .funcs
+                .iter()
+                .map(|function| {
+                    function
+                        .blocks
+                        .iter()
+                        .flat_map(|block| block.ops.iter().copied())
+                        .collect::<BTreeSet<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
+        if let (Some(program), Some(placed)) = (&emitted, &placed) {
+            let cycles = roots::descriptors(program);
+            (held, root_work) = self.collector_roots(
+                provider,
+                |function, value| {
+                    placed[function].contains(&value)
+                        && roots::buffered(
+                            provider,
+                            cycles.as_ref(),
+                            &program.funcs[function],
+                            value,
+                        )
+                },
+                &site_reasons,
+                &site_objects,
+            );
+        }
         // Store order is a diagnostic about later capture writes. Its work
         // cannot change the already sealed home, even if its query exhausts
         // the remaining observation budget.
@@ -9359,7 +9406,12 @@ impl<'p> Builder<'p> {
         let mut retention_sites: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (index, allocation) in self.allocations.iter().enumerate() {
             let context = &self.contexts[allocation.context];
-            let reasons = site_reasons[index].clone();
+            if placed.as_ref().is_some_and(|placed| {
+                !placed[context.function].contains(&ValueId(allocation.id.value))
+            }) {
+                continue;
+            }
+            let mut reasons = site_reasons[index].clone();
             let proofs = site_objects[index]
                 .iter()
                 .map(|&object| lifetimes.witnesses[object])
@@ -9376,6 +9428,9 @@ impl<'p> Builder<'p> {
             } else {
                 reasons.first().cloned().map_or(Home::Frame, Home::Heap)
             };
+            if placed.is_some() && held[index].is_none() {
+                reasons.remove(&Reason::RuntimeRootContract);
+            }
             let candidate_owner = context
                 .parent
                 .zip(context.call)

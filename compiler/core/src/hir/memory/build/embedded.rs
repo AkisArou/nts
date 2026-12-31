@@ -30,9 +30,10 @@ struct Construction {
     back: Option<ValueId>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::hir) struct Plan(Vec<LayoutEdit>);
 
+#[derive(Clone)]
 struct LayoutEdit {
     layout: usize,
     fields: Vec<Field>,
@@ -40,11 +41,12 @@ struct LayoutEdit {
     child_layout: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BodyEdit {
     operations: BTreeMap<ValueId, Edit>,
 }
 
+#[derive(Clone)]
 enum Edit {
     Keep,
     Remove,
@@ -58,6 +60,10 @@ enum Edit {
 }
 
 impl Plan {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(in crate::hir) fn apply(self, program: &mut Program) -> usize {
         let count = self.0.len();
         for edit in self.0 {
