@@ -581,6 +581,7 @@
         "tooling/conformance/terminal-verdict.ts",
         "tooling/conformance/tmpdir.mjs",
         "tooling/conformance/types-check.mjs",
+        "tooling/conformance/types-check.test.mjs",
         "tooling/conformance/web-platform-reach.mjs",
         "tooling/conformance/web-platform/compiled/src/main.ts",
         "tooling/conformance/web-platform/host-tests.test.ts",
@@ -1491,7 +1492,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:89336ab2941cf659b452c85486a5fb52e052d0baf209caf354ef84ccb3548f3e"
+      "source": "sha256:f6333cebf762a4ca33e7e16ce6dc4cc33f126f13a42dd35ee405c712de77c93d"
     }
   }
 }
