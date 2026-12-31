@@ -80,6 +80,7 @@ pub mod obligations;
 pub mod outcomes;
 pub mod possibly_undefined;
 pub mod presence;
+mod present_entries;
 pub mod reference_presence;
 mod settled;
 mod single_holders;
@@ -9911,7 +9912,10 @@ fn prepare_early(
     for func in &mut program.funcs {
         bounds::expand_presence_tests(func);
     }
-    let mut simplified = simplify_and_decide(&mut program, options.roots) + forwarded;
+    // Before the decision below takes the arms it leaves unreachable.
+    let known_entries = present_entries::fold(&mut program, options.roots);
+    let mut simplified =
+        simplify_and_decide(&mut program, options.roots) + forwarded + known_entries;
     // A class test whose classes nothing makes any more is decided too, and the
     // arm it rules out can hold the only maker of another class: to a fixpoint,
     // which ends because each round takes a test away. An allocation taken

@@ -186,7 +186,7 @@ claim reads the wrong bytes. Today's behaviour, case by case:
 | an index past the end of an array the type says is full | `undefined` | a tested read takes the absence arm. An untested read stops by name: `nts: refused: index 5 is outside [0, 3)` | L4, [decided](#decisions) |
 | a hole in a `number[]` or `boolean[]` (`new Array(n)`, a slot never written) | `undefined` | reads as `0` or `false` on C (`tests/outcomes/a-hole-in-an-array-of-numbers-reads-as-zero`) | L4 |
 | a field declared `x!: T` and never written | `undefined` | reads as a zero value (`tests/outcomes/a-required-field-with-no-initializer-starts-as-undefined`) | L4 |
-| a key never written, read from a `Record<string, T>` | `undefined` | read as a present `T`: `=== undefined` answers false (`tests/outcomes/an-absent-record-key-compares-as-present`), and a number or boolean read stops by name | L4 |
+| a key never written, read from a `Record<string, T>` | `undefined` | `undefined` where the entry, or a name, a parameter or a direct call's answer that holds it, is compared, tested, chained on, or given where any value will do; a member read, a member write, a call, a `for`-`of` or a spread throws the `TypeError` node throws (`tests/programs/a-missing-record-entry-of-an-object`, `tests/programs/absent-record-keys-asked-whether-present`). A number or boolean read whose use needs the type stops by name. A reference stored in a field or an element of type `T`, or passed through a callback, is a null pointer there, which `=== undefined` calls present and a member read follows | L4, [decided](#decisions) |
 | a `var` read before its assignment | `undefined` | at module scope a wrong answer (`tests/outcomes/a-var-read-before-its-declaration`); through a closure, a stop by name | L4 |
 | a `Sub[]` widened to `Base[]`, then given a `Base` | the `Base` behaves as a `Base` | widening between different element layouts is refused (NTS1001) on every backend; between equal layouts, C and LLVM call the `Base` as a `Sub` (`tests/outcomes/a-base-pushed-through-a-covariant-array-dispatches-as-the-subclass`), and the JVM declines (NTS4001) | L5, [decided](#decisions) |
 | a `string[]` bound where an array of an element type with no representation is wanted (`const wide: Object[] = parts`, an assignment, a pattern, `parts as Object[]`), then given an object | the object reads back as an object | refused (NTS1001) at that destination, on every backend: the alias would keep the string storage and descriptor (`tests/refusals/a-string-array-widened-to-hold-a-cycle`) | [decided](#decisions) |
@@ -237,6 +237,15 @@ Until each case meets the policy, a wrong answer that runs is recorded under
   method's result) keeps `y`'s representation, and what that has no room for
   stops by name (12-31,
   [log](../records/notebooks/decisions-log.md#falsy-operands-of-a-type-parameter-12-31)).
+- **A string record's entry may be missing, whatever its type says.** A
+  reference holds the absence as its null pointer, so the read costs nothing
+  and each use takes it as it takes a `T | undefined`: a comparison is a null
+  test, and a member access tests once and throws. Where `T` admits `null`, the
+  read keeps its tag for a use that tells the two apart. No test is left where
+  the program proved the entry: after a write of that key or a test of it, and,
+  where no table can hold an absent reference, inside `k in rec` and over the
+  record's own keys (12-31,
+  [log](../records/notebooks/decisions-log.md#missing-record-entries-12-31)).
 - **A literal type is tested where an erased value enters it, and is never a
   proof:** an erased value asserted to a literal type or an `enum` tests its
   value as well as its tag, and a mismatch is the same catchable `TypeError`. A

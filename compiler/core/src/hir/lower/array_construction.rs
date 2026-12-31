@@ -1389,7 +1389,7 @@ impl FuncBuilder<'_> {
                     self.lower_expression(node)?;
                     continue;
                 }
-                None if spread => self.lower_expression(node)?,
+                None if spread => self.lower_iterated(node)?,
                 // A written element, lowered expecting the element type and
                 // coerced to it, as the literal without a spread lowers each
                 // one. Lowered bare, an inner literal took the *outer* one's
@@ -1467,7 +1467,8 @@ impl FuncBuilder<'_> {
         if let Some(collected) = self.collect_spread(spread, inner, ty)? {
             return Ok(collected);
         }
-        self.lower_array_copy(inner, ty, origin)
+        let source = self.lower_iterated(inner)?;
+        self.array_copy_of(inner, source, ty, origin)
     }
 
     /// A spread of something that is not an array, collected into an array
@@ -1521,6 +1522,16 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
         let source = self.lower_expression(inner)?;
+        self.array_copy_of(inner, source, ty, origin)
+    }
+
+    fn array_copy_of(
+        &mut self,
+        inner: NodeId,
+        source: ValueId,
+        ty: &HirType,
+        origin: &Origin,
+    ) -> Result<ValueId, Diagnostic> {
         let source = super::assertions::present_payload(self, inner, source)?;
         let HirType::Managed(ManagedType::Array(element)) =
             self.values[source.0 as usize].ty.clone()

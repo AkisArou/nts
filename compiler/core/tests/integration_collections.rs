@@ -16,6 +16,9 @@ mod collection_claims;
 #[path = "length_bound.rs"]
 mod length_bound;
 
+#[path = "present_entries.rs"]
+mod present_entries;
+
 #[path = "table_entries.rs"]
 mod table_entries;
 

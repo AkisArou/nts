@@ -59,6 +59,9 @@ pub(crate) fn checked_boolean(snapshot: &SemanticSnapshot, condition: NodeId) ->
     else {
         return None;
     };
+    if super::missing_entries::denies_a_missing_entry(snapshot, condition) {
+        return None;
+    }
     let mut pending = vec![condition];
     while let Some(node) = pending.pop() {
         let record = snapshot.nodes.get(node.0 as usize)?;
@@ -1351,6 +1354,9 @@ impl FuncBuilder<'_> {
             let second = self.lower_expression(right)?;
             return self.the_only_arm(id, right, second);
         }
+        if and && let Some(answer) = self.after_a_missing_entry(id, (left, first), right)? {
+            return Ok(answer);
+        }
         let condition = self.truthy(id, first);
         // `a && b` is `b` when `a` is truthy and `a` otherwise; `a || b` is the
         // other way round. Neither yields a bool in general — `0 || 5` is `5`.
@@ -1385,6 +1391,7 @@ impl FuncBuilder<'_> {
         if self
             .unassigned_read(self.through_parentheses(node))
             .is_some()
+            || self.may_be_a_missing_entry(node)
         {
             return false;
         }

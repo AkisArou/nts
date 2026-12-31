@@ -1681,7 +1681,7 @@ impl FuncBuilder<'_> {
         {
             return value;
         }
-        let value = self.lower_expression(sequence)?;
+        let value = self.lower_iterated(sequence)?;
         super::assertions::present_payload(self, sequence, value)
     }
 

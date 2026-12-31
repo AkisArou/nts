@@ -1821,7 +1821,12 @@ fn preserve_synthesized_throws(
                 !probe.is_optional_call(at)
                     && probe.call_site(at).is_some_and(|site| {
                         analysis.unassigned_callback(probe, site.callee).is_some()
+                            || probe.may_be_a_missing_entry(site.callee)
                     })
+            }
+            syntax::FOR_OF_STATEMENT | syntax::SPREAD_ELEMENT => {
+                nts_semantic_schema::walk::child(snapshot, at, "expression")
+                    .is_some_and(|walked| probe.may_be_a_missing_entry(walked))
             }
             syntax::PREFIX_UNARY_EXPRESSION => probe.plus_of_a_bigint(at),
             syntax::IDENTIFIER => super::snapshot_queries::unresolved_reference(probe, at),

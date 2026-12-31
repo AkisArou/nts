@@ -49,4 +49,8 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/temporal-a-class-implementing-plain-time/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/temporal-names-a-program-declares/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-class-constructed-through-a-namespace/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-missing-record-entry-of-an-object/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-missing-record-entry-of-an-object-control/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-record-entry-known-to-be-there/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-record-key-holding-nothing/tsconfig.json", import.meta.url), "compiled-program"),
 ]);

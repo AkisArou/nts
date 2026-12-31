@@ -145,19 +145,21 @@ impl FuncBuilder<'_> {
     pub(super) fn chain_may_short_circuit(&self, id: NodeId) -> bool {
         self.chain_links(id).into_iter().any(|link| {
             let receiver = self.optional_chain_link(link).0;
-            receiver.is_some_and(|at| self.unassigned_read(self.through_parentheses(at)).is_some())
-                || receiver
-                    .and_then(|receiver| self.read_type(receiver))
-                    .is_none_or(|ty| {
-                        self.admits_absence(ty)
-                            || self
-                                .snapshot
-                                .types
-                                .get(ty.0 as usize)
-                                .is_some_and(|record| {
-                                    matches!(record.kind, TypeKind::Any | TypeKind::Unknown)
-                                })
-                    })
+            receiver.is_some_and(|at| {
+                self.unassigned_read(self.through_parentheses(at)).is_some()
+                    || self.may_be_a_missing_entry(at)
+            }) || receiver
+                .and_then(|receiver| self.read_type(receiver))
+                .is_none_or(|ty| {
+                    self.admits_absence(ty)
+                        || self
+                            .snapshot
+                            .types
+                            .get(ty.0 as usize)
+                            .is_some_and(|record| {
+                                matches!(record.kind, TypeKind::Any | TypeKind::Unknown)
+                            })
+                })
         })
     }
 

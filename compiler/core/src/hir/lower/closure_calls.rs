@@ -602,18 +602,17 @@ impl FuncBuilder<'_> {
                 );
             }
         }
-        if !self.is_optional_call(id)
-            && let Some((_, name)) = self.initialization.unassigned_callback(self, callee_node)
+        if let Some(name) = self.absent_callee(id)
             && let Some(absent) = self.absence_of(callee_node, receiver)
         {
-            if self.callback_has_no_store(name) {
-                self.throw_absent_callback(id, name)?;
+            if self.calls_empty_callback(id) {
+                self.throw_absent_callback(id, &name)?;
                 let dead = self.new_block();
                 self.switch_to(dead);
                 let ty = self.type_of(id).unwrap_or(HirType::Void);
                 return Ok(self.push(OpKind::ConstUndefined, ty, self.origin(id)));
             }
-            self.throw_if_callback_absent(id, name, absent)?;
+            self.throw_if_callback_absent(id, &name, absent)?;
         }
         let callee = self.closure_callee(id, callee_node, receiver)?;
         self.finish_closure_call(id, receiver, this, callee, args)
@@ -634,7 +633,7 @@ impl FuncBuilder<'_> {
     fn throw_if_callback_absent(
         &mut self,
         id: NodeId,
-        name: NodeId,
+        name: &str,
         absent: ValueId,
     ) -> Result<(), Diagnostic> {
         let (throw, present) = (self.new_block(), self.new_block());
@@ -651,13 +650,7 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    fn throw_absent_callback(&mut self, id: NodeId, name: NodeId) -> Result<(), Diagnostic> {
-        let name = self
-            .node(name)
-            .text
-            .as_ref()
-            .and_then(|text| text.as_utf8())
-            .unwrap_or("value");
+    fn throw_absent_callback(&mut self, id: NodeId, name: &str) -> Result<(), Diagnostic> {
         self.throw_provided_error(id, "TypeError", &format!("{name} is not a function"))
     }
 

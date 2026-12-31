@@ -2835,6 +2835,7 @@ mod tests;
 mod builtin_identity_tests;
 
 mod absence;
+mod absent_callees;
 mod access;
 mod access_families;
 mod access_family_flow;
@@ -2927,6 +2928,7 @@ mod made_instance;
 mod member_layouts;
 mod member_origins;
 mod method_calls;
+mod missing_entries;
 mod module_binding_bodies;
 mod module_binding_types;
 mod module_bindings;

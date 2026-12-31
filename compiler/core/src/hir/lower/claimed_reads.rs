@@ -62,6 +62,9 @@ pub(super) fn narrowed(
     read: ValueId,
 ) -> Result<ValueId, Diagnostic> {
     let scalar = scalar(builder, at);
+    if builder.values[read.0 as usize].ty == HirType::Erased && keeps_which_absence(builder, at) {
+        return Ok(read);
+    }
     let (Some((tag, what)), HirType::Erased) = (scalar, &builder.values[read.0 as usize].ty) else {
         return builder.narrowed(at, read);
     };
@@ -322,7 +325,50 @@ pub(super) fn stays_erased(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
             .is_some_and(|stored| stored == HirType::Erased)
         || super::assertions::forwarded::parameter(builder, read).is_some())
         && asks(builder, read))
+        || keeps_which_absence(builder, read)
         || builder.asks_an_unassigned_binding(read)
+}
+
+/// Whether `node` reads an entry whose type admits `null`, or the name of one,
+/// and its consumer tells `null` from `undefined`. A null pointer is both, so
+/// the read keeps its tag for that consumer.
+fn keeps_which_absence(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
+    tells_absences_apart(builder, node)
+        && (builder.reads_a_nullable_entry(node)
+            || builder.kind_of(node) == Some(syntax::IDENTIFIER)
+                && scalar(builder, node).is_none()
+                && builder
+                    .node(node)
+                    .symbol
+                    .is_some_and(|symbol| names_a_claim(builder, symbol)))
+}
+
+/// Whether the consumer of `node` answers differently for the two absences: a
+/// strict comparison with one of them, `typeof`, or a name asked either.
+fn tells_absences_apart(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
+    let mut at = node;
+    while let Some(parent) = builder.syntactic_parent(at) {
+        match builder.kind_of(parent) {
+            Some(syntax::PARENTHESIZED_EXPRESSION) => at = parent,
+            Some(syntax::TYPE_OF_EXPRESSION) => return true,
+            Some(syntax::VARIABLE_DECLARATION) => return holds_a_claim(builder, parent),
+            Some(syntax::BINARY_EXPRESSION) => {
+                let [left, operator, right] = builder.children(parent)[..] else {
+                    return false;
+                };
+                let other = if left == at { right } else { left };
+                return matches!(
+                    builder.kind_of(operator),
+                    Some(
+                        syntax::EQUALS_EQUALS_EQUALS_TOKEN
+                            | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN
+                    )
+                ) && absent_literal(builder, builder.through_parentheses(other));
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether `read`, which has a form answering NaN where it is absent, is the
@@ -484,12 +530,22 @@ pub(super) fn holds_a_claim(builder: &FuncBuilder<'_>, declaration: NodeId) -> b
     let Some(symbol) = builder.node(name).symbol else {
         return false;
     };
+    // An entry whose type admits `null` is held tagged only for a mention that
+    // tells the two absences apart.
+    let nullable = builder.reads_a_nullable_entry(initializer);
     if builder.kind_of(name) != Some(syntax::IDENTIFIER)
         || builder.kind_of(initializer) == Some(syntax::IDENTIFIER)
-        || !claimed(builder, initializer)
+        || !(nullable || claimed(builder, initializer))
     {
         return false;
     }
+    let asked = |at| {
+        if nullable {
+            tells_absences_apart(builder, at)
+        } else {
+            asks(builder, at)
+        }
+    };
     let owner = super::closed_calls::enclosing_function(builder, declaration);
     let mentions = builder.snapshot.mentions_of(symbol);
     (!builder.is_module_scope(declaration) && has_intrinsic_receiver_use(builder, symbol))
@@ -499,7 +555,7 @@ pub(super) fn holds_a_claim(builder: &FuncBuilder<'_>, declaration: NodeId) -> b
                 .all(|&at| super::closed_calls::enclosing_function(builder, at) == owner)
             && mentions
                 .iter()
-                .any(|&at| at != name && at != declaration && asks(builder, at))
+                .any(|&at| at != name && at != declaration && asked(at))
 }
 
 fn has_intrinsic_receiver_use(

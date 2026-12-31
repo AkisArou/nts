@@ -314,7 +314,14 @@ impl FuncBuilder<'_> {
         let Some(&ty) = self.snapshot.node_types.get(&id) else {
             return Absent::Impossible;
         };
-        self.absence_of_type(ty, have, undefined_is_the_other_arm)
+        let absent = self.absence_of_type(ty, have, undefined_is_the_other_arm);
+        if absent == Absent::Impossible
+            && crate::hir::tags::payload_is_a_reference(have)
+            && self.may_be_a_missing_entry(id)
+        {
+            return Absent::Undefined;
+        }
+        absent
     }
 
     /// [`Self::absence_at_excluding`]'s question asked of a checker type: what
@@ -702,6 +709,11 @@ impl FuncBuilder<'_> {
             && (self.reads_an_unassigned_reference(node)
                 || self.reads_through_an_unassigned_link(node))
         {
+            carried.push(crate::hir::tags::UNDEFINED);
+        }
+        // A string record's entry, or a name that holds one, where nobody
+        // wrote the key.
+        if carried.is_empty() && self.may_be_a_missing_entry(node) {
             carried.push(crate::hir::tags::UNDEFINED);
         }
         Some(carried)

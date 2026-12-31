@@ -35,6 +35,8 @@ pub(super) struct LoweringSnapshot<'a> {
     /// expression one of them reaches (`kept_falsy`).
     pub(super) generic_ands: std::cell::OnceCell<FxHashSet<NodeId>>,
     pub(super) unresolved_falsy: std::cell::OnceCell<FxHashSet<NodeId>>,
+    /// The record entries each name may hold, read once (`missing_entries`).
+    missing_entries: OnceLock<super::missing_entries::Sources>,
     /// The longest string the program may build (`Options::string_limit`).
     pub(super) string_limit: crate::hir::string_limit::StringLimit,
     /// The files the project names as its product, by `SourceFile::uri`; none
@@ -73,6 +75,7 @@ impl<'a> LoweringSnapshot<'a> {
             returned: std::cell::RefCell::default(),
             generic_ands: std::cell::OnceCell::new(),
             unresolved_falsy: std::cell::OnceCell::new(),
+            missing_entries: OnceLock::new(),
             string_limit: crate::hir::string_limit::StringLimit::default(),
             linked_files: FxHashSet::default(),
             linked_arities: super::library_classes::Arities::default(),
@@ -113,6 +116,14 @@ impl<'a> LoweringSnapshot<'a> {
         index: impl FnOnce() -> super::module_bindings::WriteIndex,
     ) -> &super::module_bindings::WriteIndex {
         self.written.get_or_init(index)
+    }
+
+    /// The record entries each name may hold, read once by `read`.
+    pub(super) fn missing_entries(
+        &self,
+        read: impl FnOnce() -> super::missing_entries::Sources,
+    ) -> &super::missing_entries::Sources {
+        self.missing_entries.get_or_init(read)
     }
 
     /// The members of the dictionary `symbol` declares, from the object

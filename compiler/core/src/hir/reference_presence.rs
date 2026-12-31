@@ -523,7 +523,7 @@ impl Guards {
 
 /// `value == null` (true on null) or `value != null` (false on null), for a
 /// reference compared with a null or undefined constant.
-fn null_test(func: &Func, cond: ValueId) -> Option<(ValueId, bool)> {
+pub(super) fn null_test(func: &Func, cond: ValueId) -> Option<(ValueId, bool)> {
     let OpKind::Binary { op, lhs, rhs } = func.values[cond.0 as usize].kind else {
         return None;
     };

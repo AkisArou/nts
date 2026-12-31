@@ -7197,3 +7197,15 @@ of what is put in it. No consumer looks at the operator. A program without such
 an `&&` skips the walk.
 
 See [Types](../../language/types.md#decisions).
+
+### Missing record entries (12-31)
+
+For #1951. Without `noUncheckedIndexedAccess` the checker types `rec[k]` of a
+`Record<string, Cell>` as `Cell`, so a comparison with `undefined` folded to
+false and a member read followed a null pointer. The absence is a fact of the
+read, not of its type: the read of a string record answers it, and so does
+every name, parameter and direct call's answer the program's syntax shows it
+can reach. Passing it on is not stopped, because node does not stop there
+either and a program may never look at it.
+
+See [Types](../../language/types.md#decisions).
