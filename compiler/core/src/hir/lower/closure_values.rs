@@ -121,6 +121,9 @@ impl FuncBuilder<'_> {
     /// a storage there is no type the cell could be. Anything else is the
     /// mention's type, which a declared name's every mention shares.
     pub(super) fn cell_holds(&self, symbol: u32, at: NodeId) -> Option<HirType> {
+        if let Some(storage) = self.javascript_binding_storage(symbol) {
+            return Some(storage);
+        }
         if self.holds_a_kept_tag(symbol)
             || super::claimed_reads::names_a_claim(self, nts_semantic_schema::SymbolId(symbol))
         {

@@ -1,6 +1,7 @@
 import {projectConfig} from "../gate/reader-inputs/main.ts";
 
 export const JVM_VERIFY_PROGRAMS = Object.freeze([
+  projectConfig(new URL("../../tests/programs/a-javascript-binding-written-with-another-kind/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-generator-raise-through-a-frame/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-written-generator-resumption-raises/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-walk-into-a-next-that-takes-the-rest/tsconfig.json", import.meta.url), "compiled-program"),

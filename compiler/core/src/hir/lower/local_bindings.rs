@@ -295,13 +295,14 @@ impl FuncBuilder<'_> {
         name: NodeId,
         symbol: u32,
     ) -> Option<HirType> {
-        let declared = self
-            .retyped_symbols
-            .get(&symbol)
-            .cloned()
-            .or_else(|| self.view_binding_storage(symbol))
-            .or_else(|| self.type_of(name))
-            .or_else(|| self.evolving_storage(symbol))?;
+        let declared = self.javascript_binding_storage(symbol).or_else(|| {
+            self.retyped_symbols
+                .get(&symbol)
+                .cloned()
+                .or_else(|| self.view_binding_storage(symbol))
+                .or_else(|| self.type_of(name))
+                .or_else(|| self.evolving_storage(symbol))
+        })?;
         if let Some(stored) = self.answer_storage(symbol) {
             return Some(stored);
         }
@@ -435,7 +436,10 @@ impl FuncBuilder<'_> {
         // what keeps a narrower slot where one is provable -- this is reached
         // only when it does not.
         let ty = in_a_slot(
-            self.type_of(name)
+            self.node(name)
+                .symbol
+                .and_then(|symbol| self.javascript_binding_storage(symbol.0))
+                .or_else(|| self.type_of(name))
                 .or_else(|| {
                     let symbol = self.node(name).symbol?;
                     self.evolving_storage(symbol.0)
@@ -745,7 +749,7 @@ impl FuncBuilder<'_> {
     ///
     /// The place is the name with its parentheses: `(x) = value` writes `x`
     /// as `x = value` does, and the assignment is the parentheses' parent.
-    fn written_value(&self, target: NodeId) -> Option<NodeId> {
+    pub(super) fn written_value(&self, target: NodeId) -> Option<NodeId> {
         let mut target = target;
         while let Some(parent) = self.node(target).parent
             && self.kind_of(parent) == Some(syntax::PARENTHESIZED_EXPRESSION)
@@ -939,6 +943,9 @@ impl FuncBuilder<'_> {
     ) -> Result<ValueId, Diagnostic> {
         if self.keeps_its_tag(id, value) {
             return Ok(value);
+        }
+        if self.javascript_binding_read(id).is_some() {
+            return Ok(self.javascript_binding_value(value));
         }
         if self.values[value.0 as usize].ty != HirType::Erased {
             let read = self.narrowed(id, value)?;
@@ -1219,6 +1226,9 @@ impl FuncBuilder<'_> {
             let read = self.push(OpKind::GlobalGet(*global), ty, origin);
             if let Some(unassigned) = self.unassigned_read(id) {
                 return self.unassigned_value(id, unassigned, read);
+            }
+            if self.javascript_binding_storage(symbol.0).is_some() {
+                return Ok(read);
             }
             if self.copy_answer(id).is_some() {
                 return self.take_answer(id, read);

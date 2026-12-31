@@ -986,7 +986,8 @@ impl FuncBuilder<'_> {
         // reference rather than an absence of nothing, and coerced to it, so a
         // merge or a loop header meets one type on every edge.
         let ty = self
-            .view_binding_storage(symbol.0)
+            .javascript_binding_storage(symbol.0)
+            .or_else(|| self.view_binding_storage(symbol.0))
             .or_else(|| self.answer_storage(symbol.0))
             .or_else(|| self.type_of(target))
             .or_else(|| self.evolving_storage(symbol.0));

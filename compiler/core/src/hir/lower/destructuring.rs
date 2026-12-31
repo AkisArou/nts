@@ -1233,6 +1233,10 @@ impl FuncBuilder<'_> {
             self.write_place(at, &Place::Global(global), value)?;
             self.mark_initialized(at, symbol);
         } else {
+            let value = match self.javascript_binding_storage(symbol) {
+                Some(storage) => self.coerce_from(value, &storage, at, at)?,
+                None => value,
+            };
             let value = if matches!(scope, PatternScope::Local) {
                 self.open_cell(symbol, value, at)
             } else {

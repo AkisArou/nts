@@ -1059,6 +1059,13 @@ impl FuncBuilder<'_> {
     /// `@ntsGet` or a `get` accessor is the property's type as the receiver's
     /// type declares it.
     pub(super) fn read_type(&self, node: NodeId) -> Option<TypeId> {
+        if self.snapshot.has_javascript
+            && self
+                .javascript_binding_read(self.through_parentheses(node))
+                .is_some()
+        {
+            return None;
+        }
         if self.kind_of(node) == Some(syntax::IDENTIFIER)
             && let Some(declaration) = self
                 .node(node)

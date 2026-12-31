@@ -504,6 +504,13 @@ pub(super) fn settled_global_type(
     name_node: NodeId,
     initialized: bool,
 ) -> Option<HirType> {
+    if let Some(storage) = probe
+        .node(name_node)
+        .symbol
+        .and_then(|symbol| probe.javascript_binding_storage(symbol.0))
+    {
+        return Some(storage);
+    }
     settled_declaration_type(probe, name_node)
         .map(in_a_slot)
         .or_else(|| {

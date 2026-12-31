@@ -25,6 +25,10 @@ pub(super) struct LoweringSnapshot<'a> {
     mentions: OnceLock<FxHashMap<SymbolId, Vec<NodeId>>>,
     /// Binding writes and possible static field installations, indexed once.
     written: OnceLock<super::module_bindings::WriteIndex>,
+    /// JavaScript bindings that need a tag to hold every write in the snapshot.
+    pub(super) javascript_bindings:
+        std::cell::OnceCell<FxHashMap<SymbolId, super::javascript_bindings::WriteJoin>>,
+    pub(super) has_javascript: bool,
     /// Per symbol, the member names of the object types carrying it: what a
     /// generic dictionary's opaque nominal answers for its members
     /// (`dictionary_member_names`). Built in one pass over the types on the
@@ -79,6 +83,11 @@ impl<'a> LoweringSnapshot<'a> {
             async_modules: std::cell::OnceCell::new(),
             mentions: OnceLock::new(),
             written: OnceLock::new(),
+            javascript_bindings: std::cell::OnceCell::new(),
+            has_javascript: semantic
+                .sources
+                .iter()
+                .any(|source| super::parameters::javascript_path(&source.uri)),
             dictionary_members: OnceLock::new(),
             returned: std::cell::RefCell::default(),
             generic_ands: std::cell::OnceCell::new(),

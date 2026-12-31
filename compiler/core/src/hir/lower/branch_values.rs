@@ -256,6 +256,9 @@ impl FuncBuilder<'_> {
         if then_ty == else_ty {
             return Ok(then_ty);
         }
+        if let Some(storage) = self.javascript_binding_storage(symbol) {
+            return Ok(storage);
+        }
         if self.is_evolving(symbol) {
             return match self.evolving_storage(symbol) {
                 Some(_) => self.carried_type(id, symbol, then_ty),
@@ -299,7 +302,10 @@ impl FuncBuilder<'_> {
         if self.cell_of(symbol).is_some() {
             return Ok(edge);
         }
-        if let Some(storage) = self.evolving_storage(symbol) {
+        if let Some(storage) = self
+            .javascript_binding_storage(symbol)
+            .or_else(|| self.evolving_storage(symbol))
+        {
             if let HirType::Managed(ManagedType::Object(at)) = storage {
                 self.layout_of(id, at)?;
             }

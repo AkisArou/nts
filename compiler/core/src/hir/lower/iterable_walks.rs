@@ -1601,6 +1601,10 @@ impl FuncBuilder<'_> {
                 return self.write_place(name, &place, value);
             }
         }
+        let value = match self.javascript_binding_storage(symbol) {
+            Some(storage) => self.coerce_from(value, &storage, name, name)?,
+            None => value,
+        };
         self.bindings.insert(symbol, value);
         Ok(())
     }

@@ -596,7 +596,8 @@ fn plan_module_binding(
     // `undefined`, and `typeof` then answered "undefined" for a global the
     // source initialised to a number -- which the differential caught
     // against node.
-    let erased = probe.type_of(name_node) == Some(HirType::Erased);
+    let declared_erased = probe.type_of(name_node) == Some(HirType::Erased);
+    let erased = declared_erased || probe.javascript_binding_storage(symbol.0).is_some();
 
     // `let x: number;` -- declared here, written later. There is nothing to
     // fold and nothing to defer, and the storage starts at the type's zero,
@@ -607,7 +608,7 @@ fn plan_module_binding(
     // initial value would have to be `undefined`, which is a tag, and there
     // is nowhere to put one -- so this is the representation talking rather
     // than a lowering nobody wrote yet.
-    if initializer.is_none() && erased {
+    if initializer.is_none() && declared_erased {
         return scope.refuse_binding(symbol, no_initializer_for_an_erased_slot());
     }
 
@@ -1049,7 +1050,8 @@ fn declare_a_destructured_module_binding(
     for name in names {
         let resolved = probe.node(name).symbol.and_then(|symbol| {
             probe
-                .type_of(name)
+                .javascript_binding_storage(symbol.0)
+                .or_else(|| probe.type_of(name))
                 .or_else(|| probe.evolved_type(name))
                 .filter(|ty| storable(probe, name, ty).is_ok())
                 .map(|ty| (name, symbol, ty))

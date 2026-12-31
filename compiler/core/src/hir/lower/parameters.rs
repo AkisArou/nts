@@ -69,11 +69,13 @@ pub(super) fn in_javascript(probe: &FuncBuilder, node: NodeId) -> bool {
         .snapshot
         .sources
         .get(file.0 as usize)
-        .is_some_and(|source| {
-            [".js", ".mjs", ".cjs", ".jsx"]
-                .iter()
-                .any(|extension| source.uri.ends_with(extension))
-        })
+        .is_some_and(|source| javascript_path(&source.uri))
+}
+
+pub(super) fn javascript_path(path: &str) -> bool {
+    [".js", ".mjs", ".cjs", ".jsx"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
 }
 
 /// Whether any pattern in this parameter can throw, which is what puts its function in
@@ -1137,6 +1139,10 @@ impl FuncBuilder<'_> {
             // A parameter is a name like any other, and `callback =
             // asRequest(callback)` before a closure reads it is common enough
             // in the profile that missing this emitted C that did not compile.
+            let value = match self.javascript_binding_storage(symbol.0) {
+                Some(storage) => self.coerce_from(value, &storage, name_node, name_node)?,
+                None => value,
+            };
             let value = self.open_cell(symbol.0, value, name_node);
             self.bindings.insert(symbol.0, value);
         }

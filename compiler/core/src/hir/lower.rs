@@ -2458,6 +2458,13 @@ impl<'a> FuncBuilder<'a> {
     /// [`Self::type_of`], as the checker's type and a field's storage state
     /// it.
     fn checked_type_of(&self, id: NodeId) -> Option<HirType> {
+        if self.snapshot.has_javascript
+            && self
+                .javascript_binding_read(self.through_parentheses(id))
+                .is_some()
+        {
+            return Some(HirType::Erased);
+        }
         if self.template_argument_site(id).is_some() {
             return Some(HirType::Managed(ManagedType::Template));
         }
@@ -2941,6 +2948,7 @@ mod iterable_walks;
 mod iteration_callbacks;
 mod iterator_calls;
 mod iterator_close;
+mod javascript_bindings;
 mod json;
 mod json_parse;
 mod kept_falsy;

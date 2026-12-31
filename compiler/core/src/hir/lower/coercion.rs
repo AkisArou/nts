@@ -1280,6 +1280,9 @@ impl FuncBuilder<'_> {
             }
             return Ok(value);
         };
+        if matches!(place, Place::Binding { .. } | Place::Global(_)) {
+            self.check_javascript_slot_write(id, value, &want)?;
+        }
         // **A setter's parameter says what it wants, and where that came
         // from.** `coerce` refuses a `void` result where a value is wanted,
         // and for a setter the wanted type is often one nobody wrote: an

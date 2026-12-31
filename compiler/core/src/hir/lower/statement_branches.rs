@@ -651,14 +651,13 @@ impl FuncBuilder<'_> {
     fn narrow_binding(
         &mut self,
         symbol: u32,
-        class: TypeId,
+        want: HirType,
         at: NodeId,
     ) -> Option<(u32, ValueId, ValueId)> {
         if self.cell_of(symbol).is_some() {
             return None;
         }
         let held = self.lookup_binding(symbol)?;
-        let want = HirType::Managed(ManagedType::Object(class));
         if self.values[held.0 as usize].ty == want {
             return None;
         }
@@ -674,6 +673,9 @@ impl FuncBuilder<'_> {
         condition: NodeId,
         when: bool,
     ) -> Option<(u32, ValueId, ValueId)> {
+        if let Some((symbol, ty)) = self.javascript_guard(condition, when) {
+            return self.narrow_binding(symbol.0, ty, condition);
+        }
         let (symbol, class, proved) = self.instanceof_proved_by(condition)?;
         if proved != when {
             return None;
@@ -691,7 +693,11 @@ impl FuncBuilder<'_> {
         // entry holding a value where a cell belongs would make every later write
         // in the arm miss the cell. A captured-and-written name keeps the per-use
         // narrowing it has now.
-        self.narrow_binding(symbol, class, condition)
+        self.narrow_binding(
+            symbol,
+            HirType::Managed(ManagedType::Object(class)),
+            condition,
+        )
     }
 
     /// Lower the arm a test guards, with the binding that test narrowed re-typed
@@ -1052,9 +1058,7 @@ impl FuncBuilder<'_> {
     /// statement list, which is the scope the language gives it anyway.
     fn narrow_after_the_if(&mut self, condition: NodeId, then_open: bool, else_open: bool) {
         if then_open != else_open
-            && let Some((symbol, class, proved)) = self.instanceof_proved_by(condition)
-            && proved == then_open
-            && let Some(rebind) = self.narrow_binding(symbol, class, condition)
+            && let Some(rebind) = self.narrow_for_the_arm(condition, then_open)
         {
             self.narrowed_past_an_if.push(rebind);
         }
