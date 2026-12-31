@@ -1664,6 +1664,14 @@ export function firstDisorder(lines) {
   return null;
 }
 
+/**
+ * Whether a program's refusals say that only an executable can hold it: one of
+ * its modules awaits at its top level (`docs/language/modules.md`).
+ */
+function onlyAnExecutable(refusals: string) {
+  return /^module#init\t.*; an executable \(`--main`\) waits for it/m.test(refusals);
+}
+
 /** Known violations: `project<TAB>rule<TAB>detail` -> why. */
 const known = new Map<string, string>(
   (existsSync(KNOWN) ? readFileSync(KNOWN, "utf8") : "")
@@ -1737,8 +1745,14 @@ const cost = {};
 async function scan(project) {
   const listings = {};
   const at = pathOf.get(project) ?? project;
-  const commands: [string, string[]][] = [["prepared", ["hir", "--prepared", at]], ["plain", ["hir", at]], ["layouts", ["layouts", at]], ["refusals", ["refusals", at]]];
-  const results = await Promise.all(commands.map(([, args]) => run(project,args).catch(error=>({error,stdout:"",stderr:""}))));
+  const listed = async (shape: string[]) => {
+    const commands: [string, string[]][] = [["prepared", ["hir", "--prepared", ...shape, at]], ["plain", ["hir", ...shape, at]], ["layouts", ["layouts", ...shape, at]], ["refusals", ["refusals", ...shape, at]]];
+    return { commands, results: await Promise.all(commands.map(([, args]) => run(project,args).catch(error=>({error,stdout:"",stderr:""})))) };
+  };
+  // Read as a library, which keeps every export, unless it can only be an
+  // executable: then the library's listings hold a refusal and no program.
+  const asLibrary = await listed([]);
+  const { commands, results } = onlyAnExecutable(asLibrary.results[3]!.stdout) ? await listed(["--main"]) : asLibrary;
   // A project's cost is its longest listing's own time, the critical path the
   // next run schedules longest first. Every scan starts at once and queues on
   // the pool, so a clock started here records when the project finished, and

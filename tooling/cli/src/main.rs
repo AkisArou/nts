@@ -4514,6 +4514,11 @@ fn write_standalone(
         .iter()
         .any(|func| func.name == hir::lower::MODULE_INIT)
         && !declined.iter().any(|name| name == hir::lower::MODULE_INIT);
+    let waits = initializes
+        && program
+            .funcs
+            .iter()
+            .any(|func| func.name == hir::lower::MODULES_UNSETTLED);
     std::fs::write(
         out.join(nts_codegen_c::UV_HOST_HEADER_NAME),
         nts_codegen_c::UV_HOST_HEADER,
@@ -4528,6 +4533,7 @@ fn write_standalone(
     let main_path = out.join("main.c");
     let main = nts_codegen_c::main_for(nts_codegen_c::MainShape {
         initializes,
+        waits,
         host,
         autorelease_pool: program.objc,
     });

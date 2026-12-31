@@ -16,6 +16,7 @@
     "ERASED_CALL": "¢nts$call",
     "RAISING_CALL": "¢nts$callRaises",
     "MODULE_INIT": "¢nts$moduleInit",
+    "MODULES_UNSETTLED": "¢nts$modulesUnsettled",
     "INTERFACE_HELD": "¢nts$interface",
     "RAISING_PAIRS": "¢nts$raisingPairs",
     "THROWN_MESSAGE": "¢nts$thrownMessage"

@@ -49,6 +49,8 @@ pub(crate) fn implementation_names<'a>(
         .map(|func| {
             let name = if func.name == nts_core::hir::lower::MODULE_INIT {
                 crate::generated_members::MODULE_INIT.to_owned()
+            } else if func.name == nts_core::hir::lower::MODULES_UNSETTLED {
+                crate::generated_members::MODULES_UNSETTLED.to_owned()
             } else if (func.exported || published.contains(func.name.as_str()))
                 && !needs_bridge(func)
             {

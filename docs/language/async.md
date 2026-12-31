@@ -60,8 +60,8 @@ live in a frame object, so nothing is held on a suspended native stack:
 - A `throw` rejects the function's promise, and a rejection is an edge into a
   `catch` around the `await`; a `finally` that spans an `await` runs on every
   way out.
-- `await` outside an `async` function (top-level `await`) is refused; see
-  [modules.md](modules.md#top-level-await-and-importmeta).
+- `await` at the top level of a module makes the module wait; see
+  [modules.md](modules.md#top-level-await).
 
 ## Generators
 

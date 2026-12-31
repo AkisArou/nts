@@ -1,6 +1,7 @@
 //! Emit module binding writes and initialized-state checks for the reads and statements that use them.
 
 use super::module_bindings::{EvaluationDisposition, InitializerDisposition, InitializerTarget};
+use super::module_evaluation::ModuleRoles;
 use super::{
     BinOp, Diagnostic, FuncBuilder, HirType, LoweringSnapshot, NodeId, OpKind, PatternScope, Place,
     PropertyKey, ValueId, declares_a_class, names_a_class_element, syntax,
@@ -38,7 +39,11 @@ use super::{
 /// Instance property initializers are skipped for the opposite reason: they
 /// run at construction, and treating them as evaluation would refuse programs
 /// that are fine.
-pub(super) fn dead_zone_reads(snapshot: &LoweringSnapshot<'_>, order: &[usize]) -> Vec<Diagnostic> {
+pub(super) fn dead_zone_reads(
+    snapshot: &LoweringSnapshot<'_>,
+    roles: &ModuleRoles,
+    order: &[usize],
+) -> Vec<Diagnostic> {
     let probe = FuncBuilder::probe(snapshot);
 
     let mut position = vec![usize::MAX; snapshot.modules.len()];
@@ -47,6 +52,12 @@ pub(super) fn dead_zone_reads(snapshot: &LoweringSnapshot<'_>, order: &[usize]) 
             *slot = rank;
         }
     }
+
+    // The modules each one imports statically, through others as well. Where an
+    // `import()` evaluates a module outside them, its bindings are read through
+    // the namespace that `import()` answers with, once it has evaluated.
+    let imported = statically_reached(snapshot, roles.imported());
+    let mut reached: Vec<Option<rustc_hash::FxHashSet<usize>>> = vec![None; snapshot.modules.len()];
 
     // Which module declares each module-scope binding. Keyed by the
     // declaration's own symbol, which is what an import alias resolves to.
@@ -79,6 +90,13 @@ pub(super) fn dead_zone_reads(snapshot: &LoweringSnapshot<'_>, order: &[usize]) 
                 if declaring == at || position[declaring] <= mine {
                     return;
                 }
+                if imported.contains(&declaring)
+                    && !reached[at]
+                        .get_or_insert_with(|| statically_reached(snapshot, [at]))
+                        .contains(&declaring)
+                {
+                    return;
+                }
                 let name = &snapshot.symbols[target.0 as usize].name;
                 let file = snapshot
                     .sources
@@ -99,6 +117,23 @@ pub(super) fn dead_zone_reads(snapshot: &LoweringSnapshot<'_>, order: &[usize]) 
         }
     }
     found
+}
+
+/// `from`, and the modules they import by a static declaration, through others
+/// as well.
+fn statically_reached(
+    snapshot: &LoweringSnapshot<'_>,
+    from: impl IntoIterator<Item = usize>,
+) -> rustc_hash::FxHashSet<usize> {
+    let mut reached = rustc_hash::FxHashSet::default();
+    let mut pending: Vec<usize> = from.into_iter().collect();
+    while let Some(at) = pending.pop() {
+        if reached.insert(at) {
+            let imports = &snapshot.modules[at].imports;
+            pending.extend(imports.iter().map(|target| target.0 as usize));
+        }
+    }
+    reached
 }
 
 /// Identifiers a module's evaluation actually reads.

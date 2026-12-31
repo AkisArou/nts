@@ -7240,3 +7240,16 @@ can reach. Passing it on is not stopped, because node does not stop there
 either and a program may never look at it.
 
 See [Types](../../language/types.md#decisions).
+
+### Modules that wait (12-31)
+
+For #1963. ECMAScript's async module evaluation counts pending dependencies at
+run time because a host may not know the graph; nts does, so which modules
+wait, for what and in which order is decided when the program is compiled, and
+the program keeps one outcome for each import cycle. A module that waits is an
+executable's: the coordinator decided that a library, a Node addon and a JVM
+class refuse it by name, since the call that loads them returns first. Node's
+warning about an unsettled `await` is printed without the source line, which the
+program does not carry.
+
+See [Modules](../../language/modules.md#decisions).

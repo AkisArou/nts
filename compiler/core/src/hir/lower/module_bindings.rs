@@ -147,9 +147,12 @@ pub(super) struct ModuleScope {
     /// Which modules run at startup and which only when `import()` first reaches
     /// them. See [`module_roles`](super::module_evaluation::module_roles).
     pub(super) roles: ModuleRoles,
-    /// By module index, for each lazy module: the globals its evaluation keeps --
-    /// whether it has run, and what it threw. See [`LazyModule`].
+    /// By module index, for each lazy module that never waits: the globals its
+    /// evaluation keeps -- whether it has run, and what it threw. See
+    /// [`LazyModule`].
     pub(super) evaluated: Vec<Option<LazyModule>>,
+    /// How the modules that wait are evaluated, where a module awaits.
+    pub(super) waiting: Option<std::rc::Rc<super::async_modules::Plan>>,
     /// Declarations refused on sight rather than on use.
     ///
     /// The laziness above is right for *data* — a constant nothing reads is not

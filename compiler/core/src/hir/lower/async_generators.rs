@@ -279,7 +279,7 @@ impl FuncBuilder<'_> {
         self.push(OpKind::FieldGet { object, field }, ty, origin.clone())
     }
 
-    fn small(&mut self, value: i32, origin: &Origin) -> ValueId {
+    pub(super) fn small(&mut self, value: i32, origin: &Origin) -> ValueId {
         self.push(OpKind::ConstInt(i128::from(value)), I32, origin.clone())
     }
 
@@ -297,7 +297,7 @@ impl FuncBuilder<'_> {
         )
     }
 
-    fn is_none(&mut self, value: ValueId, ty: HirType, origin: &Origin) -> ValueId {
+    pub(super) fn is_none(&mut self, value: ValueId, ty: HirType, origin: &Origin) -> ValueId {
         let none = self.push(OpKind::ConstNull, ty, origin.clone());
         self.compare(BinOp::Eq, value, none, origin)
     }
@@ -1435,10 +1435,14 @@ impl FuncBuilder<'_> {
 }
 
 /// What a throw leaves for a promise at a node, with no `try` around it: an
-/// `async function*`'s body, and a `for await`.
+/// `async function*`'s body, a `for await`, and the statements of a module that
+/// waits, whose importers its error goes to.
 pub(super) fn rejecting_regions(probe: &FuncBuilder<'_>, at: NodeId) -> Vec<NodeId> {
     if let Some((true, _)) = super::for_each_parts(probe, at) {
         return vec![at];
+    }
+    if probe.kind_of(at) == Some(super::syntax::SOURCE_FILE) {
+        return super::async_modules::rejecting_statements(probe, at);
     }
     let modifiers = probe.node(at).modifiers;
     if modifiers.contains(nts_semantic_schema::DeclarationModifiers::ASYNC)

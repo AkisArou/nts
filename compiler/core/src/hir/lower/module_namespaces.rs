@@ -6,7 +6,7 @@ use super::property_keys::{constant_member_name, proven_member_name};
 use super::{
     Absent, AsyncResult, CallSite, Callee, ClosureInfo, ClosureSource, Diagnostic, Facts, Func,
     FuncBuilder, HirType, Layout, LoweringSnapshot, ManagedType, ModuleRoles, ModuleScope, Naming,
-    NodeId, OpKind, Param, ParamShape, SemanticSnapshot, SymbolRecord, Terminator, TypeId,
+    NodeId, OpKind, Origin, Param, ParamShape, SemanticSnapshot, SymbolRecord, Terminator, TypeId,
     TypeKind, ValueId, closure_names, closure_type, initializer_function, module_evaluate_name,
     module_job_fields, probe_kind, syntax, through_parentheses,
 };
@@ -767,15 +767,7 @@ impl FuncBuilder<'_> {
             known: Facts::TOP,
             written: None,
         }];
-        let Some(namespace) = self.module.roles.namespace.get(module).copied().flatten() else {
-            return Err(self.unsupported(
-                root,
-                "a module job for a module nothing imports dynamically",
-            ));
-        };
-        let payload = HirType::Managed(ManagedType::Object(namespace));
-        let promise_ty = HirType::Managed(ManagedType::Promise(Box::new(payload.clone())));
-        self.materialize(root, &promise_ty)?;
+        let (promise_ty, payload) = self.namespace_promise(module)?;
         self.layouts
             .push(self.closure_layout(index, module_job_fields(promise_ty.clone())));
         let promise = self.push(
@@ -820,7 +812,46 @@ impl FuncBuilder<'_> {
             self.terminate(Terminator::Return(None));
             self.switch_to(fulfils);
         }
-        // The module's one namespace object.
+        if let Some(plan) = self
+            .module
+            .waiting
+            .clone()
+            .filter(|plan| plan.holds(module))
+        {
+            self.settle_import_of(&plan, module, promise, &origin);
+        }
+        self.fulfil_with_namespace(root, promise, payload, &origin)?;
+        self.terminate(Terminator::Return(None));
+        Ok(self.finish(name, params, HirType::Void, origin, false))
+    }
+
+    /// The type of the promise an `import()` of `module` answers with, and of
+    /// the namespace that promise holds.
+    pub(super) fn namespace_promise(
+        &mut self,
+        module: usize,
+    ) -> Result<(HirType, HirType), Diagnostic> {
+        let root = self.snapshot.modules[module].root;
+        let Some(namespace) = self.module.roles.namespace.get(module).copied().flatten() else {
+            return Err(self.unsupported(
+                root,
+                "a module job for a module nothing imports dynamically",
+            ));
+        };
+        let payload = HirType::Managed(ManagedType::Object(namespace));
+        let promise = HirType::Managed(ManagedType::Promise(Box::new(payload.clone())));
+        self.materialize(root, &promise)?;
+        Ok((promise, payload))
+    }
+
+    /// Fulfil an `import()`'s promise with the module's one namespace object.
+    pub(super) fn fulfil_with_namespace(
+        &mut self,
+        root: NodeId,
+        promise: ValueId,
+        payload: HirType,
+        origin: &Origin,
+    ) -> Result<(), Diagnostic> {
         let value = self.push(OpKind::ClosureStatic, payload.clone(), origin.clone());
         self.fulfil(
             root,
@@ -832,8 +863,7 @@ impl FuncBuilder<'_> {
             },
             Some(value),
         )?;
-        self.terminate(Terminator::Return(None));
-        Ok(self.finish(name, params, HirType::Void, origin, false))
+        Ok(())
     }
 
     /// A module namespace's layout: no fields, because a read of one goes to the

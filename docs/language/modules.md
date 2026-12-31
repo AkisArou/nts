@@ -58,11 +58,55 @@ module gives a promise rejected with `Error("Cannot find module '...'")`.
 Refused: a computed specifier ("which names a module only a run-time resolver
 could find"), a bare specifier naming a package, and import attributes.
 
-## Top-level `await` and `import.meta`
+## Top-level `await`
 
-Both are refused, on every backend: ``NTS1001 a top-level `await` `` and
-`NTS1001 a meta property`. Both are decided to be implemented
-([Decisions](#decisions)), with `import.meta.url` defined as
+A module may `await` at its top level, in any statement that can hold an
+expression, and in `for await`. It is evaluated as ECMAScript's async modules
+are, on C, LLVM and the JVM, and the graph is planned at compile time:
+
+- A module whose own statements await has a suspending body, the one an `async`
+  function has. Its bindings stay module variables.
+- A module that statically imports one, directly or through others, starts in
+  the turn in which the last module it waits for finishes. Several freed at once
+  run in the order they were reached.
+- Every other module runs at its place in the order, in one straight call. So
+  two modules that wait interleave with each other, and one that does not runs
+  between their first parts.
+- The modules of an import cycle settle together. A module inside a cycle does
+  not wait for the member that reached it, and a read of a binding that is not
+  initialized yet throws the `ReferenceError`.
+- A timer, a reaction or another module that runs during the wait reads the
+  module's bindings under the same rule: a `let`, `const` or class it has not
+  reached throws, and a `var` is `undefined`.
+
+An error rejects every module that waits for the one that threw. When the entry
+is among them the program ends as with any uncaught error, with status 1. An
+`import()` of a module that waits gives a promise that settles when its
+evaluation does, with the same error each time it is asked.
+
+A program whose loop is empty while a module of its startup still waits ends with
+status 13, and names each `await` it stopped at on stderr: `Warning: Detected
+unsettled top-level await at src/main.ts:3`. Node also prints the source line;
+nts does not carry the source.
+
+Only an executable (`--main`) can wait. A library, a Node addon and a JVM class
+are entered by a caller that has no way to know when the module has finished,
+so a program with such a module is refused for those products, by name. Also
+refused: `using` and `await using`, as at every level.
+
+A refused statement is skipped in a waiting module as in any other
+([boundaries.md](boundaries.md#a-refused-statement-at-module-scope)). One that
+calls a function the compiler refused, or reads a binding a skipped statement
+left unset, takes the module's whole evaluation with it, as in a module only
+`import()` reaches: the report names the module, and the program ends with
+status 13.
+
+A program with no top-level `await` has none of this in its output.
+
+## `import.meta`
+
+Refused, on every backend: `NTS1001 a meta property`. It is decided to be
+implemented ([Decisions](#decisions)), with `import.meta.url` defined as
 `bun build --compile` defines it, which is checked first (register
 [L17](../open-questions.md#1-language-and-compiler)).
 
@@ -70,8 +114,8 @@ Both are refused, on every backend: ``NTS1001 a top-level `await` `` and
 
 Not supported yet: no lowering handles a module that is a JSON or text file
 (`import data from "./data.json" with { type: "json" }`), although the checker
-resolves one under `moduleResolution: "bundler"`. They are decided with
-top-level `await` ([Decisions](#decisions)).
+resolves one under `moduleResolution: "bundler"`. They are decided to be implemented
+([Decisions](#decisions)).
 
 ## JavaScript files
 
@@ -163,7 +207,11 @@ import ([Decisions](#decisions)).
   and 10-23, [Frontend: tsrs](../records/notebooks/decisions-log.md#frontend-tsrs)).
 - Top-level `await`, `import.meta`, and JSON and text modules are implemented,
   with `import.meta.url` as `bun build --compile` defines it (L17; 10-28,
-  [log](../records/notebooks/decisions-log.md#language-10-28)). Not built.
+  [log](../records/notebooks/decisions-log.md#language-10-28)). Only top-level
+  `await` is built.
+- A module that waits is planned from the module graph at compile time, and only
+  an executable may hold one
+  ([log](../records/notebooks/decisions-log.md#modules-that-wait-12-31)).
 - Sources are strict ES modules: CommonJS dependencies come in through an
   interop layer, and nothing is compiled in sloppy mode (L18; 10-28,
   [log](../records/notebooks/decisions-log.md#language-10-28)).

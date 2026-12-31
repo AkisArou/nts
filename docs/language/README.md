@@ -133,7 +133,8 @@ The marks are features, not tests. The measured state is in `results/`
 | `import` and `export` in every ES form; default and namespace imports; re-exports | compiled | [modules.md](modules.md) |
 | cycles; evaluation order | compiled | every module in the program runs at startup |
 | `import()` of a module of the program | compiled | a computed specifier is refused |
-| top-level `await`, `import.meta`, JSON and text modules | not yet | decided: implemented ([modules.md](modules.md#decisions)); what `import.meta.url` holds is register [L17](../open-questions.md#1-language-and-compiler) |
+| top-level `await` | compiled | in an executable; a library, a Node addon or a JVM class with one is refused ([modules.md](modules.md#top-level-await)) |
+| `import.meta`, JSON and text modules | not yet | decided: implemented ([modules.md](modules.md#decisions)); what `import.meta.url` holds is register [L17](../open-questions.md#1-language-and-compiler) |
 | npm dependencies | partly | compiled from their TypeScript source; JavaScript-only packages are not yet, and are decided to compile against their JSDoc and `.d.ts` types ([modules.md](modules.md#decisions)) |
 | `node:*` modules | not yet | no resolver yet; decided: all 28 modules on native, through a `node:` resolver ([modules.md](modules.md#decisions)) |
 | CommonJS | not yet | decided: CommonJS dependencies come in through an interop layer, and sources stay strict ES modules ([modules.md](modules.md#decisions)) |

@@ -42,6 +42,10 @@ pub fn standalone_main_in_glib(initializes: bool) -> String {
 pub struct MainShape {
     /// The program has top-level code, so `module__init` exists and runs.
     pub initializes: bool,
+    /// A module of the program awaits at its top level, so `module__unsettled`
+    /// exists: whether evaluation is still waiting once nothing is left to run,
+    /// which node ends with exit status 13.
+    pub waits: bool,
     /// Whose loop turns libuv's: see [`LoopHost`].
     pub host: LoopHost,
     /// The program sends Objective-C messages, so an autorelease pool is in
@@ -62,6 +66,7 @@ pub struct MainShape {
 pub fn main_for(shape: MainShape) -> String {
     let MainShape {
         initializes,
+        waits,
         host,
         autorelease_pool,
     } = shape;
@@ -89,6 +94,15 @@ pub fn main_for(shape: MainShape) -> String {
         "/* Emitted only when the program has top-level code to evaluate. */\nvoid module__init(void);\n\n"
     } else {
         ""
+    };
+    let (waits_declare, unsettled, status) = if waits {
+        (
+            "/* Emitted only when a module awaits at its top level: whether one still\n * waits, naming it on stderr. */\nbool module__unsettled(void);\n\n",
+            "    int status = module__unsettled() ? 13 : 0;\n",
+            "status",
+        )
+    } else {
+        ("", "", "0")
     };
     // Declared rather than included: libobjc exports these and no public
     // header declares them. They are the calls clang's `@autoreleasepool` makes.
@@ -119,6 +133,7 @@ pub fn main_for(shape: MainShape) -> String {
          {include}\
          \n\
          {declare}\
+         {waits_declare}\
          {pool_declare}\
          /* `wmain` on Windows, node's own entry there: the C runtime's wide\n\
          \x20* `argv`, where the narrow one is in the ANSI code page. The link\n\
@@ -139,13 +154,14 @@ pub fn main_for(shape: MainShape) -> String {
          \x20   /* Until nothing is runnable, no timer is pending, and no\n\
          \x20    * foreign completion is in flight. */\n\
          \x20   {run};\n\
+         {unsettled}\
          {detach}\
          \x20   /* Closes every handle and drops whatever is still queued: a\n\
          \x20    * task owns a reference, and the contract is that whoever\n\
          \x20    * holds it either runs it or gives it back. */\n\
          \x20   nts_uv_host_shutdown();\n\
          {pop}\
-         \x20   return 0;\n\
+         \x20   return {status};\n\
          }}\n"
     )
 }

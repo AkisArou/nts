@@ -2322,11 +2322,22 @@ fn only_the_standalone_libuv_host_defers_its_default_loop() {
         nts_codegen_c::LoopHost::CoreFoundation,
         nts_codegen_c::LoopHost::Win32,
     ] {
-        let main = nts_codegen_c::main_for(nts_codegen_c::MainShape {
-            initializes: true,
-            host,
-            autorelease_pool: false,
-        });
+        let main_that = |waits| {
+            nts_codegen_c::main_for(nts_codegen_c::MainShape {
+                initializes: true,
+                waits,
+                host,
+                autorelease_pool: false,
+            })
+        };
+        let main = main_that(false);
+        // Only a program with a module that waits asks whether one still does.
+        assert!(!main.contains("module__unsettled"), "{host:?}: {main}");
+        let waiting = main_that(true);
+        assert!(
+            waiting.contains("int status = module__unsettled() ? 13 : 0;"),
+            "{host:?}: {waiting}"
+        );
         let install = if host == nts_codegen_c::LoopHost::Libuv {
             "nts_uv_host_install(NULL);"
         } else {

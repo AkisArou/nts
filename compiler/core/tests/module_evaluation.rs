@@ -613,8 +613,8 @@ fn an_unused_initializer_without_storage_names_the_cut() {
         ),
         (
             "export const unused = await function () { return 1; };",
-            Some("top-level `await`"),
-            false,
+            None,
+            true,
         ),
         ("const unused = 42;", None, false),
         ("var unused = Boolean(true); console.log(42);", None, true),
@@ -659,6 +659,47 @@ fn an_unused_initializer_without_storage_names_the_cut() {
                 "{backend:?}: {body}"
             );
         }
+    }
+}
+
+/// The control is the same graph without an `await`: one straight initializer,
+/// with nothing of the machinery in any product.
+#[test]
+fn a_module_that_waits_belongs_to_an_executable() {
+    let waits = |name: &'static str, unwind| {
+        let config = repo_input::project(name).join("tsconfig.json");
+        let config = Utf8PathBuf::from_path_buf(config).unwrap();
+        let snapshot = frontend().snapshot(&config).unwrap();
+        assert!(!snapshot.has_errors(), "{name}: {:?}", snapshot.diagnostics);
+        [Backend::C, Backend::Llvm, Backend::Jvm].map(|backend| {
+            let prepared = hir::prepare(&snapshot, backend, unwind).unwrap();
+            let refused = prepared.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "NTS1001"
+                    && diagnostic
+                        .message
+                        .contains("a top-level `await` in a library, a Node addon or a JVM class")
+            });
+            (
+                has(&prepared, hir::lower::MODULE_INIT),
+                has(&prepared, hir::lower::MODULES_UNSETTLED),
+                refused,
+            )
+        })
+    };
+    let waiting = "tests/programs/modules-that-wait-run-beside-their-siblings";
+    assert_eq!(
+        waits(waiting, hir::EntryUnwind::Terminal),
+        [(true, true, false); 3]
+    );
+    assert_eq!(
+        waits(waiting, hir::EntryUnwind::Resuming),
+        [(false, false, true); 3]
+    );
+    for unwind in [hir::EntryUnwind::Terminal, hir::EntryUnwind::Resuming] {
+        assert_eq!(
+            waits("tests/programs/a-module-chain-that-never-waits", unwind),
+            [(true, false, false); 3]
+        );
     }
 }
 

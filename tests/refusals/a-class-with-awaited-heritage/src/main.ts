@@ -1,5 +1,5 @@
-// expect: NTS1001 a top-level `await` is not supported by this lowering yet
-// Control: remove `await`. The named base needs no evaluation.
+// expect: a class heritage expression without a fixed runtime base
+// Control: remove `await`. The named base needs no evaluation, and has a fixed identity.
 class Base {}
 
 export class Child extends (await Base) {}

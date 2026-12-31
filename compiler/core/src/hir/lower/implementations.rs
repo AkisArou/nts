@@ -18,6 +18,8 @@ pub(super) struct LoweringSnapshot<'a> {
     pub(super) error_copies: FxHashSet<super::TypeId>,
     implementations: ImplementationIndex,
     module_roots: OnceLock<super::module_exports::ModuleRoots>,
+    /// Which modules wait while they are evaluated, where any does.
+    async_modules: std::cell::OnceCell<Option<super::async_modules::Graph>>,
     /// Every node carrying a symbol, in snapshot order. Shared by probes and
     /// body builders so evolving declarations read only their own mentions.
     mentions: OnceLock<FxHashMap<SymbolId, Vec<NodeId>>>,
@@ -72,6 +74,7 @@ impl<'a> LoweringSnapshot<'a> {
             error_copies: FxHashSet::default(),
             implementations: ImplementationIndex::build(semantic),
             module_roots: OnceLock::new(),
+            async_modules: std::cell::OnceCell::new(),
             mentions: OnceLock::new(),
             written: OnceLock::new(),
             dictionary_members: OnceLock::new(),
@@ -93,6 +96,12 @@ impl<'a> LoweringSnapshot<'a> {
     pub(super) fn module_roots(&self) -> &super::module_exports::ModuleRoots {
         self.module_roots
             .get_or_init(|| super::module_exports::ModuleRoots::new(self.semantic))
+    }
+
+    pub(super) fn async_modules(&self) -> Option<&super::async_modules::Graph> {
+        self.async_modules
+            .get_or_init(|| super::async_modules::Graph::new(self))
+            .as_ref()
     }
 
     pub(super) fn implementation_of(&self, declaration: NodeId) -> NodeId {

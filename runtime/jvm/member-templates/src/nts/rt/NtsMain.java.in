@@ -14,7 +14,9 @@ package nts.rt;
  * <p>The exits match the C lane's: an uncaught throw already ends the process
  * from compiled code ({@link NtsRuntime#uncaught}, status 1); a refusal
  * prints its own line -- C's text for that helper -- and exits with C's status
- * for it (134, C's {@code abort()}, unless the helper exits); a clean run exits 0.
+ * for it (134, C's {@code abort()}, unless the helper exits); a clean run exits 0,
+ * and one that ends while a module still waits at a top-level {@code await} exits
+ * 13, as node does.
  *
  * <p><b>A program with no module evaluation runs nothing and exits 0</b>, as
  * C's launcher does for one: a module that only declares things, or one whose
@@ -25,6 +27,9 @@ package nts.rt;
  */
 public final class NtsMain {
     private NtsMain() {}
+
+    /** Set by the program's own initializer where a module of it can wait. */
+    public static boolean modulesWait;
 
     public static void main(String[] args) throws Exception {
         if (args.length != 1) {
@@ -38,6 +43,12 @@ public final class NtsMain {
                 return;
             }
             NtsEnv.drain(NtsEnv.current());
+            if (modulesWait
+                    && (Boolean) program.getMethod("@@MODULES_UNSETTLED@@").invoke(null)) {
+                System.out.flush();
+                System.err.flush();
+                System.exit(13);
+            }
         } catch (Throwable raised) {
             report(raised);
         }

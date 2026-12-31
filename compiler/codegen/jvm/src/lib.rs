@@ -4691,16 +4691,27 @@ fn class_initializer(
     pool: &mut Pool,
 ) -> Result<Option<nts_jvm_emitter::Body>, Diagnostic> {
     let (interesting, undefined) = globals_to_write(package, program);
+    let modules_wait = program
+        .funcs
+        .iter()
+        .any(|func| func.name == nts_core::hir::lower::MODULES_UNSETTLED);
     if interesting.is_empty()
         && undefined.is_empty()
         && singletons.is_empty()
         && erased.is_empty()
         && nts_core::hir::templates::objects(program).is_empty()
+        && !modules_wait
     {
         return Ok(None);
     }
     let mut code = Code::new(Vec::<VType>::new(), 0);
     let origin = program_origin(program);
+    if modules_wait {
+        // The launcher asks only a program that says so, so no other pays for
+        // the question (`NtsMain`).
+        code.const_int(&origin, pool, 1);
+        code.put_static(&origin, pool, "nts/rt/NtsMain", "modulesWait", "Z");
+    }
     initialize_templates(package, program, pool, &mut code)?;
     for (field, class) in singletons {
         code.new_object(&origin, pool, class);

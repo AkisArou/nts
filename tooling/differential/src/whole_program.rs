@@ -352,9 +352,12 @@ fn run_native(dir: &Utf8Path, check: &PreparedCheck, backend: Backend) -> Result
     };
     case_costs::child_result("program.attempt", &finished.output);
     match native_outcome(finished, marker) {
-        Native::Exited { stdout, code: 0 }
-            if matches!(marker, Marker::Harness(_))
-                && let Some(what) = super::leak(super::replies(&path).held) =>
+        // 13 is a top-level `await` nothing settled, at the harness's own end too.
+        Native::Exited {
+            stdout,
+            code: 0 | 13,
+        } if matches!(marker, Marker::Harness(_))
+            && let Some(what) = super::leak(super::replies(&path).held) =>
         {
             Ok(Native::Aborted { stdout, what })
         }

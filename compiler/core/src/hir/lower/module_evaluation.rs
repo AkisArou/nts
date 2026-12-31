@@ -214,9 +214,10 @@ type ModuleStatements = (
 #[must_use]
 pub(super) fn module_statements(
     snapshot: &LoweringSnapshot<'_>,
-    lazy: &[bool],
+    roles: &ModuleRoles,
     initialization: &initialization::Analysis,
 ) -> ModuleStatements {
+    let lazy = roles.by_import_only();
     let probe = FuncBuilder::probe(snapshot);
     let mut refusals = Vec::new();
 
@@ -271,12 +272,13 @@ pub(super) fn module_statements(
     // binding whose module has not run, which is checked here rather than
     // there because the check needs the order and the cycle set does not.
     let _ = cycles;
-    refusals.extend(dead_zone_reads(snapshot, &order));
+    refusals.extend(dead_zone_reads(snapshot, roles, &order));
 
-    // Concatenated in evaluation order rather than emitted per module: with
-    // top-level `await` refused, and a read across a cycle refused above, what
-    // a program can observe of module evaluation is the order of its
-    // statements -- and one function in that order says exactly that.
+    // Concatenated in evaluation order rather than emitted per module: with a
+    // read across a cycle refused above, what a program can observe of modules
+    // that evaluate in one turn is the order of their statements -- and one
+    // function in that order says exactly that. A module that waits leaves it
+    // for a function of its own (`async_modules`).
     let mut statements = Vec::new();
     let mut anchor = None;
     for at in order {
@@ -350,6 +352,16 @@ pub(crate) struct ModuleRoles {
 }
 
 impl ModuleRoles {
+    /// By module index: whether only an `import()` reaches it.
+    pub(super) fn by_import_only(&self) -> &[bool] {
+        &self.lazy
+    }
+
+    /// The modules an `import()` names, by index.
+    pub(super) fn imported(&self) -> impl Iterator<Item = usize> + '_ {
+        self.imports.iter().map(|&(_, module)| module)
+    }
+
     /// The modules `module#init` evaluates, by index: every module no
     /// `import()` alone reaches.
     pub(crate) fn at_startup(&self) -> impl Iterator<Item = usize> + '_ {
@@ -400,11 +412,11 @@ pub(super) struct LazyModule {
 }
 
 /// A lazy module's states, held in its [`LazyModule::state`] global.
-const EVALUATING: i128 = 1;
+pub(super) const EVALUATING: i128 = 1;
 
-const EVALUATED: i128 = 2;
+pub(super) const EVALUATED: i128 = 2;
 
-const FAILED: i128 = 3;
+pub(super) const FAILED: i128 = 3;
 
 /// The roles of every module: see [`ModuleRoles`].
 ///
@@ -429,7 +441,7 @@ pub(crate) fn module_roles(snapshot: &SemanticSnapshot, first_node: usize) -> Mo
     module_roles_from(snapshot, &ModuleRoots::new(snapshot), first_node)
 }
 
-fn module_roles_from(
+pub(super) fn module_roles_from(
     snapshot: &SemanticSnapshot,
     roots: &ModuleRoots,
     first_node: usize,
@@ -496,9 +508,11 @@ pub(super) fn module_evaluate_name(at: usize) -> String {
 /// Whether a function is module evaluation: `module#init`, or a lazy module's
 /// `#evaluate` ([`module_evaluate_name`]). The question a pass asks when it means
 /// "the code that writes module-scope bindings", which since dynamic `import()`
-/// is no longer one function.
+/// is no longer one function. A module that awaits runs its statements in the
+/// resumption its `#evaluate` was split into, each of them once as before.
 #[must_use]
 pub fn evaluates_module_scope(name: &str) -> bool {
+    let name = crate::hir::suspend::resumed_function(name).unwrap_or(name);
     name == MODULE_INIT
         || name
             .strip_prefix("module")
@@ -507,41 +521,55 @@ pub fn evaluates_module_scope(name: &str) -> bool {
 }
 
 /// The two globals of every lazy module, appended to the module scope: see
-/// [`LazyModule`]. At collection time, because every builder reads the scope and
+/// [`LazyModule`]; and those of the modules that wait, which are
+/// [`async_modules::Plan`](super::async_modules::Plan)'s. At collection time, because every builder reads the scope and
 /// a global has to exist before a function names it.
 pub(super) fn add_lazy_modules(snapshot: &LoweringSnapshot<'_>, module: &mut ModuleScope) {
     let probe = FuncBuilder::probe(snapshot);
     module.roles = module_roles_from(snapshot, snapshot.module_roots(), 0);
     module.evaluated = vec![None; snapshot.modules.len()];
-    for (at, lazy) in module.roles.lazy.iter().enumerate() {
-        if !*lazy {
+    let ModuleScope {
+        roles,
+        evaluated,
+        globals,
+        types,
+        waiting,
+        ..
+    } = module;
+    let mut global = |at: usize, name: String, ty: HirType, initial: f64| {
+        let index = u32::try_from(globals.len()).unwrap_or(u32::MAX);
+        globals.push(crate::hir::Global {
+            name,
+            ty: ty.clone(),
+            initial,
+            exported: false,
+            deferred: false,
+            origin: probe.origin(snapshot.modules[at].root),
+            written: None,
+            constant: false,
+        });
+        types.push(ty);
+        index
+    };
+    if let Some(graph) = snapshot.async_modules() {
+        let plan = super::async_modules::Plan::new(graph, snapshot, roles, &mut global);
+        *waiting = Some(std::rc::Rc::new(plan));
+    }
+    for (at, lazy) in roles.lazy.iter().enumerate() {
+        if !*lazy || waiting.as_ref().is_some_and(|plan| plan.runs_apart(at)) {
             continue;
         }
-        let origin = probe.origin(snapshot.modules[at].root);
-        let mut global = |name: String, ty: HirType| {
-            let index = u32::try_from(module.globals.len()).unwrap_or(u32::MAX);
-            module.globals.push(crate::hir::Global {
-                name,
-                ty: ty.clone(),
-                initial: 0.0,
-                exported: false,
-                deferred: false,
-                origin: origin.clone(),
-                written: None,
-                constant: false,
-            });
-            module.types.push(ty);
-            index
-        };
         let state = global(
+            at,
             format!("module{at}#state"),
             HirType::Int {
                 bits: 32,
                 signed: true,
             },
+            0.0,
         );
-        let error = global(format!("module{at}#error"), HirType::Erased);
-        module.evaluated[at] = Some(LazyModule { state, error });
+        let error = global(at, format!("module{at}#error"), HirType::Erased, 0.0);
+        evaluated[at] = Some(LazyModule { state, error });
     }
 }
 
@@ -694,6 +722,7 @@ fn refused_initializers(
         // lowering, which would have known, never ran. 26 files of the slice-1
         // `test/language` population sat behind that one missing expectation.
         //
+        probe.enter_module_of(*initializer);
         let result = match shared.module.variables.get(symbol) {
             Some(&global) => probe.lower_module_binding_initializer(*initializer, global),
             None => probe.lower_expression(*initializer),
@@ -721,9 +750,9 @@ pub(super) fn lower_module_initializer(
     // the program compiled, ran, and answered as though the line were not
     // there. Lowered *after* the declarations so that a closure it allocates
     // joins the worklist below rather than missing it.
-    let (initializer, deferred, refusals) = module_statements(
+    let (initializer, mut deferred, refusals) = module_statements(
         snapshot,
-        &shared.module.roles.lazy,
+        &shared.module.roles,
         &shared.naming.initialization,
     );
     #[cfg(debug_assertions)]
@@ -761,6 +790,7 @@ pub(super) fn lower_module_initializer(
         // statement reads and writes *globals*, never a local of the
         // initializer, because a module-scope binding is a global. A block
         // that declares its own local also consumes it.
+        take_what_waits(snapshot, shared, &mut statements, &mut deferred);
         let pending = drop_the_unlowerable(snapshot, shared, &mut statements, refused, lowered);
 
         let mut builder = shared.builder(
@@ -799,8 +829,8 @@ pub(super) fn lower_module_initializer(
         layout_collector.collect(&mut lowered.program, builder.layouts.into_layouts());
     }
 
-    // Each lazy module's evaluation, as a function of its own: see
-    // `FuncBuilder::lower_module_evaluate`. A refusal there is the module's, so
+    // Each lazy module's evaluation, and each waiting one's, as a function of
+    // its own: see `FuncBuilder::lower_module_evaluate`. A refusal there is the module's, so
     // it is recorded under the module's name and a call to it is refused by the
     // usual cascade rather than calling a function that is not there.
     for (at, mut statements) in deferred {
@@ -820,13 +850,49 @@ pub(super) fn lower_module_initializer(
                         module_evaluate_name(at),
                         diagnostic.message.clone(),
                     ));
-                // The lazy module's evaluation, lost whole.
+                // The module's evaluation, lost whole.
                 lowered.cut_module_evaluation(diagnostic);
             }
         }
         builder.harvest(wanted, &mut lowered.arrivals);
         layout_collector.collect(&mut lowered.program, builder.layouts.into_layouts());
     }
+    super::async_modules::evaluation::lower_functions(
+        layout_collector,
+        snapshot,
+        shared,
+        lowered,
+        wanted,
+    );
+}
+
+/// Move the statements of the modules that wait out of `module#init`'s, each
+/// module's to the function of its own it is evaluated by.
+fn take_what_waits(
+    snapshot: &LoweringSnapshot<'_>,
+    shared: &Shared,
+    statements: &mut Vec<NodeId>,
+    deferred: &mut Vec<(usize, Vec<NodeId>)>,
+) {
+    let (Some(plan), Some(graph)) = (&shared.module.waiting, snapshot.async_modules()) else {
+        return;
+    };
+    let probe = FuncBuilder::probe(snapshot);
+    let mut apart: Vec<(usize, Vec<NodeId>)> = plan
+        .at_startup()
+        .iter()
+        .map(|&at| (at, Vec::new()))
+        .collect();
+    statements.retain(|&statement| {
+        let module = graph.module_of(&probe, statement);
+        let own = apart.iter_mut().find(|(at, _)| Some(*at) == module);
+        let stays = own.is_none();
+        if let Some((_, own)) = own {
+            own.push(statement);
+        }
+        stays
+    });
+    deferred.append(&mut apart);
 }
 
 #[cfg(debug_assertions)]
@@ -885,6 +951,7 @@ fn drop_the_unlowerable(
             NO_FOREIGN.get_or_init(rustc_hash::FxHashMap::default),
             Copy::default(),
         );
+        probe.enter_module_of(*statement);
         let attempt = probe.lower_module_statement(*statement, refused);
         match attempt {
             Ok(()) => {
@@ -1084,6 +1151,7 @@ impl FuncBuilder<'_> {
     ) -> CutWrites {
         let mut probe = shared.builder(self.snapshot, self.foreign, Copy::default());
         probe.cut_probe = CutProbe::Collect;
+        probe.enter_module_of(statement);
         if let Err(error) = probe.lower_module_statement(statement, refused) {
             return probe.opaque_module_cut_writes(shared, lowered, statement, &error);
         }
@@ -1245,7 +1313,7 @@ impl FuncBuilder<'_> {
 
     /// Keep the bypass of a guarded source statement until its raising checks
     /// settle, and of a linked provider's constant until its readers are known. The incoming block still belongs to the previous statement.
-    fn lower_owned_module_statement(
+    pub(super) fn lower_owned_module_statement(
         &mut self,
         statement: NodeId,
         refused: &rustc_hash::FxHashSet<u32>,
@@ -1330,8 +1398,11 @@ impl FuncBuilder<'_> {
         }
     }
 
-    /// A lazy module's evaluation: `module{at}#evaluate`, answering whether it
-    /// succeeded.
+    /// A module's evaluation where it is a function of its own:
+    /// `module{at}#evaluate`, answering whether it succeeded, or the promise of
+    /// it where the module awaits.
+    ///
+    /// Of a lazy module nothing below which waits:
     ///
     /// ```text
     /// state != 0      -> answer state != FAILED      already run, or running (a cycle)
@@ -1340,6 +1411,9 @@ impl FuncBuilder<'_> {
     /// the statements, in a handler: a throw -> error = thrown, FAILED, false
     /// state = EVALUATED, true
     /// ```
+    ///
+    /// A module that waits is only its statements here: what it imports has
+    /// settled before it is called ([`super::async_modules`]).
     ///
     /// **An answer rather than a raise**, because its callers are made by this
     /// compiler -- `import()`'s job and another lazy module's `#evaluate` -- and a
@@ -1353,7 +1427,6 @@ impl FuncBuilder<'_> {
     /// raising copy of it exists, as `lower_try` carries one, and refused by name
     /// where none does -- an evaluation that ended the program on a throw node
     /// turns into a rejection would be a wrong answer, not a gap.
-    #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
     fn lower_module_evaluate(
         &mut self,
         at: usize,
@@ -1363,11 +1436,117 @@ impl FuncBuilder<'_> {
     ) -> Result<Func, Diagnostic> {
         let root = self.snapshot.modules[at].root;
         let origin = self.origin(root);
-        let Some(lazy) = self.module.evaluated.get(at).copied().flatten() else {
-            return Err(
-                self.unsupported(root, "a lazily evaluated module with no evaluation state")
-            );
+        let waiting = self.module.waiting.clone();
+        let waiting = waiting.as_deref().filter(|plan| plan.runs_apart(at));
+        let lazy = self.module.evaluated.get(at).copied().flatten();
+        // An error startup's own module ends with is the program's end, unless
+        // an `import()` names it: a call that cannot carry one ends the program
+        // itself, as it does in an `async` function.
+        let must_carry = waiting.is_none_or(|plan| !plan.at_startup().contains(&at));
+        self.carry_the_statements_throws(statements, pending, must_carry)?;
+        if let Some(plan) = waiting.filter(|plan| plan.awaits(at)) {
+            return self.lower_awaiting_module(plan, at, statements, refused, pending);
+        }
+        if waiting.is_none() {
+            let Some(lazy) = lazy else {
+                return Err(
+                    self.unsupported(root, "a lazily evaluated module with no evaluation state")
+                );
+            };
+            self.evaluate_once(at, lazy, &origin);
+        }
+
+        let entry = self.bindings.clone();
+        let frame = self.handled_statements(statements, refused, pending)?;
+        if !self.is_terminated() {
+            if let Some(lazy) = lazy {
+                self.set_module_state(lazy, EVALUATED, &origin);
+            }
+            let yes = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+            self.terminate(Terminator::Return(Some(yes)));
+        }
+        if let Some(caught) = frame.block {
+            let thrown = self.open_handler(caught, &frame, &entry, &origin);
+            self.switch_to(caught);
+            match (waiting, lazy) {
+                (Some(plan), _) => self.fail_waiting_module(plan, at, thrown, &origin),
+                (None, Some(lazy)) => self.fail_module_evaluation(lazy, thrown, &origin),
+                (None, None) => unreachable!("one of the two keeps this module's error"),
+            }
+        }
+        Ok(self.finish(
+            module_evaluate_name(at),
+            Vec::new(),
+            HirType::Bool,
+            origin,
+            false,
+        ))
+    }
+
+    /// A module's statements, with a handler: a `throw` in one -- or in a call
+    /// that can carry it, or a rejected `await` -- ends the evaluation with that
+    /// error, not the program.
+    pub(super) fn handled_statements(
+        &mut self,
+        statements: &[NodeId],
+        refused: &rustc_hash::FxHashSet<u32>,
+        pending: &FxHashMap<NodeId, StatementCut>,
+    ) -> Result<Handler, Diagnostic> {
+        self.exits.push(Exit::Handler(Handler::empty()));
+        let mut lowered = Ok(());
+        for statement in statements {
+            if self.is_terminated() {
+                break;
+            }
+            lowered = self.lower_owned_module_statement(*statement, refused, pending);
+            if lowered.is_err() {
+                break;
+            }
+        }
+        let Some(Exit::Handler(frame)) = self.exits.pop() else {
+            unreachable!("pushed immediately above")
         };
+        lowered.map(|()| frame)
+    }
+
+    /// Take the raising copy of every call in `statements` that has one, so its
+    /// throw ends the module's evaluation; and refuse a call that has none,
+    /// where `must_carry`.
+    fn carry_the_statements_throws(
+        &mut self,
+        statements: &[NodeId],
+        pending: &FxHashMap<NodeId, StatementCut>,
+        must_carry: bool,
+    ) -> Result<(), Diagnostic> {
+        self.catch.module_raising_sites.extend(
+            pending
+                .values()
+                .flat_map(|cut| cut.raising_sites.iter().copied()),
+        );
+        if must_carry {
+            let mut handled = Vec::new();
+            for statement in statements {
+                if let Some((call, why)) = self.call_within(*statement, &mut handled) {
+                    return Err(self.unsupported(
+                        call,
+                        &format!(
+                            "a call in a dynamically imported module's evaluation whose `throw` would not reach the \
+                             rejection: {why}"
+                        ),
+                    ));
+                }
+            }
+            self.raising_calls.extend(handled);
+        } else {
+            self.carry_the_throws_of(statements);
+        }
+        self.catch.module_raising_sites.clear();
+        Ok(())
+    }
+
+    /// The head of a lazy module's `#evaluate`: answer at once where it has run,
+    /// and evaluate its lazy static imports first where it has not.
+    fn evaluate_once(&mut self, at: usize, lazy: LazyModule, origin: &Origin) {
         let int = HirType::Int {
             bits: 32,
             signed: true,
@@ -1377,49 +1556,17 @@ impl FuncBuilder<'_> {
         };
         let state = self.push(OpKind::GlobalGet(lazy.state), int.clone(), origin.clone());
         let zero = constant(self, 0);
-        let fresh = self.push(
-            OpKind::Binary {
-                op: BinOp::Eq,
-                lhs: state,
-                rhs: zero,
-            },
-            HirType::Bool,
-            origin.clone(),
-        );
-        let run = self.new_block();
-        let settled = self.new_block();
-        self.terminate(Terminator::Branch {
-            cond: fresh,
-            then_target: run,
-            then_args: Vec::new(),
-            else_target: settled,
-            else_args: Vec::new(),
-        });
+        let fresh = self.compare(BinOp::Eq, state, zero, origin);
+        let (run, settled) = self.split_on(fresh);
         self.switch_to(settled);
         let failed = constant(self, FAILED);
-        let succeeded = self.push(
-            OpKind::Binary {
-                op: BinOp::Ne,
-                lhs: state,
-                rhs: failed,
-            },
-            HirType::Bool,
-            origin.clone(),
-        );
+        let succeeded = self.compare(BinOp::Ne, state, failed, origin);
         self.terminate(Terminator::Return(Some(succeeded)));
 
         self.switch_to(run);
-        let evaluating = constant(self, EVALUATING);
-        self.push(
-            OpKind::GlobalSet {
-                global: lazy.state,
-                value: evaluating,
-            },
-            HirType::Void,
-            origin.clone(),
-        );
-        // Its lazy static imports first, in the order it writes them -- which is
-        // the order `evaluation_order` gives an eager module's.
+        self.set_module_state(lazy, EVALUATING, origin);
+        // In the order it writes them -- which is the order `evaluation_order`
+        // gives an eager module's.
         let imports: Vec<usize> = self.snapshot.modules[at]
             .imports
             .iter()
@@ -1439,91 +1586,35 @@ impl FuncBuilder<'_> {
                 HirType::Bool,
                 origin.clone(),
             );
-            let next = self.new_block();
-            let inherited = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: ok,
-                then_target: next,
-                then_args: Vec::new(),
-                else_target: inherited,
-                else_args: Vec::new(),
-            });
+            let (next, inherited) = self.split_on(ok);
             self.switch_to(inherited);
             let thrown = self.push(
                 OpKind::GlobalGet(depended.error),
                 HirType::Erased,
                 origin.clone(),
             );
-            self.fail_module_evaluation(lazy, thrown, &origin);
+            self.fail_module_evaluation(lazy, thrown, origin);
             self.switch_to(next);
         }
+    }
 
-        // The statements, with a handler: a `throw` in one -- or in a call that
-        // can carry it -- ends the evaluation with that error, not the program.
-        self.catch.module_raising_sites.extend(
-            pending
-                .values()
-                .flat_map(|cut| cut.raising_sites.iter().copied()),
+    fn set_module_state(&mut self, lazy: LazyModule, state: i128, origin: &Origin) {
+        let value = self.push(
+            OpKind::ConstInt(state),
+            HirType::Int {
+                bits: 32,
+                signed: true,
+            },
+            origin.clone(),
         );
-        let mut handled = Vec::new();
-        for statement in statements {
-            if let Some((call, why)) = self.call_within(*statement, &mut handled) {
-                return Err(self.unsupported(
-                    call,
-                    &format!(
-                        "a call in a dynamically imported module's evaluation whose `throw` would not reach the \
-                         rejection: {why}"
-                    ),
-                ));
-            }
-        }
-        self.catch.module_raising_sites.clear();
-        self.raising_calls.extend(handled);
-        let entry = self.bindings.clone();
-        self.exits.push(Exit::Handler(Handler {
-            block: None,
-            edges: Vec::new(),
-            rejections: Vec::new(),
-        }));
-        let mut lowered = Ok(());
-        for statement in statements {
-            if self.is_terminated() {
-                break;
-            }
-            lowered = self.lower_owned_module_statement(*statement, refused, pending);
-            if lowered.is_err() {
-                break;
-            }
-        }
-        let Some(Exit::Handler(frame)) = self.exits.pop() else {
-            unreachable!("pushed immediately above")
-        };
-        lowered?;
-        if !self.is_terminated() {
-            let done = constant(self, EVALUATED);
-            self.push(
-                OpKind::GlobalSet {
-                    global: lazy.state,
-                    value: done,
-                },
-                HirType::Void,
-                origin.clone(),
-            );
-            let yes = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
-            self.terminate(Terminator::Return(Some(yes)));
-        }
-        if let Some(caught) = frame.block {
-            let thrown = self.open_handler(caught, &frame, &entry, &origin);
-            self.switch_to(caught);
-            self.fail_module_evaluation(lazy, thrown, &origin);
-        }
-        Ok(self.finish(
-            module_evaluate_name(at),
-            Vec::new(),
-            HirType::Bool,
-            origin,
-            false,
-        ))
+        self.push(
+            OpKind::GlobalSet {
+                global: lazy.state,
+                value,
+            },
+            HirType::Void,
+            origin.clone(),
+        );
     }
 
     /// Record a lazy module's evaluation as failed with `thrown`, and answer
@@ -1537,22 +1628,7 @@ impl FuncBuilder<'_> {
             HirType::Void,
             origin.clone(),
         );
-        let failed = self.push(
-            OpKind::ConstInt(FAILED),
-            HirType::Int {
-                bits: 32,
-                signed: true,
-            },
-            origin.clone(),
-        );
-        self.push(
-            OpKind::GlobalSet {
-                global: lazy.state,
-                value: failed,
-            },
-            HirType::Void,
-            origin.clone(),
-        );
+        self.set_module_state(lazy, FAILED, origin);
         let no = self.push(OpKind::ConstBool(false), HirType::Bool, origin.clone());
         self.terminate(Terminator::Return(Some(no)));
     }
@@ -1565,8 +1641,20 @@ impl FuncBuilder<'_> {
         pending: &FxHashMap<NodeId, StatementCut>,
     ) -> Result<Func, Diagnostic> {
         let origin = self.origin(file);
-        for statement in statements {
+        let waiting = self.module.waiting.clone();
+        let starts = match (&waiting, self.snapshot.async_modules()) {
+            (Some(plan), Some(graph)) => plan.starts(graph, self, statements),
+            _ => Vec::new(),
+        };
+        let mut starts = starts.into_iter().peekable();
+        for (index, statement) in statements.iter().enumerate() {
+            while let Some((_, at)) = starts.next_if(|(before, _)| *before == index) {
+                self.start_module(at, &origin);
+            }
             self.lower_owned_module_statement(*statement, refused, pending)?;
+        }
+        for (_, at) in starts {
+            self.start_module(at, &origin);
         }
         self.terminate(Terminator::Return(None));
         Ok(self.finish(

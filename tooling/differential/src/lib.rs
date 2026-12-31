@@ -1834,7 +1834,69 @@ const HARNESS_PRELUDE: &str = concat!(
          }\n\n"
 );
 
-fn native_harness(testable: &[Testable], initializes: bool, teardown: Option<&str>) -> String {
+/// What a program's module evaluation asks of the harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModuleStart {
+    /// No top-level statement: no initializer is emitted.
+    Nothing,
+    /// `module#init` evaluates every module before it returns.
+    Evaluates,
+    /// A module waits at a top-level `await`, so evaluation ends in a later turn
+    /// of the loop, or never (`hir::lower::MODULES_UNSETTLED`).
+    Waits,
+}
+
+impl ModuleStart {
+    fn of(program: &hir::Program) -> Self {
+        let holds = |name: &str| program.funcs.iter().any(|func| func.name == name);
+        if holds(hir::lower::MODULES_UNSETTLED) {
+            Self::Waits
+        } else if holds(hir::lower::MODULE_INIT) {
+            Self::Evaluates
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
+/// Evaluate the module as node's `await import()` does, and run a whole program
+/// to its end.
+fn start_module(main: &mut String, start: ModuleStart, whole: bool) {
+    if start != ModuleStart::Nothing {
+        // Before any case, and before the first checkpoint: module evaluation
+        // is itself a job, so what it queues is drained after it rather than
+        // interleaved with it. Node's `await import()` does the same thing on
+        // the other side, which is what makes the two comparable.
+        main.push_str(
+            "    void module__init(void);\n\
+             \x20   module__init();\n\
+             \x20   /* Module evaluation is itself a job, so what it queued is\n\
+             \x20    * drained here rather than interleaved with the first\n\
+             \x20    * case. */\n\
+             \x20   nts_enter();\n\
+             \x20   nts_leave();\n",
+        );
+    }
+    // A whole program (`whole_program`): no case follows, and the program
+    // ends as the shipped `main` ends it, once nothing is runnable and no
+    // timer is pending. Virtual time reaches each deadline in order; the
+    // compiled-call allowance bounds a loop that never falls quiet.
+    // Modules that wait need the loop too, before the first case reads what
+    // they declare: node's driver calls it once its `await import()` settles.
+    let waits = start == ModuleStart::Waits;
+    if whole || waits {
+        main.push_str("    nts_test_host_run(UINT32_MAX);\n");
+    }
+    if waits {
+        // Node's status for a top-level `await` nothing settled, as the shipped
+        // `main` answers it.
+        main.push_str(
+            "    bool module__unsettled(void);\n    int nts_check_status = module__unsettled() ? 13 : 0;\n",
+        );
+    }
+}
+
+fn native_harness(testable: &[Testable], start: ModuleStart, teardown: Option<&str>) -> String {
     let mut main = String::from(HARNESS_PRELUDE);
     main.push_str(call_activity::NATIVE);
     for one in testable {
@@ -1884,28 +1946,7 @@ fn native_harness(testable: &[Testable], initializes: bool, teardown: Option<&st
          \x20   nts_command_line_capture(1, argv);\n\
          \x20   nts_test_host_install();\n",
     );
-    if initializes {
-        // Before any case, and before the first checkpoint: module evaluation
-        // is itself a job, so what it queues is drained after it rather than
-        // interleaved with it. Node's `await import()` does the same thing on
-        // the other side, which is what makes the two comparable.
-        main.push_str(
-            "    void module__init(void);\n\
-             \x20   module__init();\n\
-             \x20   /* Module evaluation is itself a job, so what it queued is\n\
-             \x20    * drained here rather than interleaved with the first\n\
-             \x20    * case. */\n\
-             \x20   nts_enter();\n\
-             \x20   nts_leave();\n",
-        );
-    }
-    // A whole program (`whole_program`): no case follows, and the program
-    // ends as the shipped `main` ends it, once nothing is runnable and no
-    // timer is pending. Virtual time reaches each deadline in order; the
-    // compiled-call allowance bounds a loop that never falls quiet.
-    if testable.is_empty() {
-        main.push_str("    nts_test_host_run(UINT32_MAX);\n");
-    }
+    start_module(&mut main, start, testable.is_empty());
     for (one, at, tuple) in interleaved(testable) {
         {
             // A string argument is *made* here, so it is this driver's to give
@@ -1966,8 +2007,13 @@ fn native_harness(testable: &[Testable], initializes: bool, teardown: Option<&st
     // the cycle collector has run. A surviving object still has an ownership
     // count that nobody gave back, even if it was leaked before the first case.
     main.push_str(
-        "    nts_collect_cycles();\n         \x20   fprintf(nts_check_out, \"meta nts-live-end %zu\\n\", nts_live_count() - nts_permanent_count());\n         #endif\n         \x20   /* The terminal marker: a run that stopped after three cases leaves\n         \x20    * three good lines and nothing else, which reads exactly like a\n         \x20    * short clean run unless the end is written down. */\n         \x20   fprintf(nts_check_out, \"done %ld\\n\", at_case + 1 - from);\n         \x20   fclose(nts_check_out);\n         \x20   if (!nts_check_activity_mark(\"done\", at_case + 1)) return 2;\n         \x20   return 0;\n}\n",
+        "    nts_collect_cycles();\n         \x20   fprintf(nts_check_out, \"meta nts-live-end %zu\\n\", nts_live_count() - nts_permanent_count());\n         #endif\n         \x20   /* The terminal marker: a run that stopped after three cases leaves\n         \x20    * three good lines and nothing else, which reads exactly like a\n         \x20    * short clean run unless the end is written down. */\n         \x20   fprintf(nts_check_out, \"done %ld\\n\", at_case + 1 - from);\n         \x20   fclose(nts_check_out);\n         \x20   if (!nts_check_activity_mark(\"done\", at_case + 1)) return 2;\n",
     );
+    main.push_str(if start == ModuleStart::Waits {
+        "    return nts_check_status;\n}\n"
+    } else {
+        "    return 0;\n}\n"
+    });
     main
 }
 
@@ -2587,11 +2633,7 @@ fn build_native(
     // Module evaluation, which node does at `import` and this side has to be
     // told to do. Only when the program has one: a program with no top-level
     // statements emits no such function, and calling it would be a link error.
-    let initializes = program
-        .funcs
-        .iter()
-        .any(|func| func.name == hir::lower::MODULE_INIT);
-    let main = native_harness(testable, initializes, teardown);
+    let main = native_harness(testable, ModuleStart::of(program), teardown);
     let main_path = dir.join("check_main.c");
     std::fs::write(&main_path, main)?;
 

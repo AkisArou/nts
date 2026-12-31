@@ -79,6 +79,11 @@
       "key": "none"
     },
     {
+      "rust": "MODULES_UNSETTLED",
+      "stem": "modulesUnsettled",
+      "key": "none"
+    },
+    {
       "rust": "INTERFACE_HELD",
       "stem": "interface",
       "key": "none"

@@ -583,7 +583,17 @@ pub fn root_names<'p>(program: &'p Program, roots: Roots<'_>) -> Vec<&'p str> {
         .map(|class| class.emitted)
         .collect();
     let mut names: Vec<&str> = match roots {
-        Roots::Entry(names) | Roots::Declared(names) => program
+        // An executable's launcher also asks whether its modules settled, where
+        // one can wait (`lower::MODULES_UNSETTLED`).
+        Roots::Entry(names) => program
+            .funcs
+            .iter()
+            .filter(|func| {
+                names.contains(&func.name) || func.name == super::lower::MODULES_UNSETTLED
+            })
+            .map(|func| func.name.as_str())
+            .collect(),
+        Roots::Declared(names) => program
             .funcs
             .iter()
             .filter(|func| names.contains(&func.name))

@@ -17,6 +17,7 @@ pub const RESUME: &str = "¢nts$resume";
 pub const ERASED_CALL: &str = "¢nts$call";
 pub const RAISING_CALL: &str = "¢nts$callRaises";
 pub const MODULE_INIT: &str = "¢nts$moduleInit";
+pub const MODULES_UNSETTLED: &str = "¢nts$modulesUnsettled";
 pub const INTERFACE_HELD: &str = "¢nts$interface";
 pub const STORAGE_FIELD_PREFIX: &str = "¢nts$field$";
 
@@ -124,6 +125,7 @@ pub const SPECIMENS: &[&str] = &[
     "¢nts$call",
     "¢nts$callRaises",
     "¢nts$moduleInit",
+    "¢nts$modulesUnsettled",
     "¢nts$interface",
     "¢nts$field$sample$payload",
     "¢nts$field$sample$defined",
@@ -154,6 +156,7 @@ pub const JAVA_TOKENS: &[(&str, &str)] = &[
     ("@@ERASED_CALL@@", ERASED_CALL),
     ("@@RAISING_CALL@@", RAISING_CALL),
     ("@@MODULE_INIT@@", MODULE_INIT),
+    ("@@MODULES_UNSETTLED@@", MODULES_UNSETTLED),
     ("@@INTERFACE_HELD@@", INTERFACE_HELD),
     ("@@RAISING_PAIRS@@", RAISING_PAIRS),
     ("@@THROWN_MESSAGE@@", THROWN_MESSAGE),

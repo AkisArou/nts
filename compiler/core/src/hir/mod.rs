@@ -9945,6 +9945,43 @@ struct EarlyPreparation {
     narrowed: usize,
 }
 
+/// Refuse a module that waits while it is evaluated, in a product a host enters.
+///
+/// A library, a Node addon and a JVM class are loaded by a call that returns
+/// before such a module has finished, and nothing tells the caller when it has:
+/// an export called then would read bindings that do not exist yet. An
+/// executable has no caller.
+fn refuse_waiting_modules_in_a_library(lowered: &mut lower::Lowered) {
+    if lowered.program.entry_unwind != Some(EntryUnwind::Resuming) {
+        return;
+    }
+    let Some(awaited) = lowered
+        .program
+        .funcs
+        .iter()
+        .find(|func| func.name == lower::MODULES_UNSETTLED)
+        .map(|func| func.origin.location)
+    else {
+        return;
+    };
+    let why = "a top-level `await` in a library, a Node addon or a JVM class, whose caller has no \
+               way to know when the module has finished evaluating, is not supported; an \
+               executable (`--main`) waits for it";
+    lowered.cut_module_evaluation(nts_diagnostics::Diagnostic::error(
+        "NTS1001",
+        why.to_owned(),
+        awaited,
+    ));
+    lowered.program.uncompiled.push(Uncompiled::refused(
+        lower::MODULE_INIT.to_owned(),
+        why.to_owned(),
+    ));
+    lowered
+        .program
+        .funcs
+        .retain(|func| func.name != lower::MODULE_INIT && func.name != lower::MODULES_UNSETTLED);
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the passes in their order, one statement each: split, the order is no longer in one place"
@@ -9984,6 +10021,9 @@ fn prepare_early(
     lowered.program.callbacks_checkpoint = options.callbacks_checkpoint;
     lowered.program.foreign = foreign;
     stack_checks::prepare(&mut lowered.program, options.backend);
+    // After the stack checks, as every body `settle` drops: their call graph
+    // reads what each closure field was seen to hold.
+    refuse_waiting_modules_in_a_library(&mut lowered);
     // Before anything reads an element: a packed type's hole marks fold away
     // here, so nothing after sees them, and a holey type's reads take their
     // checks (`holes::settle`).

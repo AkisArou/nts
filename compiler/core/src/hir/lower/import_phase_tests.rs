@@ -93,7 +93,7 @@ fn only_a_source_phase_import_needs_source_loading() {
 
         let (eager, deferred, refusals) = super::module_statements(
             &snapshot,
-            &[false],
+            &super::module_evaluation::ModuleRoles::default(),
             &super::initialization::Analysis::default(),
         );
         assert_eq!(deferred, []);

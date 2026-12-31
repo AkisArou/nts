@@ -1167,8 +1167,12 @@ impl Summaries<'_, '_> {
     }
 
     /// Whether `statement` of `list` runs whenever the list does: nothing in it
-    /// or before it can return or suspend.
+    /// or before it can return or suspend. A module's own list has no caller to
+    /// return to: what comes after one of its statements runs after it.
     fn runs_with_its_list(&self, list: NodeId, statement: NodeId) -> bool {
+        if self.probe.kind_of(list) == Some(syntax::SOURCE_FILE) {
+            return true;
+        }
         let leaving = *self.leaving.borrow_mut().entry(list).or_insert_with(|| {
             self.probe
                 .children(list)
@@ -1391,6 +1395,25 @@ impl Summaries<'_, '_> {
         }
     }
 
+    fn declaration(&self, at: NodeId, into: &mut Vec<Event>) {
+        let Some(name) = self.probe.children(at).first().copied() else {
+            return;
+        };
+        // `var x;` assigns nothing: the name holds `undefined` until a
+        // store, after its declaration as before it. A `let` or `const`
+        // is ready at its declaration whatever it holds.
+        let declares_a_var = self
+            .probe
+            .node(name)
+            .symbol
+            .and_then(|symbol| self.bindings.get(&symbol.0))
+            .is_some_and(|binding| !binding.lexical);
+        let stores = self.initializer(at, into);
+        if stores || !declares_a_var {
+            self.pattern(name, stores.then_some(at), into);
+        }
+    }
+
     fn tree(&self, at: NodeId, into: &mut Vec<Event>) {
         let kind = self.probe.kind_of(at);
         if kind.is_some_and(syntax::is_type_node) {
@@ -1424,23 +1447,7 @@ impl Summaries<'_, '_> {
                 return;
             }
             Some(syntax::VARIABLE_DECLARATION) => {
-                let children = self.probe.children(at);
-                let Some(name) = children.first().copied() else {
-                    return;
-                };
-                // `var x;` assigns nothing: the name holds `undefined` until a
-                // store, after its declaration as before it. A `let` or `const`
-                // is ready at its declaration whatever it holds.
-                let declares_a_var = self
-                    .probe
-                    .node(name)
-                    .symbol
-                    .and_then(|symbol| self.bindings.get(&symbol.0))
-                    .is_some_and(|binding| !binding.lexical);
-                let stores = self.initializer(at, into);
-                if stores || !declares_a_var {
-                    self.pattern(name, stores.then_some(at), into);
-                }
+                self.declaration(at, into);
                 return;
             }
             Some(syntax::PARAMETER) => {
@@ -1473,6 +1480,16 @@ impl Summaries<'_, '_> {
         }
         for child in children_that_run(self.probe, at) {
             self.tree(child, into);
+        }
+        if suspends_the_module(self.probe, at, kind) {
+            // Other code runs before evaluation goes on: a timer, a reaction, a
+            // module waiting beside this one. It reaches any function this
+            // module has handed out, before the bindings further down exist.
+            into.push(Event::Call {
+                bodies: Vec::new(),
+                unknown: true,
+                certain: false,
+            });
         }
         if matches!(
             kind,
@@ -1586,6 +1603,14 @@ fn leaves_or_suspends(probe: &FuncBuilder, at: NodeId) -> bool {
         .any(|child| leaves_or_suspends(probe, child))
 }
 
+/// An `await` module evaluation itself stops at, or the first step of a
+/// `for await`.
+fn suspends_the_module(probe: &FuncBuilder, at: NodeId, kind: Option<u16>) -> bool {
+    let awaits = kind == Some(syntax::AWAIT_EXPRESSION)
+        || for_each_parts(probe, at).is_some_and(|(awaiting, _)| awaiting);
+    awaits && execution_owner(probe, at).is_none()
+}
+
 /// One traversal per module frontier, with cached bodies and bounded worklists.
 /// A frontier ends at each binding, including each element of a pattern.
 pub(super) fn analyze(
@@ -1637,6 +1662,15 @@ pub(super) fn analyze(
     analysis
 }
 
+/// Whether code outside `module`'s own evaluation can name its bindings while
+/// that is stopped at an `await`: its importers in a cycle do.
+fn seen_unfinished(probe: &FuncBuilder, module: usize) -> bool {
+    probe
+        .snapshot
+        .async_modules()
+        .is_some_and(|graph| graph.seen_unfinished(module))
+}
+
 fn evaluate_module(
     analysis: &mut Analysis,
     summaries: &mut Summaries<'_, '_>,
@@ -1673,6 +1707,7 @@ fn evaluate_module(
                         );
                     } else if startup_positions
                         .is_some_and(|positions| positions[module] < positions[declaring])
+                        || seen_unfinished(probe, declaring)
                     {
                         // A hoisted function is already callable, even if a
                         // binding its body uses has yet to initialize.
