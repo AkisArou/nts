@@ -55,6 +55,8 @@ does less than its source says.
 Any refusal fails `nts build`: a refused function, a cut top-level statement,
 a backend's own refusal, or a Node-API surface the bridge cannot publish. An
 entry that only explains a declaration nothing calls is not a refusal.
+A method of a module's helper object that nothing reaches is not compiled, so
+nothing in it is refused ([the rule](../language/boundaries.md#code-nothing-reaches)).
 `--partial` builds the program without the refused parts instead, for
 experiments: a `build-manifest.json` beside each target's artifacts records
 the build as partial and lists its refusals, and the summary line says

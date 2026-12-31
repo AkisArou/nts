@@ -242,6 +242,10 @@ fn lower_literal_members_at(
 ) {
     let instance = at.instance;
     for member in members_of(snapshot, foreign, literal) {
+        let site = (literal, member);
+        if super::unreached::note_member((snapshot, shared), foreign, lowered, site, instance) {
+            continue;
+        }
         let mut builder = shared.builder(snapshot, foreign, at.ordinary.clone());
         // **A literal's accessor gets a raising copy too**, and the omission showed up
         // as a cascade with no root: `Closure0#call@raises` blaming `Type1#set y@raises`
@@ -416,6 +420,7 @@ impl FuncBuilder<'_> {
         member: NodeId,
         instance: Option<TypeId>,
     ) -> Result<Func, Diagnostic> {
+        self.has_its_code(member)?;
         let is_static = is_static_member(self.snapshot, member);
         let class_name = self.class_name_for(class, instance, is_static)?;
 
@@ -683,6 +688,7 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn lower_function(&mut self, id: NodeId) -> Result<Func, Diagnostic> {
+        self.has_its_code(id)?;
         let children = self.children(id);
         if self.needs_parameter_entry(id) {
             self.parameter_entry = Some(id);

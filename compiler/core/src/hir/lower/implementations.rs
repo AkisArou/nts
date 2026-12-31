@@ -36,6 +36,8 @@ pub(super) struct LoweringSnapshot<'a> {
     /// The files the project names as its product, by `SourceFile::uri`; none
     /// where it names none.
     pub(super) entry_files: Vec<String>,
+    /// The declarations whose code nothing reaches (`unreached`).
+    pub(super) unreached: FxHashSet<NodeId>,
     /// JSON array writers whose storage class was settled to tagged slots.
     pub(super) json_array_writers: super::json::ArrayWriters,
 }
@@ -60,6 +62,7 @@ impl<'a> LoweringSnapshot<'a> {
             returned: std::cell::RefCell::default(),
             string_limit: crate::hir::string_limit::StringLimit::default(),
             entry_files: Vec::new(),
+            unreached: FxHashSet::default(),
             json_array_writers: super::json::ArrayWriters::default(),
         }
     }

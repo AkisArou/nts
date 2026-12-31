@@ -770,6 +770,7 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(info.node, reason));
         }
         let id = info.node;
+        self.has_its_code(id)?;
         let name = closure_body_name(index, info.reads_this);
         let receiver_ty = HirType::Managed(ManagedType::Object(closure_type(index)));
         let origin = self.origin(id);

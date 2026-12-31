@@ -1209,6 +1209,11 @@ pub fn lower_within(
     if !snapshot.source_builtin_calls.is_empty() {
         source_builtins::rebind_calls(rebound.get_or_insert_with(|| snapshot.clone()));
     }
+    // Before anything collects a closure, a copy or a name from it.
+    let cut = unreached::find(rebound.as_ref().unwrap_or(snapshot), entry);
+    if !cut.is_empty() {
+        unreached::remove(rebound.get_or_insert_with(|| snapshot.clone()), &cut);
+    }
     let snapshot = rebound.as_ref().unwrap_or(snapshot);
     // The instantiations generic bodies make of other generics, written into
     // the snapshot first, so every pass below meets them as the checker's
@@ -1224,6 +1229,7 @@ pub fn lower_within(
     indexed.rebound_static_calls = rebound_sites;
     indexed.string_limit = limit;
     indexed.entry_files = entry.to_vec();
+    indexed.unreached = cut;
     loop {
         let lowered = lower_indexed(&indexed, original_types, foreign);
         if !indexed.json_array_writers.observe(&lowered) {
@@ -1307,7 +1313,9 @@ fn lower_indexed(
             continue;
         }
 
-        if not_a_plain_function(node.kind, &closures, id) {
+        if not_a_plain_function(node.kind, &closures, id)
+            || unreached::note_function((snapshot, &shared), foreign, &mut lowered, id)
+        {
             continue;
         }
         // An `async` function is refused rather than lowered, and the reason it
@@ -2940,6 +2948,7 @@ mod typed_signatures;
 mod typeof_expression;
 mod unassigned_bindings;
 mod uniform_inputs;
+mod unreached;
 mod view_methods;
 mod virtual_returns;
 

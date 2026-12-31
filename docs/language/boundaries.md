@@ -27,6 +27,24 @@ what they leave out of a count.
   test.
 - **Changing one** is the user's decision ([Decisions](#decisions)).
 
+## Code nothing reaches
+
+A refusal is about code the program contains. A method or accessor of a
+**held** object literal that nothing reaches is not part of it: it is not
+compiled, and nothing in it is refused. A literal is held when a module-scope
+`const` or `var` with no type annotation is its only name, no entry module
+exports it, and every mention of the object is a read, a write of a data or accessor
+property, or a call, through a constant property name: `Helpers.name`, or
+`this.name` in one of its own functions. Every other mention, such as passing
+the object on, reaches all of its members. A function declaration only such
+members call goes with them.
+
+Evaluation is unchanged: computed keys and data properties still run. The
+members' names stay in the program's record, so a call that reached one after
+all stops by name.
+
+Every other function is compiled and reported whether or not something calls it.
+
 ## The object model
 
 Most of what nts refuses today follows from how an object is represented. Each
