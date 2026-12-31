@@ -330,6 +330,36 @@ fn a_generator_frame_is_its_own_kind_of_synthetic_type() {
     );
 }
 
+/// A step that tests for no raise dispatches at the ordinary selector, so the
+/// body behind it is the one whose escaping `throw` ends the program. A raising
+/// body there records the exception and returns, and the caller runs on. A
+/// closure's raising body is lowered before its ordinary one, which is how the
+/// first layout to claim the frame was the raising body's.
+#[test]
+fn the_ordinary_selector_of_a_frame_is_its_ordinary_body() {
+    let program = machine("a-throw-from-an-anonymous-generator");
+    let slot = program
+        .member_origins
+        .generator_resume
+        .expect("a program with generators numbers their resumption");
+    let ordinary: Vec<&str> = program
+        .layouts
+        .iter()
+        .filter(|layout| {
+            layout.types.iter().any(|ty| {
+                (hir::SYNTHETIC_GENERATOR_FRAMES..hir::SYNTHETIC_CLOSURES).contains(&ty.0)
+            })
+        })
+        .filter_map(|layout| layout.methods.get(&slot))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(ordinary.len(), 4, "one frame per generator: {ordinary:?}");
+    assert!(
+        ordinary.iter().all(|name| !name.contains("@raises")),
+        "a raising body behind the ordinary selector: {ordinary:?}",
+    );
+}
+
 /// One frame per walk survives the whole pipeline — and only one.
 ///
 /// The optimizer **inlines the generator's entry** into its caller, which is

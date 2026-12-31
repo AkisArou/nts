@@ -469,7 +469,15 @@ impl FuncBuilder<'_> {
             self.check_untracked_generator_step(at)?;
             return Ok(false);
         };
+        // A closure's raising body exists where the program's closures carry a
+        // raise; elsewhere a `throw` in one ends the program.
         let mut raises = false;
+        if self.iterators.an_anonymous_generator_makes(declared) {
+            raises = self.hierarchy.closures_carry && self.hierarchy.raising_call_slot.is_some();
+            if !raises {
+                self.check_untracked_generator_step(at)?;
+            }
+        }
         for target in targets {
             raises |= self.generator_body_raises(at, target.declaration, target.symbol)?;
         }

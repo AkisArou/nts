@@ -1543,6 +1543,7 @@ pub(super) fn calls_guarded_by_a_try(
                 || probe.data_view_property_can_raise(at)
                 || !probe.implicit_printer_callees(at).is_empty()
                 || !probe.implicit_iterator_callees(at).is_empty()
+                || probe.iterators.steps_an_anonymous_generator(at)
                 || probe.iterators.close_can_raise(at)
             {
                 guarded_a_call = true;

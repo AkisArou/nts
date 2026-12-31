@@ -383,6 +383,8 @@ pub(super) fn transform_with_sites(
     let mut refusals = Vec::new();
     let mut added: Vec<Func> = Vec::new();
     let mut layouts: Vec<Layout> = Vec::new();
+    // The frames only a raising body has claimed so far.
+    let mut raising_frames: rustc_hash::FxHashSet<TypeId> = rustc_hash::FxHashSet::default();
     let mut dropped: Vec<usize> = Vec::new();
     // Read before any function is rewritten: a variant is a copy of a body
     // that never suspends, which no rewrite below touches.
@@ -432,6 +434,7 @@ pub(super) fn transform_with_sites(
                         frame: frame.clone(),
                     });
                 }
+                let raises = program.funcs[index].raises;
                 program.funcs[index] = entry;
                 added.push(resume);
                 // **One type id, one layout.** A raising copy of a generator is a second *body*
@@ -457,16 +460,31 @@ pub(super) fn transform_with_sites(
                 // answer from (`new B() instanceof A` answering `true`).
                 //
                 // Both copies of a synchronous body use the same suspension
-                // points and spills. The first layout contributes the name
-                // and ordinary selector. Once split, fill_raising_resumptions
-                // adds any requested raising selector.
+                // points and spills. The original's layout contributes the
+                // name and ordinary selector: a step that tests for no raise
+                // dispatches there, and a raising body behind it would record the
+                // throw and let its caller run on. Once split,
+                // fill_raising_resumptions adds any requested raising selector.
                 //
                 // Keyed on the id rather than on the name's suffix, because that is the
-                // invariant being kept; `function_copies` puts the plain copy first, so the
-                // layout that wins is the original's and the choice is deterministic.
+                // invariant being kept. `function_copies` puts the plain copy first and
+                // the closures' copies come the other way round, so the original's
+                // replaces a raising body's.
                 let claimed =
                     |existing: &Layout| existing.types.iter().any(|ty| layout.types.contains(ty));
-                if !layouts.iter().any(claimed) && !program.layouts.iter().any(claimed) {
+                if let Some(first) = layouts.iter().position(claimed) {
+                    if !raises
+                        && layouts[first]
+                            .types
+                            .iter()
+                            .any(|ty| raising_frames.remove(ty))
+                    {
+                        layouts[first] = layout;
+                    }
+                } else if !program.layouts.iter().any(claimed) {
+                    if raises {
+                        raising_frames.extend(layout.types.iter().copied());
+                    }
                     layouts.push(layout);
                 }
             }

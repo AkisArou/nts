@@ -1264,6 +1264,44 @@ impl FuncBuilder<'_> {
                 && steps_an_arrival(self, pattern))
     }
 
+    /// Bind an array pattern whose source is walked rather than read by
+    /// position. Answers whether it did: an array and a tuple are not, and
+    /// `generator` says the source is a generator's own type.
+    fn bind_by_stepping(
+        &mut self,
+        pattern: NodeId,
+        value: ValueId,
+        scope: PatternScope,
+        generator: bool,
+    ) -> Result<bool, Diagnostic> {
+        // **An array pattern that names nothing over a value that is never iterable
+        // throws**, where no element read would. See
+        // [`Self::get_iterator_of_a_nameless_pattern`].
+        if self.get_iterator_of_a_nameless_pattern(pattern, value, scope)? {
+            return Ok(true);
+        }
+        // **Elisions over an erased value step whatever arrived** -- nothing for an array,
+        // once per hole for a generator. See [`Self::step_what_arrived`].
+        if self.values[value.0 as usize].ty == HirType::Erased
+            && elision_patterns::elisions_only(self, pattern)
+        {
+            self.step_what_arrived(pattern, value, scope)?;
+            return Ok(true);
+        }
+        if self.steps_its_source(pattern, value) {
+            self.step_an_arrival(pattern, value, Into::Names(scope))?;
+            return Ok(true);
+        }
+        // **An array pattern over a generator is a step per element**, elisions included,
+        // because a hole still asks the iterator for one. See
+        // [`Self::bind_array_pattern_by_stepping`] -- including why an *array* source does not
+        // come here.
+        if generator {
+            self.bind_array_pattern_by_stepping(pattern, value, scope)?;
+        }
+        Ok(generator)
+    }
+
     fn bind_pattern_from(
         &mut self,
         pattern: NodeId,
@@ -1296,29 +1334,8 @@ impl FuncBuilder<'_> {
             }
             None => value,
         };
-        // **An array pattern that names nothing over a value that is never iterable
-        // throws**, where no element read would. See
-        // [`Self::get_iterator_of_a_nameless_pattern`].
-        if !object && self.get_iterator_of_a_nameless_pattern(pattern, value, scope)? {
+        if !object && self.bind_by_stepping(pattern, value, scope, steps)? {
             return Ok(());
-        }
-        // **Elisions over an erased value step whatever arrived** -- nothing for an array,
-        // once per hole for a generator. See [`Self::step_what_arrived`].
-        if !object
-            && self.values[value.0 as usize].ty == HirType::Erased
-            && elision_patterns::elisions_only(self, pattern)
-        {
-            return self.step_what_arrived(pattern, value, scope);
-        }
-        if !object && self.steps_its_source(pattern, value) {
-            return self.step_an_arrival(pattern, value, Into::Names(scope));
-        }
-        // **An array pattern over a generator is a step per element**, elisions included,
-        // because a hole still asks the iterator for one. See
-        // [`Self::bind_array_pattern_by_stepping`] -- including why an *array* source does not
-        // come here.
-        if steps {
-            return self.bind_array_pattern_by_stepping(pattern, value, scope);
         }
         for (position, element) in self.children(pattern).into_iter().enumerate() {
             if self.kind_of(element) != Some(syntax::BINDING_ELEMENT) {

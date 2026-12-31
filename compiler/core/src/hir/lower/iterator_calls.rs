@@ -110,6 +110,11 @@ struct Site {
 #[derive(Default)]
 struct GeneratorFamily {
     named: Vec<Target>,
+    /// The `function*` expressions that make one: closures, which no symbol
+    /// names. Their raising bodies are built with every other closure's.
+    anonymous: Vec<NodeId>,
+    /// Whether another body no symbol names makes one, a member under a
+    /// computed key.
     has_untracked_body: bool,
 }
 
@@ -229,11 +234,12 @@ impl Plan {
                 continue;
             }
             let family = self.generator_families.entry(ty).or_default();
-            if probe.kind_of(declaration) != Some(syntax::FUNCTION_EXPRESSION)
-                && let Some(symbol) = probe
-                    .name_node(declaration)
-                    .and_then(|name| probe.node(name).symbol)
-                    .map(|symbol| symbol.0)
+            if probe.kind_of(declaration) == Some(syntax::FUNCTION_EXPRESSION) {
+                family.anonymous.push(declaration);
+            } else if let Some(symbol) = probe
+                .name_node(declaration)
+                .and_then(|name| probe.node(name).symbol)
+                .map(|symbol| symbol.0)
             {
                 family.named.push(Target {
                     declaration,
@@ -283,12 +289,13 @@ impl Plan {
         let Some(targets) = self.generator_targets(ty) else {
             return true;
         };
-        if targets.iter().any(|target| {
-            super::generator_iteration::generator_close_runs_code(
-                probe.snapshot,
-                target.declaration,
-            )
-        }) {
+        let anonymous = &self.generator_families[&ty].anonymous;
+        if targets
+            .iter()
+            .map(|target| target.declaration)
+            .chain(anonymous.iter().copied())
+            .any(|body| super::generator_iteration::generator_close_runs_code(probe.snapshot, body))
+        {
             self.generator_close_guards.insert(at);
         }
         // A generator constructor written here already has a source call edge
@@ -323,6 +330,29 @@ impl Plan {
     pub(super) fn generator_targets(&self, ty: TypeId) -> Option<&[Target]> {
         let family = self.generator_families.get(&ty)?;
         (!family.has_untracked_body).then_some(family.named.as_slice())
+    }
+
+    /// Whether a `function*` expression makes a generator of this type.
+    pub(super) fn an_anonymous_generator_makes(&self, ty: TypeId) -> bool {
+        self.generator_families
+            .get(&ty)
+            .is_some_and(|family| !family.anonymous.is_empty())
+    }
+
+    /// Whether the step at `at` may resume a `function*` expression's body.
+    pub(super) fn steps_an_anonymous_generator(&self, at: NodeId) -> bool {
+        if self.arrivals.contains(&at) {
+            return self
+                .generator_families
+                .values()
+                .any(|family| !family.anonymous.is_empty());
+        }
+        let family = match self.generator_requests.get(&at) {
+            Some((_, Some(_))) => None,
+            Some((ty, None)) => Some(ty),
+            None => self.generator_steps.get(&at),
+        };
+        family.is_some_and(|ty| self.an_anonymous_generator_makes(*ty))
     }
 
     fn generator_targets_at(&self, at: NodeId) -> impl Iterator<Item = &Target> {
@@ -462,10 +492,9 @@ impl Plan {
             .chain(self.generator_targets_at(at))
             .map(|target| Reached::Body(target.symbol))
             .chain(
-                self.sites
-                    .get(&at)
-                    .is_some_and(|site| site.unknown)
-                    .then_some(Reached::Elsewhere),
+                (self.sites.get(&at).is_some_and(|site| site.unknown)
+                    || self.steps_an_anonymous_generator(at))
+                .then_some(Reached::Elsewhere),
             )
     }
 

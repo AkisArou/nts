@@ -232,9 +232,11 @@ struct StructuralPlanner<'a, 's> {
 pub(super) fn structural_instantiations(
     snapshot: &LoweringSnapshot<'_>,
     hierarchy: &Hierarchy,
+    stepped_parameters: std::rc::Rc<rustc_hash::FxHashSet<NodeId>>,
 ) -> Structural {
     let mut probe = FuncBuilder::probe(snapshot);
     probe.hierarchy = hierarchy;
+    probe.stepped_parameters = stepped_parameters;
 
     // Every call in the program, in the original's context: an argument's type
     // is what the checker says it is.
