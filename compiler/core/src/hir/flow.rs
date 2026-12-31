@@ -2351,6 +2351,14 @@ fn transfer_op(
         // the index is proven inside the string it is just the range, which
         // is what lets a scan by code unit stay in integers.
         OpKind::StringUnitAt { checked, .. } => Facts::new(0.0, 65535.0, true, *checked, false),
+        // A position among the names, or -1.
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a program's names are far fewer"
+        )]
+        OpKind::KeyIndex { names, .. } => {
+            Facts::new(-1.0, names.names().len() as f64 - 1.0, true, false, false)
+        }
         OpKind::Length(array) => {
             // `I32_MAX`, and the runtime enforces it: `nts_array_allocate`
             // refuses a length past 2^31 - 1 with a message and an abort, the
@@ -2796,6 +2804,7 @@ pub(super) fn runs_elsewhere(kind: &OpKind) -> bool {
             | OpKind::ArrayGet { .. }
             | OpKind::ArraySet { .. }
             | OpKind::StringUnitAt { .. }
+            | OpKind::KeyIndex { .. }
             | OpKind::GlobalGet(_)
             | OpKind::GlobalSet { .. }
             | OpKind::ObjectNew { .. }

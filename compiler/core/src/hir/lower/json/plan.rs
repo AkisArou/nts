@@ -375,6 +375,7 @@ impl FuncBuilder<'_> {
                 TypeKind::TypeParameter { .. }
                     | TypeKind::Conditional { .. }
                     | TypeKind::IndexedAccess { .. }
+                    | TypeKind::KeyOf(_)
             )
         )
     }

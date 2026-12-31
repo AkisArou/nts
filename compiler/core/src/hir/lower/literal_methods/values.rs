@@ -90,7 +90,7 @@ fn legacy_faces(
             continue;
         };
         let access = NodeId(at);
-        let Some((receiver, member)) = probe.member_access_key(access) else {
+        let Some((receiver, members)) = probe.member_access_keys(access) else {
             continue;
         };
         // Assigning the field does not extract the old closure's identity.
@@ -101,8 +101,11 @@ fn legacy_faces(
             continue;
         };
         if !faces.contains(&face)
-            || !super::interfaces::property(probe.snapshot, face, &member)
-                .is_some_and(|property| property.kind == nts_semantic_schema::MemberKind::Method)
+            || !members.iter().any(|member| {
+                super::interfaces::property(probe.snapshot, face, member).is_some_and(|property| {
+                    property.kind == nts_semantic_schema::MemberKind::Method
+                })
+            })
         {
             continue;
         }

@@ -50,6 +50,7 @@ mod fuse;
 pub mod generated_members;
 mod guarded_members;
 pub mod hierarchy;
+mod key_names;
 mod literal_data;
 mod member_identity;
 mod member_pairs;
@@ -484,18 +485,16 @@ fn emit_program(
         &mut builder,
         &mut pool,
     );
-    let (matchers, regexp_unicode_data) = match regexp::emit(
-        package,
-        &program.regexps,
-        &regexp_matchers,
-        &program_origin(program),
-    ) {
+    let origin = program_origin(program);
+    let generated = regexp::emit(package, &program.regexps, &regexp_matchers, &origin)
+        .and_then(|matchers| Ok((matchers, program.key_names.emit(package, &origin)?)));
+    let ((matchers, regexp_unicode_data), key_names) = match generated {
         Ok(output) => output,
         Err(error) => {
             diagnostics.push(Diagnostic::error(
                 "NTS4004",
-                format!("a generated RegExp class could not be written: {error}"),
-                program_origin(program).location,
+                format!("a generated RegExp or key class could not be written: {error}"),
+                origin.location,
             ));
             return (
                 Emitted {
@@ -507,6 +506,7 @@ fn emit_program(
             );
         }
     };
+    published.extend(key_names);
     published.extend(matchers);
     published.extend(literal_classes);
     match member_pairs::attribute(program, published.classes(), &builder) {

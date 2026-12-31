@@ -15,6 +15,9 @@ mod inferred_implements;
 #[path = "interface_fields.rs"]
 mod interface_fields;
 
+#[path = "keyed_arms.rs"]
+mod keyed_arms;
+
 #[path = "interface_identities.rs"]
 mod interface_identities;
 

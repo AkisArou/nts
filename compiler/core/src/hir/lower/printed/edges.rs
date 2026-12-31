@@ -472,6 +472,7 @@ impl Plan {
                     | TypeKind::Literal(_)
                     | TypeKind::Tuple(_)
                     | TypeKind::Function(_)
+                    | TypeKind::KeyOf(_)
                     | TypeKind::TemplateLiteral { .. },
                 ) => {}
             }

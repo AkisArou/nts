@@ -833,6 +833,11 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn checked_expression_key(&self, expression: NodeId) -> Option<PropertyKey> {
+        if let Some(selected) = &self.selected
+            && selected.key == expression
+        {
+            return Some(PropertyKey::Name(selected.name.clone()));
+        }
         if let Some(ty) = self.snapshot.node_types.get(&expression)
             && matches!(
                 self.snapshot.types.get(ty.0 as usize)?.kind,
@@ -907,7 +912,7 @@ impl FuncBuilder<'_> {
     /// `o.twice`, `o["twice"]` -- and wrong for `o[k]`, where the node's text is
     /// the **variable** and the member is whatever its type says.
     /// [`Self::indexed_member_name`] answers that, and the read path has asked
-    /// it since `blockers/a-key-held-in-a-variable`. The call paths asked
+    /// it since `a-computed-index-is-not-a-member-name`. The call paths asked
     /// `literal_name` alone, so `m[key]()` looked for a method called `key`.
     ///
     /// Through the node's parent because a call path holds the *call*, and the

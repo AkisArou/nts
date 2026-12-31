@@ -969,17 +969,8 @@ impl FuncBuilder<'_> {
         {
             return true;
         }
-        if self.hierarchy.access_families.at(call).next().is_some() {
-            return self.hierarchy.access_families.at(call).all(|family| {
-                [false, true]
-                    .into_iter()
-                    .filter(|writes| !writes || family.writes.is_some())
-                    .all(|writes| {
-                        self.hierarchy
-                            .slots
-                            .contains_key(&(family.face, family.key(writes), true))
-                    })
-            });
+        if let Some(copied) = self.accessors_have_raising_copies(call) {
+            return copied;
         }
         if let Some(dispatch) = self.method_raising_at(call) {
             return matches!(
@@ -1017,6 +1008,43 @@ impl FuncBuilder<'_> {
         }
         let callees = raising_callees_of(self.snapshot, self, call);
         !callees.is_empty() && callees.iter().all(|at| self.raising.contains(at))
+    }
+
+    /// Whether every accessor `access` may run that can raise has a raising copy to
+    /// name, where a family or a key only the run knows chooses among them. `None`
+    /// for any other access and for a call.
+    fn accessors_have_raising_copies(&self, access: NodeId) -> Option<bool> {
+        // The one its member is of, while an arm of a keyed access is lowered.
+        let member = self.selected_at(access).map(|selected| &selected.name);
+        let mut families = self
+            .hierarchy
+            .access_families
+            .at(access)
+            .filter(|family| member.is_none_or(|member| family.key(false).key.is_name(member)))
+            .peekable();
+        // One that cannot raise has no copy, and none to name.
+        let mut keyed = self
+            .keyed_accessor_symbols(access)
+            .into_iter()
+            .filter(|symbol| self.throwing.contains(symbol))
+            .peekable();
+        if families.peek().is_none() && keyed.peek().is_none() {
+            return None;
+        }
+        Some(
+            families.all(|family| {
+                [false, true]
+                    .into_iter()
+                    .filter(|writes| !writes || family.writes.is_some())
+                    .all(|writes| {
+                        self.hierarchy
+                            .slots
+                            .contains_key(&(family.face, family.key(writes), true))
+                    })
+            }) && keyed
+                .flat_map(|symbol| self.accessor_declarations_of(symbol))
+                .all(|accessor| self.raising.contains(&accessor)),
+        )
     }
 
     /// The sentence a withheld raising slot refuses with, naming the member that withheld it.
@@ -1074,6 +1102,11 @@ impl FuncBuilder<'_> {
                 .access_families
                 .at(node)
                 .flat_map(access_families::Family::accessors)
+                .chain(
+                    self.keyed_accessor_symbols(node)
+                        .into_iter()
+                        .flat_map(|symbol| self.accessor_declarations_of(symbol)),
+                )
                 .collect();
         }
         self.accessed_accessor_symbols(node)
@@ -1102,14 +1135,18 @@ impl FuncBuilder<'_> {
         }
         if self.hierarchy.access_families.at(node).next().is_some() {
             let families = || self.hierarchy.access_families.at(node);
-            return families()
-                .flat_map(access_families::Family::accessors)
-                .next()
-                .map(|_| {
-                    families()
-                        .flat_map(access_families::Family::symbols)
-                        .collect()
-                });
+            let keyed = self.keyed_accessor_symbols(node);
+            let runs_one = !keyed.is_empty()
+                || families()
+                    .flat_map(access_families::Family::accessors)
+                    .next()
+                    .is_some();
+            return runs_one.then(|| {
+                families()
+                    .flat_map(access_families::Family::symbols)
+                    .chain(keyed)
+                    .collect()
+            });
         }
         let symbols = self.accessed_accessor_symbols(node);
         (!symbols.is_empty()).then_some(symbols)
@@ -1160,6 +1197,10 @@ impl FuncBuilder<'_> {
         {
             return symbols;
         }
+        let keyed = self.keyed_accessor_symbols(node);
+        if !keyed.is_empty() {
+            return keyed;
+        }
         if kind != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
             return Vec::new();
         }
@@ -1169,6 +1210,24 @@ impl FuncBuilder<'_> {
             .map(|symbol| symbol.0)
             .filter(|symbol| self.accessor_declarations_of(*symbol).next().is_some())
             .into_iter()
+            .collect()
+    }
+
+    /// The accessors `o[k]` may run, where the type of `k` lists names and only
+    /// the run knows which: every one of them.
+    pub(super) fn keyed_accessor_symbols(&self, node: NodeId) -> Vec<u32> {
+        if self.member_access_key(node).is_some() {
+            return Vec::new();
+        }
+        let Some((receiver, keys)) = self.member_access_keys(node) else {
+            return Vec::new();
+        };
+        let Some(ty) = self.snapshot.node_types.get(&receiver) else {
+            return Vec::new();
+        };
+        keys.iter()
+            .filter_map(|key| self.accessor_symbols_declared_on(*ty, key))
+            .flatten()
             .collect()
     }
 
@@ -1369,7 +1428,10 @@ impl FuncBuilder<'_> {
     }
 
     /// A symbol's `get` and `set` declarations, less an Objective-C binding's.
-    fn accessor_declarations_of(&self, symbol: u32) -> impl Iterator<Item = NodeId> + '_ {
+    pub(super) fn accessor_declarations_of(
+        &self,
+        symbol: u32,
+    ) -> impl Iterator<Item = NodeId> + '_ {
         self.snapshot
             .symbols
             .get(symbol as usize)

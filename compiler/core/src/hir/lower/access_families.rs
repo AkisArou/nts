@@ -823,6 +823,11 @@ impl FuncBuilder<'_> {
         let Read::Family(family) = read else {
             return false;
         };
+        // An arm of a keyed read is one member; the checker's type is every
+        // member's together, which narrows none of them.
+        if self.selected_at(at).is_some() {
+            return false;
+        }
         if !matches!(
             self.kind_of(at),
             Some(

@@ -65,6 +65,15 @@ pub fn fold(func: &mut Func, analysis: &Analysis) -> usize {
             continue;
         }
 
+        // The position of a constant key, which decides the branches made from it.
+        if let OpKind::KeyIndex { key, names } = &func.values[index].kind
+            && let OpKind::ConstString(text) = &func.values[key.0 as usize].kind
+        {
+            func.values[index].kind = OpKind::ConstInt(names.position(text));
+            folded += 1;
+            continue;
+        }
+
         let facts = analysis.get(id);
         if !exactly_one_value(facts) {
             continue;

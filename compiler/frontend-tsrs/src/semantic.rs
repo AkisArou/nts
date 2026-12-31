@@ -934,6 +934,8 @@ pub enum TypeKind {
     Object,
     Conditional,
     IndexedAccess,
+    /// `keyof T`, for a `T` whose members are not known yet.
+    KeyOf,
     Template,
     Substitution,
     NonPrimitive,
@@ -980,6 +982,7 @@ impl<'p> Type<'p> {
                 (TypeFlags::Intersection, TypeKind::Intersection),
                 (TypeFlags::Conditional, TypeKind::Conditional),
                 (TypeFlags::IndexedAccess, TypeKind::IndexedAccess),
+                (TypeFlags::Index, TypeKind::KeyOf),
                 (TypeFlags::TemplateLiteral, TypeKind::Template),
                 (TypeFlags::Substitution, TypeKind::Substitution),
                 (TypeFlags::NonPrimitive, TypeKind::NonPrimitive),

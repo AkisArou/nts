@@ -2604,6 +2604,33 @@ bool nts_string_eq_storage(const NtsString *a, const NtsString *b,
 int nts_string_cmp_storage(const NtsString *a, const NtsString *b,
                            uint32_t inline_operands);
 
+/* A closed list of property names, laid out so that a key's bytes are read once
+ * (`nts_codegen_common::key_names`). `slots` is an open-addressed table of the
+ * names stored one byte a unit: `head` and `tail` are the first and the last
+ * bytes `nts_key_bytes` reads, which with the length are the whole of a name of
+ * up to 16 units. A slot no name is in has a length no string has and the
+ * position -1. `names` is every name in order. */
+typedef struct NtsKeySlot {
+  const NtsString *name;
+  uint64_t head, tail;
+  uint32_t length;
+  int32_t position;
+} NtsKeySlot;
+
+typedef struct NtsKeyNames {
+  const NtsString *const *names;
+  const NtsKeySlot *slots;
+  uint64_t multiplier;
+  uint32_t count, shift;
+} NtsKeyNames;
+
+#define NTS_KEY_SLOT_EMPTY 0xffffffffu
+/* The longest list compared by address before anything of the key is read. */
+#define NTS_KEY_NAMES_FEW 4u
+
+/* Which of the names `key` is, or -1. */
+int32_t nts_key_index(const NtsString *key, const NtsKeyNames *names);
+
 /* Relational comparison, as `memcmp` reports it: negative, zero or positive.
  *
  * The four operators `<` `<=` `>` `>=` are this answer against zero, which is

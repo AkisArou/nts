@@ -4231,6 +4231,18 @@ fn render_op(index: usize, op: &nts_core::hir::Op) -> String {
         OpKind::IndexPresent { array, index: slot } => {
             format!("%{index} = index.present %{}[%{}] : {ty}", array.0, slot.0)
         }
+        OpKind::KeyIndex { key, names } => {
+            let names: Vec<_> = names
+                .names()
+                .iter()
+                .map(|name| format!("{name:?}"))
+                .collect();
+            format!(
+                "%{index} = key.index %{} in [{}] : {ty}",
+                key.0,
+                names.join(", ")
+            )
+        }
         OpKind::StringFragment { input, format } => {
             format!("%{index} = str.fragment {format:?} %{} : {ty}", input.0)
         }

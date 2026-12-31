@@ -306,6 +306,10 @@ impl<'p> Capture<'p, '_> {
                 },
                 None => unsupported(),
             },
+            N::KeyOf => match ty.keyed() {
+                Some(of) => TypeKind::KeyOf(self.reached_type(of, work)?),
+                None => unsupported(),
+            },
             N::Template => match ty.template() {
                 Some(template) => TypeKind::TemplateLiteral {
                     texts: template

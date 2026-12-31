@@ -724,11 +724,11 @@ impl FuncBuilder<'_> {
         // one called `x` -- so consulting the type there would be the same
         // mistake pointing the other way.
         //
-        // `blockers/a-key-held-in-a-variable` is the fixture, and its second
-        // control is this: a *single* literal type held in a variable, which
-        // refused where the literal written in source compiled. Under it sit
-        // `getHighWaterMark`, `ReadableState`, `Readable` and `Writable` -- 249
-        // failing test files in `stream`, 59 of them stopping at
+        // `tests/programs/a-computed-index-is-not-a-member-name` is the fixture:
+        // a *single* literal type held in a variable, which refused where the
+        // literal written in source compiled. Under it sit `getHighWaterMark`,
+        // `ReadableState`, `Readable` and `Writable` -- 249 failing test files in
+        // `stream`, 59 of them stopping at
         // `Readable is not a constructor`.
         let member_name = self
             .called_member_name(*member)

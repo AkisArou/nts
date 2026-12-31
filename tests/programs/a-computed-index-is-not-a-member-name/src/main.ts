@@ -84,7 +84,7 @@ export function byLiteralString(n: number): number {
  * the node's text and its type happen to agree. Here they do not: the text is
  * `namedKey` and the member is `named`.
  *
- * `blockers/a-key-held-in-a-variable` called this "the surprise": a single
+ * This was "the surprise" of the investigation: a single
  * literal held in a variable refused exactly as a two-member union did, and the
  * literal written at the site compiled. It is `stream`'s
  * `options[duplexKey]`.

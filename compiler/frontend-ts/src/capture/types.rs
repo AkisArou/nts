@@ -119,6 +119,7 @@ fn primitive(kind: native::TypeKind) -> Option<TypeKind> {
         | N::Object
         | N::Conditional
         | N::IndexedAccess
+        | N::KeyOf
         | N::Template
         | N::Substitution => return None,
     })

@@ -3708,6 +3708,7 @@ fn quiet(kind: &OpKind) -> bool {
         | OpKind::ArrayGet { .. }
         | OpKind::GlobalGet(_)
         | OpKind::StringUnitAt { .. }
+        | OpKind::KeyIndex { .. }
         | OpKind::StringFragment { .. } => true,
         // Concatenation allocates. Every other binary is arithmetic or a
         // comparison.

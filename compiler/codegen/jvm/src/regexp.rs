@@ -231,7 +231,7 @@ fn load_packed_ints(
     load_text(code, pool, origin, &text);
 }
 
-fn load_text(code: &mut Code, pool: &mut Pool, origin: &Origin, text: &JsText) {
+pub(crate) fn load_text(code: &mut Code, pool: &mut Pool, origin: &Origin, text: &JsText) {
     let limit = usize::from(u16::MAX);
     if Pool::string_text_length(text) <= limit {
         code.const_text(origin, pool, text);

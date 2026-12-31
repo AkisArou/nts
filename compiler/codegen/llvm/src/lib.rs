@@ -50,6 +50,7 @@ mod gobject;
 /// Product support declarations checked by the runtime-call constructor.
 pub use gobject::SUPPORT_SIGNATURES as GOBJECT_SUPPORT_SIGNATURES;
 mod indirect;
+mod key_names;
 mod literal_data;
 mod native;
 mod nested_indices;
@@ -1228,6 +1229,7 @@ fn literals(
         );
     }
     let templates = template_data(program, pool, &pool.templates(kept));
+    let key_names = key_names::data(pool, kept);
     let definitions = pool.definitions(kept);
     let first = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize;
     for (at, (index, text)) in definitions.iter().enumerate() {
@@ -1274,6 +1276,7 @@ fn literals(
         );
     }
     out.push_str(&templates);
+    out.push_str(&key_names);
 
     (out, definitions.len())
 }
@@ -4847,6 +4850,7 @@ fn unnamed_helpers(program: &Emission<'_>) -> Vec<&'static str> {
                 slots: nts_core::hir::Absent::Null,
                 ..
             } => &["nts_array_mark_null_slots"],
+            OpKind::KeyIndex { .. } => &["nts_key_index"],
             _ => continue,
         };
         for &name in names {
@@ -6105,6 +6109,9 @@ fn operation(
         OpKind::ConstHandle(bits) => format!("{out} = inttoptr i64 {bits} to ptr"),
         // The address of the static storage, which is what a string value is.
         OpKind::ConstString(text) => string_literal_address(pool, text, &out),
+        OpKind::KeyIndex { key, names } => {
+            key_names::lookup(func, platform, pool, (*key, names), &out)?
+        }
         OpKind::RegExpMatcher(matcher) => {
             let id = program.regexps.index(matcher);
             format!("{out} = getelementptr i8, ptr @__nts_regexp_{id}, i64 0")

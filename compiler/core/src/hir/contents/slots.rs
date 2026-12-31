@@ -902,6 +902,7 @@ fn effect(kind: &OpKind) -> Effect {
         | OpKind::Return(_)
         | OpKind::Length(_)
         | OpKind::IndexPresent { .. }
+        | OpKind::KeyIndex { .. }
         | OpKind::StringUnitAt { .. }
         | OpKind::ConstNull
         | OpKind::RefusedString

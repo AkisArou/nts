@@ -1182,7 +1182,10 @@ pub(super) fn a_copy_can_contain(
     {
         return value_held_is_carried;
     }
-    if probe.reads_an_accessor(call) && probe.hierarchy.access_families.at(call).next().is_some() {
+    let keyed = probe.keyed_accessor_symbols(call);
+    if probe.reads_an_accessor(call)
+        && (!keyed.is_empty() || probe.hierarchy.access_families.at(call).next().is_some())
+    {
         return probe
             .hierarchy
             .access_families
@@ -1190,7 +1193,12 @@ pub(super) fn a_copy_can_contain(
             .flat_map(access_families::Family::accessor_records)
             .all(|accessor| {
                 !throwing.any.contains(&accessor.symbol) || eligible.contains(&accessor.declaration)
-            });
+            })
+            && keyed
+                .into_iter()
+                .filter(|symbol| throwing.any.contains(symbol))
+                .flat_map(|symbol| probe.accessor_declarations_of(symbol))
+                .all(|accessor| eligible.contains(&accessor));
     }
     // [`raising_callees_of`], because `eligible` holds implementations: asking with the
     // resolved node would answer "no copy" for every call to an overloaded function and

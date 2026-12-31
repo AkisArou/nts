@@ -793,6 +793,7 @@ pub(super) fn may_move_a_length(kind: &OpKind) -> bool {
         | OpKind::ArrayNew { .. }
         | OpKind::Length(..)
         | OpKind::IndexPresent { .. }
+        | OpKind::KeyIndex { .. }
         | OpKind::ArrayGet { .. }
         | OpKind::ArraySet { .. }
         | OpKind::Retain(..)

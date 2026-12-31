@@ -1013,6 +1013,7 @@ impl<'p, 's> Facts<'p, 's> {
             | OpKind::Convert(_)
             | OpKind::FieldView { .. } => Ok(true),
             OpKind::Length(_)
+            | OpKind::KeyIndex { .. }
             | OpKind::StringUnitAt { .. }
             | OpKind::TagOf { .. }
             | OpKind::InstanceOf { .. }

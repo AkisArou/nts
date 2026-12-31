@@ -417,6 +417,12 @@ pub(super) enum PayloadUse {
         undefined: bool,
     },
     ConcreteSlot,
+    /// A field a key chose at run time: its value was every field's together,
+    /// and it holds the absences its own type names.
+    Field {
+        null: bool,
+        undefined: bool,
+    },
     /// JavaScript throws on an absent operand.
     Operation,
     /// The access guard checks absence after evaluating the key or arguments.
@@ -462,10 +468,17 @@ pub(super) fn read_payload(
         let tag = tags::of_registered_with(&want, |face| builder.is_a_signature(face))
             .ok_or_else(|| builder.unrepresentable(id, "a generic payload"))?;
         let matches = tag_matches(builder, id, value, tag);
-        let allowed: &[u32] = if matches!(usage, PayloadUse::DeferredReceiver) {
-            &[tags::NULL, tags::UNDEFINED]
-        } else {
-            &[]
+        let allowed: &[u32] = match usage {
+            PayloadUse::DeferredReceiver
+            | PayloadUse::Field {
+                null: true,
+                undefined: true,
+            } => &[tags::NULL, tags::UNDEFINED],
+            PayloadUse::Field { null: true, .. } => &[tags::NULL],
+            PayloadUse::Field {
+                undefined: true, ..
+            } => &[tags::UNDEFINED],
+            _ => &[],
         };
         let wrong = disallowed(builder, id, value, matches, allowed);
         decline_when(

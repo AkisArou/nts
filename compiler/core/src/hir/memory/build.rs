@@ -6780,6 +6780,7 @@ impl<'p> Builder<'p> {
             | OpKind::Release(_)
             | OpKind::CellReady { .. }
             | OpKind::Length(_)
+            | OpKind::KeyIndex { .. }
             | OpKind::StringUnitAt { .. }
             | OpKind::StringFragment { .. }
             | OpKind::InstanceOf { .. }

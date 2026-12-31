@@ -237,6 +237,9 @@ impl FuncBuilder<'_> {
         if let Some(read) = self.lower_string_index(id)? {
             return Ok(read);
         }
+        if let Some(access) = self.closed_access(id) {
+            return self.lower_closed_read(&access, None);
+        }
         let (array, index, guard) = self.element_access_parts(id)?;
         if let Some(guard) = guard {
             let key = access::index_key(self, id, index);

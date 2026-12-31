@@ -54,6 +54,18 @@ fn reads(probe: &FuncBuilder<'_>, at: NodeId) -> Vec<(TypeId, super::PropertyKey
             .map(|face| vec![(*face, member)])
             .unwrap_or_default();
     }
+    // A key only the run knows reads any member its type lists, of each object
+    // its receiver may be.
+    if let Some((receiver, members)) = probe.member_access_keys(at) {
+        let Some(receiver) = probe.snapshot.node_types.get(&receiver) else {
+            return Vec::new();
+        };
+        return probe
+            .object_types_a_value_may_be(*receiver)
+            .into_iter()
+            .flat_map(|face| members.iter().map(move |member| (face, member.clone())))
+            .collect();
+    }
     let (face, member) = match probe.kind_of(at) {
         Some(syntax::SPREAD_ASSIGNMENT) => {
             let Some(source) = probe.children(at).first().copied() else {

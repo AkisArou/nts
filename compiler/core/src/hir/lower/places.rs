@@ -3,7 +3,8 @@
 use super::{
     Absent, Callee, Declares, Diagnostic, FuncBuilder, HirType, ManagedType, MethodAccessor,
     NodeId, OpKind, Origin, PRESENCE_INDEX, PropertyKey, TypeId, ValueId, access, claimed_reads,
-    initialization, is_static_member_symbol, property_keys, syntax, table_methods::table_entry,
+    initialization, is_static_member_symbol, keyed_fields::ClosedAccess, property_keys, syntax,
+    table_methods::table_entry,
 };
 
 /// Why a name is [`Place::Unwritable`].
@@ -73,6 +74,13 @@ pub(super) enum Place {
     Field {
         object: ValueId,
         field: u32,
+    },
+    /// `o[k]` where the key's type lists its names: the place each name is, and
+    /// the position among them the key has at run time.
+    Closed {
+        access: std::sync::Arc<ClosedAccess>,
+        position: ValueId,
+        places: std::sync::Arc<[Result<Self, Diagnostic>]>,
     },
     /// `xs.length = n` on an **array**, which JavaScript uses to truncate in
     /// place. Not a field store: the element run has to stop being reachable,
@@ -543,16 +551,14 @@ impl FuncBuilder<'_> {
         Ok(access::protect(place, guard, key))
     }
 
-    fn property_place_on(
+    pub(super) fn property_place_on(
         &mut self,
         target: NodeId,
         object: ValueId,
         member: NodeId,
     ) -> Result<Place, Diagnostic> {
         if let Some(face) = self.erased_cast_face(target, object) {
-            let name = self
-                .property_key(member)
-                .ok_or_else(|| self.unsupported(member, "a computed property name"))?;
+            let name = self.required_access_key(target, "")?;
             self.interface_field_place(target, object, face, &name)?;
         }
         if let Some(place) = self.array_length_place(object, member) {
@@ -748,6 +754,9 @@ impl FuncBuilder<'_> {
         }
         if self.names_a_property(target) {
             return self.property_place(target);
+        }
+        if let Some(access) = self.closed_access(target) {
+            return self.closed_place(access);
         }
         if self.kind_of(target) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
             let (array, index, guard) = self.element_access_parts(target)?;
@@ -1022,6 +1031,11 @@ impl FuncBuilder<'_> {
                 self.coerce(read, &HirType::NUMBER, id)?
             }
             Place::NativeElement { pointer, index } => self.native_load(id, pointer, index)?,
+            Place::Closed {
+                ref access,
+                position,
+                ref places,
+            } => self.read_closed_place(access, position, places)?,
             Place::Field { object, field } => {
                 let layout = match self.values[object.0 as usize].ty.clone() {
                     HirType::Managed(ManagedType::Object(ty)) => self.layout_of(id, ty)?,
@@ -1367,6 +1381,15 @@ impl FuncBuilder<'_> {
         if let Place::Checked { guard, key, .. } = place {
             access::require(self, id, guard, key, true)?;
         }
+        // Each field converts the value to what it holds itself.
+        if let Place::Closed {
+            access,
+            position,
+            places,
+        } = place
+        {
+            return self.write_closed_place(id, access, *position, places, value);
+        }
         if let Place::Global(global) = *place {
             self.check_initialized_place(id, global)?;
         }
@@ -1386,6 +1409,9 @@ impl FuncBuilder<'_> {
             }
             Place::Unwritable { .. } => {
                 return Err(self.unsupported(id, "an unwritable name reached storage"));
+            }
+            Place::Closed { .. } => {
+                return Err(self.unsupported(id, "a keyed place written as one field"));
             }
             Place::Checked { ref place, .. } => {
                 return self.write_place(id, place, value);

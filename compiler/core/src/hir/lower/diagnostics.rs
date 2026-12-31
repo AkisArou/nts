@@ -811,6 +811,7 @@ fn describe_type(snapshot: &SemanticSnapshot, ty: TypeId, path: &mut TypePath) -
         }
         TypeKind::Conditional { .. } => "a conditional type".to_owned(),
         TypeKind::IndexedAccess { .. } => "an indexed access".to_owned(),
+        TypeKind::KeyOf(_) => "the keys of a type parameter".to_owned(),
         TypeKind::TemplateLiteral { .. } => "a template literal type".to_owned(),
         // `Map<K, V>` and `Set<T>` spelled with their arguments.
         //

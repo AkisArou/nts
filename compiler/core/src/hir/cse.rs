@@ -33,6 +33,7 @@
 //! an identity, for the passes that remove what nothing reads.
 
 use std::cell::OnceCell;
+use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -57,6 +58,8 @@ enum Read {
     },
     /// A string's length.
     Length(ValueId, HirType),
+    /// A key's position among an object's names.
+    Key(ValueId, Arc<super::key_names::KeyNames>),
 }
 
 /// The read `op` makes, with its operands as the replacements so far name
@@ -77,6 +80,7 @@ fn read_of(func: &Func, op: ValueId, of: impl Fn(ValueId) -> ValueId) -> Option<
             failure.clone(),
             licence,
         )),
+        OpKind::KeyIndex { key, ref names } => Some(Read::Key(of(key), Arc::clone(names))),
         OpKind::StringUnitAt {
             string,
             index,

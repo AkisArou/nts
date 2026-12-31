@@ -514,6 +514,7 @@ impl FuncBuilder<'_> {
     ) -> Result<Option<HirType>, Diagnostic> {
         Ok(match *place {
             Place::Checked { ref place, .. } => self.slot_type(id, place)?,
+            Place::Closed { ref places, .. } => self.closed_slot_type(id, places)?,
             Place::NativeBits { pointer, field } => Some(self.native_bit_unit(id, pointer, field)?),
             Place::NativeElement { pointer, .. } => Some(self.native_element_type(id, pointer)?),
             Place::Element { array, .. } => match self.values[array.0 as usize].ty.clone() {
@@ -726,14 +727,16 @@ impl FuncBuilder<'_> {
                 // `represent_passed`, which the contextual type of a value
                 // written into this field asks too: a `CStrings` field is the
                 // `string[]` a construction lends.
-                self.represent_passed(property.ty).ok_or_else(|| {
-                    self.unrepresentable_member(
-                        id,
-                        "a property",
-                        &property.name.to_string(),
-                        property.ty,
-                    )
-                })?
+                self.represent_passed(property.ty)
+                    .filter(|_| self.holds_alone(ty, property.ty))
+                    .ok_or_else(|| {
+                        self.unrepresentable_member(
+                            id,
+                            "a property",
+                            &property.name.to_string(),
+                            property.ty,
+                        )
+                    })?
             };
             let field_ty = match held {
                 HirType::Void | HirType::Never => HirType::Erased,

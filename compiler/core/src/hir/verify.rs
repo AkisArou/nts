@@ -3423,6 +3423,7 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
             value,
         } => Reads::Three(*pointer, *index, *value),
         OpKind::NativeBitStore { pointer, value, .. } => Reads::Two(*pointer, *value),
+        OpKind::KeyIndex { key, .. } => Reads::One(*key),
         OpKind::ArrayGet { array, index, .. } | OpKind::IndexPresent { array, index } => {
             Reads::Two(*array, *index)
         }

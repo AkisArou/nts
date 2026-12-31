@@ -22,6 +22,23 @@ reads the `process` its refused constructor never made. Stopping at the
 refused statement itself was rejected, because 77 of `tests/programs` have one
 and run usefully past it.
 [Boundaries](../../language/boundaries.md#a-refused-statement-at-module-scope)
+## A field named by a run-time key (12-31)
+
+For #1943, the coordinator approved reading and writing `table[key]` as an
+ordinary access for each name the key's type lists, chosen by the key's
+position in that list. The rejected form loads a field at a computed offset,
+which every analysis of fields would have to learn. A key outside the list
+reads as `undefined` only where the object has nothing under it. The page is
+[objects](../../foundations/objects.md#a-field-named-by-a-run-time-key).
+
+Sharing one function between sites was measured with 40 sites of one access and
+clang at `-O2`, in bytes a site:
+
+| access | 2 names | 8 names | 30 names | 30 names, shared |
+|---|---:|---:|---:|---:|
+| read, fields of one type | 267 | 305 | 313 | not shared |
+| read, fields of two types | 361 | 476 | 887 | 491 |
+| write, fields of two types | 376 | 662 | 1833 | 407 |
 
 ## Read-only builtin objects (12-29)
 

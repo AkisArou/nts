@@ -20,7 +20,10 @@ impl FuncBuilder<'_> {
         callee_node: NodeId,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        let receiver = self.lower_expression(callee_node)?;
+        let receiver = match self.closed_access(self.through_parentheses(callee_node)) {
+            Some(access) => self.lower_closed_callee(&access)?,
+            None => self.lower_expression(callee_node)?,
+        };
         let receiver = super::assertions::present_payload(self, callee_node, receiver)?;
         let this = self
             .read_from

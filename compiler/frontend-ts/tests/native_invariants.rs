@@ -64,6 +64,7 @@ fn unrequested(snapshot: &SemanticSnapshot) -> Vec<TypeId> {
                 work.extend(*false_type);
             }
             TypeKind::IndexedAccess { object, index } => work.extend([*object, *index]),
+            TypeKind::KeyOf(of) => work.push(*of),
             TypeKind::TemplateLiteral { types, .. } => work.extend(types.iter().copied()),
             TypeKind::Any
             | TypeKind::Evolving
@@ -191,6 +192,7 @@ fn incoming_edges(snapshot: &SemanticSnapshot, target: TypeId) -> Vec<String> {
                 edge(*object, "indexed object".into());
                 edge(*index, "indexed key".into());
             }
+            TypeKind::KeyOf(of) => edge(*of, "keyof operand".into()),
             TypeKind::TemplateLiteral { types, .. } => {
                 for &id in types {
                     edge(id, "template part".into());

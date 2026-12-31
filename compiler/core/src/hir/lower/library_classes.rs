@@ -685,7 +685,7 @@ fn rewrite(snapshot: &mut SemanticSnapshot, types: &FxHashMap<TypeId, TypeId>) {
                     to(&mut property.ty);
                 }
             }
-            TypeKind::Array(element) => to(element),
+            TypeKind::Array(of) | TypeKind::KeyOf(of) => to(of),
             TypeKind::Tuple(tuple) => tuple.elements.iter_mut().for_each(to),
             TypeKind::Union(parts) => {
                 parts.iter_mut().for_each(to);

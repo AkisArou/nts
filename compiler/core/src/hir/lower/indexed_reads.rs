@@ -5,9 +5,19 @@ use super::{
     OpKind, Terminator, UnOp, ValueId, access, erasable, syntax,
 };
 
+use super::keyed_fields::ClosedAccess;
 use crate::hir::tags;
 
 pub(super) mod locals;
+
+/// A subscript whose use can ask whether it found anything.
+pub(super) enum Tested {
+    /// `s[i]` on a string: the receiver and the index.
+    Unit(NodeId, NodeId),
+    Element,
+    /// `o[k]`, whose `index` is the key's position among the names.
+    Key(ClosedAccess),
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct IndexedRead {
@@ -77,14 +87,19 @@ impl FuncBuilder<'_> {
         ))
     }
 
-    /// Only the ordinary numeric subscript routes that would stop when they
-    /// cannot produce a payload. Property keys, erased slots and checked
-    /// optional reads have their own carriers.
-    pub(super) fn tested_index(&self, at: NodeId) -> Option<(NodeId, NodeId, bool)> {
+    /// The subscripts that would stop when they cannot produce a payload: an
+    /// index into an array or a string, and a key of an object whose type lists
+    /// its names. Property keys, erased slots and checked optional reads have
+    /// their own carriers.
+    pub(super) fn tested_index(&self, at: NodeId) -> Option<Tested> {
         if self.kind_of(at) != Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
             return None;
         }
         let [receiver, index] = self.children(at).as_slice().try_into().ok()?;
+        if let Some(access) = self.closed_access(at) {
+            return (!self.pending_chain(receiver) && !self.closed_read_holds_undefined(&access))
+                .then_some(Tested::Key(access));
+        }
         if self.pending_chain(receiver)
             || self.names_a_property(at)
             || self.type_of(at) == Some(HirType::Erased)
@@ -104,7 +119,11 @@ impl FuncBuilder<'_> {
             }
             _ => return None,
         };
-        Some((receiver, index, string))
+        Some(if string {
+            Tested::Unit(receiver, index)
+        } else {
+            Tested::Element
+        })
     }
 
     pub(super) fn begin_tested_index(
@@ -112,15 +131,26 @@ impl FuncBuilder<'_> {
         operand: NodeId,
     ) -> Option<Result<IndexedRead, Diagnostic>> {
         let at = self.through_parentheses(operand);
-        let (receiver, key, string) = self.tested_index(at)?;
+        let tested = self.tested_index(at)?;
         Some((|| {
             self.check_ambient_value_root(at)?;
             self.check_native_brand_read(at)?;
-            let (array, index, guard) = if string {
-                let (array, guard) = access::receiver(self, receiver)?;
-                (array, self.lower_expression(key)?, guard)
-            } else {
-                self.element_access_parts(at)?
+            let (array, index, guard) = match tested {
+                Tested::Key(access) => {
+                    let (object, position) = self.locate_closed(&access)?;
+                    let present = self.names_a_closed_key(at, position);
+                    return Ok(IndexedRead {
+                        at,
+                        array: object,
+                        index: position,
+                        present,
+                    });
+                }
+                Tested::Unit(receiver, key) => {
+                    let (array, guard) = access::receiver(self, receiver)?;
+                    (array, self.lower_expression(key)?, guard)
+                }
+                Tested::Element => self.element_access_parts(at)?,
             };
             if let Some(guard) = guard {
                 let key = access::index_key(self, at, index);
@@ -166,6 +196,9 @@ impl FuncBuilder<'_> {
                 HirType::Managed(ManagedType::String),
                 origin,
             ));
+        }
+        if let Some(access) = self.closed_access(at) {
+            return self.read_closed(&access, array, index, true, None);
         }
         self.element_of_with_check(at, array, index, false)
     }
@@ -473,6 +506,10 @@ impl FuncBuilder<'_> {
         let [receiver, index] = children.as_slice() else {
             return None;
         };
+        if let Some(access) = self.closed_access(at) {
+            return (!self.pending_chain(*receiver))
+                .then(|| self.lower_closed_read(&access, Some(HirType::Erased)));
+        }
         let HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) =
             self.type_of(*receiver)?
         else {

@@ -725,6 +725,88 @@ bool nts_string_eq(const NtsString *a, const NtsString *b) {
   return nts_string_eq_storage(a, b, 0u);
 }
 
+typedef struct NtsKeyBytes {
+  uint64_t head, tail;
+} NtsKeyBytes;
+
+/* The first and the last bytes of a text, up to eight of each: two loads that
+ * may overlap. `nts_codegen_common::key_names::bytes` is the same. */
+static inline NtsKeyBytes nts_key_bytes(const unsigned char *text,
+                                        uint32_t length) {
+  NtsKeyBytes of = {0, 0};
+  if (length >= 8) {
+    memcpy(&of.head, text, 8);
+    memcpy(&of.tail, text + length - 8, 8);
+  } else if (length >= 4) {
+    uint32_t head, tail;
+    memcpy(&head, text, 4);
+    memcpy(&tail, text + length - 4, 4);
+    of.head = head;
+    of.tail = tail;
+  } else if (length != 0) {
+    of.head = text[0];
+    of.tail = ((uint32_t)text[length >> 1] << 8) | text[length - 1];
+  }
+  return of;
+}
+
+/* What the first slot a key selects does not answer: a key that is no name or
+ * is not in its own slot, a text of more than 16 units, whose middle is not in
+ * its two words, and one stored two bytes a unit, which no table holds. */
+__attribute__((cold, noinline)) static int32_t
+nts_key_index_search(const NtsString *key, const NtsKeyNames *names,
+                     NtsKeyBytes of, uint64_t at) {
+  if ((key->flags & NTS_TWO_BYTE) != 0) {
+    for (uint32_t name = 0; name < names->count; name++) {
+      if (nts_string_eq(key, names->names[name])) {
+        return (int32_t)name;
+      }
+    }
+    return -1;
+  }
+  for (;; at = (at + 1) & (UINT64_MAX >> names->shift)) {
+    const NtsKeySlot *slot = &names->slots[at];
+    if (slot->length == NTS_KEY_SLOT_EMPTY ||
+        (slot->length == key->length && slot->head == of.head &&
+         slot->tail == of.tail &&
+         (key->length <= 16 || nts_string_eq(key, slot->name)))) {
+      return slot->position;
+    }
+  }
+}
+
+__attribute__((noinline)) static int32_t
+nts_key_index_units(const NtsString *key, const NtsKeyNames *names) {
+  uint32_t length = key->length;
+  NtsKeyBytes of = nts_key_bytes(NTS_ELEMENTS(key, unsigned char), length);
+  uint64_t word = (of.head ^ ((of.tail << 29) | (of.tail >> 35))) + length;
+  uint64_t at = (word * names->multiplier) >> names->shift;
+  const NtsKeySlot *slot = &names->slots[at];
+  if (__builtin_expect(slot->head == of.head && slot->tail == of.tail &&
+                           slot->length == length && length <= 16 &&
+                           (key->flags & NTS_TWO_BYTE) == 0,
+                       1)) {
+    return slot->position;
+  }
+  return nts_key_index_search(key, names, of, at);
+}
+
+__attribute__((always_inline)) int32_t nts_key_index(const NtsString *key,
+                                                     const NtsKeyNames *names) {
+  NTS_NOT_REFUSED(key);
+  if (names->count <= NTS_KEY_NAMES_FEW) {
+    /* A name written in the program, or taken from an object's own keys, is
+     * the literal itself. The bound is a constant to every compiled caller,
+     * so this is one comparison a name and no loop. */
+    for (uint32_t at = 0; at < names->count; at++) {
+      if (key == names->names[at]) {
+        return (int32_t)at;
+      }
+    }
+  }
+  return nts_key_index_units(key, names);
+}
+
 /* The order of two lengths whose shared units all agree: a prefix sorts
  * before its extension, and two strings of the same length are equal. */
 static inline int nts_length_order(uint32_t a, uint32_t b) {

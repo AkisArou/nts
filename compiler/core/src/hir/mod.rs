@@ -69,6 +69,8 @@ pub mod interface_access;
 pub mod interface_fields;
 mod interface_identities;
 pub mod interprocedural;
+pub mod key_names;
+mod keyed_arms;
 pub mod layout;
 pub mod linearize;
 mod linked_sources;
@@ -1880,6 +1882,14 @@ pub enum OpKind {
     IndexPresent {
         array: ValueId,
         index: ValueId,
+    },
+    /// Which of `names` the string `key` is, or -1 where it is none of them:
+    /// how a property key known only at run time selects one of the names a
+    /// fixed layout has. The branches made from the answer are ordinary
+    /// accesses, so nothing else in the compiler reads a layout by a key.
+    KeyIndex {
+        key: ValueId,
+        names: std::sync::Arc<key_names::KeyNames>,
     },
     /// `array[index]`.
     ArrayGet {
@@ -9989,6 +9999,9 @@ fn prepare_early(
         dce::prune_unreachable_blocks(&mut program);
         pruned += reachable::prune(&mut program, options.roots);
     }
+    // Before the first analysis of calls, to which the shared arms are a
+    // function like any other.
+    keyed_arms::share(&mut program);
 
     unerase::type_scalar_arrays(&mut program);
     let devirtualized = devirtualize_closures(&mut program);

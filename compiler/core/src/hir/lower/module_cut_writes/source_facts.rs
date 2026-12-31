@@ -684,8 +684,8 @@ fn member_may_be_replaced(probe: &FuncBuilder, key: &PropertyKey) -> bool {
         let at = NodeId(index);
         probe.declared_in_program_source(at)
             && probe
-                .member_access_key(at)
-                .is_some_and(|(_, member)| member == *key)
+                .member_access_keys(at)
+                .is_some_and(|(_, members)| members.contains(key))
             && !matches!(probe.replay_reference_use(at), ReferenceUse::Read)
     })
 }

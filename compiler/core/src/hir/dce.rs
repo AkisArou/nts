@@ -257,6 +257,7 @@ pub(super) fn has_effects(op: &Op) -> bool {
         | OpKind::ArrayNew { .. }
         | OpKind::Length(_)
         | OpKind::IndexPresent { .. }
+        | OpKind::KeyIndex { .. }
         | OpKind::NativeLoad { .. }
         | OpKind::NativeIndexAddress { .. }
         | OpKind::NativeFieldAddress { .. }

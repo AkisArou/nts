@@ -183,6 +183,69 @@ pub(super) fn emit_literals(
     writer.blank(origin);
 }
 
+/// Each list of property names a key is looked up in, as the runtime reads it
+/// (`nts_key_index`). Constant, so that a list's length and its choice of
+/// search are known where the lookup is compiled in place.
+pub(super) fn emit_key_names(
+    writer: &mut CodeWriter,
+    origin: &Origin,
+    literals: &Literals,
+    lists: &[(usize, std::sync::Arc<nts_core::hir::key_names::KeyNames>)],
+) {
+    for (index, list) in lists {
+        let name = |at: usize| {
+            format!(
+                "(const NtsString *)(const void *)&{}",
+                literal_name(literals, &list.names()[at])
+            )
+        };
+        let count = list.names().len();
+        let names: Vec<_> = (0..count).map(name).collect();
+        let slots = nts_codegen_common::key_names::slots(list);
+        let held: Vec<_> = slots
+            .held
+            .iter()
+            .map(|slot| {
+                slot.map_or_else(
+                    || "{ 0, 0, 0, NTS_KEY_SLOT_EMPTY, -1 }".to_owned(),
+                    |slot| {
+                        format!(
+                            "{{ {}, UINT64_C({}), UINT64_C({}), {}u, {} }}",
+                            name(slot.position),
+                            slot.head,
+                            slot.tail,
+                            slot.length,
+                            slot.position
+                        )
+                    },
+                )
+            })
+            .collect();
+        writer.line(
+            origin,
+            format!(
+                "static const NtsString *const __nts_names_{index}_each[] = {{ {} }};",
+                names.join(", ")
+            ),
+        );
+        writer.line(
+            origin,
+            format!(
+                "static const NtsKeySlot __nts_names_{index}_slots[] = {{ {} }};",
+                held.join(", ")
+            ),
+        );
+        writer.line(
+            origin,
+            format!(
+                "static const NtsKeyNames __nts_names_{index} = {{ __nts_names_{index}_each, \
+                 __nts_names_{index}_slots, UINT64_C({}), {count}u, {}u }};",
+                slots.multiplier, slots.shift
+            ),
+        );
+    }
+}
+
 /// Immutable arrays are static data. Their identity is the source site rather
 /// than their contents; ordinary arrays retain their existing storage and ABI.
 pub(super) fn emit_templates(

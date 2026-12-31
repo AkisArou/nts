@@ -8633,7 +8633,7 @@ tests/typescript/soundness/generic-object-property-getter.ts	{"kind":"refused","
 tests/typescript/soundness/generic-object-property-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/soundness/generic-object-property-spread-intersection.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1005","where":"body"}]}
 tests/typescript/soundness/generic-object-property-spread.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
-tests/typescript/soundness/generic-object-property-union-key.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
+tests/typescript/soundness/generic-object-property-union-key.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"nts: refused: The value has no matching native payload"}}
 tests/typescript/soundness/generic-parameter-call.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/soundness/generic-parameter-direct.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/soundness/generic-parameter-return.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}

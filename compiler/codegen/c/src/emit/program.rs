@@ -6,7 +6,7 @@ use super::descriptors::{
 use super::functions::{BodyEmitter, emit_bodies};
 use super::globals::emit_globals;
 use super::layouts::{Demand, emit_object_types, layout_of};
-use super::literals::{emit_literals, emit_templates};
+use super::literals::{emit_key_names, emit_literals, emit_templates};
 use super::native::{
     counting_declarations, emit_bridges, external_abi_diagnostics, external_prototypes,
     native_preamble, witness_file,
@@ -769,6 +769,7 @@ pub fn emit_planned_for_census<'p>(
         &literals.definitions(&kept),
         (program.product, uses_runtime_helper),
     );
+    emit_key_names(&mut writer, &origin, &literals, &literals.name_lists(&kept));
     for line in regexp_text.lines() {
         writer.line(&origin, line);
     }

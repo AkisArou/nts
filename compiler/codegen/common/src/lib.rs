@@ -33,6 +33,7 @@ pub mod constructors;
 pub mod counting;
 pub mod emission_reach;
 pub mod gobject;
+pub mod key_names;
 pub mod literals;
 pub mod native;
 pub mod native_symbols;

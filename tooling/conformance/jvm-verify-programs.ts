@@ -53,4 +53,11 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/a-missing-record-entry-of-an-object-control/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-record-entry-known-to-be-there/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-record-key-holding-nothing/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-field-read-by-a-key-held-in-a-variable/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-field-read-by-a-key-held-in-a-variable-control/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-field-written-by-a-key-held-in-a-variable/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-function-called-by-a-key-held-in-a-variable/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-getter-a-key-chooses/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-getter-a-key-chooses-control/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-long-list-of-names-read-at-several-places/tsconfig.json", import.meta.url), "compiled-program"),
 ]);

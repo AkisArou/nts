@@ -132,6 +132,24 @@ pub(super) fn parts_within(
             }
             parts.present.push(ty);
         }
+        // `T[K]` in a copy is a field of the object it put for `T`: which one is
+        // the key's to say, so it is absent where any of them may be.
+        Some(TypeKind::IndexedAccess { .. }) => {
+            match copy.and_then(|copy| {
+                super::keyed_fields::indexed_within(snapshot, ty, &mut Vec::new(), copy)
+            }) {
+                Some((fields, missing)) => {
+                    parts.undefined = missing;
+                    for field in fields {
+                        let field = parts_within(snapshot, field, copy);
+                        parts.present.extend(field.present);
+                        parts.null |= field.null;
+                        parts.undefined |= field.undefined;
+                    }
+                }
+                None => parts.present.push(ty),
+            }
+        }
         _ => parts.present.push(ty),
     }
     parts

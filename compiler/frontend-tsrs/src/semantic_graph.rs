@@ -278,6 +278,21 @@ impl<'p> Type<'p> {
             })
         })
     }
+    /// The type a deferred `keyof` asks the keys of.
+    #[must_use]
+    pub fn keyed(self) -> Option<Self> {
+        self.file.with_checker(|_| {
+            let TypeData::Index(data) = self.native.data() else {
+                return None;
+            };
+            Some(
+                self.view(
+                    data.target()
+                        .expect("Index constructor initializes its target before publication"),
+                ),
+            )
+        })
+    }
     #[must_use]
     pub fn template(self) -> Option<Template<'p>> {
         let (texts, types) = self.file.with_checker(|_| {

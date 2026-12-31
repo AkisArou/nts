@@ -236,6 +236,7 @@ fn effect(func: &Func, id: ValueId, exit: super::memory::outcomes::Exit) -> Effe
         | OpKind::ArrayNew { .. }
         | OpKind::Length(_)
         | OpKind::IndexPresent { .. }
+        | OpKind::KeyIndex { .. }
         | OpKind::ArrayGet { .. }
         | OpKind::ArraySet { .. }
         | OpKind::Retain(_)

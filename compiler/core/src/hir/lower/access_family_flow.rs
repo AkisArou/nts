@@ -370,7 +370,9 @@ impl<'p, 's> Graph<'p, 's> {
                 }
             }
             Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION) => {
-                self.transfer(self.stored_type(at), type_at(at));
+                for stored in self.stored_types(at) {
+                    self.transfer(Some(stored), type_at(at));
+                }
             }
             Some(syntax::BINDING_ELEMENT) => self.binding(at, literals),
             Some(syntax::FOR_OF_STATEMENT) => {
@@ -431,8 +433,14 @@ impl<'p, 's> Graph<'p, 's> {
             if probe.kind_of(*operator) != Some(syntax::EQUALS_TOKEN) {
                 return;
             }
-            let wanted = self.stored_type(*left).or_else(|| type_at(*left));
-            self.transfer(self.expression(*right, literals), wanted);
+            let value = self.expression(*right, literals);
+            let stored = self.stored_types(*left);
+            if stored.is_empty() {
+                self.transfer(value, type_at(*left));
+            }
+            for stored in stored {
+                self.transfer(value, Some(stored));
+            }
         }
     }
 
@@ -589,19 +597,40 @@ impl<'p, 's> Graph<'p, 's> {
         }
     }
 
-    fn stored_type(&self, at: NodeId) -> Option<TypeId> {
+    /// The declared types of the storage an access reads or writes: one, or
+    /// each field its key may name.
+    fn stored_types(&self, at: NodeId) -> Vec<TypeId> {
         let probe = self.probe;
-        if let Some((receiver, member)) = probe.member_access_key(at) {
-            let receiver = probe.snapshot.node_types.get(&receiver)?;
-            return interfaces::property(probe.snapshot, *receiver, &member)
-                .map(|property| property.ty);
+        let type_at = |at: NodeId| probe.snapshot.node_types.get(&at).copied();
+        if let Some((receiver, members)) = probe.member_access_keys(at) {
+            let Some(receiver) = type_at(receiver) else {
+                return Vec::new();
+            };
+            let owners = match members.as_slice() {
+                [_] => vec![receiver],
+                _ => probe.object_types_a_value_may_be(receiver),
+            };
+            return owners
+                .into_iter()
+                .flat_map(|owner| {
+                    members
+                        .iter()
+                        .filter_map(move |member| {
+                            interfaces::property(probe.snapshot, owner, member)
+                        })
+                        .map(|property| property.ty)
+                })
+                .collect();
         }
         if probe.kind_of(at) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
-            let receiver = *probe.children(at).first()?;
-            let receiver = *probe.snapshot.node_types.get(&receiver)?;
-            return self.array_element(receiver);
+            return probe
+                .children(at)
+                .first()
+                .and_then(|receiver| self.array_element(type_at(*receiver)?))
+                .into_iter()
+                .collect();
         }
-        None
+        Vec::new()
     }
 
     fn finish(mut self) -> Vec<FxHashSet<TypeId>> {

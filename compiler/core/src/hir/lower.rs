@@ -697,6 +697,9 @@ struct Naming {
     /// typed `JSON.parse` may drop their order: see [`json_parse::observers`].
     /// Found on the first typed parse, so a program without one pays nothing.
     json_observers: std::rc::Rc<std::cell::OnceCell<json_parse::Observers>>,
+    /// What an object held at a type may have besides the type's members, which
+    /// a keyed read that finds no name asks for: see [`held_members`].
+    held_members: std::rc::Rc<std::cell::OnceCell<held_members::HeldMembers>>,
     /// See [`pattern_stepping::written_tuples`]; asked for by the first pattern
     /// that steps a value of unknown type.
     written_tuples: std::rc::Rc<std::cell::OnceCell<Vec<TypeId>>>,
@@ -1094,6 +1097,7 @@ fn wire_naming<'a>(builder: &mut FuncBuilder<'a>, naming: &'a Naming) {
     builder.written_order = &naming.written_order;
     builder.added_keys = naming.added_keys.clone();
     builder.json_observers = naming.json_observers.clone();
+    builder.held_members = naming.held_members.clone();
     builder.written_tuples = naming.written_tuples.clone();
     builder.class_tokens = &naming.class_tokens;
 }
@@ -2032,6 +2036,8 @@ struct FuncBuilder<'a> {
     chain_present: rustc_hash::FxHashMap<NodeId, ValueId>,
     /// A receiver whose assertion presence check belongs to the access.
     access_receiver: Option<access::Pending>,
+    /// The member an arm of a keyed access is lowering ([`keyed_fields`]).
+    selected: Option<keyed_fields::Selected>,
     parameter_entry: Option<NodeId>,
     caller_filled_defaults: Vec<parameter_entries::CallerFilledDefault>,
     parameter_types: std::collections::BTreeMap<u32, parameter_entries::PublicInput>,
@@ -2196,6 +2202,8 @@ struct FuncBuilder<'a> {
     json_readers: Vec<json_parse::Reader>,
     /// [`Naming::json_observers`].
     json_observers: std::rc::Rc<std::cell::OnceCell<json_parse::Observers>>,
+    /// [`Naming::held_members`].
+    held_members: std::rc::Rc<std::cell::OnceCell<held_members::HeldMembers>>,
     /// See [`pattern_stepping::written_tuples`]; asked for by the first pattern
     /// that steps a value of unknown type.
     written_tuples: std::rc::Rc<std::cell::OnceCell<Vec<TypeId>>>,
@@ -2328,6 +2336,7 @@ impl<'a> FuncBuilder<'a> {
             json_writers: Vec::new(),
             json_readers: Vec::new(),
             json_observers: std::rc::Rc::default(),
+            held_members: std::rc::Rc::default(),
             written_tuples: std::rc::Rc::default(),
             sort_helpers: array_sort::Registry::default(),
             arrivals: Arrivals::default(),
@@ -2344,6 +2353,7 @@ impl<'a> FuncBuilder<'a> {
             labels_lowered: rustc_hash::FxHashMap::default(),
             chain_present: rustc_hash::FxHashMap::default(),
             access_receiver: None,
+            selected: None,
             parameter_entry: None,
             caller_filled_defaults: Vec::new(),
             parameter_types: std::collections::BTreeMap::new(),
@@ -2451,8 +2461,16 @@ impl<'a> FuncBuilder<'a> {
         {
             return Some(HirType::Erased);
         }
-        let ty = self.snapshot.node_types.get(&id)?;
-        let representation = self.represent(*ty)?;
+        let ty = match self.selected_at(id) {
+            Some(selected) => selected.ty?,
+            None => *self.snapshot.node_types.get(&id)?,
+        };
+        let representation = self.represent(ty)?;
+        if self.selected_at(id).is_some_and(|selected| {
+            selected.optional && !representation.is_managed() && !self.parts_of(ty).undefined
+        }) {
+            return Some(HirType::Erased);
+        }
         if representation == HirType::Managed(ManagedType::RegExp)
             && let Some(source) = self.regexp_source_representation(id)
         {
@@ -2905,6 +2923,7 @@ mod generic_results;
 mod gobject;
 mod gobject_class;
 mod gobject_templates;
+mod held_members;
 mod hierarchy;
 mod host_builtins;
 mod implementations;
@@ -2918,6 +2937,7 @@ mod iterator_close;
 mod json;
 mod json_parse;
 mod kept_falsy;
+mod keyed_fields;
 mod layout_collection;
 mod layout_slots;
 mod library_classes;

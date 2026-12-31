@@ -3,8 +3,8 @@
 use super::{
     HirType, LiteralValue, ManagedType, SemanticSnapshot, Substitution, TypeId, TypeKind,
     abstract_generator_kind, declares_storage, generator_element_type, inherited_typed_array,
-    iterator_result_element, named, parts_within, property_branded, provided, table_key_within,
-    tested_parameter, tuple_representation,
+    iterator_result_element, keyed_fields, named, parts_within, property_branded, provided,
+    table_key_within, tested_parameter, tuple_representation,
 };
 
 /// Whether an erased value can be read back as this.
@@ -841,7 +841,7 @@ pub(super) fn representation_of_union(
 /// it or a NaN payload inside it, and both change the representation of
 /// every number that could reach the slot — so it is refused rather than
 /// guessed at, as is any union whose members genuinely disagree.
-fn union_representation(
+pub(super) fn union_representation(
     snapshot: &SemanticSnapshot,
     members: &[TypeId],
     path: &mut Vec<TypeId>,
@@ -1260,6 +1260,9 @@ fn representation_of(
         // inference path through `evolved_type`; ordinary `any` and `unknown`
         // take `Erased` above. Representation evidence and operation legality
         // remain separate questions.
-        _ => return None,
+        //
+        // The keys of a parameter, and a field under one, are what they are for
+        // the object this copy put there.
+        _ => return keyed_fields::representation_by_key(snapshot, ty, path, subst),
     })
 }

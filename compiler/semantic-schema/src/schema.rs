@@ -84,7 +84,8 @@ use crate::origin::Origin;
 /// 65: `SourceFile::bundled` replaces it, with that provider and the text it supplied.
 /// 66: `source_builtin_calls`, the checked source function that supplies a call through the builtin surface.
 /// 67: `source_builtin_modules`, the checked source module whose classes supply a library namespace's.
-pub const SCHEMA_VERSION: u32 = 67;
+/// 68: `TypeKind::KeyOf`, the keys of a type parameter.
+pub const SCHEMA_VERSION: u32 = 68;
 
 /// A TypeScript symbol, as the checker resolved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -949,6 +950,9 @@ pub enum TypeKind {
         object: TypeId,
         index: TypeId,
     },
+    /// `keyof T`, for a type parameter `T`: the keys of the type it stands for.
+    /// Of a type whose members are known the checker says the names themselves.
+    KeyOf(TypeId),
     /// A template literal type: the literal segments interleaved with the
     /// placeholder types.
     TemplateLiteral {

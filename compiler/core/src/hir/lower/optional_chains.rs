@@ -515,6 +515,10 @@ impl FuncBuilder<'_> {
             super::access::named_key(self, id, index, name.clone(), false)?;
             return self.member_of(id, receiver, &name);
         }
+        if let Some(access) = self.closed_access(id) {
+            let position = self.locate_closed_on(&access, receiver)?;
+            return self.read_closed(&access, receiver, position, false, None);
+        }
         let index = self.lower_expression(index)?;
         self.element_of(id, receiver, index)
     }

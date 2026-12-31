@@ -596,6 +596,7 @@ impl<'s> FuncBuilder<'s> {
                                 TypeKind::TypeParameter { .. }
                                     | TypeKind::Conditional { .. }
                                     | TypeKind::IndexedAccess { .. }
+                                    | TypeKind::KeyOf(_)
                                     | TypeKind::Intersection(_)
                                     | TypeKind::Structured,
                                 _
@@ -605,6 +606,7 @@ impl<'s> FuncBuilder<'s> {
                                 TypeKind::TypeParameter { .. }
                                     | TypeKind::Conditional { .. }
                                     | TypeKind::IndexedAccess { .. }
+                                    | TypeKind::KeyOf(_)
                                     | TypeKind::Intersection(_)
                                     | TypeKind::Structured
                             )

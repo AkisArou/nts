@@ -297,6 +297,7 @@ impl<'p> Views<'p> {
             | OpKind::ArrayNew { .. }
             | OpKind::Length(_)
             | OpKind::IndexPresent { .. }
+            | OpKind::KeyIndex { .. }
             | OpKind::Retain(_)
             | OpKind::Release(_)
             | OpKind::StringUnitAt { .. }

@@ -634,6 +634,12 @@ impl Observers {
     }
 }
 
+/// Whether an object made at one of the types `made` may be held as `ty`.
+pub(super) fn may_be_held_as(snapshot: &SemanticSnapshot, ty: TypeId, made: &[TypeId]) -> bool {
+    let mut seen = rustc_hash::FxHashSet::default();
+    reaches(snapshot, ty, made, false, &mut seen)
+}
+
 /// Whether a value of type `ty` may be, or with `deep` may hold, an object a
 /// reader made. Conservative wherever the type does not decide: an erased,
 /// generic or indexed type may hold anything, and an object type whose
@@ -729,6 +735,7 @@ fn reaches(
         | TypeKind::Symbol
         | TypeKind::UniqueSymbol
         | TypeKind::Literal(_)
+        | TypeKind::KeyOf(_)
         | TypeKind::TemplateLiteral { .. } => false,
     }
 }

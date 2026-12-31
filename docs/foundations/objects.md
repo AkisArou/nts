@@ -219,6 +219,50 @@ typed references.
 The design, its measurements and its alternatives (Go's itabs, Java's
 itables) are in [the interfaces notebook](../records/notebooks/interfaces-by-shape.md).
 
+## A field named by a run-time key
+
+`table[key]`, where the object has a fixed layout and the key's type lists its
+names: a `Record<"a" | "b", V>`, `keyof` an interface, an enum, or
+`get<T, K extends keyof T>(o: T, k: K): T[K]`.
+
+- **The key becomes a position, and each position has its own ordinary access.**
+  `OpKind::KeyIndex` answers where the key stands in the list of names, or -1.
+  It reads no field. Each name's arm is the access `o.name` lowers to, so every
+  analysis of fields, getters and setters sees plain reads and writes.
+- **The search is chosen by the length of the list.** A key the program writes,
+  or takes from an object's own keys, is the literal itself, so up to four names
+  are compared by address first. Any other key is read once, as its first and
+  last bytes and its length: they pick its slot in a constant table and are
+  compared with what the slot holds, so the cost does not grow with the list.
+  The JVM switches on the string's hash. A numeric enum's key is compared as a
+  number.
+- **Long lists of several field types are one function.** Arms over fields of
+  one type fold to one indexed load or store, as long for thirty names as for
+  two, and stay where they are. Arms of more than one form over more than eight
+  names, repeated at two places or more, are one function those places call
+  (`hir::keyed_arms`).
+- **A write evaluates the object and the key once,** before the right side:
+  `t[k] += 1` and `t[k] ??= v` read and write through one position.
+- **A generic copy holds `T[K]` as what holds every field it may be:** unboxed
+  where the fields agree, a tagged value where they do not. A container of a
+  mixed `T[K]` is refused, because a caller that knows the key lays it out
+  differently.
+- **A key outside the list** arrives only through an assertion. Where the object
+  has nothing under it the read is `undefined`, and where the use has no room
+  for `undefined` it stops by name. Where the object has a value under it (a
+  method, a private field, a field of a wider class, a member of
+  `Object.prototype`), the read stops by name. What an object may have is decided
+  by the types alone: a name counts as absent only where no type of the program
+  with every member this one requires has it (`hir/lower/held_members.rs`). The
+  flows the compiler records are not asked, because one it did not record would
+  answer `undefined` for a value the object has. Nothing counts as absent where
+  the object may be a copy (`{ ...source }`) or a typed `JSON.parse` result:
+  those are laid out at the type they are held at, without the members it does
+  not name, and the object does not say so. A write stops by name too: a fixed
+  layout has no room for a new property.
+
+A key typed `string` lists nothing and is refused.
+
 ## Calls
 
 | call | how | cost |
@@ -660,6 +704,9 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 - **Objects cross an exported boundary by proof,** copied where invisible and
   live otherwise (the user's decision, record
   [0356](../records/0356-objects-cross-an-exported-boundary-by-proof-copied-where-invisible-live-otherwise.md)).
+- **A run-time key chooses between ordinary accesses.** No operation loads a
+  field at a computed offset, so no analysis has a second kind of field access
+  to know ([A field named by a run-time key](#a-field-named-by-a-run-time-key)).
 - **Nothing is fixed:** a representation that loses a benchmark row is replaced
   outright ([log](../records/notebooks/decisions-log.md#the-bar)).
 - **The bounds rule:** every index is proved in range or checked, and a read
@@ -727,6 +774,7 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 - `face-fields`
 - `generic-classes`
 - `instanceof`
+- `keyed-lookup`
 - `objects`
 
 ### functions

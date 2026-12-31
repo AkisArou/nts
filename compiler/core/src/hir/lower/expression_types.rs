@@ -1021,6 +1021,9 @@ impl FuncBuilder<'_> {
         if let Some(read) = self.actual_field_read(node) {
             return read.schema();
         }
+        if let Some(selected) = self.selected_at(node) {
+            return selected.ty;
+        }
         let narrowed = self.snapshot.node_types.get(&node).copied();
         if self.kind_of(node) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
             return narrowed;

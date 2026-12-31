@@ -34,7 +34,13 @@ const NEVER_LISTED: [&str; 4] = ["message", "cause", "errors", "stack"];
 
 /// Whether `name` is a member an error has without its class declaring one.
 pub(super) fn an_error_has(name: &str) -> bool {
-    name == "name" || NEVER_LISTED.contains(&name)
+    members_of_an_error().any(|member| member == name)
+}
+
+/// The members an error has without its class declaring them, whether or not
+/// the compiled error keeps them.
+pub(super) fn members_of_an_error() -> impl Iterator<Item = &'static str> {
+    std::iter::once("name").chain(NEVER_LISTED)
 }
 
 /// The writes of a program that may give an error a key.

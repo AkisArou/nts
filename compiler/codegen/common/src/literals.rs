@@ -1,7 +1,8 @@
 //! Intern string data only where emitted code requests it.
 
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc, sync::Arc};
 
+use nts_core::hir::key_names::KeyNames;
 use nts_semantic_schema::JsText;
 use rustc_hash::FxHashMap;
 
@@ -10,12 +11,15 @@ struct Uses {
     body: Option<String>,
     strings: BTreeSet<usize>,
     templates: BTreeSet<u32>,
+    names: BTreeSet<usize>,
 }
 
 #[derive(Debug, Default)]
 struct Store {
     strings: Vec<JsText>,
     indices: FxHashMap<JsText, usize>,
+    names: Vec<Arc<KeyNames>>,
+    name_indices: FxHashMap<Arc<KeyNames>, usize>,
     uses: Vec<Uses>,
 }
 
@@ -47,6 +51,7 @@ impl Pool {
             if uses.body.as_deref() == Some(body) {
                 uses.strings.clear();
                 uses.templates.clear();
+                uses.names.clear();
             }
         }
     }
@@ -80,6 +85,41 @@ impl Pool {
         };
         store.uses[self.scope].strings.insert(index);
         index
+    }
+
+    /// Request a list of property names, and each name in it, and return the
+    /// list's stable first-use index.
+    #[must_use]
+    pub fn names(&self, names: &Arc<KeyNames>) -> usize {
+        for name in names.names() {
+            let _ = self.string(name);
+        }
+        let mut store = self.store.borrow_mut();
+        let index = if let Some(&index) = store.name_indices.get(names) {
+            index
+        } else {
+            let index = store.names.len();
+            store.names.push(Arc::clone(names));
+            store.name_indices.insert(Arc::clone(names), index);
+            index
+        };
+        store.uses[self.scope].names.insert(index);
+        index
+    }
+
+    /// Referenced lists of names, in stable index order.
+    #[must_use]
+    pub fn name_lists(&self, kept: &BTreeSet<&str>) -> Vec<(usize, Arc<KeyNames>)> {
+        let store = self.store.borrow();
+        let used: BTreeSet<_> = store
+            .uses
+            .iter()
+            .filter(|uses| uses.body.as_deref().is_none_or(|body| kept.contains(body)))
+            .flat_map(|uses| uses.names.iter().copied())
+            .collect();
+        used.into_iter()
+            .map(|index| (index, Arc::clone(&store.names[index])))
+            .collect()
     }
 
     /// Record a template site in this emission scope.

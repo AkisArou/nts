@@ -1732,6 +1732,15 @@ static SIGNATURES: &[Declared] = &[
         Raising::MayRaise,
     ),
     ("nts_jvm_web_write", None, None, Raising::MayRaise),
+    (
+        "nts_key_index",
+        Some(&[None, None]),
+        Some(HirType::Int {
+            bits: 32,
+            signed: true,
+        }),
+        Raising::NoRaise,
+    ),
     ("nts_landing_detail", None, None, Raising::NoRaise),
     ("nts_landing_pop", None, None, Raising::NoRaise),
     ("nts_landing_push", None, None, Raising::NoRaise),

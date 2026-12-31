@@ -549,6 +549,7 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
         OpKind::OptionalDefined(value)
         | OpKind::OptionalPayload(value)
         | OpKind::GlobalSet { value, .. } => *value = of(*value),
+        OpKind::KeyIndex { key, .. } => *key = of(*key),
         OpKind::StringUnitAt { string, index, .. } => {
             *string = of(*string);
             *index = of(*index);
@@ -864,6 +865,7 @@ const fn leaves_fields_alone(kind: &OpKind) -> bool {
             | OpKind::OpenFieldGet { .. }
             | OpKind::ArrayGet { .. }
             | OpKind::StringUnitAt { .. }
+            | OpKind::KeyIndex { .. }
             | OpKind::GlobalGet(_)
     )
 }

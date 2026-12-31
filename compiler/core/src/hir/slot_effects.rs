@@ -191,7 +191,8 @@ pub(super) fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
         | OpKind::ClosureStatic
         | OpKind::InstanceOf { .. }
         | OpKind::ViewOfClass { .. }
-        | OpKind::IndexPresent { .. } => Effect::Nothing,
+        | OpKind::IndexPresent { .. }
+        | OpKind::KeyIndex { .. } => Effect::Nothing,
     }
 }
 

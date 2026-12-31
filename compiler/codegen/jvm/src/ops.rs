@@ -2075,6 +2075,14 @@ impl Emitter<'_> {
             OpKind::ConstString(_) | OpKind::Length(_) | OpKind::StringUnitAt { .. } => {
                 self.string_operation(code, pool, value, &op.kind, &op.ty, &origin)?
             }
+            OpKind::KeyIndex { key, names } => {
+                self.load(code, pool, *key)?;
+                self.program
+                    .key_names
+                    .call(code, pool, &origin, (self.shape.package, names));
+                self.adapt(code, Kind::Int, &op.ty, &origin)?;
+                Placed::OnStack
+            }
             OpKind::ConcatParts(parts) => self.concat_parts(code, pool, value, parts, &origin)?,
             OpKind::ArrayNew { .. } | OpKind::ArrayGet { .. } | OpKind::ArraySet { .. } => {
                 self.array_operation(code, pool, value, &op.kind, &op.ty, &origin)?

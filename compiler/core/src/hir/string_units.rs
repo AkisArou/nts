@@ -332,6 +332,7 @@ pub(super) fn stores(func: &Func, op: ValueId) -> bool {
         | OpKind::ConstUndefined
         | OpKind::ConstString(_)
         | OpKind::StringUnitAt { .. }
+        | OpKind::KeyIndex { .. }
         | OpKind::Length(_)
         | OpKind::ArrayGet { .. }
         | OpKind::FieldGet { .. }

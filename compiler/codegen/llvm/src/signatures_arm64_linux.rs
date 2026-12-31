@@ -1839,6 +1839,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_key_index",
+        returns: "i32",
+        params: &["ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_landing_detail",
         returns: "ptr",
         params: &["ptr"],

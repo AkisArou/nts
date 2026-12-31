@@ -78,6 +78,7 @@ pub fn movable(kind: &OpKind) -> bool {
             | OpKind::GlobalGet(_)
             | OpKind::GlobalSet { .. }
             | OpKind::StringUnitAt { .. }
+            | OpKind::KeyIndex { .. }
             | OpKind::InstanceOf { .. }
     )
 }

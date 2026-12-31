@@ -45,6 +45,11 @@ pub(super) fn emit_op(
                 op.origin.location,
             ));
         }
+        OpKind::KeyIndex { key, names } => format!(
+            "{name} = nts_key_index({}, &__nts_names_{});",
+            value_name(*key),
+            context.literals.names(names)
+        ),
         OpKind::Validation(_) => {
             return Err(Diagnostic::error(
                 "NTS2007",

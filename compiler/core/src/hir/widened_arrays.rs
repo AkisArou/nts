@@ -595,6 +595,7 @@ impl Classes {
             | OpKind::ConstUndefined
             | OpKind::Length(_)
             | OpKind::IndexPresent { .. }
+            | OpKind::KeyIndex { .. }
             | OpKind::Binary { .. }
             | OpKind::Retain(_)
             | OpKind::Release(_) => {}
