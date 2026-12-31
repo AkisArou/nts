@@ -93,17 +93,18 @@ pub(super) fn stepped_parameters(probe: &FuncBuilder<'_>) -> FxHashSet<NodeId> {
     if implied.is_empty() {
         return stepped;
     }
-    let an_array = |node: NodeId| match probe.type_of(node) {
-        Some(HirType::Managed(ManagedType::Array(_))) => true,
-        Some(HirType::Managed(ManagedType::Object(ty))) => matches!(
-            probe
-                .snapshot
-                .types
-                .get(ty.0 as usize)
-                .map(|record| &record.kind),
-            Some(TypeKind::Tuple(_))
-        ),
-        _ => false,
+    // The checker's type, since `[null]` is an array whose element has no
+    // representation of its own.
+    let an_array = |node: NodeId| {
+        matches!(
+            probe.type_of(node),
+            Some(HirType::Managed(ManagedType::Array(_)))
+        ) || probe
+            .snapshot
+            .node_types
+            .get(&node)
+            .and_then(|ty| probe.snapshot.types.get(ty.0 as usize))
+            .is_some_and(|record| matches!(record.kind, TypeKind::Array(_) | TypeKind::Tuple(_)))
     };
     stepped.extend(implied.iter().copied().filter(|parameter| {
         the_pattern_of(probe, *parameter).is_some_and(|pattern| !an_array(pattern))
