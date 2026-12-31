@@ -1,0 +1,11 @@
+ideal 3
+allocated 4
+answer 1
+
+The list belongs to the value pushed into it. Handing the push the value's last
+count closed the cycle with nothing outside it to give up, so no collection ever
+heard of it and every call leaked a tree and its list. The push takes a count of
+its own, and giving the value's back is what makes the tree a candidate.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

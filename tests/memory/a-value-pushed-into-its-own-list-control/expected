@@ -1,0 +1,8 @@
+ideal 3
+allocated 4
+answer 2
+
+The list belongs to another tree, so the push takes over the count.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

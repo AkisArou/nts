@@ -1,0 +1,9 @@
+ideal 37
+allocated 10
+answer 141
+
+One item in two slots, and both let it go before it is read. One of the stores
+used to take over the item's count, which left it none. Both take one.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

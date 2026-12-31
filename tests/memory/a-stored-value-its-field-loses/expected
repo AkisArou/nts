@@ -1,0 +1,11 @@
+ideal 37
+allocated 9
+answer 175
+
+An item stored in a field and read after the field is written again: by a
+callee, through a pair the caller holds, and by the next statement in a loop
+that carries the item on. The field had the item's only count, so the write
+freed it under the read. Now the store takes a count of its own.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

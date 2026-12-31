@@ -1,0 +1,9 @@
+ideal 14
+allocated 5
+answer 74
+
+The array still holds the item at the return, so the store takes over the count
+and the return takes another. The case costs the same either way.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

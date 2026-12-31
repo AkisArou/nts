@@ -37,6 +37,9 @@ pub(in crate::hir) enum Holding<'a> {
         /// holding it: what leans on the one leans on the other from there.
         repackaged: &'a rustc_hash::FxHashMap<ValueId, ValueId>,
     },
+    /// Ownership is settled, and `rc` is deciding whether a count may move:
+    /// what leans on a value while it still holds its own (`own::moved_slots`).
+    Unmoved(&'a own::Map),
     /// Nothing is settled. Any value that is not a scalar copy may hold no
     /// count, any store may be a move, and any erasure may repackage.
     Unsettled,
@@ -188,6 +191,7 @@ impl<'a, 'f> Leaning<'a, 'f> {
                     Holding::Settled { moved, .. } => {
                         (moved.contains(value), frame(container) || frame(value))
                     }
+                    Holding::Unmoved(_) => (false, false),
                     Holding::Unsettled => (true, true),
                 };
                 if moved {
@@ -204,6 +208,7 @@ impl<'a, 'f> Leaning<'a, 'f> {
                     moved_into.entry(*source).or_default().push(*erased);
                 }
             }
+            Holding::Unmoved(_) => {}
             Holding::Unsettled => {
                 for op in ops {
                     if let Some(source) = super::another_name_for(&func.values[op.0 as usize].kind)
@@ -287,7 +292,7 @@ impl<'a, 'f> Leaning<'a, 'f> {
         );
         !scalar
             && match self.holding {
-                Holding::Settled { map, .. } => {
+                Holding::Settled { map, .. } | Holding::Unmoved(map) => {
                     map.borrowed(value)
                         || matches!(map.of(value), Ownership::Unowned | Ownership::Borrowed)
                 }
@@ -465,7 +470,7 @@ pub(in crate::hir) fn reads_of(
         held.extend(leaning.of(operand).iter().copied());
     }
     // A store that ends a take reads what is held for it.
-    if let Holding::Settled { map, .. } = leaning.holding
+    if let Holding::Settled { map, .. } | Holding::Unmoved(map) = leaning.holding
         && let Some(taken) = map.closings().held_until(op)
     {
         held.extend(leaning.of(taken).iter().copied());

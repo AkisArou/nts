@@ -1,0 +1,12 @@
+ideal 47
+allocated 18
+answer 241
+
+Each function puts its item in an array and reads the item again after the array
+has let it go: a callee overwrites the element, or pop, splice, a shorter length
+or fill does. The array's count was the item's last one, and the read after
+found the next item in its memory. So the store takes a count of its own, and
+the item's is given back after the read.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

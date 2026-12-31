@@ -1,0 +1,9 @@
+ideal 15
+allocated 5
+answer 120
+
+The writes are to another binding, so each store takes over the item's count and
+the binding keeps it for the read: two pairs less.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

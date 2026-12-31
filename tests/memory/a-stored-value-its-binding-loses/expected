@@ -1,0 +1,10 @@
+ideal 19
+allocated 5
+answer 120
+
+A module binding takes the item, loses it, and the item is read after: a callee
+clears the binding, or the next statement writes it. Each store into the binding
+takes a count of its own for the read.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

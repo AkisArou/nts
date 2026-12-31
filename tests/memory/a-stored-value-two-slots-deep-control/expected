@@ -1,0 +1,8 @@
+ideal 19
+allocated 13
+answer 169
+
+Every array on the way stays where it is, and every count moves.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

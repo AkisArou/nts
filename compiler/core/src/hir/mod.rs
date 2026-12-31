@@ -5409,7 +5409,15 @@ fn keeps_field_borrows(name: &str) -> bool {
     // And what `regions` puts around a served call: none runs program code or
     // writes a field, and the hold after a walk of the result must not end the
     // walk's borrows -- it is the walk's own handle.
-    KEEPS_FIELD_BORROWS.contains(&name) || runtime::REGION_CALLS.contains(&name)
+    KEEPS_FIELD_BORROWS.contains(&name)
+        || reads_elements(name)
+        || runtime::REGION_CALLS.contains(&name)
+}
+
+/// Whether a helper reads arrays, or makes a new one or a string out of one,
+/// and writes and releases nothing else.
+fn reads_elements(name: &str) -> bool {
+    READS_ELEMENTS.contains(&name)
 }
 
 /// The strongly connected component of each node, by Tarjan's algorithm with
@@ -5645,8 +5653,9 @@ impl Cycles {
     }
 }
 
-const KEEPS_FIELD_BORROWS: &[&str] = &[
-    // Reads, and arrays made new. Nothing is written.
+/// The part of [`keeps_field_borrows`] that writes nothing a program already
+/// holds: reads of an array, and arrays and strings made new out of one.
+const READS_ELEMENTS: &[&str] = &[
     "nts_array_at",
     "nts_array_at_bool",
     "nts_array_at_element",
@@ -5687,6 +5696,10 @@ const KEEPS_FIELD_BORROWS: &[&str] = &[
     // the string limit. No element is converted by program code or released.
     "nts_array_join_num_bounded",
     "nts_array_join_str_bounded",
+];
+
+/// The rest of [`keeps_field_borrows`].
+const KEEPS_FIELD_BORROWS: &[&str] = &[
     // A hole's questions about one element, and the stops, the flag copy and
     // the fill around them: they compare or null a pointer or read and set a
     // header flag, and a stop ends the process rather than running program
@@ -11124,17 +11137,18 @@ mod tests {
         assert!(
             undecided.is_empty(),
             "these `nts_array_` helpers are decided nowhere for field borrows: \
-             {undecided:?}. Add each to `KEEPS_FIELD_BORROWS` if it touches only \
-             element storage of its array and runs no other code, or to \
+             {undecided:?}. Add each to `READS_ELEMENTS` if it writes nothing, to \
+             `KEEPS_FIELD_BORROWS` if it touches only element storage of its \
+             array and runs no other code, or to \
              `MAY_RUN_OTHER_CODE` above with the reason it can."
         );
         // And nothing on the list that the runtime does not declare: a renamed
         // helper must not leave a stale name standing for a contract nobody
         // checks any more.
-        for name in KEEPS_FIELD_BORROWS {
+        for name in READS_ELEMENTS.iter().chain(KEEPS_FIELD_BORROWS) {
             assert!(
                 crate::hir::runtime::helper_names().any(|declared| declared == *name),
-                "`{name}` is in `KEEPS_FIELD_BORROWS` but the runtime declares no such helper"
+                "`{name}` is listed as keeping field borrows but the runtime declares no such helper"
             );
         }
     }

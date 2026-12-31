@@ -1,0 +1,10 @@
+ideal 37
+allocated 18
+answer 241
+
+Nothing here takes the item out of the array, so the store takes over the item's
+count and the read after leans on the array. `at`, `slice`, `includes` and
+`indexOf` only read elements.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

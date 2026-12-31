@@ -1,0 +1,12 @@
+ideal 21
+allocated 8
+answer 112
+
+A closure captures the item, and the array that holds the closure lets it go:
+the closure dies, and with it the capture the item's count had moved into. A
+capture is never rewritten, but it lasts no longer than its closure, so what
+holds the closure is asked the same question. The closure keeps a count of its
+own until the item's last read.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

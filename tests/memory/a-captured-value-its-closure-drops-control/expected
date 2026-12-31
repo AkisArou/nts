@@ -1,0 +1,10 @@
+ideal 20
+allocated 7
+answer 112
+
+The arrays keep their closures. The closures are still counted twice here: the
+calls between run a closure out of the array, and which one, and what it writes,
+is not known.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

@@ -1,0 +1,11 @@
+ideal 9
+allocated 4
+answer 1
+
+The constructor keeps its first argument, so the caller hands the item's count
+over, and passes the same item to read. The field is overwritten before the
+read. A value the call also reads is not handed over: the call gets a count of
+its own and the caller's lasts until the call returns.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

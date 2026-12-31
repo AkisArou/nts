@@ -1,0 +1,9 @@
+ideal 25
+allocated 10
+answer 141
+
+Neither slot lets go. One store takes over the item's count and the other takes
+one.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

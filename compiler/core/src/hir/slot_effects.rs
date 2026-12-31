@@ -133,11 +133,14 @@ pub(super) fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
         | OpKind::NativeCopy { .. }
         | OpKind::NativeFree { .. }
         | OpKind::Release { .. }
-        | OpKind::Validation { .. }
-        | OpKind::PromiseSubscribe { .. } => Effect::Runs,
+        | OpKind::Validation { .. } => Effect::Runs,
         // Every other operation loads and stores no slot and runs no code.
         // Listed, so a new operation has to be placed here before it compiles.
-        OpKind::StringFragment { .. }
+        // A subscription is one: it queues what runs once this function has
+        // left, whether the promise has settled or not
+        // (`nts_promise_subscribe`), and gives nothing up.
+        OpKind::PromiseSubscribe { .. }
+        | OpKind::StringFragment { .. }
         | OpKind::ConcatParts { .. }
         | OpKind::Optional { .. }
         | OpKind::OptionalDefined { .. }

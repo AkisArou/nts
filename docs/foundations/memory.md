@@ -469,6 +469,40 @@ back. A program that counts foreign handles takes only where the window is
 undisturbed: a release of a handle can run program code, and moving it past its
 value's last use would run that code where nothing expects it.
 
+### Moved into a slot
+
+A store hands its value's count to the slot when the value is not read past the
+block: `const items = [item]` counts nothing. A read of the value after the
+store then leans on the slot.
+
+**A count moves only where nothing reads the value afterwards, or where the
+slot provably keeps it through the last such read.** Everywhere else the store
+takes a count of its own, and the value gives its count back after its last read
+(`compiler/core/src/hir/own/moved_slots.rs`). A read of the value is also a read
+of anything that leans on it: a field borrowed from it, a view of it, a value
+whose count moved into it, the block's own way out.
+
+A slot keeps its value through a read when both of these hold.
+
+- **Nothing on the way may write it.** Writes are told apart by storage and
+  followed through calls, the same facts a take uses. A store over a slot that
+  is still zero replaces nothing. No call writes a `readonly` slot, and a
+  closure's captures are `readonly`. A suspension queues the resumption, which
+  runs after the function has returned, so it writes nothing here. A load that
+  takes the slot's count ends what the slot keeps.
+- **Its container is alive.** A count this function holds does that, since its
+  release waits for the same read; so does the caller's, for a parameter. A
+  container that moved into a slot itself, or was loaded out of one, lasts as
+  long as that slot keeps it, and the question repeats there.
+
+A count handed to a call goes to a container the caller cannot name. It moves
+only where nothing reads the value after the call and the call is given the
+value nowhere else, whether as another argument or as what another argument was
+loaded out of.
+
+A program that counts foreign handles keeps a value only in a `readonly` slot:
+a release of a handle can run program code, which can write any other.
+
 ### Closed pairs
 
 A release that leaves one count can reclaim a fixed-layout self edge or a

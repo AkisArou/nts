@@ -34,6 +34,9 @@ mod memory_analysis;
 #[path = "memory_safety.rs"]
 mod memory_safety;
 
+#[path = "moved_slots.rs"]
+mod moved_slots;
+
 #[path = "null_slots.rs"]
 mod null_slots;
 

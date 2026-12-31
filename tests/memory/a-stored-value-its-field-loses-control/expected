@@ -1,0 +1,10 @@
+ideal 34
+allocated 9
+answer 175
+
+The callee writes the other field, and the loop leaves the link in place. Fields
+are told apart by their storage, so the store in the callee's case takes over
+the item's count.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

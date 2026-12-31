@@ -108,11 +108,16 @@
 //! reference, so the value is held twice and the local's reference is genuinely
 //! the local's to give. That is the convention at the top of this module doing
 //! the work it exists to do.
+//!
+//! A value stored *before* its last read is passed on too, and then the reads
+//! that are left lean on the slot. That move is made only where the slot keeps
+//! the value for them ([`MovedSlots`]).
 
 pub(in crate::hir) mod last_use;
 
 use super::liveness;
 use super::memory::outcomes::Exit;
+use super::own::moved_slots::MovedSlots;
 use super::own::taken_slots::Quiet;
 use super::own::{self, Ownership};
 use super::{ArrayFill, BlockId, Func, HirType, Layout, ManagedType, Op, OpKind, Program, ValueId};
@@ -323,6 +328,13 @@ fn insert_into(
     let grown = super::appended_results::consumed_left_sides(func);
     let arriving = last_use::arriving(func);
     let frame_names = last_use::frame_names(func, &stores)?;
+    let settled = Settled {
+        map: &map,
+        live: &live,
+        grown: &grown,
+        summaries,
+        arriving: &arriving,
+    };
     // Which blocks end the process in a terminal call (`ends_the_program`).
     // Read before the blocks are taken out, because an edge asks it of the
     // block it lands in.
@@ -351,11 +363,7 @@ fn insert_into(
             at,
             &block.ops,
             &block.terminator,
-            &Settled {
-                map: &map,
-                live: &live,
-                grown: &grown,
-            },
+            &settled,
             &mut report,
         );
 
@@ -364,11 +372,7 @@ fn insert_into(
         } else {
             release_at_last_use(
                 func,
-                &Settled {
-                    map: &map,
-                    live: &live,
-                    grown: &grown,
-                },
+                &settled,
                 &Block {
                     at,
                     terminator: &block.terminator,
@@ -797,6 +801,12 @@ fn count_ops(
     let mut moved = rustc_hash::FxHashSet::default();
     let mut repackaged = rustc_hash::FxHashMap::default();
     let mut transfers = StoreMoves::default();
+    let mut slots = MovedSlots::of(
+        (settled.summaries, layouts),
+        (map, live),
+        settled.arriving,
+        (at, original, terminator),
+    );
 
     for (index, value) in original.iter().enumerate() {
         let kind = func.values[value.0 as usize].kind.clone();
@@ -817,8 +827,8 @@ fn count_ops(
         // string may have been stored somewhere earlier -- and the check is one
         // load against a word already in cache.
         //
-        // The guards are the ones the hand-over arm below uses, for the same
-        // reasons ([`dies_here`]).
+        // The guards are the ones [`hand_over`] uses, for the same reasons
+        // ([`dies_here`]).
         if let OpKind::Binary {
             op: super::BinOp::Concat,
             lhs,
@@ -826,6 +836,7 @@ fn count_ops(
         } = &kind
             && own::counted(func, layouts, *lhs)
             && dies_here(func, layouts, settled, at, &reads, index, *lhs)
+            && !slots.read_after(func, index, *lhs)
             && moved.insert(*lhs)
         {
             let (lhs, rhs) = (*lhs, *rhs);
@@ -847,28 +858,11 @@ fn count_ops(
         // different spelling, and owes exactly what a store owes: move the
         // reference in if the value dies here, take one of its own if it does
         // not. See `consumes`.
-        let handed_over = map.hands_over(*value).to_vec();
-        if !handed_over.is_empty() {
-            for given in handed_over {
-                if !own::counted(func, layouts, given) {
-                    continue;
-                }
-                // `dies_in` says the value's last read is somewhere in this
-                // block, not that it is *here*. A store can lean on that,
-                // because it claims the death and nothing after it reads what
-                // was stored. A call cannot: `new Node(i)` hands `node` to a
-                // constructor that keeps it, and the very next line reads
-                // `node.next` ([`dies_here`]).
-                //
-                // A runtime append whose left side survives it calls its
-                // non-consuming twin instead ([`twin_instead`]).
-                if dies_here(func, layouts, settled, at, &reads, index, given)
-                    && moved.insert(given)
-                {
-                    report.moves += 1;
-                } else if !twin_instead(func, *value, given) {
-                    retain(func, &mut ops, given, report);
-                }
+        if !map.hands_over(*value).is_empty() {
+            let place = (at, index, &reads);
+            let taking = (&mut slots, &mut moved);
+            for given in hand_over(func, layouts, settled, place, *value, taking, report) {
+                retain(func, &mut ops, given, report);
             }
             ops.push(*value);
             continue;
@@ -907,8 +901,9 @@ fn count_ops(
                 load_slot(func, declared, &mut ops, *value, &kind)
             };
             // Storing is a hand-off like any other, so it can be a move: if the
-            // value dies in this block it will be released at the end of it, and
-            // the slot may as well take the reference the local was holding.
+            // value dies in this block it will be released after its last read
+            // there, and the slot may as well take the reference the local was
+            // holding, where it holds it that long (`own::moved_slots`).
             //
             // At most one store per value claims the death, and it claims it
             // before the terminator gets a chance to -- which is why `moved` is
@@ -957,8 +952,10 @@ fn count_ops(
                 // count until there.
                 && !map.closings().holds(*stored)
                 && live.dies_in(at, *stored)
+                && slots.keeps(func, index, *stored)
                 && transfers.take(func, layouts, &kind, *stored, &mut moved, report)
             {
+                slots.stored(func, index, *stored);
                 report.moves += 1;
             } else {
                 retain(func, &mut ops, *stored, report);
@@ -1003,6 +1000,7 @@ fn count_ops(
             && moved.insert(source)
         {
             repackaged.insert(source, *value);
+            slots.renamed(func, source, *value);
             report.moves += 1;
             continue;
         }
@@ -1054,6 +1052,9 @@ struct Settled<'a> {
     map: &'a own::Map,
     live: &'a liveness::Liveness,
     grown: &'a std::collections::BTreeSet<ValueId>,
+    summaries: &'a own::Summaries,
+    /// What every edge hands each block parameter. See [`last_use::arriving`].
+    arriving: &'a rustc_hash::FxHashMap<ValueId, Vec<ValueId>>,
 }
 
 /// What counting one block produced.
@@ -1212,6 +1213,45 @@ fn twin_instead(func: &mut Func, value: ValueId, given: ValueId) -> bool {
         frame,
     };
     true
+}
+
+/// The values `call` takes over a count of that have none to give it, after
+/// moving those that do.
+fn hand_over(
+    func: &mut Func,
+    layouts: &[Layout],
+    settled: &Settled<'_>,
+    (at, index, reads): (BlockId, usize, &own::LastReads),
+    call: ValueId,
+    (slots, moved): (&mut MovedSlots<'_>, &mut rustc_hash::FxHashSet<ValueId>),
+    report: &mut Report,
+) -> Vec<ValueId> {
+    let handed_over = settled.map.hands_over(call);
+    let mut owed = Vec::new();
+    for &given in handed_over {
+        if !own::counted(func, layouts, given) {
+            continue;
+        }
+        // `dies_in` says the value's last read is somewhere in this block, not
+        // that it is *here*. `new Node(i)` hands `node` to a constructor that
+        // keeps it, and the very next line reads `node.next` ([`dies_here`]).
+        // Nor can the count go where only something leaning on the value is
+        // read again, or where the callee reads the value beside it: what the
+        // callee did with the count is its own affair (`own::moved_slots`).
+        //
+        // A runtime append whose left side survives it calls its non-consuming
+        // twin instead ([`twin_instead`]).
+        if dies_here(func, layouts, settled, at, reads, index, given)
+            && !slots.read_after(func, index, given)
+            && !slots.read_beside(func, index, given, handed_over)
+            && moved.insert(given)
+        {
+            report.moves += 1;
+        } else if !twin_instead(func, call, given) {
+            owed.push(given);
+        }
+    }
+    owed
 }
 
 /// Whether the reference `given` holds can be handed on by the operation at
@@ -2696,7 +2736,8 @@ mod tests {
                     },
                     HirType::Void,
                 ),
-                call("later", vec![ValueId(1)], number()),
+                // It writes no slot, so both stores may ask for a move.
+                call("nts_array_includes_ref", vec![ValueId(1)], number()),
             ];
             func.blocks[0].ops = (0..7).map(ValueId).collect();
             func.blocks[0].terminator = Terminator::Return(Some(ValueId(6)));
@@ -2709,7 +2750,7 @@ mod tests {
                 .iter()
                 .position(|kind| matches!(kind, OpKind::Release(ValueId(2))));
             if closes_cycle {
-                let called = kinds.iter().position(|kind| matches!(kind, OpKind::Call { callee: Callee::External(name), .. } if name == "later"));
+                let called = kinds.iter().position(|kind| matches!(kind, OpKind::Call { callee: Callee::External(name), .. } if name == "nts_array_includes_ref"));
                 assert!(
                     retained.is_some() && retained < called && called < released,
                     "{kinds:?}"

@@ -54,6 +54,7 @@ use super::memory::outcomes::{self, DirectEffects, Exit};
 use super::{BlockId, Func, HirType, Layout, ManagedType, OpKind, Program, ValueId};
 
 pub(super) mod entries;
+pub(super) mod moved_slots;
 pub(super) mod taken_slots;
 pub use entries::{EntryDecision, EntryDecisionKind, source_name};
 

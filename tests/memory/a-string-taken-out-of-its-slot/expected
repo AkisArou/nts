@@ -1,0 +1,11 @@
+ideal 5
+allocated 2
+answer 201
+
+The string's count moves into the field, the load below takes it out again
+because the last store overwrites the field, and gives it back at its own last
+read. The string is read once more after that. A load that takes a slot's count
+ends what the slot holds, so the first store takes a count of its own.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

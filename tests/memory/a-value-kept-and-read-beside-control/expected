@@ -1,0 +1,8 @@
+ideal 8
+allocated 4
+answer 1
+
+Two items, one kept and one read, so the kept one's count is handed over.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

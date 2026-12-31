@@ -1,0 +1,10 @@
+ideal 5
+allocated 2
+answer 201
+
+The string is read for the last time before the loaded name is, so the moved
+count would have lasted. The load ends the slot either way, and the store pays
+the same pair: how long a taken count lasts is not asked.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

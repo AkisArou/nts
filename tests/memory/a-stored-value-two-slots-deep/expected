@@ -1,0 +1,11 @@
+ideal 26
+allocated 16
+answer 169
+
+The slot that takes the item is never written. What holds its array is: the row
+is replaced in the outer array, by a callee or in place, or the array was itself
+read out of a field that is written next. The array goes, and the item with it,
+so a store on the way takes a count of its own.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.

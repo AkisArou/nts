@@ -208,11 +208,15 @@ if [ "${1-}" = --case ]; then
     # that is.
     peak=$(read_num "$elided" peak)
     want_peak=$(grep '^peak ' "$dir/expected" | awk '{print $2}')
+    # And what node answers to `work(1)`, in a case about a value that must
+    # outlive something: `answer N`. The naive build counts with the same rules
+    # for what holds a value, so a wrong rule gives both the same wrong answer.
+    want_answer=$(grep '^answer ' "$dir/expected" | awk '{print $2}')
     # One `typed N` and one `peak N` at most, and N a count: anything else is
     # refused by name rather than compared, so a typo cannot pass as "not
     # checked".
     malformed=""
-    for word in typed peak pair-deaths; do
+    for word in typed peak pair-deaths answer; do
       lines=$(grep -cE "^$word( |\$)" "$dir/expected" || true)
       if [ "$lines" -gt 1 ] ||
          { [ "$lines" -eq 1 ] && ! grep -qE "^$word [0-9]+\$" "$dir/expected"; }; then
@@ -225,6 +229,8 @@ if [ "${1-}" = --case ]; then
     note=""
     # Elision that changes the answer is not elision.
     [ "$answer" = "$naive_answer" ] || { note="ANSWER CHANGED: $naive_answer -> $answer"; fail=1; }
+    [ -z "$want_answer" ] || [ "$answer" = "$want_answer" ] ||
+      { note="WRONG ANSWER: node gives $want_answer, this $answer"; fail=1; }
     [ "$leaked" = "0" ] || { note="LEAKED $leaked"; fail=1; }
     [ -n "$floor" ] || { note='no "allocated" line in expected'; fail=1; }
     [ -z "$malformed" ] || { note="malformed \"$malformed\" line in expected: want one \"$malformed N\""; fail=1; }

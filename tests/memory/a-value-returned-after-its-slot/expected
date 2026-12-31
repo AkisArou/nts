@@ -1,0 +1,10 @@
+ideal 14
+allocated 5
+answer 74
+
+The item is returned, and counted for its caller, after the array it was put in
+has replaced it. The return is a read like any other: the store takes a count of
+its own, and the return hands the item's on.
+
+Operations are what this program's counted edges cost today. The case is about
+what holds the value, not about elision.
