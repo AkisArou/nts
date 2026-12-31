@@ -31,7 +31,7 @@ a-refused-printer-keeps-unrelated-conversions 1 Picker#pick returns T and delibe
 a-catch-handler-is-needed-only-on-its-taken-path 1 the reportError helper calls an unimplemented method, and the catch paths that reach it stop by name while probe agrees on all 29 cases
 a-raising-check-in-a-catch-keeps-its-source-owner 1 the absent helper calls an unimplemented method, and probe defers the refusal to its catch
 a-raising-check-in-a-catch-keeps-its-source-owner-control 1 the absent helper calls an unimplemented method, and probe defers the refusal to its catch
-generator-unsupported 2 the constructs the name promises
+generator-unsupported 1 the constructs the name promises
 dates-unsupported 3 getters that require a local time zone
 async-unsupported 1 the constructs the name promises
 # Was 2 until `86994fb4` landed the mapped-callback arm, which is one of the

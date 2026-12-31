@@ -181,6 +181,8 @@ impl FuncBuilder<'_> {
     ///   the pattern throws the `TypeError`, whatever it is written in:
     ///   `[,] = true`, `for ([] of [1])`, `const [] = 1`. Lowered as a pattern
     ///   that reads nothing, it threw nothing.
+    /// - **A generator** under an assignment pattern steps once per elision, as
+    ///   a binding's does: `[,] = gen()` runs its body to the first `yield`.
     /// - **A reference** under an assignment pattern, in JavaScript, throws
     ///   where it is `null`, and is otherwise lowered as before.
     /// - **An erased value** under an *assignment* pattern asks what arrived,
@@ -217,6 +219,10 @@ impl FuncBuilder<'_> {
             self.step_what_arrived(pattern, value, scope)?;
             return Ok(true);
         }
+        if assigned && self.is_a_synchronous_generator(value) {
+            self.bind_array_pattern_by_stepping(pattern, value, scope)?;
+            return Ok(true);
+        }
         // A reference stands for `null` too, where the checker's inferred type
         // allows it: `[] = null` lowers its `null` at the pattern's own array
         // type. A binding pattern asks the same through
@@ -225,6 +231,14 @@ impl FuncBuilder<'_> {
             self.throw_where_absent(pattern, value)?;
         }
         Ok(false)
+    }
+
+    fn is_a_synchronous_generator(&self, value: ValueId) -> bool {
+        let HirType::Managed(ManagedType::Object(ty)) = self.values[value.0 as usize].ty else {
+            return false;
+        };
+        let declared = self.generator_declared(ty).unwrap_or(ty);
+        abstract_generator_kind(self.snapshot, declared) == Some(GeneratorKind::Sync)
     }
 
     /// `[,]` over an erased value: one step per elision of whichever iterator

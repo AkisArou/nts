@@ -460,10 +460,8 @@ impl FuncBuilder<'_> {
             .as_ref()
             .map_or(HirType::Void, |frame| frame.yields.clone());
         let Some(operand) = self.children(id).first().copied() else {
-            // `yield;` hands over `undefined`. A frame whose element has no
-            // room for it yields nothing else either (`Generator<void>`), and
-            // nothing can read that slot (`suspend::yielded_slot`), so its zero
-            // fills it, as the async form's does.
+            // `yield;` hands over `undefined`, at the element's own slot: a tag
+            // where it has one, and a null pointer in a slot of references.
             let origin = self.origin(id);
             let nothing = self.push(crate::hir::zero_of(&yields), yields, origin.clone());
             return self.suspend_at_yield(nothing, &origin);

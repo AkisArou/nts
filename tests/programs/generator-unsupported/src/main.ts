@@ -1,4 +1,4 @@
-// Generators, and the two things a `function*` is still refused for.
+// Generators, and the thing a `function*` is still refused for.
 //
 // Its own fixture rather than a corner of `tests/programs/unsupported`, because that
 // one asserts every export in it is refused *by the lowering*. These are
@@ -53,36 +53,8 @@ export function abandonedWalk(n: number): number {
   return total * 1000 + closedTimes;
 }
 
-// A generator driven by what the caller sends, whose `yield` has **no operand**.
-//
-// `Generator<void, void, string>` takes its values *in* rather than handing
-// them out, and this is the shape `runtime/node/readline`'s `emitKeys` has.
-//
-// **The refusal here changed on 2026-09-20 and the arm is kept for the new
-// one.** It used to be `a generator that yields nothing` -- an element type of
-// `void` or `never` left the frame's `yielded` slot with no width, and the
-// abstract generator every frame extends could not be laid out. That is fixed:
-// `suspend::yielded_slot` gives an uninhabited element a placeholder, asked by
-// all four places that derive it. What is left is the **operand**: `yield;`
-// with nothing after it is a suspension whose value is `undefined`, and
-// `a `yield` of nothing` is a separate refusal with its own lowering behind it.
-//
-// So this arm now pins a narrower sentence than it was written for, which is
-// the point of keeping it rather than deleting it: the two were one refusal and
-// are two, and only one of them has gone.
-function* driven(): Generator<void, void, string> {
-  yield;
-  yield;
-}
-
-// Not walked with `for...of`: the checker rejects that outright, because
-// `next` expects a `string` and a `for...of` always sends `undefined`. Which is
-// the language agreeing that the elements of this generator go in rather than
-// out.
-export function yieldsNothing(n: number): number {
-  driven();
-  return n;
-}
+// A `yield` with **no operand** was here until #1938: `yield;` hands over
+// `undefined` now, and `tests/programs/a-yield-of-nothing` holds it.
 
 // The `silent` generator that used to live here -- `function* silent():
 // Generator<never> {}`, walked and reached by `next()` -- **moved to

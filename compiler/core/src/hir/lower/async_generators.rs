@@ -585,7 +585,7 @@ impl FuncBuilder<'_> {
     }
 
     /// Whether the generator's element is one a consumer can read, rather than
-    /// `void` or `never`, whose slot is a placeholder
+    /// `never`, whose slot is a placeholder
     /// ([`crate::hir::suspend::yielded_slot`]).
     fn yields_something(&self) -> bool {
         self.generator
@@ -593,7 +593,7 @@ impl FuncBuilder<'_> {
             .and_then(|frame| self.snapshot.type_arguments.get(&frame.declared))
             .and_then(|arguments| arguments.first())
             .and_then(|element| self.represent(*element))
-            .is_some_and(|element| !matches!(element, HirType::Void | HirType::Never))
+            .is_some_and(|element| element != HirType::Never)
     }
 
     /// Answer the step in progress with an element and stop until the next one.

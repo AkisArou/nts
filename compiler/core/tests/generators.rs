@@ -377,20 +377,19 @@ fn a_walk_of_any_length_allocates_once() {
 ///   `for...of` passes nothing — answering `undefined` to a program that
 ///   expects a conversation is not the same as not having one.
 /// - an `async` generator speaks both protocols at once.
-/// - a `yield` with **no operand** -- `yield;` in a `Generator<void, void,
-///   string>`, driven entirely by what the caller passes to `next(v)`. The
-///   suspension's value is `undefined`, which is a lowering this compiler does
-///   not have.
 ///
 /// **A generator that yields nothing was a sixth and is not one any more**, as
 /// of 2026-09-20. `function* g() {}` is ordinary JavaScript and its element
-/// type is `never`; `Generator<void, …>` is the other spelling. Neither can
-/// fill the frame's `yielded` slot and a layout has a fixed shape, so
-/// `suspend::yielded_slot` gives it a placeholder -- asked by all four places
+/// type is `never`. Nothing can fill the frame's `yielded` slot and a layout has
+/// a fixed shape, so `suspend::yielded_slot` gives it a placeholder -- asked by all four places
 /// that derive the element, because a placeholder applied to fewer than all of
 /// them is a store and a load that disagree. 176 files of the slice-1
 /// `test/language` population, 125 of which now pass. See `tests/programs/generators`
 /// and the arms that moved there from `generator-unsupported`.
+///
+/// **A `yield` with no operand was another**: it hands over `undefined`, in a
+/// slot that holds one even where the element is `void`. See
+/// `a-yield-of-nothing`.
 ///
 /// `yield*` was another, and is not one either: it is a walk with a `yield`
 /// where the body would be, and the nested cursor it was said to need is what
@@ -410,13 +409,9 @@ fn what_a_generator_is_refused_for() {
         .iter()
         .map(|diagnostic| diagnostic.message.as_str())
         .collect();
-    for wanted in [
-        "the value of a `yield` is not supported by this lowering yet",
-        "a `yield` of nothing is not supported by this lowering yet",
-    ] {
-        assert!(
-            said.contains(&wanted),
-            "expected `{wanted}` among {said:#?}",
-        );
-    }
+    let wanted = "the value of a `yield` is not supported by this lowering yet";
+    assert!(
+        said.contains(&wanted),
+        "expected `{wanted}` among {said:#?}",
+    );
 }

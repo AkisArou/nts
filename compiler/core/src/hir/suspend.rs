@@ -1503,10 +1503,13 @@ fn state_field() -> Field {
 ///
 /// **A generator that yields nothing still needs a slot.** `function* g() {}`
 /// is ordinary JavaScript — it returns an iterator that is immediately done —
-/// and the checker types its element `never`; `Generator<void, …>`, driven
-/// entirely by what the caller passes to `next(v)`, is the other spelling.
-/// Neither can ever fill the slot, and a layout has a fixed shape, so the slot
-/// exists and has to have a width.
+/// and the checker types its element `never`. Nothing can fill the slot, and a
+/// layout has a fixed shape, so the slot exists and has to have a width.
+///
+/// **An element that is only ever `undefined` is not that**: `function* g()
+/// { yield; }` and `Generator<void, …>` hand a walk an `undefined` it can read,
+/// so their slot is erased, the one representation that holds it -- the answer
+/// every other slot gives (`representations::in_a_slot`).
 ///
 /// **One derivation, because the element has four and they must agree.** A
 /// placeholder applied to fewer than all of them is a store and a load that
@@ -1526,16 +1529,16 @@ fn state_field() -> Field {
 /// holds — `generator_next` copies one into the other, so a different
 /// placeholder there would be the same disagreement one type further out.
 ///
-/// Sound because nothing can read it. `refuse_unguarded_iterator_value`
+/// The placeholder is sound because nothing can read it. `refuse_unguarded_iterator_value`
 /// permits a `.value` read only where the checker has ruled the finished arm
 /// out, and for an uninhabited element that narrowing gives a value of type
 /// `never`, which no program can then use.
 #[must_use]
 pub fn yielded_slot(element: HirType) -> HirType {
-    if matches!(element, HirType::Void | HirType::Never) {
-        HirType::NUMBER
-    } else {
-        element
+    match element {
+        HirType::Void => HirType::Erased,
+        HirType::Never => HirType::NUMBER,
+        element => element,
     }
 }
 
