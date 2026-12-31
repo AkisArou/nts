@@ -1,6 +1,7 @@
 //! Choose an iterator or indexed walk and lower for-in/for-of binding, stepping, and reads across supported representations.
 
 use super::for_await::FromSync;
+use super::iterator_calls::Entry;
 use super::{
     Absent, BinOp, Callee, Diagnostic, Exit, FuncBuilder, HirType, ManagedType, MemberKey, NodeId,
     OpKind, Origin, PatternScope, PropertyKey, Step, SymbolId, TypeId, TypeKind, UnOp, ValueId,
@@ -209,9 +210,7 @@ pub(super) enum Walk {
         /// is an ordinary dominating value rather than a carried one.
         iterator: ValueId,
         /// `next()` on it, resolved once instead of per iteration.
-        next: Callee,
-        next_raises: bool,
-        next_rest: Option<HirType>,
+        next: Next,
         /// What `next()` hands back, and where the two fields sit in it.
         result: HirType,
         done: u32,
@@ -271,6 +270,39 @@ pub(super) enum Walk {
     /// `length` is four, and stepping by one unit would hand the body the
     /// halves of a surrogate pair as two separate strings.
     Text,
+}
+
+/// What a step of [`Walk::Protocol`] calls.
+#[derive(Clone)]
+pub(super) enum Next {
+    /// A method: its entry, whether that is the raising one, and the array type
+    /// of a rest parameter, which is given an empty one.
+    Method {
+        callee: Callee,
+        raises: bool,
+        rest: Option<HirType>,
+    },
+    /// The function the iterator held as `next` when the walk began.
+    Held(ValueId),
+}
+
+/// How `[Symbol.iterator]()` is called on a type of the program's own.
+pub(super) struct Acquisition {
+    pub(super) entry: Entry,
+    /// What it answers: an iterator object, or the frame of a generator.
+    pub(super) iterator: HirType,
+    /// The generator whose frame that is.
+    pub(super) reserved: Option<usize>,
+}
+
+/// How an iterator object is stepped: [`Walk::Protocol`] without the iterator.
+pub(super) struct Stepping {
+    next: Entry,
+    rest: Option<HirType>,
+    result: HirType,
+    done: u32,
+    value: u32,
+    element: HirType,
 }
 
 impl FuncBuilder<'_> {
@@ -460,14 +492,57 @@ impl FuncBuilder<'_> {
         value: ValueId,
         ty: TypeId,
     ) -> Result<Walk, Diagnostic> {
+        let acquired = self.acquisition(sequence, ty)?;
+        self.check_what_is_walked(sequence, (value, ty), &acquired)?;
+        let iterator = self.acquire(sequence, value, &acquired)?;
+        // **A generator `[Symbol.iterator]()` is walked as a generator**, not as
+        // an iterator object. What came back is a frame, which is *resumed*; it
+        // has no `next` method, and asking the hierarchy for one answered `a
+        // method `next` with no declaration in the hierarchy` -- a true sentence
+        // about a question that should not have been asked.
+        //
+        // `generator_walk` derives the resumption's name from the call that made
+        // the frame, and the call it wants is the one `acquire` pushed. That
+        // is why this is here and not before the push: a generator has to be
+        // walked where it was made, and this is where it was made.
+        // **`reserved` is what knows a frame was made.** The test used to be
+        // `generator_element_of(&iterator_ty)`, which asks whether the *declared
+        // return type* looks like a generator --- and for a receiver whose static
+        // type is an **interface** the declared return is `Iterator<T>`, which
+        // satisfies it while the value is an ordinary iterator object rather than
+        // a frame.
+        //
+        //     class Two { *[Symbol.iterator](): Iterator<number> { … } }
+        //     const s = new Two();             lowered  (iterator_ty is a frame)
+        //     const s: Seq = new Two();        refused  (iterator_ty is TypeId(5))
+        //
+        // Same object, and only the annotation differs. `reserved` is `Some`
+        // exactly when the member's declaration is one of this program's
+        // generators, which is exactly when the call produced a frame.
+        if acquired.reserved.is_some() {
+            return self.generator_walk(sequence, iterator);
+        }
+        let next = self.next_held_by(sequence, iterator)?;
+        self.iterator_walk(sequence, iterator, next)
+    }
+
+    /// How `[Symbol.iterator]()` is called on a `ty`, and what it answers.
+    /// Emits nothing.
+    pub(super) fn acquisition(
+        &mut self,
+        sequence: NodeId,
+        ty: TypeId,
+    ) -> Result<Acquisition, Diagnostic> {
         let Some(iterator_member) =
             self.well_known_property_key(ty, nts_semantic_schema::WellKnownSymbol::Iterator)
         else {
             return Err(self.unsupported(sequence, "a `for...of` over a type with no iterator"));
         };
         let iterator_key = MemberKey::method(iterator_member.clone());
-        let (callee, raises) = self.implicit_method(sequence, ty, &iterator_key)?;
-        if self.is_unimplemented(ty, &iterator_key, &callee) {
+        let entry = self.implicit_member(sequence, ty, &iterator_key)?;
+        if let Entry::Method(callee, _) = &entry
+            && self.is_unimplemented(ty, &iterator_key, callee)
+        {
             return Err(self.unsupported(
                 sequence,
                 "a walk of an interface whose `[Symbol.iterator]()` nothing in this program implements",
@@ -487,64 +562,135 @@ impl FuncBuilder<'_> {
             .and_then(|declaration| self.generators.get(&declaration).copied());
         let iterator_ty = reserved
             .map(|index| HirType::Managed(ManagedType::Object(crate::hir::generator_frame(index))))
-            .or_else(|| self.member_returns(ty, &iterator_member));
+            .or_else(|| {
+                self.implicit_answer(ty, &iterator_key)
+                    .and_then(|ty| self.represent_result(ty))
+            });
         let Some(iterator_ty) = iterator_ty else {
             return Err(self.unsupported(
                 sequence,
                 "a `[Symbol.iterator]()` whose result has no representation",
             ));
         };
+        Ok(Acquisition {
+            entry,
+            iterator: iterator_ty,
+            reserved,
+        })
+    }
+
+    /// `value[Symbol.iterator]()`, as [`Self::acquisition`] found it.
+    pub(super) fn acquire(
+        &mut self,
+        sequence: NodeId,
+        value: ValueId,
+        acquired: &Acquisition,
+    ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(sequence);
+        let (callee, raises) = match &acquired.entry {
+            Entry::Method(callee, raises) => (callee.clone(), *raises),
+            Entry::Held(held) => {
+                let function = self.held_function(value, held, &origin);
+                return self.call_held(sequence, value, function, &acquired.iterator);
+            }
+        };
         let iterator = self.push(
             OpKind::Call {
                 callee,
                 args: vec![value],
                 frame: None,
             },
-            iterator_ty.clone(),
+            acquired.iterator.clone(),
             origin.clone(),
         );
         if raises {
             self.implicit_raise_test(sequence, &origin)?;
         }
-        let iterator = self.note_generator_call(iterator, reserved);
+        Ok(self.note_generator_call(iterator, acquired.reserved))
+    }
 
-        // **A generator `[Symbol.iterator]()` is walked as a generator**, not as
-        // an iterator object. What came back is a frame, which is *resumed*; it
-        // has no `next` method, and asking the hierarchy for one answered `a
-        // method `next` with no declaration in the hierarchy` -- a true sentence
-        // about a question that should not have been asked.
-        //
-        // `generator_walk` derives the resumption's name from the call that made
-        // the frame, and the call it wants is the one pushed a line above. That
-        // is why this is here and not before the push: a generator has to be
-        // walked where it was made, and this is where it was made.
-        // **`reserved` is what knows a frame was made**, and the paragraph above
-        // says so in its own words: "what came back is a frame, which is
-        // *resumed*". The test used to be `generator_element_of(&iterator_ty)`,
-        // which asks whether the *declared return type* looks like a generator
-        // --- and for a receiver whose static type is an **interface** the
-        // declared return is `Iterator<T>`, which satisfies it while the value
-        // is an ordinary iterator object rather than a frame.
-        //
-        //     class Two { *[Symbol.iterator](): Iterator<number> { … } }
-        //     const s = new Two();             lowered  (iterator_ty is a frame)
-        //     const s: Seq = new Two();        refused  (iterator_ty is TypeId(5))
-        //
-        // Same object, and only the annotation differs. `reserved` is `Some`
-        // exactly when the member's declaration is one of this program's
-        // generators, which is exactly when the call produced a frame.
-        if reserved.is_some() {
-            return self.generator_walk(sequence, iterator);
-        }
-
-        let HirType::Managed(ManagedType::Object(iterator_id)) = iterator_ty else {
+    /// The function an iterator of type `iterator` holds as its `next`, read
+    /// once, when its walk begins; `None` where `next` is a method.
+    pub(super) fn next_held_by(
+        &mut self,
+        sequence: NodeId,
+        iterator: ValueId,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        let HirType::Managed(ManagedType::Object(ty)) = self.values[iterator.0 as usize].ty else {
             return Err(self.unsupported(sequence, "an iterator that is not an object"));
         };
+        let origin = self.origin(sequence);
+        Ok(match self.stepping(sequence, ty)?.next {
+            Entry::Method(..) => None,
+            Entry::Held(held) => {
+                self.stop_at_another_layout(sequence, iterator, ty)?;
+                Some(self.held_function(iterator, &held, &origin))
+            }
+        })
+    }
+
+    /// The type of the function an iterator of type `iterator` holds as its
+    /// `next`; `None` where that is a method. Emits nothing.
+    pub(super) fn held_next(
+        &mut self,
+        sequence: NodeId,
+        iterator: TypeId,
+    ) -> Result<Option<HirType>, Diagnostic> {
+        Ok(match self.stepping(sequence, iterator)?.next {
+            Entry::Method(..) => None,
+            Entry::Held(held) => Some(held.ty),
+        })
+    }
+
+    /// The walk of an `iterator` object, by its `next()`: `held`, where it holds
+    /// that as a value ([`Self::next_held_by`]). Emits nothing.
+    pub(super) fn iterator_walk(
+        &mut self,
+        sequence: NodeId,
+        iterator: ValueId,
+        held: Option<ValueId>,
+    ) -> Result<Walk, Diagnostic> {
+        let HirType::Managed(ManagedType::Object(ty)) = self.values[iterator.0 as usize].ty else {
+            return Err(self.unsupported(sequence, "an iterator that is not an object"));
+        };
+        let stepped = self.stepping(sequence, ty)?;
+        let next = match (stepped.next, held) {
+            (Entry::Method(callee, raises), _) => Next::Method {
+                callee,
+                raises,
+                rest: stepped.rest,
+            },
+            (Entry::Held(_), Some(function)) => Next::Held(function),
+            (Entry::Held(_), None) => {
+                return Err(self.unsupported(sequence, "a walk whose `next` was not read"));
+            }
+        };
+        Ok(Walk::Protocol {
+            iterator,
+            next,
+            result: stepped.result,
+            done: stepped.done,
+            value: stepped.value,
+            element: stepped.element,
+        })
+    }
+
+    /// How an iterator of type `iterator_id` is stepped, and where its result
+    /// holds `done` and `value`. Emits nothing.
+    pub(super) fn stepping(
+        &mut self,
+        sequence: NodeId,
+        iterator_id: TypeId,
+    ) -> Result<Stepping, Diagnostic> {
         let next_member = MemberKey::named("next");
-        let (next, next_raises) = self.implicit_method(sequence, iterator_id, &next_member)?;
-        let next_rest = self.implicit_next_rest(sequence, iterator_id, &next_member)?;
-        let Some(result) = self.member_returns(iterator_id, &PropertyKey::Name("next".into()))
+        let next = self.implicit_member(sequence, iterator_id, &next_member)?;
+        let rest = match &next {
+            Entry::Method(..) => self.implicit_next_rest(sequence, iterator_id, &next_member)?,
+            Entry::Held(_) => None,
+        };
+        let Some(result) = self
+            .implicit_answer(iterator_id, &next_member)
+            .and_then(|ty| self.represent_result(ty))
         else {
             return Err(self.unsupported(sequence, "a `next()` whose result has no representation"));
         };
@@ -564,12 +710,16 @@ impl FuncBuilder<'_> {
                 "a `next()` result without both `value` and `done`",
             ));
         };
+        if layout.fields[done as usize].ty != HirType::Bool {
+            return Err(self.unsupported(
+                sequence,
+                "a `next()` result whose `done` is not always a boolean",
+            ));
+        }
         let element = layout.fields[value_at as usize].ty.clone();
-        Ok(Walk::Protocol {
-            iterator,
+        Ok(Stepping {
             next,
-            next_raises,
-            next_rest,
+            rest,
             result,
             done,
             value: value_at,

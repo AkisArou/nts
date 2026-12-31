@@ -356,7 +356,8 @@ pub struct Arrivals {
     /// Conversions elided by ordinary lowering and synthetic raising exits.
     cut_replay_facts: rustc_hash::FxHashMap<String, module_cut_writes::ReplayFacts>,
     pending_cut_replay_facts: module_cut_writes::ReplayFacts,
-    /// Placed direct calls owned by a source catch. See `catch_calls`.
+    /// Placed direct calls that stop by name where their body is missing. See
+    /// `catch_calls`.
     pub(super) catch_calls: rustc_hash::FxHashMap<String, catch_calls::Sites>,
     pub(super) module_statements: rustc_hash::FxHashMap<String, Vec<catch_calls::ModuleStatement>>,
     /// See [`super::linked_sources::LinkedSources::constants`].
@@ -2546,7 +2547,7 @@ impl<'a> FuncBuilder<'a> {
                 callee: Callee::Direct(_),
                 ..
             }
-        ) && self.is_in_catch(origin.location)
+        ) && self.stops_where_missing(origin.location)
         {
             let raising_check = self
                 .take_catch_raising_check(origin.location)
@@ -2945,6 +2946,7 @@ mod field_initialization;
 mod for_await;
 mod foreign_arguments;
 mod foreign_callbacks;
+mod foreign_iterables;
 mod foreign_results;
 mod foreign_values;
 mod function_names;

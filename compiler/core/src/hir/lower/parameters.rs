@@ -88,7 +88,6 @@ pub(super) fn a_parameter_pattern_can_throw(probe: &FuncBuilder, parameter: Node
     let mut pending = probe.children(parameter);
     while let Some(at) = pending.pop() {
         if a_pattern_that_requires_coercion(probe, at)
-            || elision_patterns::steps_what_arrives(probe, at)
             || super::pattern_stepping::steps_an_arrival(probe, at)
         {
             return true;

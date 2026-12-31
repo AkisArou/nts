@@ -72,7 +72,7 @@ impl FuncBuilder<'_> {
                     "a `yield*` in an async generator over a synchronous iterator with a `return`",
                 ));
             }
-            Walk::Protocol { iterator, .. } => match self.iterators.closes_at(id) {
+            Walk::Protocol { iterator, .. } => match self.close_of(id, *iterator) {
                 None => None,
                 Some(selection) if selection.always_returns() => {
                     Some(SyncClose::Iterator(Action {

@@ -709,7 +709,7 @@ pub(super) fn raising_callees_of(
 ) -> Vec<NodeId> {
     let mut callees = probe.implicit_printer_callees(node);
     callees.extend(probe.implicit_iterator_callees(node));
-    if !probe.printers.at(node).is_empty() || !probe.iterators.at(node).is_empty() {
+    if !probe.printers.at(node).is_empty() || probe.iterators.at(node).next().is_some() {
         return callees;
     }
     if let Some((root, key)) = super::interfaces::checked_optional_family(probe, node) {

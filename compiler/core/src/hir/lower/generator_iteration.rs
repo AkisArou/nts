@@ -1,5 +1,6 @@
 //! Lower generator and iterator-result operations, including async steps, generator dispatch, and value-presence checks.
 
+use super::iterable_walks::Next;
 use super::{
     BinOp, Callee, Diagnostic, Exit, FuncBuilder, GeneratorKind, HirType, Layout, ManagedType,
     NodeId, OpKind, Origin, PropertyKey, SemanticSnapshot, Terminator, TypeId, TypeKind, ValueId,
@@ -76,7 +77,8 @@ pub(super) fn iterator_result_element(snapshot: &SemanticSnapshot, ty: TypeId) -
     }
 }
 
-fn iterator_result_value(snapshot: &SemanticSnapshot, arm: TypeId) -> Option<TypeId> {
+/// The type of `value` in an object `next()` answers.
+pub(super) fn iterator_result_value(snapshot: &SemanticSnapshot, arm: TypeId) -> Option<TypeId> {
     let TypeKind::Object { properties } = &snapshot.types.get(arm.0 as usize)?.kind else {
         return None;
     };
@@ -223,8 +225,6 @@ impl FuncBuilder<'_> {
         let Walk::Protocol {
             iterator,
             next,
-            next_raises,
-            next_rest,
             result,
             done,
             ..
@@ -232,24 +232,33 @@ impl FuncBuilder<'_> {
         else {
             return Err(self.unsupported(id, "a `for...of` with no cursor and no iterator"));
         };
-        let (iterator, next, result, done, raises) =
-            (*iterator, next.clone(), result.clone(), *done, *next_raises);
-        let mut args = vec![iterator];
-        if let Some(rest) = next_rest {
-            args.push(self.array_from_values(id, Vec::new(), rest)?);
-        }
-        let step = self.push(
-            OpKind::Call {
-                callee: next,
-                args,
-                frame: None,
-            },
-            result,
-            origin.clone(),
-        );
-        if raises {
-            self.implicit_raise_test(id, origin)?;
-        }
+        let (iterator, done) = (*iterator, *done);
+        let step = match next {
+            Next::Method {
+                callee,
+                raises,
+                rest,
+            } => {
+                let mut args = vec![iterator];
+                if let Some(rest) = rest {
+                    args.push(self.array_from_values(id, Vec::new(), rest)?);
+                }
+                let step = self.push(
+                    OpKind::Call {
+                        callee: callee.clone(),
+                        args,
+                        frame: None,
+                    },
+                    result.clone(),
+                    origin.clone(),
+                );
+                if *raises {
+                    self.implicit_raise_test(id, origin)?;
+                }
+                step
+            }
+            Next::Held(function) => self.call_held(id, iterator, *function, result)?,
+        };
         let answered = self.push(
             OpKind::FieldGet {
                 object: step,

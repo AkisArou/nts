@@ -1126,8 +1126,18 @@ pub(super) fn a_copy_can_contain(
     {
         return true;
     }
-    if probe.iterators.closes_at(call).is_some() {
-        return (!probe.iterators.close_calls_value(call) || value_held_is_carried)
+    // An array pattern over a value of unknown type stops by name at an iterable
+    // whose calls cannot carry a throw, so its generators alone decide.
+    let holds = probe.iterators.steps_a_held_function(call);
+    if probe.iterators.steps_anything(call) && (holds || probe.iterators.at(call).next().is_some())
+    {
+        return probe
+            .required_iterator_callees(call)
+            .iter()
+            .all(|callee| eligible.contains(callee));
+    }
+    if holds || probe.iterators.closes_at(call) {
+        return (!(holds || probe.iterators.close_calls_value(call)) || value_held_is_carried)
             && raising_callees_of(snapshot, probe, call)
                 .iter()
                 .all(|callee| eligible.contains(callee));
@@ -1245,6 +1255,7 @@ pub(super) fn a_call_that_can_raise(
         || probe.json_parse_can_raise(call)
         || super::string_lengths::a_call_can_exceed_length(probe, call)
         || !probe.implicit_iterator_callees(call).is_empty()
+        || probe.iterators.steps_a_held_function(call)
         || probe.iterators.close_can_raise(call)
     {
         return true;
@@ -1508,7 +1519,7 @@ pub(super) fn calls_guarded_by_a_try(
                 .copied()
                 .into_iter()
                 .collect::<Vec<_>>()
-        } else if probe.iterators.closes_at(id).is_some() {
+        } else if probe.iterators.closes_at(id) {
             called.extend(probe.implicit_iterator_callees(id));
             guarded_calls.insert(id);
             guarded_a_call = true;
@@ -1552,6 +1563,7 @@ pub(super) fn calls_guarded_by_a_try(
                 || !probe.implicit_printer_callees(at).is_empty()
                 || !probe.implicit_iterator_callees(at).is_empty()
                 || probe.iterators.steps_an_anonymous_generator(at)
+                || probe.iterators.steps_a_held_function(at)
                 || probe.iterators.close_can_raise(at)
             {
                 guarded_a_call = true;

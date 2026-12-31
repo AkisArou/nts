@@ -1,13 +1,13 @@
 //! `IteratorClose` is an action on the language's lexical unwind stack. The
 //! iterator's return property is read only when that action is crossed.
 
-use super::iterator_calls::Method;
+use super::iterator_calls::{Method, answer_of};
 use super::{
     BinOp, ClassTest, ClosureEntry, Diagnostic, Exit, FuncBuilder, Handler, HirType, ManagedType,
     OpKind, Terminator, ValueId, for_each_parts, syntax,
 };
 use crate::hir::tags;
-use nts_semantic_schema::{Accessor, MemberKind, NodeId, TypeId, TypeKind};
+use nts_semantic_schema::{Accessor, MemberKind, NodeId, PropertyRecord, TypeId, TypeKind};
 use std::rc::Rc;
 
 const I32: HirType = HirType::Int {
@@ -155,8 +155,8 @@ impl Selection {
         self.contracts
             .iter()
             .filter_map(|contract| match &contract.returns {
-                Return::Method { .. } => {
-                    probe.member_return_type(contract.receiver, &"return".into())
+                Return::Method { method, .. } => {
+                    answer_of(probe, contract.receiver, &method.key, Some(method))
                 }
                 Return::Value { ty, .. } => callable_result(probe, *ty),
                 Return::Absent | Return::Unavailable => None,
@@ -186,10 +186,10 @@ impl Contract {
         else {
             return None;
         };
-        let returns = if probe
-            .hierarchy
-            .literal_methods
-            .known_absent(probe, receiver, "return")
+        let literals = &probe.hierarchy.literal_methods;
+        let returns = if literals.known_absent(probe, receiver, "return")
+            || literals.made_for_each_walk(probe, receiver)
+                && literals.written_without(probe, receiver, "return")
         {
             Return::Absent
         } else if let Some(property) = properties
@@ -202,18 +202,7 @@ impl Contract {
                         .hierarchy
                         .stores(receiver, &super::PropertyKey::Name("return".into())) =>
                 {
-                    match (
-                        Method::resolve(probe, receiver, &super::MemberKey::named("return")),
-                        probe.member_returns(receiver, &super::PropertyKey::Name("return".into())),
-                        super::signature_key(probe.snapshot, property.ty),
-                    ) {
-                        (Some(method), Some(result), Some((_, ty))) => Return::Method {
-                            method: Rc::new(method),
-                            result,
-                            absent: super::absent_of_result(probe.snapshot, ty),
-                        },
-                        _ => Return::Unavailable,
-                    }
+                    Self::method(probe, receiver, property)
                 }
                 MemberKind::Accessor(Accessor::Set) => Return::Absent,
                 MemberKind::Accessor(_) => match Method::resolve(
@@ -242,6 +231,34 @@ impl Contract {
             Return::Absent
         };
         Some(Self { receiver, returns })
+    }
+
+    /// A `return` that is a method, where a body for it is known.
+    fn method(probe: &FuncBuilder<'_>, receiver: TypeId, property: &PropertyRecord) -> Return {
+        let key = super::MemberKey::named("return");
+        let literals = &probe.hierarchy.literal_methods;
+        // `Iterator<T>` declares its `return` optional, so that some object is one
+        // says nothing: the one literal of the type has to write it.
+        let supplied = !property.optional
+            || literals.contains(receiver)
+                && !literals.has_multiple_allocations(receiver)
+                && !literals
+                    .method_declarations(probe, receiver, &key)
+                    .is_empty();
+        let (Some(method), Some(declared)) = (
+            Method::resolve(probe, receiver, &key).filter(|_| supplied),
+            callable_result(probe, property.ty),
+        ) else {
+            return Return::Unavailable;
+        };
+        let ty = answer_of(probe, receiver, &key, Some(&method)).unwrap_or(declared);
+        probe
+            .represent_result(ty)
+            .map_or(Return::Unavailable, |result| Return::Method {
+                method: Rc::new(method),
+                result,
+                absent: super::absent_of_result(probe.snapshot, ty),
+            })
     }
 }
 
@@ -369,7 +386,7 @@ impl FuncBuilder<'_> {
         regions: &[NodeId],
         lower: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
     ) -> Result<(), Diagnostic> {
-        if self.iterators.closes_at(at).is_none() {
+        if !self.iterators.closes_at(at) {
             return lower(self);
         }
         let mut handled = Vec::new();
@@ -450,6 +467,68 @@ impl FuncBuilder<'_> {
         })
     }
 
+    /// How the walk at `at` closes `iterator`: `None` where that calls nothing.
+    pub(super) fn close_of(&self, at: NodeId, iterator: ValueId) -> Option<Rc<Selection>> {
+        let HirType::Managed(ManagedType::Object(ty)) = &self.values[iterator.0 as usize].ty else {
+            return None;
+        };
+        self.iterators.close_of(at, *ty)
+    }
+
+    /// Whether [`Self::close_iterator`] can lower the close of an iterator of
+    /// type `iterator` at `at`, on a throw's way out as on any other: `Err` with
+    /// what it cannot do. Emits nothing.
+    pub(super) fn check_iterator_close(
+        &mut self,
+        at: NodeId,
+        iterator: TypeId,
+    ) -> Result<(), Diagnostic> {
+        let Some(selection) = self.iterators.close_of(at, iterator) else {
+            return Ok(());
+        };
+        if let Some(error) = selection.error {
+            return Err(self.unsupported(at, error));
+        }
+        // Only a call with a handler around it asks for a raising entry.
+        self.exits.push(Exit::Handler(Handler::empty()));
+        let checked = selection
+            .contracts
+            .iter()
+            .try_for_each(|contract| self.check_return_contract(at, contract));
+        self.exits.pop();
+        checked
+    }
+
+    fn check_return_contract(&mut self, at: NodeId, contract: &Contract) -> Result<(), Diagnostic> {
+        match &contract.returns {
+            Return::Absent => Ok(()),
+            Return::Unavailable => Err(self.unavailable_return(at)),
+            Return::Method { method, .. } => {
+                self.admits_no_argument(at, contract.receiver, &method.key)?;
+                self.implicit_method(at, contract.receiver, &method.key)
+                    .map(|_| ())
+            }
+            Return::Value {
+                getter, callable, ..
+            } => {
+                if let Some(getter) = getter {
+                    self.implicit_method(at, contract.receiver, &getter.key)?;
+                }
+                if *callable && self.hierarchy.erased_call_slot.is_some() {
+                    self.held_entry(at)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn unavailable_return(&self, at: NodeId) -> Diagnostic {
+        self.unsupported(
+            at,
+            "an IteratorClose return member whose existing callable representation is unavailable",
+        )
+    }
+
     pub(super) fn await_iterator_return(&mut self, action: Action) -> Result<(), Diagnostic> {
         self.iterator_return(action, ReturnMode::AwaitValue)
     }
@@ -494,7 +573,7 @@ impl FuncBuilder<'_> {
     }
 
     fn iterator_return(&mut self, action: Action, mode: ReturnMode) -> Result<(), Diagnostic> {
-        let Some(selection) = self.iterators.closes_at(action.at) else {
+        let Some(selection) = self.close_of(action.at, action.iterator) else {
             return Ok(());
         };
         if let Some(error) = selection.error {
@@ -569,12 +648,22 @@ impl FuncBuilder<'_> {
         let origin = self.origin(action.at);
         match &contract.returns {
             Return::Absent => Ok(()),
-            Return::Unavailable => Err(self.unsupported(action.at, "an IteratorClose return member whose existing callable representation is unavailable")),
-            Return::Method { method, result, absent } => {
+            Return::Unavailable => Err(self.unavailable_return(action.at)),
+            Return::Method {
+                method,
+                result,
+                absent,
+            } => {
                 self.materialize(action.at, result)?;
                 let mut args = vec![action.iterator];
-                args.extend(self.iterator_return_arguments(action, contract.receiver, &method.key)?);
-                if self.is_terminated() { return Ok(()); }
+                args.extend(self.iterator_return_arguments(
+                    action,
+                    contract.receiver,
+                    &method.key,
+                )?);
+                if self.is_terminated() {
+                    return Ok(());
+                }
                 let (callee, raises) =
                     self.implicit_method(action.at, contract.receiver, &method.key)?;
                 let value = self.push(
@@ -596,7 +685,15 @@ impl FuncBuilder<'_> {
                 let erased = if *result == HirType::Erased || *result == HirType::Void {
                     value
                 } else {
-                    self.push(OpKind::Erase { value, absent: *absent, slots: super::Absent::Impossible }, HirType::Erased, origin.clone())
+                    self.push(
+                        OpKind::Erase {
+                            value,
+                            absent: *absent,
+                            slots: super::Absent::Impossible,
+                        },
+                        HirType::Erased,
+                        origin.clone(),
+                    )
                 };
                 if !matches!(mode, ReturnMode::Discard) {
                     self.validate_iterator_return(action.at, erased)?;
@@ -656,12 +753,33 @@ impl FuncBuilder<'_> {
         receiver: TypeId,
         key: &super::MemberKey,
     ) -> Result<Vec<ValueId>, Diagnostic> {
+        let declaration = self.admits_no_argument(action.at, receiver, key)?;
+        self.lower_implicit_arguments(action.at, declaration, action.iterator)
+    }
+
+    /// The declaration of a `return` that can be called with no argument, as a
+    /// close calls it.
+    fn admits_no_argument(
+        &self,
+        at: NodeId,
+        receiver: TypeId,
+        key: &super::MemberKey,
+    ) -> Result<NodeId, Diagnostic> {
+        // The library's `Iterator<T>` records no declaration of its own: the
+        // literal of the type wrote the one there is.
         let declaration = self
             .member_declaration(receiver, &key.key)
             .map(|declaration| self.implementation_of(declaration))
+            .or_else(|| {
+                self.hierarchy
+                    .literal_methods
+                    .method_declarations(self, receiver, key)
+                    .first()
+                    .copied()
+            })
             .ok_or_else(|| {
                 self.unsupported(
-                    action.at,
+                    at,
                     "an IteratorClose method without an implementation declaration",
                 )
             })?;
@@ -694,7 +812,7 @@ impl FuncBuilder<'_> {
                 .get(&receiver)
                 .map_or("<iterator>", String::as_str);
             return Err(self.unsupported(
-                action.at,
+                at,
                 &format!(
                     "IteratorClose of `{owner}#{}` with required parameter `{}` that cannot admit undefined",
                     key.emitted_name(),
@@ -702,7 +820,7 @@ impl FuncBuilder<'_> {
                 ),
             ));
         }
-        self.lower_implicit_arguments(action.at, declaration, action.iterator)
+        Ok(declaration)
     }
 
     fn iterator_return_value(
@@ -768,7 +886,7 @@ impl FuncBuilder<'_> {
                 } else {
                     value
                 };
-                let result = this.call_iterator_return(action, function)?;
+                let result = this.call_held(at, action.iterator, function, &HirType::Erased)?;
                 this.finish_callable_iterator_return(at, function_type, result, mode)?;
                 if !this.is_terminated() {
                     this.terminate(Terminator::Jump {
@@ -882,11 +1000,28 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    fn call_iterator_return(
+    /// Call `function`, which `object` holds as a member of the iterator
+    /// protocol, with no argument, for a `ty`.
+    pub(super) fn call_held(
         &mut self,
-        action: Action,
+        at: NodeId,
+        object: ValueId,
         function: ValueId,
+        ty: &HirType,
     ) -> Result<ValueId, Diagnostic> {
+        self.materialize(at, ty)?;
+        let (slot, catches) = self.held_entry(at)?;
+        let result =
+            self.call_a_closure_entry(at, ClosureEntry(slot), Some(object), vec![function], ty)?;
+        if catches {
+            self.implicit_raise_test(at, &self.origin(at))?;
+        }
+        Ok(result)
+    }
+
+    /// The entry a function held in a value is called at, and whether a throw
+    /// out of it has a handler to reach.
+    pub(super) fn held_entry(&self, at: NodeId) -> Result<(u32, bool), Diagnostic> {
         let catches = self.raises || !self.exits.is_empty();
         let slot = if catches && self.hierarchy.closures_carry {
             self.hierarchy.raising_call_slot
@@ -897,21 +1032,11 @@ impl FuncBuilder<'_> {
         };
         let slot = slot.ok_or_else(|| {
             self.unsupported(
-                action.at,
-                "an IteratorClose callback without a carriable uniform entry",
+                at,
+                "an iterator protocol callback without a carriable uniform entry",
             )
         })?;
-        let result = self.call_a_closure_entry(
-            action.at,
-            ClosureEntry(slot),
-            Some(action.iterator),
-            vec![function],
-            &HirType::Erased,
-        )?;
-        if catches {
-            self.implicit_raise_test(action.at, &self.origin(action.at))?;
-        }
-        Ok(result)
+        Ok((slot, catches))
     }
 
     fn iterator_tag_test(&mut self, at: NodeId, tag: ValueId, expected: u32) -> ValueId {

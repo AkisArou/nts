@@ -166,7 +166,8 @@ impl FuncBuilder<'_> {
     ) -> Option<(NodeId, String)> {
         let implicit = self.implicit_iterator_callees(node);
         if !implicit.is_empty() {
-            if implicit
+            if self
+                .required_iterator_callees(node)
                 .iter()
                 .any(|declaration| !self.raising.contains(declaration))
             {
@@ -959,7 +960,10 @@ impl FuncBuilder<'_> {
         // An inline conversion has implicit printer callees, but the builtin
         // itself has no suffixed entry to name. printer_text tests and throws
         // the callback's pending payload at the conversion boundary instead.
-        if !self.printers.at(call).is_empty() || !self.iterators.at(call).is_empty() {
+        if !self.printers.at(call).is_empty()
+            || self.iterators.at(call).next().is_some()
+            || self.iterators.steps_a_held_function(call)
+        {
             return false;
         }
         if let Some(structural) = self.calls.structural

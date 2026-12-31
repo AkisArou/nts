@@ -1,7 +1,8 @@
 // run: check
 // Close controls add only a rest element, which exhausts in node.
 // Element controls change only the source to a native array.
-// Main skips the custom protocol for both short and rest patterns.
+// A pattern once read such a source by position, short and rest alike; it
+// steps the protocol, and this guards that.
 class Sequence implements IterableIterator<number> {
   count = 0;
   closed = 0;

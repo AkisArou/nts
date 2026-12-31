@@ -22,7 +22,11 @@ use nts_semantic_schema::{NodeId, TypeId, TypeKind, syntax};
 use super::{
     Absent, BinOp, BlockId, Branch, ClassTest, Diagnostic, Exit, FuncBuilder, HirType, ManagedType,
     Native, OpKind, Origin, PatternScope, Place, Step, Terminator, UnOp, ValueId, absent_of_result,
-    binding_element_parts, claimed_reads, iterable_walks::Walk,
+    binding_element_parts, claimed_reads,
+    elision_patterns::names_nothing,
+    generator_iteration::{iterator_result_element, iterator_result_value},
+    iterable_walks::Walk,
+    iterator_close::Action,
 };
 use crate::hir::tags;
 use rustc_hash::FxHashSet;
@@ -33,10 +37,10 @@ const KIND: HirType = HirType::Int {
 };
 /// What [`Arrived::kind`] holds: an array read by position to its length, a
 /// typed array read by position until nothing is there, and from
-/// [`GENERATORS`] on, a position in [`Arrived::generators`].
+/// [`SOURCES`] on, a position in [`Arrived::sources`].
 const ARRAY: i32 = 0;
 const VIEW: i32 = 1;
-const GENERATORS: i32 = 2;
+const SOURCES: i32 = 2;
 
 /// Where a pattern's elements go.
 #[derive(Clone, Copy)]
@@ -47,19 +51,63 @@ pub(super) enum Into {
     Places,
 }
 
+/// What an array pattern that steps its source ([`arrival`]) can meet there, as
+/// the types before lowering say.
+#[derive(Debug, Default)]
+pub(super) struct Arrival {
+    /// A value of unknown type: any iterable the program makes.
+    pub anything: bool,
+    /// A synchronous generator.
+    generator: bool,
+    /// Types with a `[Symbol.iterator]` of their own.
+    pub iterables: Vec<TypeId>,
+}
+
+impl Arrival {
+    pub(super) const fn steps_a_generator(&self) -> bool {
+        self.anything || self.generator
+    }
+
+    fn found(self) -> Option<Self> {
+        (self.anything || self.generator || !self.iterables.is_empty()).then_some(self)
+    }
+}
+
+/// What an arrived iterable is stepped as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A generator, resumed: its frame's type, or the type its frames share.
+    Generator(TypeId),
+    /// An iterator object of this type, by its `next()`.
+    Iterator(TypeId),
+}
+
 /// The iterable a pattern steps, once it is known which it is.
 #[derive(Clone)]
 pub(super) struct Arrived {
     /// The pattern, for the origin of what a close emits.
     at: NodeId,
-    /// The value stepped: what arrived, or the array the elements of a string,
-    /// a table or a tuple were collected into. Erased, unless its own type said
-    /// what it is.
+    /// The value stepped: what arrived, the array the elements of a string, a
+    /// table or a tuple were collected into, or the iterator an object of the
+    /// program's own made. Erased, unless its own type said what it is.
     value: ValueId,
-    /// Which it is, where that was asked. `None` for a value whose type is a
-    /// generator's: `generators` holds that type alone, and nothing asks.
+    /// Which it is, where that was asked. `None` for a value whose type says:
+    /// `sources` holds that one alone, and nothing asks.
     kind: Option<ValueId>,
-    generators: Vec<TypeId>,
+    sources: Vec<Source>,
+    /// The function an iterator holds as its `next`, where one of `sources`
+    /// holds it in a field: erased, unless its own type said what is stepped.
+    next: Option<ValueId>,
+    /// Whether the last step said the source is done; `None` before the first.
+    done: Option<ValueId>,
+}
+
+/// Where every arm of [`FuncBuilder::what_arrived`] goes, with what it found.
+#[derive(Clone, Copy)]
+struct Known {
+    block: BlockId,
+    /// Whether it is given [`Arrived::next`].
+    takes_next: bool,
 }
 
 /// One element of an array pattern, a binding's or an assignment's.
@@ -184,60 +232,92 @@ fn implies_its_type(probe: &FuncBuilder<'_>, parameter: NodeId) -> bool {
 }
 
 /// Whether `pattern` is an array pattern [`FuncBuilder::step_an_arrival`] may
-/// lower: one over a value whose type says nothing. Asked before anything is
-/// lowered, by the analyses that have to know what the steps and the closes
-/// reach, so it answers yes wherever the lowering might.
+/// lower ([`arrival`]).
 pub(super) fn steps_an_arrival(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
+    arrival(probe, pattern).is_some()
+}
+
+/// What `pattern` steps, where it is an array pattern
+/// [`FuncBuilder::step_an_arrival`] may lower: one over a value whose type says
+/// nothing, a generator, or an iterable of the program's own. Asked before
+/// anything is lowered, by the analyses that have to know what the steps and the
+/// closes reach, so it answers wherever the lowering might step.
+pub(super) fn arrival(probe: &FuncBuilder<'_>, pattern: NodeId) -> Option<Arrival> {
     if !matches!(
         probe.kind_of(pattern),
         Some(syntax::ARRAY_BINDING_PATTERN | syntax::ARRAY_LITERAL_EXPRESSION)
     ) {
-        return false;
+        return None;
     }
-    let keeps = std::cell::OnceCell::new();
-    let erased = |node: NodeId| match probe.type_of(node) {
-        Some(HirType::Erased) => true,
-        Some(ty) => {
-            probe.is_a_synchronous_generator(&ty)
-                && *keeps.get_or_init(|| keeps_what_it_steps(probe, pattern))
+    let parent = probe.syntactic_parent(pattern)?;
+    let mut found = Arrival::default();
+    let mut from = |node: NodeId| match probe.type_of(node) {
+        Some(HirType::Erased) => found.anything = true,
+        Some(ty) if probe.is_a_synchronous_generator(&ty) => {
+            found.generator |= keeps_what_it_steps(probe, pattern);
         }
-        None => false,
+        Some(HirType::Managed(ManagedType::Object(ty)))
+            if steps_an_own_iterable(probe, pattern, ty) && !found.iterables.contains(&ty) =>
+        {
+            found.iterables.push(ty);
+        }
+        _ => {}
     };
-    let Some(parent) = probe.syntactic_parent(pattern) else {
-        return false;
-    };
+    // An element of a pattern that is itself stepped is read out erased.
+    let within = |outer: Option<NodeId>| outer.is_some_and(|outer| steps_an_arrival(probe, outer));
     match probe.kind_of(parent) {
         Some(syntax::PARAMETER) => {
-            erased(pattern)
-                || probe.stepped_parameters.contains(&parent)
-                || probe.default_of(parent).is_some_and(erased)
+            from(pattern);
+            if let Some(default) = probe.default_of(parent) {
+                from(default);
+            }
+            found.anything |= super::elision_patterns::takes_any_iterable(probe, parent);
         }
         Some(syntax::VARIABLE_DECLARATION) => {
-            erased(pattern)
-                || probe
-                    .children(parent)
-                    .last()
-                    .is_some_and(|initializer| *initializer != pattern && erased(*initializer))
+            from(pattern);
+            if let Some(initializer) = probe.children(parent).last()
+                && *initializer != pattern
+            {
+                from(*initializer);
+            }
         }
-        // An element of a pattern that is itself stepped is read out erased.
         Some(syntax::BINDING_ELEMENT) => {
-            erased(pattern)
-                || probe
-                    .syntactic_parent(parent)
-                    .is_some_and(|outer| steps_an_arrival(probe, outer))
+            from(pattern);
+            found.anything |= within(probe.syntactic_parent(parent));
         }
         Some(syntax::ARRAY_LITERAL_EXPRESSION | syntax::SPREAD_ELEMENT) => {
-            steps_an_arrival(probe, parent)
+            found.anything |= within(Some(parent));
         }
         Some(syntax::BINARY_EXPRESSION) if probe.written_target(parent) == Some(pattern) => {
-            probe
-                .children(parent)
-                .last()
-                .is_some_and(|assigned| erased(*assigned))
-                || steps_an_arrival(probe, parent)
+            if let Some(assigned) = probe.children(parent).last() {
+                from(*assigned);
+            }
+            found.anything |= within(Some(parent));
         }
-        _ => false,
+        _ => {}
     }
+    found.found()
+}
+
+/// Whether `pattern` over a `ty` takes the steps of an iterable of the program's
+/// own. One that names nothing takes none over a built-in, whose steps nobody
+/// sees.
+fn steps_an_own_iterable(probe: &FuncBuilder<'_>, pattern: NodeId, ty: TypeId) -> bool {
+    probe.is_an_own_iterable(ty)
+        && !collects_everything(probe, pattern)
+        && !(names_nothing(probe, pattern) && probe.only_a_builtin_is(ty))
+}
+
+/// Whether `pattern` is one rest element that names the array it collects into:
+/// the walk of a spread, which finishes what it steps
+/// ([`FuncBuilder::bind_array_pattern_by_stepping`]).
+fn collects_everything(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
+    probe.children(pattern).len() == 1
+        && !keeps_what_it_steps(probe, pattern)
+        && matches!(
+            probe.stepped_element(probe.children(pattern)[0]),
+            Ok(Element::Rest(_))
+        )
 }
 
 /// Whether `pattern` keeps an element of a generator it steps: it names one, or
@@ -316,6 +396,20 @@ pub(super) fn code_between_steps(probe: &FuncBuilder<'_>, pattern: NodeId) -> Ve
         .collect()
 }
 
+/// Whether `pattern` can end before what it steps does: it has no rest element,
+/// which steps to the end, or runs code between two steps, which can throw. Only
+/// such a pattern closes its source.
+pub(super) fn may_end_first(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
+    !ends_in_a_rest(probe, pattern) || !code_between_steps(probe, pattern).is_empty()
+}
+
+pub(super) fn ends_in_a_rest(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
+    probe
+        .children(pattern)
+        .last()
+        .is_some_and(|last| matches!(probe.stepped_element(*last), Ok(Element::Rest(_))))
+}
+
 /// Whether evaluating `node` runs nothing: a literal, or a function's value.
 fn is_inert(probe: &FuncBuilder<'_>, node: NodeId) -> bool {
     matches!(
@@ -351,8 +445,62 @@ fn may_change_what_is_stepped(probe: &FuncBuilder<'_>, node: NodeId) -> bool {
 }
 
 impl FuncBuilder<'_> {
-    /// Lower `pattern`, which names something, over `value`: erased, or a
-    /// synchronous generator.
+    /// The type `pattern` steps a `ty` as, where that is an iterable of the
+    /// program's own: itself, or a class it extends, since `const all: Base = new
+    /// Derived()` holds a value known more exactly than its type says.
+    fn stepped_as(&self, pattern: NodeId, ty: TypeId) -> Option<TypeId> {
+        let found = arrival(self, pattern)?;
+        let counted = |known: &TypeId| *known == ty;
+        found
+            .iterables
+            .iter()
+            .copied()
+            .find(counted)
+            .or_else(|| {
+                let above = |known: &TypeId| self.hierarchy.descends_from(ty, *known);
+                found.iterables.iter().copied().find(above)
+            })
+            .or_else(|| {
+                let own = found.anything.then(|| self.own_iterables())?;
+                own.into_iter().find(counted)
+            })
+    }
+
+    /// Whether an array pattern over `value` is lowered by stepping it: a value
+    /// of unknown type, a generator whose elements the pattern keeps, or an
+    /// iterable of the program's own, in a pattern the analyses of what a step
+    /// reaches counted ([`arrival`]). One they did not count is refused: a read by
+    /// position is no answer for it.
+    pub(super) fn steps_its_source(
+        &self,
+        pattern: NodeId,
+        value: ValueId,
+    ) -> Result<bool, Diagnostic> {
+        let ty = &self.values[value.0 as usize].ty;
+        if *ty == HirType::Erased {
+            return Ok(true);
+        }
+        if self.is_a_synchronous_generator(ty) {
+            return Ok(keeps_what_it_steps(self, pattern) && steps_an_arrival(self, pattern));
+        }
+        let HirType::Managed(ManagedType::Object(ty)) = ty else {
+            return Ok(false);
+        };
+        if self.stepped_as(pattern, *ty).is_some() {
+            return Ok(true);
+        }
+        if steps_an_own_iterable(self, pattern, *ty) {
+            return Err(self.unsupported(
+                pattern,
+                "an array pattern over an object with its own `[Symbol.iterator]`, whose type is \
+                 known only here",
+            ));
+        }
+        Ok(false)
+    }
+
+    /// Lower `pattern` over `value`: erased, a synchronous generator, or an
+    /// iterable of the program's own.
     ///
     /// The rest element steps to the end, so nothing is closed after it; a
     /// pattern without one closes what its last step did not finish.
@@ -362,36 +510,56 @@ impl FuncBuilder<'_> {
         value: ValueId,
         into: Into,
     ) -> Result<(), Diagnostic> {
-        let arrived = match self.values[value.0 as usize].ty.clone() {
-            HirType::Managed(ManagedType::Object(ty)) => Arrived {
-                at: pattern,
-                value,
-                kind: None,
-                generators: vec![ty],
-            },
+        let ty = self.values[value.0 as usize].ty.clone();
+        let mut arrived = match ty {
+            HirType::Managed(ManagedType::Object(ty)) => {
+                let ty = self.stepped_as(pattern, ty).unwrap_or(ty);
+                let value = self.coerce(value, &ty_of(ty), pattern)?;
+                let (value, source, next) = if self.is_a_synchronous_generator(&ty_of(ty)) {
+                    (value, Source::Generator(ty), None)
+                } else {
+                    let source = self.own_source(pattern, ty)?;
+                    let acquired = self.acquisition(pattern, ty)?;
+                    self.stop_at_another_layout(pattern, value, ty)?;
+                    let iterator = self.acquire(pattern, value, &acquired)?;
+                    if let Source::Iterator(ty) = source
+                        && self.held_next(pattern, ty)?.is_none()
+                    {
+                        self.stop_at_another_layout(pattern, iterator, ty)?;
+                    }
+                    (iterator, source, self.next_of(pattern, iterator, source)?)
+                };
+                Arrived {
+                    at: pattern,
+                    value,
+                    kind: None,
+                    sources: vec![source],
+                    next,
+                    done: None,
+                }
+            }
             _ => self.what_arrived(pattern, value)?,
         };
         let closes = self.closes_between_steps(pattern, &arrived)?;
         let origin = self.origin(pattern);
-        let mut done = None;
         for (position, element) in self.children(pattern).into_iter().enumerate() {
             match self.stepped_element(element)? {
                 Element::Hole => {
-                    done = Some(self.step_once(&arrived, position, done, &origin)?.1);
+                    arrived.done = Some(self.step_once(&arrived, position, &origin)?.1);
                 }
                 Element::Rest(target) => {
                     let place = self.between_steps(&arrived, closes, |this| {
                         this.place_of_an_element(target, into)
                     })?;
-                    let rest = self.rest_of(&arrived, position, done, &origin)?;
+                    let rest = self.rest_of(&arrived, position, target, &origin)?;
                     return self.store_an_element(target, rest, into, place);
                 }
                 Element::One { target, default } => {
                     let place = self.between_steps(&arrived, closes, |this| {
                         this.place_of_an_element(target, into)
                     })?;
-                    let (read, finished) = self.step_once(&arrived, position, done, &origin)?;
-                    done = Some(finished);
+                    let (read, finished) = self.step_once(&arrived, position, &origin)?;
+                    arrived.done = Some(finished);
                     self.between_steps(&arrived, closes, |this| {
                         let read = this.defaulted_element(target, default, read)?;
                         this.store_an_element(target, read, into, place)
@@ -523,20 +691,31 @@ impl FuncBuilder<'_> {
         }
     }
 
-    /// Whether a throw between two steps has a generator to close, with the
-    /// calls such a throw can come from marked to be tested. A generator is the
-    /// one source here whose close runs anything.
+    /// Whether a throw between two steps has an iterator to close, with the
+    /// calls such a throw can come from marked to be tested. Only a generator's
+    /// close and an iterator's own `return()` run anything.
     fn closes_between_steps(
         &mut self,
         pattern: NodeId,
         arrived: &Arrived,
     ) -> Result<bool, Diagnostic> {
-        let between = code_between_steps(self, pattern);
-        if between.is_empty() || arrived.generators.is_empty() {
+        let closed = arrived
+            .sources
+            .iter()
+            .any(|source| self.closes_a_source(pattern, *source));
+        if code_between_steps(self, pattern).is_empty() || !closed {
             return Ok(false);
         }
+        let handled = self.throws_between_steps(pattern)?;
+        self.raising_calls.extend(handled);
+        Ok(true)
+    }
+
+    /// The calls between two steps that can throw, each of which can carry it
+    /// to the close: `Err` with the first that cannot.
+    fn throws_between_steps(&self, pattern: NodeId) -> Result<Vec<NodeId>, Diagnostic> {
         let mut handled = Vec::new();
-        for region in between {
+        for region in code_between_steps(self, pattern) {
             if let Some((call, why)) = self.call_within(region, &mut handled) {
                 return Err(self.unsupported(
                     call,
@@ -544,8 +723,15 @@ impl FuncBuilder<'_> {
                 ));
             }
         }
-        self.raising_calls.extend(handled);
-        Ok(true)
+        Ok(handled)
+    }
+
+    /// Whether closing a `source` that is not done does anything.
+    fn closes_a_source(&self, pattern: NodeId, source: Source) -> bool {
+        match source {
+            Source::Generator(_) => true,
+            Source::Iterator(ty) => self.iterators.close_of(pattern, ty).is_some(),
+        }
     }
 
     /// Lower what runs between two steps, closing the source where it throws.
@@ -575,17 +761,73 @@ impl FuncBuilder<'_> {
     ///   string cannot change. A table can, by code between two steps, and there
     ///   the program stops by name rather than answer from the copy.
     /// - **A generator** is resumed through its slot.
-    /// - **An object of the program's own with a `[Symbol.iterator]`** stops by
-    ///   name: the implicit-call analysis does not know that this site reaches
-    ///   its `next`.
+    /// - **An object of the program's own with a `[Symbol.iterator]`** makes its
+    ///   iterator here, once, which is stepped by its `next()`. One that a
+    ///   `for…of` could not walk stops by name
+    ///   ([`Self::an_own_iterable_arrives`]).
     /// - **Anything else** is not iterable, and `GetIterator` throws.
     fn what_arrived(&mut self, pattern: NodeId, value: ValueId) -> Result<Arrived, Diagnostic> {
         let origin = self.origin(pattern);
-        let generators = self.synchronous_generators();
-        let known = self.new_block();
-        let stepped = self.push_block_param(known, HirType::Erased, origin.clone());
-        let kind = self.push_block_param(known, KIND, origin.clone());
+        let mut sources: Vec<Source> = self
+            .synchronous_generators()
+            .into_iter()
+            .map(Source::Generator)
+            .collect();
+        let own: Vec<_> = self
+            .own_iterables()
+            .into_iter()
+            .map(|ty| (ty, self.closed_source(pattern, ty)))
+            .collect();
+        let mut takes_next = false;
+        for (_, source) in &own {
+            if let Ok(Source::Iterator(iterator)) = source {
+                takes_next |= self.held_next(pattern, *iterator)?.is_some();
+            }
+        }
+        let block = self.new_block();
+        let known = Known { block, takes_next };
+        let stepped = self.push_block_param(block, HirType::Erased, origin.clone());
+        let kind = self.push_block_param(block, KIND, origin.clone());
+        let next =
+            takes_next.then(|| self.push_block_param(block, HirType::Erased, origin.clone()));
 
+        // Nothing can observe the steps of a built-in, so a pattern that names
+        // nothing takes none.
+        if names_nothing(self, pattern) {
+            let builtin = self.a_builtin_iterable(value, &origin);
+            self.arrives_as(known, (builtin, ARRAY), &origin, |_| Ok(value))?;
+            self.a_generator_arrives(known, value, &sources, &origin)?;
+        } else {
+            self.a_builtin_arrives(known, pattern, value, &sources)?;
+        }
+        for (ty, source) in own {
+            self.an_own_iterable_arrives(known, (pattern, value), ty, source, &mut sources)?;
+        }
+        self.throw_provided_error(pattern, "TypeError", "the value is not iterable")?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Unreachable);
+        }
+        self.switch_to(block);
+        Ok(Arrived {
+            at: pattern,
+            value: stepped,
+            kind: Some(kind),
+            sources,
+            next,
+            done: None,
+        })
+    }
+
+    /// The arms of [`Self::what_arrived`] for the language's own iterables, where
+    /// the pattern keeps an element.
+    fn a_builtin_arrives(
+        &mut self,
+        known: Known,
+        pattern: NodeId,
+        value: ValueId,
+        generators: &[Source],
+    ) -> Result<(), Diagnostic> {
+        let origin = self.origin(pattern);
         let changes = self
             .children(pattern)
             .into_iter()
@@ -597,18 +839,7 @@ impl FuncBuilder<'_> {
         self.arrives_as(known, (string, ARRAY), &origin, |this| {
             this.collected(pattern, value, HirType::Managed(ManagedType::String))
         })?;
-        for (at, generator) in (GENERATORS..).zip(&generators) {
-            let is = self.push(
-                OpKind::InstanceOf {
-                    value,
-                    classes: vec![*generator],
-                    test: ClassTest::Class,
-                },
-                HirType::Bool,
-                origin.clone(),
-            );
-            self.arrives_as(known, (is, at), &origin, |_| Ok(value))?;
-        }
+        self.a_generator_arrives(known, value, generators, &origin)?;
         let view = self.native_test(Native::TypedArray, value, &origin);
         self.arrives_as(known, (view, VIEW), &origin, |_| Ok(value))?;
         let any = || Box::new(HirType::Erased);
@@ -630,34 +861,142 @@ impl FuncBuilder<'_> {
                 })?;
             }
         }
-        let iterables = self.own_iterables();
-        if !iterables.is_empty() {
-            let is = self.push(
-                OpKind::InstanceOf {
-                    value,
-                    classes: iterables,
-                    test: ClassTest::Class,
-                },
-                HirType::Bool,
-                origin.clone(),
-            );
-            self.stop_when(
-                pattern,
-                is,
-                "an array pattern stepping an object through its own `[Symbol.iterator]`",
-            );
+        Ok(())
+    }
+
+    /// Ask whether `value` is each generator of `sources`, its first.
+    fn a_generator_arrives(
+        &mut self,
+        known: Known,
+        value: ValueId,
+        sources: &[Source],
+        origin: &Origin,
+    ) -> Result<(), Diagnostic> {
+        for (at, source) in (SOURCES..).zip(sources) {
+            let Source::Generator(generator) = source else {
+                continue;
+            };
+            let is = self.is_exactly(value, *generator, origin);
+            self.arrives_as(known, (is, at), origin, |_| Ok(value))?;
         }
-        self.throw_provided_error(pattern, "TypeError", "the value is not iterable")?;
-        if !self.is_terminated() {
-            self.terminate(Terminator::Unreachable);
+        Ok(())
+    }
+
+    fn is_exactly(&mut self, value: ValueId, class: TypeId, origin: &Origin) -> ValueId {
+        self.push(
+            OpKind::InstanceOf {
+                value,
+                classes: vec![class],
+                test: ClassTest::Class,
+            },
+            HirType::Bool,
+            origin.clone(),
+        )
+    }
+
+    /// [`Self::own_source`], where a throw between two steps can reach its
+    /// `return()` too.
+    fn closed_source(&mut self, pattern: NodeId, ty: TypeId) -> Result<Source, Diagnostic> {
+        let source = self.own_source(pattern, ty)?;
+        if self.closes_a_source(pattern, source) {
+            self.throws_between_steps(pattern)?;
         }
-        self.switch_to(known);
-        Ok(Arrived {
-            at: pattern,
-            value: stepped,
-            kind: Some(kind),
-            generators,
+        Ok(source)
+    }
+
+    /// Ask whether `value` is a `ty`, an iterable of the program's own, and
+    /// make its iterator where it is. Where `source` says it cannot be stepped,
+    /// the program stops by name when one arrives: a refusal instead would
+    /// refuse every pattern over a value of unknown type in a program that
+    /// merely declares one.
+    fn an_own_iterable_arrives(
+        &mut self,
+        known: Known,
+        (pattern, value): (NodeId, ValueId),
+        ty: TypeId,
+        source: Result<Source, Diagnostic>,
+        sources: &mut Vec<Source>,
+    ) -> Result<(), Diagnostic> {
+        let origin = self.origin(pattern);
+        let is = self.is_exactly(value, ty, &origin);
+        let source = match source {
+            Ok(source) => source,
+            Err(why) => {
+                let what = format!(
+                    "an array pattern stepping an object through its own `[Symbol.iterator]`: {}",
+                    why.message
+                );
+                self.stop_when(pattern, is, &what);
+                return Ok(());
+            }
+        };
+        let at = sources
+            .iter()
+            .position(|known| *known == source)
+            .unwrap_or_else(|| {
+                sources.push(source);
+                sources.len() - 1
+            });
+        let kind = SOURCES + i32::try_from(at).unwrap_or(i32::MAX - SOURCES);
+        self.arrives_with(known, (is, kind), &origin, |this| {
+            let object = this.push(OpKind::unerase(value), ty_of(ty), origin.clone());
+            let iterator = this.on_one_arrival(|this| this.iterator_of(pattern, object, ty))?;
+            let next = this
+                .next_of(pattern, iterator, source)?
+                .map(|next| this.erased(next, Absent::Impossible, &origin));
+            Ok((this.erased(iterator, Absent::Impossible, &origin), next))
         })
+    }
+
+    /// What an iterator stepped as `source` holds as its `next`, read once, as
+    /// the language reads it: code between two steps that gives the iterator
+    /// another one changes nothing.
+    fn next_of(
+        &mut self,
+        pattern: NodeId,
+        iterator: ValueId,
+        source: Source,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        match source {
+            Source::Generator(_) => Ok(None),
+            Source::Iterator(_) => self.next_held_by(pattern, iterator),
+        }
+    }
+
+    /// What `ty`, an iterable of the program's own, is stepped as, where its
+    /// walk and its close can be lowered: `Err` with what cannot. Emits nothing.
+    fn own_source(&mut self, pattern: NodeId, ty: TypeId) -> Result<Source, Diagnostic> {
+        let acquired = self.acquisition(pattern, ty)?;
+        let HirType::Managed(ManagedType::Object(iterator)) = acquired.iterator else {
+            return Err(self.unsupported(pattern, "an iterator that is not an object"));
+        };
+        if self.is_a_synchronous_generator(&acquired.iterator) {
+            return Ok(Source::Generator(
+                self.generator_declared(iterator).unwrap_or(iterator),
+            ));
+        }
+        self.stepping(pattern, iterator)?;
+        if !self.iterators.steps_at(pattern, iterator) {
+            return Err(self.unsupported(
+                pattern,
+                "an iterator whose `next()` the analysis of calls did not find",
+            ));
+        }
+        if may_end_first(self, pattern) {
+            self.check_iterator_close(pattern, iterator)?;
+        }
+        Ok(Source::Iterator(iterator))
+    }
+
+    /// `object[Symbol.iterator]()`, for a `ty`.
+    fn iterator_of(
+        &mut self,
+        pattern: NodeId,
+        object: ValueId,
+        ty: TypeId,
+    ) -> Result<ValueId, Diagnostic> {
+        let acquired = self.acquisition(pattern, ty)?;
+        self.acquire(pattern, object, &acquired)
     }
 
     /// Ask whether `value` is a tuple the program writes, whose elements are
@@ -666,7 +1005,7 @@ impl FuncBuilder<'_> {
     /// there the program stops by name rather than answer from the copy.
     fn a_tuple_arrives(
         &mut self,
-        known: BlockId,
+        known: Known,
         pattern: NodeId,
         value: ValueId,
         changes: bool,
@@ -674,15 +1013,7 @@ impl FuncBuilder<'_> {
         let origin = self.origin(pattern);
         let tuples = self.written_tuples.clone();
         for tuple in tuples.get_or_init(|| written_tuples(self)) {
-            let is = self.push(
-                OpKind::InstanceOf {
-                    value,
-                    classes: vec![*tuple],
-                    test: ClassTest::Class,
-                },
-                HirType::Bool,
-                origin.clone(),
-            );
+            let is = self.is_exactly(value, *tuple, &origin);
             if changes {
                 self.stop_when(
                     pattern,
@@ -739,19 +1070,36 @@ impl FuncBuilder<'_> {
     /// where it does not, carry on asking.
     fn arrives_as(
         &mut self,
-        known: BlockId,
-        (is, kind): (ValueId, i32),
+        known: Known,
+        asked: (ValueId, i32),
         origin: &Origin,
         lower: impl FnOnce(&mut Self) -> Result<ValueId, Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        self.arrives_with(known, asked, origin, |this| Ok((lower(this)?, None)))
+    }
+
+    /// [`Self::arrives_as`], with the `next` an iterator holds.
+    fn arrives_with(
+        &mut self,
+        known: Known,
+        (is, kind): (ValueId, i32),
+        origin: &Origin,
+        lower: impl FnOnce(&mut Self) -> Result<(ValueId, Option<ValueId>), Diagnostic>,
     ) -> Result<(), Diagnostic> {
         let (taken, otherwise) = self.split_on(is);
         self.switch_to(taken);
         self.lower_arm(|this| {
-            let stepped = lower(this)?;
+            let (stepped, next) = lower(this)?;
             let kind = this.push(OpKind::ConstInt(i128::from(kind)), KIND, origin.clone());
+            let mut args = vec![stepped, kind];
+            if known.takes_next {
+                args.push(next.unwrap_or_else(|| {
+                    this.push(OpKind::ConstUndefined, HirType::Erased, origin.clone())
+                }));
+            }
             this.terminate(Terminator::Jump {
-                target: known,
-                args: vec![stepped, kind],
+                target: known.block,
+                args,
             });
             Ok(())
         })?;
@@ -797,7 +1145,6 @@ impl FuncBuilder<'_> {
         &mut self,
         arrived: &Arrived,
         position: usize,
-        done: Option<ValueId>,
         origin: &Origin,
     ) -> Result<(ValueId, ValueId), Diagnostic> {
         #[allow(clippy::cast_precision_loss)]
@@ -805,7 +1152,7 @@ impl FuncBuilder<'_> {
         let stepped = self.new_block();
         let element = self.push_block_param(stepped, HirType::Erased, origin.clone());
         let finished = self.push_block_param(stepped, HirType::Bool, origin.clone());
-        if let Some(done) = done {
+        if let Some(done) = arrived.done {
             let (over, going) = self.split_on(done);
             self.switch_to(over);
             self.no_more(stepped, origin);
@@ -835,30 +1182,40 @@ impl FuncBuilder<'_> {
         stepped: BlockId,
         origin: &Origin,
     ) -> Result<(), Diagnostic> {
-        self.each_generator(arrived, origin, |this, walk, declared| {
-            let (step, done) = this.protocol_step(arrived.at, walk, origin)?;
-            let (over, going) = this.split_on(done);
-            this.switch_to(over);
-            this.no_more(stepped, origin);
-            this.switch_to(going);
-            let element = this.walk_element(walk, step, done, Some(step), origin)?;
-            let declared = this.generator_declared(declared).unwrap_or(declared);
-            let absent = this
-                .snapshot
-                .type_arguments
-                .get(&declared)
-                .and_then(|arguments| arguments.first())
-                .map_or(Absent::Undefined, |ty| absent_of_result(this.snapshot, *ty));
-            let element = this.erased(element, absent, origin);
-            this.terminate(Terminator::Jump {
-                target: stepped,
-                args: vec![element, done],
-            });
-            Ok(())
-        })?;
+        self.each_source(
+            arrived,
+            origin,
+            |_, _| true,
+            |this, walk, source| {
+                let (step, done) = this.protocol_step(arrived.at, walk, origin)?;
+                let (over, going) = this.split_on(done);
+                this.switch_to(over);
+                this.no_more(stepped, origin);
+                this.switch_to(going);
+                let element = this.walk_element(walk, step, done, Some(step), origin)?;
+                let absent = this
+                    .element_of_a_source(source)
+                    .map_or(Absent::Undefined, |ty| absent_of_result(this.snapshot, ty));
+                let element = this.erased(element, absent, origin);
+                this.terminate(Terminator::Jump {
+                    target: stepped,
+                    args: vec![element, done],
+                });
+                Ok(())
+            },
+        )?;
         let Some(kind) = arrived.kind else {
             return Ok(());
         };
+        if names_nothing(self, arrived.at) {
+            let nothing = self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
+            let done = self.push(OpKind::ConstBool(false), HirType::Bool, origin.clone());
+            self.terminate(Terminator::Jump {
+                target: stepped,
+                args: vec![nothing, done],
+            });
+            return Ok(());
+        }
         let array = self.kind_is(kind, ARRAY, origin);
         let (array, view) = self.split_on(array);
         self.switch_to(array);
@@ -905,39 +1262,73 @@ impl FuncBuilder<'_> {
         self.compare(BinOp::Eq, held, kind, origin)
     }
 
-    /// Run `lower` in the arm where the source is each generator it can be,
-    /// with that generator's walk, and leave the block where it is none: no
-    /// block at all where the source's type is the one generator's. `lower`
-    /// ends its arm.
-    fn each_generator(
+    /// The checker's type of what a source yields.
+    fn element_of_a_source(&self, source: Source) -> Option<TypeId> {
+        match source {
+            Source::Generator(ty) => {
+                let declared = self.generator_declared(ty).unwrap_or(ty);
+                self.snapshot
+                    .type_arguments
+                    .get(&declared)
+                    .and_then(|arguments| arguments.first())
+                    .copied()
+            }
+            Source::Iterator(ty) => {
+                let result = self.implicit_answer(ty, &super::MemberKey::named("next"))?;
+                iterator_result_element(self.snapshot, result)
+                    .or_else(|| iterator_result_value(self.snapshot, result))
+            }
+        }
+    }
+
+    /// Run `lower` in the arm where the source is each of those `wanted`, with
+    /// its walk, and leave the block where it is none: no block at all where the
+    /// source's own type says which it is. `lower` ends its arm.
+    fn each_source(
         &mut self,
         arrived: &Arrived,
         origin: &Origin,
-        mut lower: impl FnMut(&mut Self, &Walk, TypeId) -> Result<(), Diagnostic>,
+        wanted: impl Fn(&Self, Source) -> bool,
+        mut lower: impl FnMut(&mut Self, &Walk, Source) -> Result<(), Diagnostic>,
     ) -> Result<(), Diagnostic> {
-        let Some(held) = arrived.kind else {
-            for declared in &arrived.generators {
-                let walk = self.walk_of(arrived.at, arrived.value, None, 1)?;
-                lower(self, &walk, *declared)?;
+        for (kind, source) in (SOURCES..).zip(arrived.sources.iter().copied()) {
+            if !wanted(self, source) {
+                continue;
             }
-            return Ok(());
-        };
-        for (kind, declared) in (GENERATORS..).zip(&arrived.generators) {
+            let Some(held) = arrived.kind else {
+                let walk = self.walk_of_a_source(arrived, arrived.value, source)?;
+                return lower(self, &walk, source);
+            };
             let is = self.kind_is(held, kind, origin);
             let (taken, otherwise) = self.split_on(is);
             self.switch_to(taken);
             self.lower_arm(|this| {
-                let frame = this.push(
-                    OpKind::unerase(arrived.value),
-                    HirType::Managed(ManagedType::Object(*declared)),
-                    origin.clone(),
-                );
-                let walk = this.walk_of(arrived.at, frame, None, 1)?;
-                lower(this, &walk, *declared)
+                let (Source::Generator(ty) | Source::Iterator(ty)) = source;
+                let stepped = this.push(OpKind::unerase(arrived.value), ty_of(ty), origin.clone());
+                let walk = this.walk_of_a_source(arrived, stepped, source)?;
+                this.on_one_arrival(|this| lower(this, &walk, source))
             })?;
             self.switch_to(otherwise);
         }
         Ok(())
+    }
+
+    fn walk_of_a_source(
+        &mut self,
+        arrived: &Arrived,
+        stepped: ValueId,
+        source: Source,
+    ) -> Result<Walk, Diagnostic> {
+        let Source::Iterator(iterator) = source else {
+            return self.generator_walk(arrived.at, stepped);
+        };
+        let next = match (self.held_next(arrived.at, iterator)?, arrived.next) {
+            (Some(ty), Some(next)) if self.values[next.0 as usize].ty == HirType::Erased => {
+                Some(self.push(OpKind::unerase(next), ty, self.origin(arrived.at)))
+            }
+            (held, next) => held.and(next),
+        };
+        self.iterator_walk(arrived.at, stepped, next)
     }
 
     /// `...rest`: every element from `position` on, as a new array.
@@ -945,15 +1336,24 @@ impl FuncBuilder<'_> {
         &mut self,
         arrived: &Arrived,
         position: usize,
-        done: Option<ValueId>,
+        target: NodeId,
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
+        if let (None, [source @ Source::Iterator(_)], Some(ty)) = (
+            arrived.kind,
+            arrived.sources.as_slice(),
+            self.type_of(target)
+                .filter(|ty| matches!(ty, HirType::Managed(ManagedType::Array(_)))),
+        ) && !self.is_a_nested_pattern(target)
+        {
+            return self.rest_of_a_known_source(arrived, *source, &ty);
+        }
         #[allow(clippy::cast_precision_loss)]
         let first = position as f64;
         let any = HirType::Managed(ManagedType::Array(Box::new(HirType::Erased)));
         let rest = self.lower_empty_array(arrived.at, any)?;
         let after = self.new_block();
-        if let Some(done) = done {
+        if let Some(done) = arrived.done {
             let (over, going) = self.split_on(done);
             self.switch_to(over);
             self.jump_to(after);
@@ -996,40 +1396,99 @@ impl FuncBuilder<'_> {
         Ok(rest)
     }
 
-    /// `IteratorClose`: a generator is resumed to run its `finally`s, unless it
-    /// is done. On a throw's way out, `pending`, what the close raises is
-    /// dropped and the throw goes on.
+    /// [`Self::rest_of`] where the type says what is stepped and what the array
+    /// holds: the walk of a spread, from where the pattern left it.
+    fn rest_of_a_known_source(
+        &mut self,
+        arrived: &Arrived,
+        source: Source,
+        ty: &HirType,
+    ) -> Result<ValueId, Diagnostic> {
+        let at = arrived.at;
+        let collect = |this: &mut Self| {
+            let walk = this.walk_of_a_source(arrived, arrived.value, source)?;
+            this.collect_a_walk(at, at, arrived.value, walk, ty)
+        };
+        let Some(done) = arrived.done else {
+            return collect(self);
+        };
+        let origin = self.origin(at);
+        let after = self.new_block();
+        let rest = self.push_block_param(after, ty.clone(), origin);
+        let (over, going) = self.split_on(done);
+        self.switch_to(over);
+        let empty = self.lower_empty_array(at, ty.clone())?;
+        self.terminate(Terminator::Jump {
+            target: after,
+            args: vec![empty],
+        });
+        self.switch_to(going);
+        let collected = collect(self)?;
+        self.terminate(Terminator::Jump {
+            target: after,
+            args: vec![collected],
+        });
+        self.switch_to(after);
+        Ok(rest)
+    }
+
+    /// `IteratorClose`: a generator is resumed to run its `finally`s and an
+    /// iterator object's `return()` is called, unless it is done. On a throw's
+    /// way out, `pending`, what the close raises is dropped and the throw goes
+    /// on.
     pub(super) fn close_arrived(
         &mut self,
         arrived: &Arrived,
         pending: Option<ValueId>,
     ) -> Result<(), Diagnostic> {
-        if arrived.generators.is_empty() {
+        let at = arrived.at;
+        let closes = |this: &Self, source| this.closes_a_source(at, source);
+        if !arrived.sources.iter().any(|source| closes(self, *source)) {
             return Ok(());
         }
-        let origin = self.origin(arrived.at);
-        let closed = self.new_block();
-        self.each_generator(arrived, &origin, |this, walk, _| {
-            if let Some(close) = Self::generator_close_of(walk, arrived.at) {
+        let origin = self.origin(at);
+        let after = self.new_block();
+        // A generator knows that it is done; an iterator object may not.
+        if arrived
+            .sources
+            .iter()
+            .any(|source| matches!(source, Source::Iterator(_)) && closes(self, *source))
+            && let Some(done) = arrived.done
+        {
+            let (over, going) = self.split_on(done);
+            self.switch_to(over);
+            self.jump_to(after);
+            self.switch_to(going);
+        }
+        self.each_source(arrived, &origin, closes, |this, walk, _| {
+            if let Walk::Protocol { iterator, .. } = walk {
+                let iterator = *iterator;
+                this.close_iterator(Action { at, iterator }, pending)?;
+            } else if let Some(close) = Self::generator_close_of(walk, at) {
                 this.close_walked_generator(&close, pending)?;
             }
             if !this.is_terminated() {
-                this.jump_to(closed);
+                this.jump_to(after);
             }
             Ok(())
         })?;
         if !self.is_terminated() {
-            self.jump_to(closed);
+            self.jump_to(after);
         }
-        self.switch_to(closed);
+        self.switch_to(after);
         Ok(())
     }
 
-    /// Whether closing what arrived runs code: a `finally` around a `yield`.
+    /// Whether closing what arrived runs code: a `finally` around a `yield`, or
+    /// an iterator's `return()`.
     pub(super) fn closing_arrived_runs_code(&self, arrived: &Arrived) -> bool {
-        arrived
-            .generators
-            .iter()
-            .any(|declared| self.closing_a_generator_runs_code(*declared))
+        arrived.sources.iter().any(|source| match source {
+            Source::Generator(declared) => self.closing_a_generator_runs_code(*declared),
+            Source::Iterator(_) => self.closes_a_source(arrived.at, *source),
+        })
     }
+}
+
+const fn ty_of(ty: TypeId) -> HirType {
+    HirType::Managed(ManagedType::Object(ty))
 }

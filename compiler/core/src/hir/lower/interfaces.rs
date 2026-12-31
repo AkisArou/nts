@@ -1552,6 +1552,15 @@ pub(super) struct MemberFillers {
 }
 
 impl MemberFillers {
+    /// Each dispatched member, with the bodies that fill it.
+    pub(super) fn each(&self) -> impl Iterator<Item = (TypeId, &MemberKey, &[NodeId])> {
+        self.members.iter().flat_map(|(root, members)| {
+            members
+                .iter()
+                .map(|(key, bodies)| (*root, key, bodies.as_slice()))
+        })
+    }
+
     pub(super) fn collect(
         snapshot: &SemanticSnapshot,
         probe: &FuncBuilder<'_>,

@@ -2,12 +2,9 @@
 // object literal with its own `[Symbol.iterator]`. node steps it once, reads
 // the element and closes it: value=1 and closed=1.
 //
-// It stops by name at run time, when such an object arrives: "an array pattern
-// stepping an object through its own `[Symbol.iterator]`". Those calls are user
-// code that the implicit-call analysis does not know this site reaches, so the
-// step is not compiled yet. Before the pattern stepped anything, the program
-// was refused when it was compiled. A change that steps the protocol turns this
-// into agreement.
+// It once stopped by name at run time, when such an object arrived: the
+// implicit-call analysis did not know which user code the step reaches. The
+// pattern takes the plan `for…of` has, and this guards the agreement.
 //
 // The one-change control is `control`: the same `first` handed a generator,
 // which is stepped once and closed.

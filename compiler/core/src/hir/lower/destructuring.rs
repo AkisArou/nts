@@ -4,8 +4,8 @@ use super::{
     Absent, AsyncResult, BinOp, Branch, CapabilityBinding, Diagnostic, FuncBuilder, HirType,
     ManagedType, MethodAccessor, NodeId, OpKind, Place, Settler, SymbolId, Terminator, TypeKind,
     ValueId, a_pattern_that_requires_coercion, abstract_generator_kind, binding_element_parts,
-    claimed_reads, elision_patterns, in_javascript,
-    pattern_stepping::{Into, index_of_key, keeps_what_it_steps, names_an_index, steps_an_arrival},
+    claimed_reads, in_javascript,
+    pattern_stepping::{Into, index_of_key, names_an_index},
     syntax,
 };
 
@@ -342,7 +342,7 @@ impl FuncBuilder<'_> {
         if self.guard_an_assignment_pattern(target, value, object)? {
             return Ok(());
         }
-        if !object && self.steps_its_source(target, value) {
+        if !object && self.steps_its_source(target, value)? {
             return self.step_an_arrival(target, value, Into::Places);
         }
         for (position, element) in self.children(target).into_iter().enumerate() {
@@ -1257,17 +1257,6 @@ impl FuncBuilder<'_> {
         self.bind_pattern_from(pattern, value, scope, None)
     }
 
-    /// Whether an array pattern over `value` steps it and keeps what it steps:
-    /// a value of unknown type, or a generator, in a pattern the analyses of
-    /// what a step reaches counted ([`steps_an_arrival`]).
-    fn steps_its_source(&self, pattern: NodeId, value: ValueId) -> bool {
-        let ty = &self.values[value.0 as usize].ty;
-        *ty == HirType::Erased
-            || (self.is_a_synchronous_generator(ty)
-                && keeps_what_it_steps(self, pattern)
-                && steps_an_arrival(self, pattern))
-    }
-
     /// Bind an array pattern whose source is walked rather than read by
     /// position. Answers whether it did: an array and a tuple are not, and
     /// `generator` says the source is a generator's own type.
@@ -1284,15 +1273,7 @@ impl FuncBuilder<'_> {
         if self.get_iterator_of_a_nameless_pattern(pattern, value, scope)? {
             return Ok(true);
         }
-        // **Elisions over an erased value step whatever arrived** -- nothing for an array,
-        // once per hole for a generator. See [`Self::step_what_arrived`].
-        if self.values[value.0 as usize].ty == HirType::Erased
-            && elision_patterns::elisions_only(self, pattern)
-        {
-            self.step_what_arrived(pattern, value, scope)?;
-            return Ok(true);
-        }
-        if self.steps_its_source(pattern, value) {
+        if self.steps_its_source(pattern, value)? {
             self.step_an_arrival(pattern, value, Into::Names(scope))?;
             return Ok(true);
         }

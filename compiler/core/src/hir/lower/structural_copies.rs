@@ -866,6 +866,7 @@ fn calls_under_constructing(
             || probe.data_view_property_can_raise(id)
             || !probe.implicit_printer_callees(id).is_empty()
             || !probe.implicit_iterator_callees(id).is_empty()
+            || probe.iterators.steps_a_held_function(id)
             || probe.iterators.close_can_raise(id) =>
         {
             into.push(id);

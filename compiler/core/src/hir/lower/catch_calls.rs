@@ -14,13 +14,17 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// A value is present only if the builder placed the direct call inside a
-/// source catch. A raising check waits for the ordinary callee to settle.
+/// source catch, or on a path one shape of a value of unknown type takes
+/// ([`FuncBuilder::on_one_arrival`]). A raising check waits for the ordinary
+/// callee to settle.
 pub(in crate::hir) type Sites = FxHashMap<ValueId, Option<RaisingCheck>>;
 
 #[derive(Debug, Default)]
 pub(super) struct Context {
     pub(super) bodies: Vec<NodeId>,
     pub(super) sites: Sites,
+    /// Inside [`FuncBuilder::on_one_arrival`].
+    pub(super) one_arrival: bool,
     pub(super) raising_check: Option<Diagnostic>,
     pub(super) guarded_calls: Vec<FxHashMap<NodeId, Diagnostic>>,
     pub(super) module_statements: Vec<ModuleStatement>,
@@ -105,7 +109,7 @@ pub(in crate::hir) fn has_raising_checks(lowered: &Lowered) -> bool {
         .any(|sites| sites.values().any(Option::is_some))
 }
 
-/// Whether a source catch owns the call `value` of `func`, so that losing its
+/// Whether the call `value` of `func` is one of [`Sites`], so that losing its
 /// callee stops the call rather than refusing the function ([`stop_missing`]).
 pub(in crate::hir) fn owns(lowered: &Lowered, func: &str, value: ValueId) -> bool {
     lowered
@@ -115,7 +119,7 @@ pub(in crate::hir) fn owns(lowered: &Lowered, func: &str, value: ValueId) -> boo
         .is_some_and(|sites| sites.contains_key(&value))
 }
 
-/// A missing direct dependency in a catch is a terminal call-site refusal.
+/// A missing direct dependency at one of [`Sites`] is a terminal call-site refusal.
 /// Process the first one in each block and remove newly unreachable tails
 /// before the ordinary cascade inspects them.
 pub(in crate::hir) fn stop_missing(lowered: &mut Lowered, present: &FxHashSet<String>) {
@@ -319,6 +323,23 @@ impl FuncBuilder<'_> {
             .iter()
             .rev()
             .any(|body| contains(self.location(*body), location))
+    }
+
+    /// Lower the path a value of unknown type takes when it is one thing the
+    /// program makes. A call there of a body that is refused, or that nothing
+    /// has, stops by name where it would run: the function is whole for every
+    /// other value, which a refusal of it would take away.
+    pub(super) fn on_one_arrival<T>(&mut self, lower: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.catch.one_arrival, true);
+        let lowered = lower(self);
+        self.catch.one_arrival = outer;
+        lowered
+    }
+
+    /// Whether a direct call placed at `location` stops by name where its body
+    /// is missing, rather than taking its caller with it.
+    pub(super) fn stops_where_missing(&self, location: Location) -> bool {
+        self.catch.one_arrival || self.is_in_catch(location)
     }
 
     pub(super) fn take_catch_raising_check(&mut self, location: Location) -> Option<Diagnostic> {

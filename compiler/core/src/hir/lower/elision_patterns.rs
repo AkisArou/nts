@@ -9,8 +9,8 @@
 use nts_semantic_schema::{NodeId, TypeId, syntax};
 
 use super::{
-    BinOp, BlockId, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, Native, OpKind,
-    Origin, PatternScope, Terminator, ValueId, abstract_generator_kind,
+    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, Native, OpKind, Origin, PatternScope,
+    Terminator, ValueId, abstract_generator_kind, pattern_stepping,
 };
 use crate::hir::{GeneratorKind, SYNTHETIC_GENERATOR_FRAMES, tags};
 
@@ -131,19 +131,6 @@ pub(super) const fn never_iterable(ty: &HirType) -> bool {
     )
 }
 
-/// Whether `pattern` takes [`FuncBuilder::step_what_arrived`]: elisions over a
-/// value whose type says nothing. Asked by the throwing analysis, before
-/// anything is lowered: the dispatch throws a `TypeError` the source never
-/// wrote, and a `try` around a call to the function needs its raising copy to
-/// catch it.
-pub(super) fn steps_what_arrives(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
-    elisions_only(probe, pattern)
-        && (probe.type_of(pattern) == Some(HirType::Erased)
-            || probe
-                .syntactic_parent(pattern)
-                .is_some_and(|parameter| takes_any_iterable(probe, parameter)))
-}
-
 /// Whether `parameter` is an elision pattern nothing annotates:
 /// `function f([,])`, unchecked JavaScript's commonest spelling.
 ///
@@ -154,7 +141,7 @@ pub(super) fn steps_what_arrives(probe: &FuncBuilder<'_>, pattern: NodeId) -> bo
 /// the array that type names, a generator arrived where an array was wanted.
 /// So the declaration decides: such a parameter is erased, in the function
 /// (`lower_param_binding`) and at every direct call (`parameter_representation`),
-/// and [`FuncBuilder::step_what_arrived`] steps what came.
+/// and [`FuncBuilder::step_an_arrival`] steps what came.
 ///
 /// One that names something is erased too where a call hands it more than an
 /// array ([`super::pattern_stepping::stepped_parameters`]).
@@ -192,7 +179,7 @@ impl FuncBuilder<'_> {
     /// - **A reference** under an assignment pattern, in JavaScript, throws
     ///   where it is `null`, and is otherwise lowered as before.
     /// - **An erased value** under an *assignment* pattern asks what arrived,
-    ///   through [`Self::step_what_arrived`], as the binding form's elisions
+    ///   through [`Self::step_an_arrival`], as the binding form's elisions
     ///   already do: `[,] = null` throws, `[,] = []` takes no step, and a
     ///   generator steps once per elision. A binding `[]` over an erased value
     ///   keeps its own path.
@@ -222,7 +209,7 @@ impl FuncBuilder<'_> {
         }
         let assigned = self.kind_of(pattern) == Some(syntax::ARRAY_LITERAL_EXPRESSION);
         if *ty == HirType::Erased && assigned {
-            self.step_what_arrived(pattern, value, scope)?;
+            self.step_an_arrival(pattern, value, pattern_stepping::Into::Places)?;
             return Ok(true);
         }
         if assigned && self.is_a_synchronous_generator(&self.values[value.0 as usize].ty) {
@@ -247,115 +234,9 @@ impl FuncBuilder<'_> {
         abstract_generator_kind(self.snapshot, declared) == Some(GeneratorKind::Sync)
     }
 
-    /// `[,]` over an erased value: one step per elision of whichever iterator
-    /// arrived.
-    ///
-    /// - **A built-in iterable** -- an array, a string, a `Map`, a `Set`, a
-    ///   typed array -- takes no step: its steps have no effect anything can
-    ///   observe, which is the argument the stepping path makes for an array.
-    /// - **A generator** steps through its resumption slot, unerased to the
-    ///   abstract `Generator<T, …>` its frame extends: the walk a parameter
-    ///   declared as one already takes. `suspend` adds the frames to the test
-    ///   once it has made them.
-    /// - **An object of the program's own with a `[Symbol.iterator]`** stops
-    ///   by name. Its steps call its own `next`, which the implicit-call
-    ///   analysis does not know this site reaches; a refusal instead would
-    ///   refuse every such pattern in a program that merely declares one.
-    /// - **Anything else** is not iterable, and the pattern throws the
-    ///   `TypeError` `GetIterator` does -- `null` and `undefined` included,
-    ///   where [`Self::require_object_coercible`] has not already thrown it.
-    ///
-    /// Every arm but the first can throw, which is why
-    /// [`steps_what_arrives`] puts the function in the throwing set.
-    pub(super) fn step_what_arrived(
-        &mut self,
-        pattern: NodeId,
-        value: ValueId,
-        scope: PatternScope,
-    ) -> Result<(), Diagnostic> {
-        let origin = self.origin(pattern);
-        let done = self.new_block();
-        let builtin = self.a_builtin_iterable(value, &origin);
-        self.branch_to(builtin, done);
-        for generator in self.synchronous_generators() {
-            let is = self.push(
-                OpKind::InstanceOf {
-                    value,
-                    classes: vec![generator],
-                    test: ClassTest::Class,
-                },
-                HirType::Bool,
-                origin.clone(),
-            );
-            let stepping = self.new_block();
-            let next = self.new_block();
-            self.terminate(Terminator::Branch {
-                cond: is,
-                then_target: stepping,
-                then_args: Vec::new(),
-                else_target: next,
-                else_args: Vec::new(),
-            });
-            self.switch_to(stepping);
-            let frame = self.push(
-                OpKind::unerase(value),
-                HirType::Managed(ManagedType::Object(generator)),
-                origin.clone(),
-            );
-            self.bind_array_pattern_by_stepping(pattern, frame, scope)?;
-            if !self.is_terminated() {
-                self.terminate(Terminator::Jump {
-                    target: done,
-                    args: Vec::new(),
-                });
-            }
-            self.switch_to(next);
-        }
-        let iterables = self.own_iterables();
-        if !iterables.is_empty() {
-            let is = self.push(
-                OpKind::InstanceOf {
-                    value,
-                    classes: iterables,
-                    test: ClassTest::Class,
-                },
-                HirType::Bool,
-                origin.clone(),
-            );
-            self.stop_when(
-                pattern,
-                is,
-                "an array pattern stepping an object through its own `[Symbol.iterator]`",
-            );
-        }
-        self.throw_provided_error(pattern, "TypeError", "the value is not iterable")?;
-        if !self.is_terminated() {
-            self.terminate(Terminator::Jump {
-                target: done,
-                args: Vec::new(),
-            });
-        }
-        self.switch_to(done);
-        Ok(())
-    }
-
-    /// Jump to `target` where `condition` holds, and carry on in a new block
-    /// where it does not.
-    fn branch_to(&mut self, condition: ValueId, target: BlockId) {
-        let carry_on = self.new_block();
-        self.terminate(Terminator::Branch {
-            cond: condition,
-            then_target: target,
-            then_args: Vec::new(),
-            else_target: carry_on,
-            else_args: Vec::new(),
-        });
-        self.switch_to(carry_on);
-    }
-
     /// Whether an erased value is one of the built-in iterables, through the
     /// tests `instanceof` already makes and a string's tag.
-    fn a_builtin_iterable(&mut self, value: ValueId, origin: &Origin) -> ValueId {
+    pub(super) fn a_builtin_iterable(&mut self, value: ValueId, origin: &Origin) -> ValueId {
         let unsigned = HirType::Int {
             bits: 32,
             signed: false,
@@ -402,7 +283,8 @@ impl FuncBuilder<'_> {
     }
 
     /// The program's own classes and object literals declaring a
-    /// `[Symbol.iterator]`.
+    /// `[Symbol.iterator]`, a class before the one it extends: on the JVM a test
+    /// for a class accepts its subclasses.
     pub(super) fn own_iterables(&self) -> Vec<TypeId> {
         let mut owners: Vec<TypeId> = self
             .hierarchy
@@ -418,6 +300,17 @@ impl FuncBuilder<'_> {
             .collect();
         owners.sort_unstable_by_key(|ty| ty.0);
         owners.dedup();
+        owners.sort_by_cached_key(|ty| std::cmp::Reverse(self.hierarchy.ancestors(*ty).count()));
         owners
+    }
+
+    /// Whether a value of type `ty` is walked through a `[Symbol.iterator]` its
+    /// type declares, and is not a generator, which is resumed.
+    pub(super) fn is_an_own_iterable(&self, ty: TypeId) -> bool {
+        !crate::hir::is_generator_frame(ty)
+            && abstract_generator_kind(self.snapshot, ty).is_none()
+            && self
+                .well_known_property_key(ty, nts_semantic_schema::WellKnownSymbol::Iterator)
+                .is_some()
     }
 }

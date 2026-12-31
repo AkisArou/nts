@@ -10,7 +10,7 @@ use std::rc::Rc;
 use super::{
     Callee, Diagnostic, FuncBuilder, HirType, ManagedType, OpKind, Origin, RAISING_SUFFIX, Reached,
     Terminator, ValueId, abstract_generator_kind, declaration_initializer, for_each_parts,
-    members_filling, syntax,
+    members_filling, pattern_stepping::Arrival, syntax,
 };
 
 #[derive(Clone)]
@@ -97,15 +97,104 @@ impl Method {
     }
 }
 
+/// How a walk calls a member of the iterator protocol on an object:
+/// `[Symbol.iterator]` or `next`.
+#[derive(Clone)]
+pub(super) enum Entry {
+    /// A method, and whether this is its raising entry.
+    Method(Callee, bool),
+    /// A function the object holds in a field.
+    Held(Held),
+}
+
+#[derive(Clone)]
+pub(super) struct Held {
+    field: u32,
+    pub ty: HirType,
+}
+
+/// Whether an object of type `receiver` holds its member `key` in a field, as
+/// `{ next: f }` does and an object literal's method that captures. A value of
+/// an interface may be an object of another layout, which holds it elsewhere.
+fn holds_the_member(probe: &FuncBuilder<'_>, receiver: TypeId, key: &super::MemberKey) -> bool {
+    (!probe.hierarchy.faces.contains(&receiver) || probe.hierarchy.stands_alone(receiver))
+        && super::member_layouts::literal_member_is_storage(
+            probe.snapshot,
+            probe.hierarchy,
+            receiver,
+            &key.key,
+        )
+}
+
+/// What calling `key` on a `receiver` answers, as the checker's type.
+///
+/// The one body `method` can reach says so better than the member's declaration
+/// where nothing annotates it and it answers an object literal. The literal has
+/// a record of its own: `next() { return { value: 1, done: false } }` written
+/// for an `Iterator<number>` answers `{ value, done }`, not the
+/// `IteratorResult<number>` that lists them the other way round, and a method of
+/// a class answers a literal whose record there is a copy no body is built for.
+pub(super) fn answer_of(
+    probe: &FuncBuilder<'_>,
+    receiver: TypeId,
+    key: &super::MemberKey,
+    method: Option<&Method>,
+) -> Option<TypeId> {
+    let written = method.and_then(|method| match method.targets.as_slice() {
+        [only] if probe.has_a_body(only.declaration) => {
+            probe.declared_result_type(only.declaration)
+        }
+        _ => None,
+    });
+    written
+        .filter(|ty| {
+            crate::hir::instantiate::is_an_anonymous_record(probe.snapshot, *ty)
+                && !crate::hir::instantiate::mentions_a_parameter(probe.snapshot, *ty)
+        })
+        .or_else(|| probe.member_return_type(receiver, &key.key))
+}
+
+/// The implicit calls of one node.
+#[derive(Default)]
 struct Site {
-    methods: Vec<Rc<Method>>,
+    /// What a walk or a conversion calls on its way: `[Symbol.iterator]`,
+    /// `next`, `valueOf`.
+    steps: Vec<Rc<Method>>,
+    /// What closing a walk's iterator calls.
+    closing: Vec<Rc<Method>>,
     /// Whether the site also calls a method no body was found for, which may
     /// throw as any other may.
     unknown: bool,
-    steps: usize,
-    close: Option<Rc<super::iterator_close::Selection>>,
+    /// Whether a step calls a function an object holds in a field, which may be
+    /// any.
+    held: bool,
+    /// Each iterator type the site steps, with how it is closed where a close
+    /// calls anything. A walk steps one; an array pattern over a value of
+    /// unknown type steps whichever arrives.
+    iterators: Vec<(TypeId, Option<Rc<super::iterator_close::Selection>>)>,
+    /// Whether a close can replace a completion that is not a throw, so that
+    /// what the close raises is seen.
     normal_close: bool,
 }
+
+impl Site {
+    /// Add what `other`, one more source of the same node, calls.
+    fn join(&mut self, other: Self) {
+        self.steps.extend(other.steps);
+        self.closing.extend(other.closing);
+        self.unknown |= other.unknown;
+        self.held |= other.held;
+        for (receiver, close) in other.iterators {
+            if !self.iterators.iter().any(|(known, _)| *known == receiver) {
+                self.iterators.push((receiver, close));
+            }
+        }
+        self.normal_close |= other.normal_close;
+    }
+}
+
+/// How the iterator of a site is closed, found once for each iterator type.
+type Closes = FxHashMap<TypeId, Option<Rc<super::iterator_close::Selection>>>;
 
 #[derive(Default)]
 struct GeneratorFamily {
@@ -127,9 +216,9 @@ pub(super) struct Plan {
     generator_throws: FxHashSet<NodeId>,
     injected_families: FxHashSet<TypeId>,
     generator_close_guards: FxHashSet<NodeId>,
-    /// Array patterns over a value of no known type, which step whichever
-    /// generator arrives ([`super::pattern_stepping`]).
-    arrivals: FxHashSet<NodeId>,
+    /// Array patterns that step their source, with what it can be
+    /// ([`super::pattern_stepping`]).
+    arrivals: FxHashMap<NodeId, Arrival>,
     methods: FxHashMap<(TypeId, super::MemberKey), Option<Rc<Method>>>,
     /// Written iterator result types consumed by `AsyncFromSyncIterator`.
     awaited_results: FxHashSet<TypeId>,
@@ -139,10 +228,24 @@ impl Plan {
     pub(super) fn new(probe: &FuncBuilder<'_>, generators: &FxHashMap<NodeId, usize>) -> Self {
         let mut plan = Self::default();
         plan.collect_generator_families(probe, generators);
-        let mut closes = FxHashMap::default();
+        let mut closes = Closes::default();
+        let mut iterables = None;
         for at in 0..probe.snapshot.nodes.len() {
             let Ok(at) = u32::try_from(at) else { break };
             let at = NodeId(at);
+            if let Some(arrival) = super::pattern_stepping::arrival(probe, at) {
+                let site = plan.arrival_site(
+                    probe,
+                    generators,
+                    (at, &arrival),
+                    &mut iterables,
+                    &mut closes,
+                );
+                plan.sites.insert(at, site);
+                plan.arrivals.insert(at, arrival);
+                plan.generator_close_guards.insert(at);
+                continue;
+            }
             if !plan.generator_families.is_empty()
                 && plan.record_generator_step(probe, generators, at)
             {
@@ -153,11 +256,8 @@ impl Plan {
                 plan.sites.insert(
                     at,
                     Site {
-                        steps: conversions.len(),
-                        methods: conversions,
-                        unknown: false,
-                        close: None,
-                        normal_close: false,
+                        steps: conversions,
+                        ..Site::default()
                     },
                 );
                 continue;
@@ -175,51 +275,119 @@ impl Plan {
             if abstract_generator_kind(probe.snapshot, receiver).is_some() {
                 continue;
             }
-            let Some(key) = probe
-                .well_known_property_key(receiver, nts_semantic_schema::WellKnownSymbol::Iterator)
+            let guarded = !super::iterator_close::guarded_regions(probe, at).is_empty();
+            let Some((mut site, next)) =
+                plan.protocol_site(probe, generators, receiver, guarded, &mut closes)
             else {
                 continue;
             };
-            let iterator =
-                plan.resolve_method(probe, receiver, &super::MemberKey::method(key.clone()));
-            let frame = probe
-                .member_declaration(receiver, &key)
-                .is_some_and(|declaration| generators.contains_key(&declaration));
-            let mut site = Site {
-                unknown: iterator.is_none(),
-                steps: usize::from(iterator.is_some()),
-                methods: iterator.into_iter().collect(),
-                close: None,
-                normal_close: false,
-            };
-            if let Some(HirType::Managed(ManagedType::Object(receiver))) =
-                probe.member_returns(receiver, &key)
-                && abstract_generator_kind(probe.snapshot, receiver).is_none()
+            site.normal_close = !site.closing.is_empty()
+                && super::iterator_close::may_leave_without_throw(probe, at);
+            if let [(iterator, _)] = site.iterators.as_slice()
+                && awaits_result(probe, at)
             {
-                let next = plan.resolve_method(probe, receiver, &super::MemberKey::named("next"));
-                site.unknown |= next.is_none();
-                site.methods.extend(next.iter().cloned());
-                site.steps = site.methods.len();
-                if !frame
-                    && !super::iterator_close::guarded_regions(probe, at).is_empty()
-                    && let Some(selection) = closes
-                        .entry(receiver)
-                        .or_insert_with(|| {
-                            super::iterator_close::Selection::resolve(probe, receiver).map(Rc::new)
-                        })
-                        .clone()
-                {
-                    site.methods.extend(selection.methods());
-                    site.normal_close = super::iterator_close::may_leave_without_throw(probe, at);
-                    site.close = Some(selection);
-                }
-                if !frame && awaits_result(probe, at) {
-                    plan.record_awaited_results(probe, receiver, next.as_deref(), &site);
-                }
+                plan.record_awaited_results(probe, *iterator, next.as_deref(), &site);
             }
             plan.sites.insert(at, site);
         }
         plan
+    }
+
+    /// What walking a `receiver` through its own `[Symbol.iterator]` calls, and
+    /// its `next`: a loop's, a spread's or an array pattern's. `None` where the
+    /// type declares none. `stops` says whether the walk may end before the
+    /// iterator is done, and so close it.
+    fn protocol_site(
+        &mut self,
+        probe: &FuncBuilder<'_>,
+        generators: &FxHashMap<NodeId, usize>,
+        receiver: TypeId,
+        stops: bool,
+        closes: &mut Closes,
+    ) -> Option<(Site, Option<Rc<Method>>)> {
+        let key = probe
+            .well_known_property_key(receiver, nts_semantic_schema::WellKnownSymbol::Iterator)?;
+        let member = super::MemberKey::method(key.clone());
+        let held = holds_the_member(probe, receiver, &member);
+        let iterator_method = (!held)
+            .then(|| self.resolve_method(probe, receiver, &member))
+            .flatten();
+        let frame = probe
+            .member_declaration(receiver, &key)
+            .is_some_and(|declaration| generators.contains_key(&declaration));
+        let mut site = Site {
+            unknown: iterator_method.is_none() && !held,
+            held,
+            steps: iterator_method.iter().cloned().collect(),
+            ..Site::default()
+        };
+        let answer = answer_of(probe, receiver, &member, iterator_method.as_deref());
+        let Some(HirType::Managed(ManagedType::Object(iterator))) =
+            answer.and_then(|ty| probe.represent_result(ty))
+        else {
+            return Some((site, None));
+        };
+        if abstract_generator_kind(probe.snapshot, iterator).is_some() {
+            return Some((site, None));
+        }
+        let member = super::MemberKey::named("next");
+        let held = holds_the_member(probe, iterator, &member);
+        let next = (!held)
+            .then(|| self.resolve_method(probe, iterator, &member))
+            .flatten();
+        site.held |= held;
+        site.unknown |= next.is_none() && !held;
+        site.steps.extend(next.iter().cloned());
+        if frame {
+            return Some((site, None));
+        }
+        let close = stops
+            .then(|| {
+                closes
+                    .entry(iterator)
+                    .or_insert_with(|| {
+                        super::iterator_close::Selection::resolve(probe, iterator).map(Rc::new)
+                    })
+                    .clone()
+            })
+            .flatten();
+        site.closing
+            .extend(close.iter().flat_map(|selection| selection.methods()));
+        site.iterators.push((iterator, close));
+        Some((site, next))
+    }
+
+    /// What an array pattern that steps its source calls: the walk of each
+    /// iterable of the program's own the source can be. A pattern without a rest
+    /// closes what it did not finish, so a close is seen without a throw; one with
+    /// a rest closes only on a throw's way out.
+    fn arrival_site(
+        &mut self,
+        probe: &FuncBuilder<'_>,
+        generators: &FxHashMap<NodeId, usize>,
+        (at, arrival): (NodeId, &Arrival),
+        own: &mut Option<Vec<TypeId>>,
+        closes: &mut Closes,
+    ) -> Site {
+        let mut site = Site::default();
+        let stops = super::pattern_stepping::may_end_first(probe, at);
+        let iterables = if arrival.anything {
+            own.get_or_insert_with(|| probe.own_iterables())
+        } else {
+            &arrival.iterables
+        };
+        for receiver in iterables {
+            if let Some((walk, _)) = self.protocol_site(probe, generators, *receiver, stops, closes)
+            {
+                site.join(walk);
+            }
+        }
+        // An iterable of unknown type this cannot walk stops by name where it
+        // arrives, so nothing it calls is unknown.
+        site.unknown &= !arrival.anything;
+        site.normal_close =
+            !site.closing.is_empty() && !super::pattern_stepping::ends_in_a_rest(probe, at);
+        site
     }
 
     fn collect_generator_families(
@@ -262,11 +430,6 @@ impl Plan {
         generators: &FxHashMap<NodeId, usize>,
         at: NodeId,
     ) -> bool {
-        if super::pattern_stepping::steps_an_arrival(probe, at) {
-            self.arrivals.insert(at);
-            self.generator_close_guards.insert(at);
-            return true;
-        }
         let request = generator_request_receiver(probe, at);
         let Some(input) = request
             .map(|(receiver, _)| receiver)
@@ -401,11 +564,12 @@ impl Plan {
 
     /// Whether the step at `at` may resume a `function*` expression's body.
     pub(super) fn steps_an_anonymous_generator(&self, at: NodeId) -> bool {
-        if self.arrivals.contains(&at) {
-            return self
-                .generator_families
-                .values()
-                .any(|family| !family.anonymous.is_empty());
+        if let Some(arrival) = self.arrivals.get(&at) {
+            return arrival.steps_a_generator()
+                && self
+                    .generator_families
+                    .values()
+                    .any(|family| !family.anonymous.is_empty());
         }
         let family = match self.generator_requests.get(&at) {
             Some((_, Some(_))) => None,
@@ -443,11 +607,12 @@ impl Plan {
 
     /// Every generator an array pattern at `at` may step, in type order.
     fn arriving_targets(&self, at: NodeId) -> impl Iterator<Item = &Target> {
-        let mut families: Vec<TypeId> = if self.arrivals.contains(&at) {
-            self.generator_families.keys().copied().collect()
-        } else {
-            Vec::new()
-        };
+        let mut families: Vec<TypeId> = self
+            .arrivals
+            .get(&at)
+            .filter(|arrival| arrival.steps_a_generator())
+            .map(|_| self.generator_families.keys().copied().collect())
+            .unwrap_or_default();
         families.sort_unstable_by_key(|ty| ty.0);
         families
             .into_iter()
@@ -477,7 +642,11 @@ impl Plan {
                     .filter_map(|target| probe.declared_result_type(target.declaration)),
             );
         }
-        if let Some(close) = &site.close {
+        for close in site
+            .iterators
+            .iter()
+            .filter_map(|(_, close)| close.as_ref())
+        {
             self.awaited_results.extend(close.return_types(probe));
         }
     }
@@ -519,8 +688,40 @@ impl Plan {
             .clone()
     }
 
-    pub(super) fn closes_at(&self, at: NodeId) -> Option<Rc<super::iterator_close::Selection>> {
-        self.sites.get(&at).and_then(|site| site.close.clone())
+    /// Whether a walk at `at` closes an iterator by calling something.
+    pub(super) fn closes_at(&self, at: NodeId) -> bool {
+        self.closes(at).next().is_some()
+    }
+
+    fn closes(&self, at: NodeId) -> impl Iterator<Item = &Rc<super::iterator_close::Selection>> {
+        self.sites
+            .get(&at)
+            .into_iter()
+            .flat_map(|site| &site.iterators)
+            .filter_map(|(_, close)| close.as_ref())
+    }
+
+    /// How the walk at `at` closes an iterator of type `iterator`: `None` where
+    /// a close calls nothing.
+    pub(super) fn close_of(
+        &self,
+        at: NodeId,
+        iterator: TypeId,
+    ) -> Option<Rc<super::iterator_close::Selection>> {
+        match self.sites.get(&at)?.iterators.as_slice() {
+            [(_, only)] => only.clone(),
+            several => several
+                .iter()
+                .find(|(known, _)| *known == iterator)
+                .and_then(|(_, close)| close.clone()),
+        }
+    }
+
+    /// Whether the calls of an `iterator` stepped at `at` were counted.
+    pub(super) fn steps_at(&self, at: NodeId, iterator: TypeId) -> bool {
+        self.sites
+            .get(&at)
+            .is_some_and(|site| site.iterators.iter().any(|(known, _)| *known == iterator))
     }
 
     pub(super) fn close_can_raise(&self, at: NodeId) -> bool {
@@ -528,39 +729,67 @@ impl Plan {
     }
 
     pub(super) fn close_calls_value(&self, at: NodeId) -> bool {
-        self.closes_at(at).is_some_and(|close| close.calls_value())
+        self.closes(at).any(|close| close.calls_value())
     }
 
-    pub(super) fn at(&self, at: NodeId) -> &[Rc<Method>] {
+    /// Whether a step at `at` calls a function an object holds in a field.
+    pub(super) fn steps_a_held_function(&self, at: NodeId) -> bool {
+        self.sites.get(&at).is_some_and(|site| site.held)
+    }
+
+    /// Every method the node calls implicitly.
+    pub(super) fn at(&self, at: NodeId) -> impl Iterator<Item = &Rc<Method>> {
         self.sites
             .get(&at)
-            .map_or(&[], |site| site.methods.as_slice())
+            .into_iter()
+            .flat_map(|site| site.steps.iter().chain(&site.closing))
     }
 
     pub(super) fn potential_calls(&self, at: NodeId) -> impl Iterator<Item = Reached> + '_ {
-        let count = self.sites.get(&at).map_or(0, |site| {
-            if site.normal_close {
-                site.methods.len()
-            } else {
+        let site = self.sites.get(&at);
+        site.into_iter()
+            .flat_map(|site| {
                 site.steps
-            }
-        });
-        self.at(at)
-            .iter()
-            .take(count)
+                    .iter()
+                    .chain(site.closing.iter().filter(|_| site.normal_close))
+            })
             .flat_map(|method| &method.targets)
             .chain(self.generator_targets_at(at))
             .map(|target| Reached::Body(target.symbol))
             .chain(
-                (self.sites.get(&at).is_some_and(|site| site.unknown)
+                (site.is_some_and(|site| site.unknown || site.held)
                     || self.steps_an_anonymous_generator(at))
                 .then_some(Reached::Elsewhere),
             )
     }
 
+    /// The callees a raising body or a `try` has to be able to call at their
+    /// raising entry: all but those of an iterable that arrives of unknown type,
+    /// which the pattern stops at by name where it cannot
+    /// ([`FuncBuilder::step_an_arrival`]).
+    pub(super) fn required_raising_callees(
+        &self,
+        at: NodeId,
+        throwing: &FxHashSet<u32>,
+    ) -> Vec<NodeId> {
+        if !self.steps_anything(at) {
+            return self.raising_callees(at, throwing);
+        }
+        self.generator_targets_at(at)
+            .filter(|target| throwing.contains(&target.symbol))
+            .map(|target| target.declaration)
+            .collect()
+    }
+
+    /// Whether `at` is an array pattern over a value of unknown type.
+    pub(super) fn steps_anything(&self, at: NodeId) -> bool {
+        self.arrivals
+            .get(&at)
+            .is_some_and(|arrival| arrival.anything)
+    }
+
     pub(super) fn raising_callees(&self, at: NodeId, throwing: &FxHashSet<u32>) -> Vec<NodeId> {
         self.at(at)
-            .iter()
             .flat_map(|method| &method.targets)
             .chain(self.generator_targets_at(at))
             .filter(|target| throwing.contains(&target.symbol))
@@ -762,19 +991,90 @@ impl FuncBuilder<'_> {
         self.iterators.raising_callees(at, self.throwing)
     }
 
+    /// See [`Plan::required_raising_callees`].
+    pub(super) fn required_iterator_callees(&self, at: NodeId) -> Vec<NodeId> {
+        self.iterators.required_raising_callees(at, self.throwing)
+    }
+
+    /// How a walk at `at` calls `key` on a `receiver`: the function a field of
+    /// it holds, or its method ([`Self::implicit_method`]). Emits nothing.
+    pub(super) fn implicit_member(
+        &mut self,
+        at: NodeId,
+        receiver: TypeId,
+        key: &super::MemberKey,
+    ) -> Result<Entry, Diagnostic> {
+        if !holds_the_member(self, receiver, key) {
+            return self
+                .implicit_method(at, receiver, key)
+                .map(|(callee, raises)| Entry::Method(callee, raises));
+        }
+        let layout = self.layout_of(at, receiver)?;
+        let field = self.field_named(receiver, &layout, &key.key);
+        let held = field.and_then(|field| {
+            let ty = layout.fields.get(field as usize)?.ty.clone();
+            let always = self.member_return_type(receiver, &key.key).is_some()
+                && matches!(ty, HirType::Managed(ManagedType::Object(_)));
+            always.then_some(Held { field, ty })
+        });
+        let Some(held) = held else {
+            return Err(self.unsupported(
+                at,
+                &format!(
+                    "a walk through a `{}` that is not always a function",
+                    key.key
+                ),
+            ));
+        };
+        self.held_entry(at)?;
+        Ok(Entry::Held(held))
+    }
+
+    /// What calling `key` on a `receiver` in a walk answers ([`answer_of`]).
+    pub(super) fn implicit_answer(
+        &self,
+        receiver: TypeId,
+        key: &super::MemberKey,
+    ) -> Option<TypeId> {
+        let method = self
+            .known_method(receiver, key)
+            .filter(|_| !holds_the_member(self, receiver, key));
+        answer_of(self, receiver, key, method.as_deref())
+    }
+
+    fn known_method(&self, receiver: TypeId, key: &super::MemberKey) -> Option<Rc<Method>> {
+        self.iterators
+            .methods
+            .get(&(receiver, key.to_owned()))
+            .cloned()
+            .flatten()
+            .or_else(|| Method::resolve(self, receiver, key).map(Rc::new))
+    }
+
+    /// The function `object` holds as `held` says.
+    pub(super) fn held_function(
+        &mut self,
+        object: ValueId,
+        held: &Held,
+        origin: &Origin,
+    ) -> ValueId {
+        self.push(
+            OpKind::FieldGet {
+                object,
+                field: held.field,
+            },
+            held.ty.clone(),
+            origin.clone(),
+        )
+    }
+
     pub(super) fn implicit_method(
         &mut self,
         at: NodeId,
         receiver: TypeId,
         key: &super::MemberKey,
     ) -> Result<(Callee, bool), Diagnostic> {
-        let method = self
-            .iterators
-            .methods
-            .get(&(receiver, key.to_owned()))
-            .cloned()
-            .flatten()
-            .or_else(|| Method::resolve(self, receiver, key).map(Rc::new));
+        let method = self.known_method(receiver, key);
         let member = &key.key;
         let caught = self.raises || !self.exits.is_empty();
         // No body found is not a body that cannot throw.
@@ -821,12 +1121,24 @@ impl FuncBuilder<'_> {
         callee: &Callee,
     ) -> bool {
         (matches!(callee, Callee::Direct(_)) || self.hierarchy.faces.contains(&receiver))
-            && Method::resolve(self, receiver, key).is_none_or(|method| {
-                !method
-                    .targets
-                    .iter()
-                    .any(|target| self.has_a_body(target.declaration))
-            })
+            && self.has_no_body_for(receiver, key)
+    }
+
+    fn has_no_body_for(&self, receiver: TypeId, key: &super::MemberKey) -> bool {
+        Method::resolve(self, receiver, key).is_none_or(|method| {
+            !method
+                .targets
+                .iter()
+                .any(|target| self.has_a_body(target.declaration))
+        })
+    }
+
+    /// Whether no object of the program is a `ty`, an interface with a
+    /// `[Symbol.iterator]`, so that only a built-in iterable can arrive as one.
+    pub(super) fn only_a_builtin_is(&self, ty: TypeId) -> bool {
+        self.well_known_property_key(ty, nts_semantic_schema::WellKnownSymbol::Iterator)
+            .map(super::MemberKey::method)
+            .is_some_and(|key| !holds_the_member(self, ty, &key) && self.has_no_body_for(ty, &key))
     }
 
     /// Poll before any result is consumed, then use the language's own throw

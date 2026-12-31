@@ -62,18 +62,22 @@ impl Supplies {
     /// property effect can introduce the member. A value-supply list used to
     /// fit callable contracts is not a complete proof that no writer exists.
     pub(super) fn known_absent(&self, probe: &FuncBuilder, owner: TypeId, key: &str) -> bool {
-        let Some(literals) = self.owners.get(&owner) else {
-            return false;
-        };
-        if self.effects.can_supply(probe, self, owner, key) {
-            return false;
-        }
-        literals.iter().all(|literal| {
-            probe.children(*literal).into_iter().all(|member| {
-                probe.kind_of(member) != Some(syntax::SPREAD_ASSIGNMENT)
-                    && probe
-                        .member_key(member)
-                        .is_some_and(|name| !name.is_name(key) && !name.is_name("__proto__"))
+        self.contains(owner)
+            && !self.effects.can_supply(probe, self, owner, key)
+            && self.written_without(probe, owner, key)
+    }
+
+    /// Whether every literal of `owner` says all its members, and `key` is not
+    /// one of them.
+    pub(super) fn written_without(&self, probe: &FuncBuilder, owner: TypeId, key: &str) -> bool {
+        self.owners.get(&owner).is_some_and(|literals| {
+            literals.iter().all(|literal| {
+                probe.children(*literal).into_iter().all(|member| {
+                    probe.kind_of(member) != Some(syntax::SPREAD_ASSIGNMENT)
+                        && probe
+                            .member_key(member)
+                            .is_some_and(|name| !name.is_name(key) && !name.is_name("__proto__"))
+                })
             })
         })
     }
@@ -123,6 +127,18 @@ impl Supplies {
             && [Some(key.clone()), None]
                 .into_iter()
                 .all(|written| !self.writes.contains_key(&(owner, written)))
+    }
+
+    /// Whether every literal of `owner` is what a `[Symbol.iterator]()` returns
+    /// as it writes it: `return { next() { … } }`. Each walk makes its own, and
+    /// no other name reaches it, so nothing gives it a member it was not written
+    /// with.
+    pub(super) fn made_for_each_walk(&self, probe: &FuncBuilder, owner: TypeId) -> bool {
+        self.owners.get(&owner).is_some_and(|literals| {
+            literals
+                .iter()
+                .all(|literal| returned_by_an_iterable(probe, *literal))
+        })
     }
 
     /// The authored bodies reached by a method call on this literal owner.
@@ -682,4 +698,45 @@ pub(super) fn target(
         TableSupply::UnfilledClassField => return None,
     };
     Some(TableTarget::Direct(format!("{name}#{plain}{suffix}")))
+}
+
+/// Whether `literal` is written as what a `[Symbol.iterator]()` returns.
+fn returned_by_an_iterable(probe: &FuncBuilder, literal: NodeId) -> bool {
+    let outside = |mut node: NodeId| {
+        while let Some(parent) = probe.syntactic_parent(node) {
+            if probe.kind_of(parent) != Some(syntax::PARENTHESIZED_EXPRESSION) {
+                return Some(parent);
+            }
+            node = parent;
+        }
+        None
+    };
+    let Some(around) = outside(literal) else {
+        return false;
+    };
+    let function = match probe.kind_of(around) {
+        Some(syntax::RETURN_STATEMENT) => super::closed_calls::enclosing_function(probe, around),
+        Some(syntax::ARROW_FUNCTION) => Some(around),
+        _ => None,
+    };
+    let Some(function) = function else {
+        return false;
+    };
+    let member = if probe.kind_of(function) == Some(syntax::METHOD_DECLARATION) {
+        Some(function)
+    } else {
+        outside(function).filter(|holder| {
+            matches!(
+                probe.kind_of(*holder),
+                Some(syntax::PROPERTY_ASSIGNMENT | syntax::PROPERTY_DECLARATION)
+            )
+        })
+    };
+    member
+        .and_then(|member| probe.member_key(member))
+        .is_some_and(|key| {
+            probe
+                .snapshot
+                .key_is_well_known(&key, nts_semantic_schema::WellKnownSymbol::Iterator)
+        })
 }
