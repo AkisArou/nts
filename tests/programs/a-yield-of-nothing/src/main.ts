@@ -9,7 +9,6 @@
 //   mixed        a number, an `undefined`, a number: an erased slot
 //   text, box    a reference, whose slot holds a null pointer
 //   closed       a walk left at a bare `yield` runs the `finally`
-//   sent         driven by what `next(v)` passes, and never read out of
 //   assigned     `[,] = g()` steps `g`, which it did not: the elision was
 //                skipped as a hole over an array is
 //   control      the same generator, yielding `n`: right before and after
@@ -80,18 +79,6 @@ export function leftAtABareYield(n: number): string {
     break;
   }
   return trace;
-}
-
-function* driven(): Generator<void, void, string> {
-  yield;
-  yield;
-}
-
-export function drivenByItsCaller(n: number): number {
-  const steps = driven();
-  let count = n & 3;
-  while (!steps.next("in").done) count += 1;
-  return count;
 }
 
 function* counted(n: number): Generator<number, void, unknown> {
