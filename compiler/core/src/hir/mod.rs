@@ -8436,10 +8436,18 @@ fn present_names(lowered: &lower::Lowered) -> rustc_hash::FxHashSet<String> {
         .iter()
         .filter_map(suspend::provides)
         .collect();
+    let refused: rustc_hash::FxHashSet<&str> = lowered
+        .program
+        .refused_bodies()
+        .map(|entry| entry.name.as_str())
+        .collect();
     lowered
         .program
         .funcs
         .iter()
+        // The signature declared for a method whose own body was refused is
+        // for calls through its table; a direct call has nothing to run.
+        .filter(|func| !func.abstract_declaration || !refused.contains(func.name.as_str()))
         .map(|func| func.name.clone())
         .chain(resumptions)
         .collect()

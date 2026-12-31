@@ -15,6 +15,7 @@ use nts_semantic_schema::{ParameterRecord, SignatureRecord};
 use super::access_families::{Family, Read, Reader, Supply};
 use super::literal_methods::{self, TableSupply};
 use super::raising_calls::ArgumentMembers;
+use super::stopped_rows::{self, Fit, Reach};
 use super::{FuncBuilder, Hierarchy, PropertyRecord, SemanticSnapshot, TypeId, TypeKind};
 use super::{HirType, ManagedType, Param, ParamShape, in_a_slot};
 
@@ -982,6 +983,8 @@ pub(super) fn infer_implements(
     let (legacy_classes, classes) = structural_candidates(hierarchy);
     let checked_methods = checked_optional_methods(snapshot, hierarchy);
     let mut inferred: Vec<(TypeId, TypeId)> = Vec::new();
+    let reach = Reach::default();
+    let mut stops = Vec::new();
     for face in faces {
         let Some(wanted) = object_properties(snapshot, face) else {
             continue;
@@ -995,7 +998,9 @@ pub(super) fn infer_implements(
         // a class (`outcomes/a-structural-misfit-dispatched-through-an-interface`);
         // inferring edges must not make it reachable from interfaces that had
         // no slots. So one misfit leaves the interface as it was: a call
-        // through it refused until something writes `implements`.
+        // through it refused until something writes `implements`. Unless the
+        // class's method is refused, or a literal's would answer for it: those
+        // rows stop by name (`stopped_rows`).
         let checked = checked_methods.get(&face);
         if let Some(fitting) = infer_face(
             probe,
@@ -1003,10 +1008,11 @@ pub(super) fn infer_implements(
             face,
             wanted,
             checked,
-            &legacy_classes,
-            &classes,
+            (&legacy_classes, &classes),
+            &reach,
         ) {
-            inferred.extend(fitting.into_iter().map(|class| (class, face)));
+            inferred.extend(fitting.classes.into_iter().map(|class| (class, face)));
+            stops.extend(fitting.misfits);
         } else if let Some(checked) = checked {
             hierarchy
                 .incomplete_optional_slots
@@ -1016,6 +1022,15 @@ pub(super) fn infer_implements(
     for (class, face) in inferred {
         hierarchy.implements.entry(class).or_default().push(face);
     }
+    hierarchy.stopped_rows.add(stops);
+}
+
+/// The classes that implement an interface without saying so.
+#[derive(Default)]
+struct Fitting {
+    classes: Vec<TypeId>,
+    /// The members of them whose row stops, because the slot cannot carry them.
+    misfits: Vec<(TypeId, TypeId, MemberKey)>,
 }
 
 fn object_properties(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<&[PropertyRecord]> {
@@ -1031,16 +1046,20 @@ fn infer_face(
     face: TypeId,
     wanted: &[PropertyRecord],
     checked: Option<&rustc_hash::FxHashSet<MemberKey>>,
-    legacy_classes: &[TypeId],
-    classes: &[TypeId],
-) -> Option<Vec<TypeId>> {
+    (legacy_classes, classes): (&[TypeId], &[TypeId]),
+    reach: &Reach,
+) -> Option<Fitting> {
     // Which members are methods is what the hierarchy says, not the
     // member's kind: an optional method, `destroy?(): void`, is recorded as
     // a property, and judging it by kind let `Readable#destroy(error,
     // callback): this` fill a `destroy(error): void` slot.
     let methods = hierarchy.declares.get(&face).cloned().unwrap_or_default();
     let legacy = hierarchy.literal_methods.is_legacy(face);
-    let mut fitting: Vec<TypeId> = Vec::new();
+    let mut fitting = Fitting::default();
+    // A class no slot carries that never reaches the interface: it leaves the
+    // interface as it was, unless another class needs a row that stops.
+    let mut blocked = false;
+    let mut stopped = false;
     if legacy
         && hierarchy
             .literal_methods
@@ -1084,37 +1103,90 @@ fn infer_face(
         {
             continue;
         }
-        let fits = wanted.iter().all(|member| match found(member) {
-            None => {
+        let unfit: Vec<_> = wanted
+            .iter()
+            .map(|member| {
+                let slot = Slot {
+                    member,
+                    called: methods.contains(&MemberKey::method(member.name.clone())),
+                    may_lack: checked,
+                };
+                let fit = fit_of(probe, hierarchy, (*class, literal), &slot, found(member));
+                (member, fit)
+            })
+            .filter(|(_, fit)| *fit != Fit::Carried)
+            .collect();
+        if !unfit.is_empty() {
+            // Only a class's own method has a row to stop in, and one that
+            // compiles needs it only where a literal's would run instead.
+            let stops = unfit.iter().all(|(member, fit)| {
+                *fit == Fit::Refused
+                    || hierarchy.literal_methods.contains(face)
+                        && hierarchy
+                            .declaring(*class, &MemberKey::method(member.name.clone()))
+                            .is_some()
+            });
+            if literal {
+                return None;
+            }
+            if !reach.arrives(probe, hierarchy, *class, face) {
+                blocked = true;
+                continue;
+            }
+            if !stops {
+                return None;
+            }
+            stopped = true;
+            for (member, _) in unfit.iter().filter(|(_, fit)| *fit == Fit::Misfit) {
                 let key = MemberKey::method(member.name.clone());
-                !methods.contains(&key)
-                    || checked.is_some_and(|checked| {
-                        checked.contains(&key)
-                            && accepts_missing_method(probe, hierarchy, *class, member, &key)
-                    })
+                let root = hierarchy.root_declaring(face, &key).unwrap_or(face);
+                let owner = hierarchy.declaring(*class, &key)?;
+                fitting.misfits.push((owner, root, key));
             }
-            Some(found) if methods.contains(&MemberKey::method(member.name.clone())) => {
-                if literal {
-                    hierarchy
-                        .literal_methods
-                        .fits(probe, hierarchy, *class, member)
-                } else {
-                    hierarchy
-                        .declaring(*class, &MemberKey::method(member.name.clone()))
-                        .is_some()
-                        && self::fits(probe, hierarchy, found, member)
-                }
-            }
-            Some(_) => true,
-        });
-        if !fits {
-            return None;
         }
         if !hierarchy.descends_from(*class, face) {
-            fitting.push(*class);
+            fitting.classes.push(*class);
         }
     }
-    Some(fitting)
+    (stopped || !blocked).then_some(fitting)
+}
+
+/// A member of an interface, as [`fit_of`] asks about it.
+struct Slot<'a> {
+    member: &'a PropertyRecord,
+    /// Whether calls go through it: a field's row holds no function.
+    called: bool,
+    /// The optional methods a class may be without.
+    may_lack: Option<&'a rustc_hash::FxHashSet<MemberKey>>,
+}
+
+/// How `class`'s own member, if it has one, answers an interface's slot.
+fn fit_of(
+    probe: &FuncBuilder<'_>,
+    hierarchy: &Hierarchy,
+    (class, literal): (TypeId, bool),
+    slot: &Slot<'_>,
+    found: Option<&PropertyRecord>,
+) -> Fit {
+    let member = slot.member;
+    let key = MemberKey::method(member.name.clone());
+    let fits = match found {
+        _ if !slot.called => true,
+        None => slot.may_lack.is_some_and(|checked| {
+            checked.contains(&key) && accepts_missing_method(probe, hierarchy, class, member, &key)
+        }),
+        Some(_) if literal => hierarchy
+            .literal_methods
+            .fits(probe, hierarchy, class, member),
+        Some(found) => {
+            hierarchy.declaring(class, &key).is_some() && fits(probe, hierarchy, found, member)
+        }
+    };
+    match found {
+        _ if fits => Fit::Carried,
+        Some(found) if stopped_rows::refuses(probe, found) => Fit::Refused,
+        _ => Fit::Misfit,
+    }
 }
 
 fn checked_optional_methods(
@@ -1721,6 +1793,7 @@ pub(super) fn declare_interface_methods(
     program: &mut Program,
 ) {
     separate_contextual_suppliers(layout_collector, hierarchy, builder, program);
+    hierarchy.stopped_rows.explain(hierarchy, program);
     // The filled table proves who serves a slot. An inherited body can serve
     // a subclass's interface even when its own receiver does not implement it.
     let by_name: rustc_hash::FxHashMap<&str, usize> = program

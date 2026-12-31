@@ -70,6 +70,9 @@ pub struct JvmProgram<'a> {
     field_components: crate::field_storage::Names,
     /// The hierarchy's indexed field-name and declaring-owner answer.
     fields: crate::hierarchy::Fields,
+    /// The layouts emitted as interfaces that some operation allocates, by
+    /// layout index; see [`Self::built_interface`].
+    built_interfaces: FxHashSet<usize>,
 }
 
 /// Declared interface ancestry, from `InterfaceIdentity::parents` alone.
@@ -290,17 +293,38 @@ impl<'a> JvmProgram<'a> {
             declared: DeclaredAncestry::default(),
             field_components: crate::field_storage::Names::default(),
             fields: crate::hierarchy::Fields::default(),
+            built_interfaces: FxHashSet::default(),
         };
-        facts.bases = crate::hierarchy::Bases::new(&facts);
-        facts.fields = crate::hierarchy::Fields::new(&facts);
-        facts.prepare_array_storage();
-        facts.positional = facts.positional_accesses();
-        facts.declared = facts.declared_ancestry();
-        facts.settle_faces();
-        facts.slot_strings = crate::builder::slots::Plan::new(&facts);
-        facts.guarded_members = crate::guarded_members::plan(&facts);
-        facts.field_components = crate::field_storage::Names::new(&facts);
+        facts.settle();
         facts
+    }
+
+    /// The facts that read others, in the order they need them.
+    fn settle(&mut self) {
+        self.bases = crate::hierarchy::Bases::new(self);
+        self.fields = crate::hierarchy::Fields::new(self);
+        self.prepare_array_storage();
+        self.positional = self.positional_accesses();
+        self.declared = self.declared_ancestry();
+        self.settle_faces();
+        self.slot_strings = crate::builder::slots::Plan::new(self);
+        self.guarded_members = crate::guarded_members::plan(self);
+        self.field_components = crate::field_storage::Names::new(self);
+        self.built_interfaces = crate::constructed_interfaces(self)
+            .into_iter()
+            .map(|(at, _)| at)
+            .collect();
+    }
+
+    /// Whether a layout emitted as an interface `X` has the class `X$Object`
+    /// its own allocations are (`types::instance_class`). Asking whether an
+    /// object *is* one of those names that class: every class implementing `X`
+    /// is an instance of `X` too.
+    pub(crate) fn built_interface(&self, layout: &Layout) -> bool {
+        !self.built_interfaces.is_empty()
+            && self
+                .index(layout)
+                .is_some_and(|at| self.built_interfaces.contains(&at))
     }
 
     fn prepare_array_storage(&mut self) {

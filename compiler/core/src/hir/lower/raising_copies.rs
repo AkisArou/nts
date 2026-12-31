@@ -4,14 +4,15 @@ use super::interfaces::raising_members_filling;
 use super::raising_calls::ArgumentMembers;
 use super::raising_reachability::CalleeOrigin;
 use super::{
-    ClosureInfo, Copy, FuncBuilder, Hierarchy, Lowered, LoweringSnapshot, Member, MemberKey,
-    MethodAccessor, Naming, NodeId, NodeKind, Program, Reached, SemanticSnapshot, Shared,
-    Structural, Throwing, TypeId, TypeKind, a_copy_can_contain, a_method_with_its_own_instances,
-    a_value_held_callee, calls_guarded_by_a_try, calls_in_the_body_of, close_over_callees,
-    closure_bodies, closure_bodies_that_can_raise, declared_base_class, function_behind_const,
-    functions_used_as_values, instance_type_of, interface_family_can_raise, interface_member_of,
-    is_generic_function, literal_methods, member_dispatch_key, names_a_body, raising_body_calls,
-    retyped_symbols_of, syntax, the_constructor_declared_by, the_function_of, the_inlined_chain,
+    Callee, ClosureInfo, Copy, FuncBuilder, Hierarchy, Lowered, LoweringSnapshot, Member,
+    MemberKey, MethodAccessor, Naming, NodeId, NodeKind, OpKind, Program, Reached,
+    SemanticSnapshot, Shared, Structural, Throwing, TypeId, TypeKind, a_copy_can_contain,
+    a_method_with_its_own_instances, a_value_held_callee, calls_guarded_by_a_try,
+    calls_in_the_body_of, close_over_callees, closure_bodies, closure_bodies_that_can_raise,
+    declaration_shell, declared_base_class, function_behind_const, functions_used_as_values,
+    instance_type_of, interface_family_can_raise, interface_member_of, is_generic_function,
+    literal_methods, member_dispatch_key, names_a_body, raising_body_calls, retyped_symbols_of,
+    syntax, the_constructor_declared_by, the_function_of, the_inlined_chain,
     the_member_at_or_above,
 };
 
@@ -1642,6 +1643,57 @@ pub(super) fn raising_method(
     }
 }
 
+/// A signature for each raising entry a call goes through and nothing declares.
+///
+/// The method of a literal built at the interface is the function of the
+/// interface's own name, so no declaration without a body stands beside it.
+/// Where that method cannot raise it has no copy either, and a call that a
+/// class's method can raise through named an entry with no signature.
+fn declare_called_through(program: &mut Program, declared: &[String]) {
+    let known: rustc_hash::FxHashMap<&str, usize> = program
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(at, func)| (func.name.as_str(), at))
+        .collect();
+    let mut missing = std::collections::BTreeMap::new();
+    for op in program.funcs.iter().flat_map(|func| &func.values) {
+        let OpKind::Call {
+            callee:
+                Callee::Virtual {
+                    declared: name,
+                    slot,
+                    ..
+                },
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        if program.raising_members.contains_key(slot)
+            && !known.contains_key(name.as_str())
+            && !declared.contains(name)
+            && let Some(&at) = name
+                .strip_suffix(RAISING_SUFFIX)
+                .and_then(|plain| known.get(plain))
+            && !program.funcs[at].abstract_declaration
+        {
+            missing.insert(name.clone(), at);
+        }
+    }
+    let shells: Vec<_> = missing
+        .into_iter()
+        .filter_map(|(name, at)| {
+            let body = &program.funcs[at];
+            let receiver = body.params.first()?.ty.clone();
+            let mut shell = declaration_shell(body, &name, receiver);
+            shell.raises = true;
+            Some(shell)
+        })
+        .collect();
+    program.funcs.extend(shells);
+}
+
 /// Every **member** raising slot, filled with the copy where one exists and with the
 /// ordinary entry where it does not.
 ///
@@ -1754,6 +1806,7 @@ pub(super) fn fill_raising_member_slots(program: &mut Program) {
     for (at, slot, name) in fill {
         program.layouts[at].methods.insert(slot, name);
     }
+    declare_called_through(program, &declare);
     // Sorted and deduplicated, so one compiler on one input declares them in one order.
     declare.sort();
     declare.dedup();

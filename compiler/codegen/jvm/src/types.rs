@@ -278,7 +278,8 @@ pub fn is_typed_signature(program: &JvmProgram<'_>, layout: &Layout) -> bool {
 /// `InstantiationError` at run time that the verifier waves through
 /// (`JvmVerify`'s UNRESOLVED found it as `EventTargetLike.<init>()V` in nine
 /// modules). Such a layout gets a final `X$Object implements X` with a default
-/// constructor, and only allocation names it: every descriptor, cast and
+/// constructor. Allocation names it, and so does a test for the objects built as
+/// `X` alone (`JvmProgram::built_interface`); every descriptor, cast and other
 /// `instanceof` still names the interface, which it is an instance of.
 #[must_use]
 pub fn instance_class(package: &str, program: &JvmProgram<'_>, layout: &Layout) -> String {

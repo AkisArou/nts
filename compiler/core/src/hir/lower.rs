@@ -3018,6 +3018,7 @@ mod source_builtins;
 mod stack_checks;
 mod statement_branches;
 mod static_builtins;
+mod stopped_rows;
 mod string_builtins;
 mod string_lengths;
 mod string_locale_case;

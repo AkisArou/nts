@@ -197,24 +197,9 @@ impl FuncBuilder<'_> {
         }
         // Nothing representable came back. A function that genuinely returns
         // nothing is void; anything else is refused, and named.
-        if let Some(returned) = self.declared_result_type(id) {
-            let is_nothing = matches!(
-                self.snapshot
-                    .types
-                    .get(returned.0 as usize)
-                    .map(|r| &r.kind),
-                Some(TypeKind::Void | TypeKind::Undefined)
-            );
-            // A generator returns a `Generator<...>`, which has no
-            // representation -- but refusing it here names the *consequence*
-            // and buries the cause. The body's `yield` is the cause, it is
-            // refused by name, and its message is the one a work-list can
-            // group by. So this defers, and the `void` below never survives:
-            // the `yield` refuses the function before anything reads it.
-            if !is_nothing && !self.mentions(id, syntax::YIELD_EXPRESSION) {
-                let what = describe(self.snapshot, returned);
-                return Err(self.unsupported(id, &format!("a function returning {what}")));
-            }
+        if let Some(returned) = self.unrepresentable_result(id) {
+            let what = describe(self.snapshot, returned);
+            return Err(self.unsupported(id, &format!("a function returning {what}")));
         }
         // The same distinction one node kind over. A getter reaches here only
         // when `declared_return` could not represent its property type, and

@@ -104,6 +104,8 @@ pub(super) struct Hierarchy {
     /// Optional slots whose inferred supplier family had a storage or ABI
     /// mismatch. An unlisted supplier may still have the method in JavaScript.
     pub(super) incomplete_optional_slots: rustc_hash::FxHashSet<(TypeId, MemberKey)>,
+    /// Rows that stop by name because the slot cannot carry the class's method.
+    pub(super) stopped_rows: super::stopped_rows::Stops,
     /// The frozen override relation, indexed by receiver and member. Nested
     /// sets allow borrowed member lookups without cloning a property spelling.
     pub(super) overridden_families: std::sync::OnceLock<OverriddenFamilies>,

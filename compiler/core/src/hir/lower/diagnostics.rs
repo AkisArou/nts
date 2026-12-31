@@ -396,6 +396,10 @@ pub(super) fn note_uncompiled(
     // method or a constructor inside a class and `None` for everything else,
     // so it *is* the test for "this is a class member".
     let qualified = qualified_name(snapshot, id, declared.as_deref());
+    // `m?(): void` in a class declares a method that nothing here implements:
+    // the entry explains the name, and no body was dropped.
+    let probe = FuncBuilder::probe(snapshot);
+    let bodyless = probe.kind_of(id) == Some(syntax::METHOD_DECLARATION) && !probe.has_a_body(id);
     let mut record = |at: String| {
         // **Never claim a name the program emits.** This list answers "why is
         // there no function called X", so an entry for a name that *is* there is
@@ -435,9 +439,14 @@ pub(super) fn note_uncompiled(
             .map(|entry| (&entry.name, &entry.reason))
             .any(|(had, _)| *had == at)
         {
-            program
-                .uncompiled
-                .push(crate::hir::Uncompiled::by(at, diagnostic));
+            program.uncompiled.push(if bodyless {
+                crate::hir::Uncompiled {
+                    refused_at: Some(diagnostic.primary),
+                    ..crate::hir::Uncompiled::explanation(at, diagnostic.message.clone())
+                }
+            } else {
+                crate::hir::Uncompiled::by(at, diagnostic)
+            });
         }
     };
     // **The emitted name first, because that is the one every asker uses.** A
@@ -609,6 +618,12 @@ pub(super) fn attribute_nested_to_their_refused_outer(
 /// `nts refusals` reported four of that module's exports as refused while the
 /// program exports all four.
 ///
+/// **A declaration with no body does not contradict a refused body.** A method a
+/// subclass overrides is declared under its own name so that a call through it
+/// has a signature, and its refused body's row stops for the reason kept here
+/// (`refused::guard_slots`). It does contradict an explanation, which says that
+/// nothing declares the name.
+///
 /// Called last, because the condition is the guard's own and only the moment is
 /// new: here every function that will be emitted is in `funcs`. A later pass may
 /// still drop one, and that stays consistent -- `prepare` pushes the name as it
@@ -620,16 +635,19 @@ pub(super) fn attribute_nested_to_their_refused_outer(
 /// `codegen/napi`'s `why_uncompiled` finds when it asks by *export* name. Dropping
 /// a false claim needs no such argument.
 pub(super) fn drop_refusals_the_program_contradicts(lowered: &mut Lowered) {
-    let emitted: rustc_hash::FxHashSet<&str> = lowered
+    let emitted: rustc_hash::FxHashMap<&str, bool> = lowered
         .program
         .funcs
         .iter()
-        .map(|func| func.name.as_str())
+        .map(|func| (func.name.as_str(), func.abstract_declaration))
         .collect();
     lowered
         .program
         .uncompiled
-        .retain(|entry| !emitted.contains(entry.name.as_str()));
+        .retain(|entry| match emitted.get(entry.name.as_str()) {
+            Some(&bodyless) => bodyless && entry.kind == crate::hir::UncompiledKind::RefusedBody,
+            None => true,
+        });
 }
 
 /// A union member's name, short enough to put several on one line.

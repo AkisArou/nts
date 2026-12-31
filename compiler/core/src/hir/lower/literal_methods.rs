@@ -605,7 +605,13 @@ pub(super) fn target(
             },
             |name| Cow::Borrowed(name.as_str()),
         ),
-        TableSupply::Declared { name, .. } => Cow::Borrowed(name),
+        TableSupply::Declared { owner, name } => {
+            let hierarchy = &probe.hierarchy;
+            match hierarchy.stopped_rows.entry(hierarchy, owner, root, member) {
+                Some(stopped) => return Some(TableTarget::Direct(format!("{stopped}{suffix}"))),
+                None => Cow::Borrowed(name),
+            }
+        }
         TableSupply::UnfilledClassField => return None,
     };
     Some(TableTarget::Direct(format!("{name}#{plain}{suffix}")))

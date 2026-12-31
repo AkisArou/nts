@@ -14,7 +14,8 @@ use std::fmt::Write as _;
 
 use nts_codegen_common::Copy;
 use nts_core::hir::{
-    BinOp, BlockId, Callee, Func, HirType, ManagedType, OpKind, Terminator, UnOp, ValueId,
+    BinOp, BlockId, Callee, ClassTest, Func, HirType, ManagedType, OpKind, Terminator, UnOp,
+    ValueId,
 };
 use nts_diagnostics::Diagnostic;
 use nts_jvm_emitter::code::{Code, Label};
@@ -2238,14 +2239,22 @@ impl Emitter<'_> {
             OpKind::PromiseSubscribe {
                 promise, reaction, ..
             } => self.promise_subscribe(code, pool, *promise, *reaction, &origin)?,
-            OpKind::InstanceOf { value, classes, .. } if classes.len() != 1 => {
-                self.instance_of_any(code, pool, *value, classes, &origin)?
+            OpKind::InstanceOf {
+                value,
+                classes,
+                test,
+            } if classes.len() != 1 => {
+                self.instance_of_any(code, pool, *value, (classes, test), &origin)?
             }
-            OpKind::InstanceOf { value, classes, .. } => {
+            OpKind::InstanceOf {
+                value,
+                classes,
+                test,
+            } => {
                 let [only] = classes.as_slice() else {
                     return Err(refuse(self.func, "an `instanceof` against no class at all"));
                 };
-                let wanted = self.tested_class(*only)?;
+                let wanted = self.tested_class(*only, test)?;
                 self.load(code, pool, *value)?;
                 // **Unbox before asking for a class.** An erased operand is the
                 // common case, and `InstanceOf`'s own doc says the operand may
@@ -4087,14 +4096,14 @@ impl Emitter<'_> {
         code: &mut Code,
         pool: &mut Pool,
         value: ValueId,
-        classes: &[nts_semantic_schema::TypeId],
+        (classes, test): (&[nts_semantic_schema::TypeId], &ClassTest),
         origin: &nts_semantic_schema::Origin,
     ) -> Result<Placed, Diagnostic> {
         if classes.is_empty() {
             return Err(refuse(self.func, "an `instanceof` against no class at all"));
         }
         for (at, class) in classes.iter().enumerate() {
-            let wanted = self.tested_class(*class)?;
+            let wanted = self.tested_class(*class, test)?;
             self.load(code, pool, value)?;
             // Unbox before asking for a class; see the single-class arm. A
             // value `unbox` kept as a bare reference is already the thing to
@@ -4115,11 +4124,24 @@ impl Emitter<'_> {
     /// a shared layout cannot tell two classes apart, and `instanceof` asks
     /// "is it this class", not "does it have this shape" -- or, for a class
     /// extending a typed array, which has no layout, the class written for it.
-    fn tested_class(&self, class: nts_semantic_schema::TypeId) -> Result<String, Diagnostic> {
+    /// A test for a class whose layout is an interface here asks for the
+    /// objects built as it, not for every class implementing it: the class list
+    /// names each of those itself.
+    fn tested_class(
+        &self,
+        class: nts_semantic_schema::TypeId,
+        test: &ClassTest,
+    ) -> Result<String, Diagnostic> {
         if let Some(layout) = self.program.layout(class) {
             return Ok(
                 crate::hierarchy::identity_of(self.program, class).map_or_else(
-                    || types::class_name(self.shape.package, layout),
+                    || {
+                        if *test == ClassTest::Class && self.program.built_interface(layout) {
+                            types::instance_class(self.shape.package, self.program, layout)
+                        } else {
+                            types::class_name(self.shape.package, layout)
+                        }
+                    },
                     |owner| types::identity_class_name(self.shape.package, layout, owner),
                 ),
             );
