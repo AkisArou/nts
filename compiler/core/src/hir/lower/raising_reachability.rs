@@ -322,6 +322,7 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
         || probe.iterators.close_can_raise(at)
         || an_immutable_store(probe, at)
         || super::elision_patterns::a_nameless_pattern_can_throw(probe, at)
+        || super::pattern_stepping::steps_an_arrival(probe, at)
         || super::symbol_builtins::a_symbol_conversion(probe, at).is_some()
         || (probe.kind_of(at) == Some(syntax::RETURN_STATEMENT)
             && probe.children(at).first().is_some_and(|expression| {

@@ -1736,6 +1736,7 @@ impl FuncBuilder<'_> {
     pub(super) fn a_walk_closed_from_here_runs_code(&self) -> bool {
         (0..self.exits.len()).any(|at| match self.closes_at(at) {
             Some(Exit::Generator(close)) => self.closing_runs_code(close.frame),
+            Some(Exit::Arrived(arrived)) => self.closing_arrived_runs_code(arrived),
             Some(Exit::AsyncGenerator(close)) => self.closing_runs_code(close.frame),
             Some(Exit::FromSync(from)) => self.closing_from_sync_runs_code(from),
             Some(_) => true,
@@ -1755,6 +1756,7 @@ impl FuncBuilder<'_> {
                     exit,
                     Exit::Iterator(_)
                         | Exit::Generator(_)
+                        | Exit::Arrived(_)
                         | Exit::AsyncGenerator(_)
                         | Exit::FromSync(_)
                 )

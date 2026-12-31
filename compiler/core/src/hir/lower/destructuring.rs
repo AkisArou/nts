@@ -4,7 +4,7 @@ use super::{
     Absent, AsyncResult, BinOp, Branch, Callee, CapabilityBinding, Diagnostic, FuncBuilder,
     HirType, ManagedType, MethodAccessor, NodeId, OpKind, Place, Settler, SymbolId, Terminator,
     TypeKind, ValueId, a_pattern_that_requires_coercion, abstract_generator_kind,
-    binding_element_parts, elision_patterns, in_javascript, syntax,
+    binding_element_parts, elision_patterns, in_javascript, pattern_stepping::Into, syntax,
 };
 
 /// The caller knows whether a pattern initializes module storage or local
@@ -160,7 +160,7 @@ impl FuncBuilder<'_> {
     /// `BindingElement` with an initializer child. An assignment pattern is
     /// made of expressions, so its default is an ordinary assignment
     /// expression -- and the whole of it is what `place_of` was being handed.
-    fn assignment_default(&self, element: NodeId) -> Option<(NodeId, NodeId)> {
+    pub(super) fn assignment_default(&self, element: NodeId) -> Option<(NodeId, NodeId)> {
         if self.kind_of(element) != Some(syntax::BINARY_EXPRESSION) {
             return None;
         }
@@ -336,6 +336,9 @@ impl FuncBuilder<'_> {
         let object = self.kind_of(target) == Some(syntax::OBJECT_LITERAL_EXPRESSION);
         if self.guard_an_assignment_pattern(target, value, object)? {
             return Ok(());
+        }
+        if !object && self.values[value.0 as usize].ty == HirType::Erased {
+            return self.step_an_arrival(target, value, Into::Places);
         }
         for (position, element) in self.children(target).into_iter().enumerate() {
             let AssignedElement {
@@ -1168,7 +1171,7 @@ impl FuncBuilder<'_> {
     /// Publish a module pattern's value at this element, before the next
     /// default or getter can call a reader of it. Local patterns open the
     /// same capture cells as ordinary declarations.
-    fn bind_pattern_value(
+    pub(super) fn bind_pattern_value(
         &mut self,
         at: NodeId,
         symbol: u32,
@@ -1247,6 +1250,9 @@ impl FuncBuilder<'_> {
             && elision_patterns::elisions_only(self, pattern)
         {
             return self.step_what_arrived(pattern, value, scope);
+        }
+        if !object && self.values[value.0 as usize].ty == HirType::Erased {
+            return self.step_an_arrival(pattern, value, Into::Names(scope));
         }
         // **An array pattern over a generator is a step per element**, elisions included,
         // because a hole still asks the iterator for one. See
@@ -1691,7 +1697,7 @@ impl FuncBuilder<'_> {
     }
 
     /// What a rest element binds: a name, or a pattern destructured again.
-    fn rest_target(&self, element: NodeId) -> Option<NodeId> {
+    pub(super) fn rest_target(&self, element: NodeId) -> Option<NodeId> {
         self.children(element).into_iter().find(|part| {
             matches!(
                 self.kind_of(*part),

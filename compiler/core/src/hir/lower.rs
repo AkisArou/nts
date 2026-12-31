@@ -581,6 +581,8 @@ struct Naming {
     /// Which private-member accesses test their receiver's brand. See
     /// [`brand_checks`].
     brands: std::rc::Rc<brand_checks::Plan>,
+    /// See [`pattern_stepping::stepped_parameters`].
+    stepped_parameters: std::rc::Rc<rustc_hash::FxHashSet<NodeId>>,
     parameter_entries: std::rc::Rc<rustc_hash::FxHashSet<NodeId>>,
     initialization: std::rc::Rc<initialization::Analysis>,
     /// Which declarations a [raising copy](FuncBuilder::raises) is emitted for.
@@ -779,6 +781,7 @@ fn naming(
     probe.closures = SharedClosures::new(snapshot, closures.to_vec());
     probe.initialization =
         std::rc::Rc::new(initialization::analyze(snapshot, &probe, closures, readers));
+    probe.stepped_parameters = std::rc::Rc::new(pattern_stepping::stepped_parameters(&probe));
     probe.printers = std::rc::Rc::new(printed::Plan::new(&probe));
     probe.value_of = std::rc::Rc::new(printed::Plan::for_member(
         &probe,
@@ -798,6 +801,7 @@ fn naming(
         value_of: probe.value_of.clone(),
         iterators: probe.iterators.clone(),
         brands: probe.brands.clone(),
+        stepped_parameters: probe.stepped_parameters.clone(),
         parameter_entries: probe.closures.parameter_entries(),
         initialization: probe.initialization.clone(),
         qualified,
@@ -1052,6 +1056,7 @@ fn wire_naming<'a>(builder: &mut FuncBuilder<'a>, naming: &'a Naming) {
     builder.value_of = naming.value_of.clone();
     builder.iterators = naming.iterators.clone();
     builder.brands = naming.brands.clone();
+    builder.stepped_parameters = naming.stepped_parameters.clone();
     builder.initialization = naming.initialization.clone();
     builder.qualified = &naming.qualified;
     builder.generators = &naming.generators;
@@ -2090,6 +2095,8 @@ struct FuncBuilder<'a> {
     /// Which private-member accesses test their receiver's brand. See
     /// [`brand_checks`].
     brands: std::rc::Rc<brand_checks::Plan>,
+    /// See [`pattern_stepping::stepped_parameters`].
+    stepped_parameters: std::rc::Rc<rustc_hash::FxHashSet<NodeId>>,
     /// The declarations a raising copy exists for. See [`raising_copies`](fn@raising_copies).
     raising: &'a rustc_hash::FxHashSet<NodeId>,
     /// For a `(root, member)` family whose raising slot was **withheld**: the member
@@ -2263,6 +2270,7 @@ impl<'a> FuncBuilder<'a> {
             printers: std::rc::Rc::default(),
             value_of: std::rc::Rc::default(),
             iterators: std::rc::Rc::default(),
+            stepped_parameters: std::rc::Rc::default(),
             brands: std::rc::Rc::default(),
             presence_keys: &context.naming.presence_keys,
             omitted_keys: &context.naming.omitted_keys,
@@ -2895,6 +2903,7 @@ mod own_key_walks;
 mod own_keys;
 mod parameter_entries;
 mod parameters;
+mod pattern_stepping;
 mod places;
 mod primitive_conversion;
 mod primitive_operators;

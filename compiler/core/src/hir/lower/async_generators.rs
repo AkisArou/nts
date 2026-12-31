@@ -283,7 +283,13 @@ impl FuncBuilder<'_> {
         self.push(OpKind::ConstInt(i128::from(value)), I32, origin.clone())
     }
 
-    fn compare(&mut self, op: BinOp, lhs: ValueId, rhs: ValueId, origin: &Origin) -> ValueId {
+    pub(super) fn compare(
+        &mut self,
+        op: BinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
         self.push(
             OpKind::Binary { op, lhs, rhs },
             HirType::Bool,

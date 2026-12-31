@@ -120,6 +120,9 @@ pub(super) struct Plan {
     generator_steps: FxHashMap<NodeId, TypeId>,
     generator_requests: FxHashMap<NodeId, (TypeId, Option<NodeId>)>,
     generator_close_guards: FxHashSet<NodeId>,
+    /// Array patterns over a value of no known type, which step whichever
+    /// generator arrives ([`super::pattern_stepping`]).
+    arrivals: FxHashSet<NodeId>,
     methods: FxHashMap<(TypeId, super::MemberKey), Option<Rc<Method>>>,
     /// Written iterator result types consumed by `AsyncFromSyncIterator`.
     awaited_results: FxHashSet<TypeId>,
@@ -251,6 +254,11 @@ impl Plan {
         generators: &FxHashMap<NodeId, usize>,
         at: NodeId,
     ) -> bool {
+        if super::pattern_stepping::steps_an_arrival(probe, at) {
+            self.arrivals.insert(at);
+            self.generator_close_guards.insert(at);
+            return true;
+        }
         let request = generator_request_receiver(probe, at);
         let Some(input) = request.or_else(|| input_of(probe, at)) else {
             return false;
@@ -340,6 +348,21 @@ impl Plan {
             .unwrap_or_default()
             .iter()
             .filter(move |target| constructor.is_none_or(|node| node == target.declaration))
+            .chain(self.arriving_targets(at))
+    }
+
+    /// Every generator an array pattern at `at` may step, in type order.
+    fn arriving_targets(&self, at: NodeId) -> impl Iterator<Item = &Target> {
+        let mut families: Vec<TypeId> = if self.arrivals.contains(&at) {
+            self.generator_families.keys().copied().collect()
+        } else {
+            Vec::new()
+        };
+        families.sort_unstable_by_key(|ty| ty.0);
+        families
+            .into_iter()
+            .filter_map(|ty| self.generator_targets(ty))
+            .flatten()
     }
 
     pub(super) fn awaits_result(&self, ty: TypeId) -> bool {

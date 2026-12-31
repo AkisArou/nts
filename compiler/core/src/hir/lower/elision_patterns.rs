@@ -156,6 +156,9 @@ pub(super) fn steps_what_arrives(probe: &FuncBuilder<'_>, pattern: NodeId) -> bo
 /// (`lower_param_binding`) and at every direct call (`parameter_representation`),
 /// and [`FuncBuilder::step_what_arrived`] steps what came.
 ///
+/// One that names something is erased too where a call hands it more than an
+/// array ([`super::pattern_stepping::stepped_parameters`]).
+///
 /// Not with a default, whose own path erases the parameter already, and not a
 /// rest, which collects rather than steps.
 pub(super) fn takes_any_iterable(probe: &FuncBuilder<'_>, parameter: NodeId) -> bool {
@@ -164,6 +167,9 @@ pub(super) fn takes_any_iterable(probe: &FuncBuilder<'_>, parameter: NodeId) -> 
         || probe.default_of(parameter).is_some()
     {
         return false;
+    }
+    if probe.stepped_parameters.contains(&parameter) {
+        return true;
     }
     let children = probe.children(parameter);
     !children
@@ -378,7 +384,7 @@ impl FuncBuilder<'_> {
 
     /// Each synchronous `Generator<T, …>` a frame of this program extends, in
     /// type order so one program emits one chain.
-    fn synchronous_generators(&self) -> Vec<TypeId> {
+    pub(super) fn synchronous_generators(&self) -> Vec<TypeId> {
         let mut generators: Vec<TypeId> = self
             .generators
             .values()
@@ -397,7 +403,7 @@ impl FuncBuilder<'_> {
 
     /// The program's own classes and object literals declaring a
     /// `[Symbol.iterator]`.
-    fn own_iterables(&self) -> Vec<TypeId> {
+    pub(super) fn own_iterables(&self) -> Vec<TypeId> {
         let mut owners: Vec<TypeId> = self
             .hierarchy
             .name

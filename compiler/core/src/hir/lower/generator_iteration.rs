@@ -782,17 +782,23 @@ impl FuncBuilder<'_> {
         let HirType::Managed(ManagedType::Object(ty)) = &self.values[frame.0 as usize].ty else {
             return true;
         };
+        self.closing_a_generator_runs_code(*ty)
+    }
+
+    /// [`Self::closing_runs_code`] for a generator of type `ty`, a frame's or an
+    /// abstract one's.
+    pub(super) fn closing_a_generator_runs_code(&self, ty: TypeId) -> bool {
         let runs = |node| generator_close_runs_code(self.snapshot, node);
-        if is_generator_frame(*ty) {
+        if is_generator_frame(ty) {
             return self
                 .generators
                 .iter()
-                .find(|(_, index)| generator_frame(**index) == *ty)
+                .find(|(_, index)| generator_frame(**index) == ty)
                 .is_none_or(|(node, _)| runs(*node));
         }
         self.generators.iter().any(|(node, index)| {
             self.generator_declared(generator_frame(*index))
-                .is_none_or(|declared| declared == *ty)
+                .is_none_or(|declared| declared == ty)
                 && runs(*node)
         })
     }

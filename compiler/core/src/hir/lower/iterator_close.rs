@@ -345,6 +345,9 @@ pub(super) fn guarded_regions(probe: &FuncBuilder<'_>, at: NodeId) -> Vec<NodeId
     {
         return vec![head, body];
     }
+    if super::pattern_stepping::steps_an_arrival(probe, at) {
+        return super::pattern_stepping::code_between_steps(probe, at);
+    }
     if let Some(site) = probe.call_site(at) {
         let arguments = site.arguments(probe);
         if let [_, callback] = arguments.as_slice()
@@ -394,9 +397,20 @@ impl FuncBuilder<'_> {
         depth: usize,
         lower: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
     ) -> Result<(), Diagnostic> {
+        self.breakables[depth].continues_at = self.exits.len() + 1;
+        self.lower_closing_region(at, exit, lower)
+    }
+
+    /// [`Self::lower_closing_body`] for code no `continue` can leave: what an
+    /// array pattern runs between two steps.
+    pub(super) fn lower_closing_region(
+        &mut self,
+        at: NodeId,
+        exit: Exit,
+        lower: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
         let entry = self.bindings.clone();
         self.exits.push(exit);
-        self.breakables[depth].continues_at = self.exits.len();
         self.exits.push(Exit::Handler(Handler::empty()));
         let lowered = lower(self);
         let Some(Exit::Handler(frame)) = self.exits.pop() else {

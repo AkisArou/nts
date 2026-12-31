@@ -771,6 +771,10 @@ impl FuncBuilder<'_> {
                 let owner = self.enclosing_callable(parent)?;
                 self.declared_return(owner)
             }
+            // `yield undefined` -- whatever the generator hands over.
+            Some(syntax::YIELD_EXPRESSION) => {
+                self.generator.as_ref().map(|frame| frame.yields.clone())
+            }
             // `const x: Element | null = null`, `next: Element | null = null`,
             // and a parameter default. The declaration names the type.
             Some(

@@ -28,6 +28,9 @@ pub(super) enum Exit {
     /// A generator walked here, which a way out closes
     /// ([`super::generator_iteration::GeneratorClose`]).
     Generator(super::generator_iteration::GeneratorClose),
+    /// What an array pattern over a value of no known type is stepping, which a
+    /// throw between two steps closes ([`super::pattern_stepping`]).
+    Arrived(super::pattern_stepping::Arrived),
     /// An async generator a `for await` steps, which a way out closes and
     /// awaits.
     AsyncGenerator(super::async_generators::AsyncClose),
@@ -684,6 +687,7 @@ impl FuncBuilder<'_> {
                 Exit::Finally(body) => self.lower_statement(*body),
                 Exit::Iterator(action) => self.close_iterator(*action, pending_throw),
                 Exit::Generator(close) => self.close_walked_generator(close, pending_throw),
+                Exit::Arrived(arrived) => self.close_arrived(arrived, pending_throw),
                 Exit::AsyncGenerator(close) => self.close_async_walk(close, pending_throw),
                 Exit::FromSync(from) => self.close_from_sync(from, pending_throw),
                 Exit::Tick(at) => {

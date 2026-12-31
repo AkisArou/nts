@@ -99,6 +99,7 @@ pub(super) fn raising_member_slots(
     probe.value_of = naming.value_of.clone();
     probe.iterators = naming.iterators.clone();
     probe.brands = naming.brands.clone();
+    probe.stepped_parameters = naming.stepped_parameters.clone();
     probe.initialization = naming.initialization.clone();
 
     let mut selection = RaisingSelection::default();
