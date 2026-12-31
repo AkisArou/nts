@@ -223,6 +223,12 @@ impl FuncBuilder<'_> {
         if !wants_array_storage(self.snapshot, wanted) || self.type_of(destination).is_some() {
             return Ok(());
         }
+        // A `never[]`, the type of a rest over an iterator that yields nothing,
+        // has no element to read and takes none to write: an array of erased
+        // values is one, and holds whatever an unchecked write stores.
+        if **element == HirType::Erased && holds_nothing(self.snapshot, wanted) {
+            return Ok(());
+        }
         Err(self.unsupported(
             at,
             &format!(
@@ -1444,4 +1450,10 @@ fn wants_array_storage(snapshot: &super::SemanticSnapshot, ty: TypeId) -> bool {
             .any(|member| wants_array_storage(snapshot, *member)),
         _ => false,
     }
+}
+
+/// Whether `ty` is `never[]`.
+fn holds_nothing(snapshot: &super::SemanticSnapshot, ty: TypeId) -> bool {
+    let kind = |ty: TypeId| snapshot.types.get(ty.0 as usize).map(|record| &record.kind);
+    matches!(kind(ty), Some(TypeKind::Array(element)) if matches!(kind(*element), Some(TypeKind::Never)))
 }

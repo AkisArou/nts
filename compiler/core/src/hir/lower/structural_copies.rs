@@ -570,6 +570,17 @@ fn copy_retype(
     else {
         return None;
     };
+    // An array pattern that steps whatever arrives holds it erased, whatever
+    // the call hands it, so the one body serves every call.
+    if probe
+        .children(callee)
+        .into_iter()
+        .filter(|child| probe.kind_of(*child) == Some(syntax::PARAMETER))
+        .nth(position as usize)
+        .is_some_and(|parameter| super::elision_patterns::takes_any_iterable(probe, parameter))
+    {
+        return None;
+    }
     if let HirType::Managed(ManagedType::Object(have)) = represented
         && literal_methods::uses_dispatch(probe, have, want)
         && !probe
