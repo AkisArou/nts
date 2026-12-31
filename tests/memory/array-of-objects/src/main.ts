@@ -1,10 +1,5 @@
-// Elements that are references, which is the array descriptor's cyclic case:
-// one descriptor serves every array, so it says nothing about what the elements
-// point at and the collector has to assume the worst.
-//
-// Every push is a move -- the cell is built into the argument and dies there --
-// and every read in the second loop is a borrow, because nothing between the
-// load and the use can shorten the array.
+// Each push constructs a cell owned by its slot. The reading loop borrows
+// the cell's value before another operation can move the array storage.
 
 class Cell {
   value: number;

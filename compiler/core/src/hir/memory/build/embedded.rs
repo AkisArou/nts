@@ -12,6 +12,8 @@ use crate::hir::{
     simplify,
 };
 
+mod arrays;
+
 type Site = (usize, ValueId);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,7 +33,10 @@ struct Construction {
 }
 
 #[derive(Clone, Default)]
-pub(in crate::hir) struct Plan(Vec<LayoutEdit>);
+pub(in crate::hir) struct Plan {
+    fields: Vec<LayoutEdit>,
+    arrays: BTreeMap<usize, BodyEdit>,
+}
 
 #[derive(Clone)]
 struct LayoutEdit {
@@ -44,6 +49,9 @@ struct LayoutEdit {
 #[derive(Clone, Default)]
 struct BodyEdit {
     operations: BTreeMap<ValueId, Edit>,
+    types: BTreeMap<ValueId, HirType>,
+    before: BTreeMap<ValueId, Vec<ValueId>>,
+    extra: Vec<Op>,
 }
 
 #[derive(Clone)]
@@ -61,23 +69,36 @@ enum Edit {
 
 impl Plan {
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.fields.is_empty() && self.arrays.is_empty()
     }
 
     pub(in crate::hir) fn apply(self, program: &mut Program) -> usize {
-        let count = self.0.len();
-        for edit in self.0 {
+        let count = self.fields.len() + self.arrays.len();
+        for edit in self.fields {
             program.layouts[edit.layout].fields = edit.fields;
             for (function, body) in edit.bodies {
                 body.apply(&mut program.funcs[function]);
             }
+        }
+        for (function, body) in self.arrays {
+            body.apply(&mut program.funcs[function]);
         }
         count
     }
 }
 
 impl BodyEdit {
+    fn insert_before(&mut self, func: &Func, at: ValueId, op: Op) -> ValueId {
+        let id = ValueId(
+            u32::try_from(func.values.len() + self.extra.len()).expect("HIR operation index"),
+        );
+        self.extra.push(op);
+        self.before.entry(at).or_default().push(id);
+        id
+    }
+
     fn apply(mut self, function: &mut Func) {
+        function.values.append(&mut self.extra);
         let aliases: BTreeMap<_, _> = self
             .operations
             .iter()
@@ -103,7 +124,13 @@ impl BodyEdit {
         for block in &mut function.blocks {
             let operations = std::mem::take(&mut block.ops);
             for id in operations {
+                if let Some(before) = self.before.remove(&id) {
+                    block.ops.extend(before);
+                }
                 let operation = &mut function.values[id.0 as usize];
+                if let Some(ty) = self.types.remove(&id) {
+                    operation.ty = ty;
+                }
                 match self.operations.remove(&id) {
                     Some(Edit::Remove | Edit::Alias(_)) => continue,
                     Some(Edit::Replace(kind)) => operation.kind = kind,
@@ -133,20 +160,37 @@ impl BodyEdit {
             }
             simplify::substitute_terminator(&mut block.terminator, resolve);
         }
-        // An embedded child no longer has a pointer value. Check every
-        // operand, including future operations and block-edge arguments.
-        assert!(function.blocks.iter().all(|block| {
-            block
-                .ops
-                .iter()
-                .flat_map(|id| operands_of(&function.value(*id).kind))
-                .chain(operands_of_terminator(&block.terminator))
-                .all(|id| !removed.contains(&id))
-        }));
+        verify_embedded_body(function, &removed);
         crate::hir::fold::constant_branches(function);
         crate::hir::dce::prune_unreachable(function);
         crate::hir::dce::eliminate(function);
         crate::hir::dce::merge_straight_lines(function);
+    }
+}
+
+fn verify_embedded_body(func: &Func, removed: &BTreeSet<ValueId>) {
+    // Neither a removed reference nor a raw slot address may reach an
+    // unaccounted operand, including one introduced by a future HIR op.
+    for block in &func.blocks {
+        assert!(
+            operands_of_terminator(&block.terminator)
+                .into_iter()
+                .all(|id| {
+                    !removed.contains(&id)
+                        && !matches!(func.value(id).kind, OpKind::RecordSlot { .. })
+                })
+        );
+        for &id in &block.ops {
+            let operation = &func.value(id).kind;
+            for operand in operands_of(operation) {
+                assert!(!removed.contains(&operand));
+                if let OpKind::RecordSlot { array, .. } = func.value(operand).kind {
+                    assert!(matches!(operation, OpKind::RecordField {
+                        array: owner, slot, stored, ..
+                    } if *owner == array && *slot == operand && *stored != Some(operand)));
+                }
+            }
+        }
     }
 }
 
@@ -386,6 +430,7 @@ const OTHER: u8 = 4;
 struct Sites {
     owners: BTreeSet<Site>,
     children: BTreeSet<Site>,
+    owner_storage: Storage,
 }
 
 impl Sites {
@@ -395,12 +440,9 @@ impl Sites {
             let role = object.site.map_or(OTHER, |site| {
                 let at = &build.allocations[site];
                 let key = (build.contexts[at.context].function, ValueId(at.id.value));
-                if at.id.storage != Storage::Object {
-                    return OTHER;
-                }
-                if self.owners.contains(&key) {
+                if at.id.storage == self.owner_storage && self.owners.contains(&key) {
                     OWNER
-                } else if self.children.contains(&key) {
+                } else if at.id.storage == Storage::Object && self.children.contains(&key) {
                     CHILD
                 } else {
                     OTHER
@@ -515,7 +557,20 @@ pub(super) fn plan(build: &mut Builder<'_>) -> Plan {
             edits.push(edit);
         }
     }
-    Plan(edits)
+    let projected = (!edits.is_empty()).then(|| {
+        let mut projected = program.clone();
+        Plan {
+            fields: edits.clone(),
+            arrays: BTreeMap::new(),
+        }
+        .apply(&mut projected);
+        projected
+    });
+    let arrays = arrays::plan(build, projected.as_ref().unwrap_or(program));
+    Plan {
+        fields: edits,
+        arrays,
+    }
 }
 
 fn layout_edit(
@@ -529,6 +584,7 @@ fn layout_edit(
     }
     let members = Sites {
         owners: sites.keys().copied().collect(),
+        owner_storage: Storage::Object,
         children: sites
             .iter()
             .map(|(&(function, _), site)| (function, site.child))
@@ -593,6 +649,7 @@ fn borrows_stay_in_slots(
     func: &Func,
     projections: &BTreeSet<ValueId>,
     charge: &mut dyn FnMut(usize) -> bool,
+    preserves: impl Fn(&Op) -> bool,
 ) -> bool {
     if projections.is_empty() {
         return true;
@@ -612,7 +669,7 @@ fn borrows_stay_in_slots(
         for &id in block.ops.iter().rev() {
             live.remove(&id);
             let op = func.value(id);
-            if !live.is_empty() && !preserves_holds(func, op) {
+            if !live.is_empty() && !preserves(op) {
                 return false;
             }
             live.extend(
@@ -724,7 +781,9 @@ impl Uses<'_> {
             .copied()
             .filter(|&id| matches!(self.func.value(id).kind, OpKind::FieldGet { .. }))
             .collect();
-        if !borrows_stay_in_slots(self.func, &loaded, charge) {
+        if !borrows_stay_in_slots(self.func, &loaded, charge, |op| {
+            preserves_holds(self.func, op)
+        }) {
             return None;
         }
         let backs: BTreeSet<_> = self

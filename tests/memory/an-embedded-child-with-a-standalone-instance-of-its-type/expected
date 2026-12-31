@@ -4,4 +4,5 @@ candidates 0
 pair-deaths 0
 answer 66
 
-The independent child keeps its object layout while owned children are embedded.
+The repeated read observes the independent child's identity. It keeps its
+object layout while the ring's owned children are embedded.

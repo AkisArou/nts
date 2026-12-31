@@ -1,0 +1,6 @@
+ideal 28
+allocated 30
+candidates 0
+answer 1
+
+The generator keeps an element in its frame across a yield.

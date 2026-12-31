@@ -71,7 +71,35 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::loops::NaturalLoop;
 use super::slot_effects::{Key, SlotEffects};
-use super::{BlockId, Func, HirType, ManagedType, OpKind, Program, Terminator, ValueId};
+use super::{ArrayFill, BlockId, Func, HirType, ManagedType, OpKind, Program, Terminator, ValueId};
+
+/// Payload layouts named by the reachable allocations in an emitted product.
+#[must_use]
+pub fn record_layouts(program: &Program) -> std::collections::BTreeSet<usize> {
+    program
+        .native_funcs()
+        .flat_map(|func| {
+            func.blocks.iter().flat_map(|block| {
+                block
+                    .ops
+                    .iter()
+                    .filter_map(|&id| match func.value(id).kind {
+                        OpKind::ArrayNew {
+                            fill: ArrayFill::Record(layout),
+                            ..
+                        } => Some(layout),
+                        _ => None,
+                    })
+            })
+        })
+        .collect()
+}
+
+/// Name shared by the allocation and the emitted payload type.
+#[must_use]
+pub fn record_name(layout: usize) -> String {
+    format!("__nts_array_record_{layout}")
+}
 
 /// The array a view loads the storage of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

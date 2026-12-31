@@ -526,6 +526,57 @@ owner layout. A distinct child layout can still be allocated on its own
 elsewhere. All allocations and accesses that use the rewritten owner layout
 must agree on the placement.
 
+### Records held by an array
+
+The array's element slot can be the owner in the same placement proof. A
+dense array of proved records keeps the payloads consecutively in its element
+storage. The array has one managed header. Each slot has the target ABI's
+record alignment and stride, with no object header or element count. A
+field-only borrow names one slot in the current storage and keeps the array
+alive through its last access. Array growth still copies the storage, so a
+borrow must end before a write that can replace the record or move that
+storage. The move into the slot occurs after construction has evaluated the
+values of the fields.
+
+An earlier checking read can prove a replacement index where the paths to
+the write all passed through a read of that same slot. The bounds proof
+can exclude predecessors using the comparison facts at the write and stops
+before a definition could belong to an earlier loop iteration. This proof
+requires the private array's operations to leave its length monotone.
+
+The proof joins every allocation and use the memory graph reaches. A record
+must have exactly one installing array slot on any execution that publishes
+it, and an element read must have only field uses. A second holder, an
+identity or erased use, an escaped array, a layout with open dispatch, or a
+suspended lifetime keeps the ordinary representation. A hole or null element
+also keeps that representation. Checked reads still perform the original
+index check. A guarded presence test still reads the array's length, and
+iteration lowered to length and indexed reads uses the same slot proof.
+
+Native placement handles scalar payloads, dense construction, append and
+indexed replacement. A record's embedded scalar child can be part of the same
+payload. For a payload with reference fields, the slot owns the fields'
+references and the descriptor walks them in each initialized slot. Replacing
+or destroying a slot releases its fields. A storage move transfers those
+fields with the slot.
+
+An operation that removes or moves slots needs every affected borrow to have
+ended. `pop` releases an unused payload, and a field-only use of its result
+can take the fields before the slot disappears. `splice` can transfer
+removed payloads when the receiving array proves the same storage and
+ownership, and moves the survivors as complete records. `sort` permutes
+complete records stably. Its comparator may borrow them for the duration of a
+comparison when its effects prove that it cannot publish them or observe or
+modify the array during the reorder. Each operation still observes JavaScript
+absence and length semantics. The first native form leaves these operations
+on the ordinary representation.
+
+A call can carry an inline array only when it has a sealed entry for that
+storage and its summary covers every use of the array and its slots. Passing
+an array to an unproved entry keeps its ordinary representation. The same
+proof can select parallel primitive arrays on the JVM, with one common
+extent and each field indexed by the same slot number.
+
 ### Closed pairs
 
 A release that leaves one count can reclaim a fixed-layout self edge or a

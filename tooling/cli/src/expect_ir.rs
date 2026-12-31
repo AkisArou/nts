@@ -281,10 +281,19 @@ pub(crate) fn op_word(kind: &OpKind) -> &'static str {
             hir::Callee::Closure { .. } => "call.closure",
         },
         OpKind::Return(_) => "ret",
+        OpKind::ArrayNew {
+            fill: hir::ArrayFill::Record(_),
+            ..
+        } => "array.new.record",
         OpKind::ArrayNew { .. } => "array.new",
         OpKind::Length(_) => "array.len",
         OpKind::ArrayGet { .. } => "array.get",
         OpKind::ArraySet { .. } => "array.set",
+        OpKind::RecordSlot { .. } => "array.record.slot",
+        OpKind::RecordField { stored: None, .. } => "array.record.get",
+        OpKind::RecordField {
+            stored: Some(_), ..
+        } => "array.record.set",
         OpKind::Retain(_) => "retain",
         OpKind::Release(_) => "release",
         OpKind::StringUnitAt { .. } => "str.unit",

@@ -861,7 +861,11 @@ fn effect(kind: &OpKind) -> Effect {
         | OpKind::Release(_) => Effect::UnknownWrite,
         // None writes an existing field or array slot. GlobalSet publishes an
         // identity, handled by escaping_operands after this transfer.
-        OpKind::Validation(_)
+        // Record slots contain private scalar payloads without a logical
+        // reference slot for the contents ledger to update.
+        OpKind::RecordSlot { .. }
+        | OpKind::RecordField { .. }
+        | OpKind::Validation(_)
         | OpKind::Optional { .. }
         | OpKind::OptionalDefined(_)
         | OpKind::OptionalPayload(_)

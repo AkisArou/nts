@@ -1,0 +1,6 @@
+ideal 1
+allocated 5
+candidates 0
+answer 852
+
+Each element occupies an array slot without an individual object header.

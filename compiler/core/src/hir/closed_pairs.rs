@@ -195,7 +195,9 @@ fn effect(func: &Func, id: ValueId, exit: super::memory::outcomes::Exit) -> Effe
         // None of these stores a reference into an object's field. Listed one
         // by one: a new operation has to be placed here before a program can
         // keep its plan.
-        OpKind::StringFragment { .. }
+        OpKind::RecordSlot { .. }
+        | OpKind::RecordField { .. }
+        | OpKind::StringFragment { .. }
         | OpKind::ConcatParts(_)
         | OpKind::Validation(_)
         | OpKind::Optional { .. }

@@ -88,10 +88,11 @@ use std::fmt::Write as _;
 use nts_codegen_common::publication::{
     ConstructionEntry, claim_construction_entries, construction_entries,
 };
+use nts_core::hir::array_storage::{record_layouts, record_name};
 use nts_core::hir::native::NativeAbi;
 use nts_core::hir::{
-    BinOp, BlockId, Callee, Digits, Func, FunctionName, HirType, OpKind, Printed, Program,
-    StringFormat, Terminator, UnOp, ValueId,
+    ArrayFill, BinOp, BlockId, Callee, Digits, Func, FunctionName, HirType, OpKind, Printed,
+    Program, StringFormat, Terminator, UnOp, ValueId,
 };
 use nts_diagnostics::Diagnostic;
 use runtime_call::{Called, DirectCallee, Operand, Site};
@@ -1783,6 +1784,7 @@ fn descriptors(
         construction_factories(&mut out, program, platform, layout, entries, diagnostics);
     }
     array_descriptors(&mut out, program);
+    record_array_descriptors(&mut out, program);
     view_class_descriptors(&mut out, program);
     if let Err(diagnostic) = typed_releases(&mut out, program, platform) {
         diagnostics.push(diagnostic);
@@ -1982,9 +1984,10 @@ fn typed_array_descriptors(
     for func in program.native_funcs() {
         for op in &func.values {
             if let (
-                OpKind::ArrayNew { .. },
+                OpKind::ArrayNew { fill, .. },
                 HirType::Managed(nts_core::hir::ManagedType::Array(element)),
             ) = (&op.kind, &op.ty)
+                && !matches!(fill, ArrayFill::Record(_))
                 && let Some(at) = typed_array_element(program, element)
             {
                 wanted
@@ -2342,6 +2345,30 @@ fn array_descriptors(out: &mut String, program: &Program) {
                 }
             );
         }
+    }
+}
+
+fn record_array_descriptors(out: &mut String, program: &Program) {
+    let Some(func) = program.native_funcs().next() else {
+        return;
+    };
+    for layout in record_layouts(program) {
+        let name = record_name(layout);
+        let types = program.layouts[layout]
+            .fields
+            .iter()
+            .map(|field| ty_of(&field.ty, func).expect("record array field type"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "%{name} = type {{ {types} }}\n\
+             @{name}.name = internal constant [9 x i8] c\"record[]\\00\"\n\
+             @{name}_desc = internal constant %NtsDescriptor {{ i32 0, \
+             i32 ptrtoint (ptr getelementptr (%{name}, ptr null, i32 1) to i32), \
+             i32 0, i32 0, ptr null, ptr null, ptr @{name}.name, i32 0, ptr null, \
+             i32 0, i32 0, ptr null, ptr null, ptr null, ptr null, ptr null, i32 0, i32 0, ptr null }}"
+        );
     }
 }
 
@@ -6386,7 +6413,10 @@ fn allocation(
                 (true, true) => "@nts_array_new_in",
                 (false, true) => "@nts_array_new_uninitialized_in",
             };
-            let descriptor = array_descriptor(program, cycles, element);
+            let descriptor = match fill {
+                ArrayFill::Record(layout) => format!("@{}_desc", record_name(*layout)),
+                _ => array_descriptor(program, cycles, element),
+            };
             let mut before = Vec::new();
             let mut operands: Vec<Operand<'_>> = region
                 .iter()
@@ -6723,6 +6753,59 @@ fn element_access(
         None => typed_load(out, element, &at),
     });
     Ok(lines.join("\n  "))
+}
+
+fn record_access(
+    program: &Program,
+    platform: Platform,
+    func: &Func,
+    value: ValueId,
+    out: &str,
+) -> Result<String, Diagnostic> {
+    let op = func.value(value);
+    match op.kind {
+        OpKind::RecordSlot {
+            array,
+            index,
+            layout,
+            checked,
+            grow,
+        } => {
+            let mut lines = index_lines(platform, func, out, (array, index, checked, grow), None)?;
+            lines.push(element_address(
+                out,
+                &format!("%{}", record_name(layout)),
+                &format!("{out}.block"),
+                &format!("{out}.i"),
+                true,
+                false,
+            ));
+            Ok(lines.join("\n  "))
+        }
+        OpKind::RecordField {
+            slot,
+            field,
+            stored,
+            ..
+        } => {
+            let OpKind::RecordSlot { layout, .. } = func.value(slot).kind else {
+                unreachable!()
+            };
+            let ty = ty_of(&program.layouts[layout].fields[field as usize].ty, func)?;
+            let at = format!("{out}.at");
+            let address = format!(
+                "{at} = getelementptr inbounds %{}, ptr {}, i32 0, i32 {field}",
+                record_name(layout),
+                name(slot)
+            );
+            let access = match stored {
+                Some(value) => typed_store(ty, &name(value), &at, out),
+                None => typed_load(out, ty, &at),
+            };
+            Ok(format!("{address}\n  {access}"))
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Counting, and module-scope storage.
@@ -7907,6 +7990,9 @@ fn memory_operation(
         }
         OpKind::ArrayGet { .. } | OpKind::ArraySet { .. } => {
             return element_access(program, platform, func, value, &out, small_fixed_arrays);
+        }
+        OpKind::RecordSlot { .. } | OpKind::RecordField { .. } => {
+            return record_access(program, platform, func, value, &out);
         }
         OpKind::NativeLocal { .. } | OpKind::NativeMalloc { .. } | OpKind::NativeFree { .. }
         | OpKind::NativePointerBits { .. }

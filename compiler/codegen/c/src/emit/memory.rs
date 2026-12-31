@@ -9,8 +9,8 @@ use super::operations::global_load;
 use super::types::{c_type, c_type_of};
 use nts_codegen_common::CodeWriter;
 use nts_codegen_common::publication::object_type_name;
-use nts_core::hir::array_storage::{Root, View};
-use nts_core::hir::{Func, HirType, ManagedType, OpKind, ValueId};
+use nts_core::hir::array_storage::{Root, View, record_layouts, record_name};
+use nts_core::hir::{ArrayFill, Func, HirType, ManagedType, OpKind, ValueId};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
 
@@ -418,6 +418,69 @@ fn array_read(
     })
 }
 
+pub(super) fn emit_record_arrays(writer: &mut CodeWriter, origin: &Origin, program: &Emission<'_>) {
+    for layout in record_layouts(program) {
+        let name = record_name(layout);
+        writer.line(
+            origin,
+            format!("typedef struct NTS_OBJECT_STRUCT {name} {{"),
+        );
+        for (index, field) in program.layouts[layout].fields.iter().enumerate() {
+            let ty = c_type(&field.ty, origin).expect("record array field type");
+            writer.line(origin, format!("    {ty} f{index};"));
+        }
+        writer.line(origin, format!("}} {name};"));
+        writer.line(
+            origin,
+            format!("static const NtsDescriptor {name}_desc = {{ .kind = NTS_KIND_ARRAY, .size = sizeof({name}), .name = \"record[]\" }};"),
+        );
+    }
+}
+
+fn record_slot(func: &Func, id: ValueId, context: &Context<'_>) -> String {
+    let OpKind::RecordSlot {
+        array,
+        index,
+        layout,
+        checked,
+        grow,
+    } = func.value(id).kind
+    else {
+        unreachable!()
+    };
+    let offset = slot_expression(func, array, index, checked, grow);
+    if !context.read.contains(&id) {
+        return format!("(void){offset};");
+    }
+    let shape = record_name(layout);
+    format!(
+        "{{ uint32_t __nts_slot = {offset}; {} = &NTS_ITEMS({}, {shape})[__nts_slot]; }}",
+        value_name(id),
+        value_name(array)
+    )
+}
+
+fn record_field(
+    func: &Func,
+    id: ValueId,
+    slot: ValueId,
+    field: u32,
+    stored: Option<ValueId>,
+) -> String {
+    let OpKind::RecordSlot { layout, .. } = func.value(slot).kind else {
+        unreachable!()
+    };
+    let member = format!(
+        "(({} *){})->f{field}",
+        record_name(layout),
+        value_name(slot)
+    );
+    match stored {
+        Some(value) => format!("{member} = {};", value_name(value)),
+        None => format!("{} = {member};", value_name(id)),
+    }
+}
+
 #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 pub(super) fn memory_op(
     writer: &mut CodeWriter,
@@ -517,7 +580,10 @@ pub(super) fn memory_op(
             } else {
                 "nts_array_new_uninitialized"
             };
-            let descriptor = element_descriptor(&op.ty, &op.origin, context)?;
+            let descriptor = match fill {
+                ArrayFill::Record(layout) => format!("{}_desc", record_name(*layout)),
+                _ => element_descriptor(&op.ty, &op.origin, context)?,
+            };
             match region {
                 Some(region) => format!(
                     "{name} = {allocate}_in({}, &{descriptor}, {});",
@@ -572,6 +638,13 @@ pub(super) fn memory_op(
             index,
             checked,
         } => array_read(func, value, (*array, *index, *checked), context)?,
+        OpKind::RecordSlot { .. } => record_slot(func, value, context),
+        OpKind::RecordField {
+            slot,
+            field,
+            stored,
+            ..
+        } => record_field(func, value, *slot, *field, *stored),
         OpKind::ArraySet {
             array,
             index,

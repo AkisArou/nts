@@ -114,12 +114,16 @@ pub(super) fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
         OpKind::FieldGet { object, field } => Effect::LoadsField(type_of(object), *field),
         OpKind::OpenFieldGet { arms, .. } => Effect::LoadsArms(arms),
         OpKind::SharedFieldGet { arms, field, .. } => Effect::LoadsShared(arms, *field),
-        OpKind::ArrayGet { .. } => Effect::LoadsElement,
+        OpKind::ArrayGet { .. } | OpKind::RecordField { stored: None, .. } => Effect::LoadsElement,
+        OpKind::RecordSlot { grow: true, .. } => Effect::GrowsElement,
         OpKind::GlobalSet { global, .. } => Effect::Global(*global),
         OpKind::FieldSet { object, field, .. } => Effect::Field(type_of(object), *field),
         OpKind::OpenFieldSet { arms, .. } => Effect::Arms(arms),
         OpKind::ArraySet { .. } if super::store_may_grow(func, kind) => Effect::GrowsElement,
-        OpKind::ArraySet { .. } => Effect::Element,
+        OpKind::ArraySet { .. }
+        | OpKind::RecordField {
+            stored: Some(_), ..
+        } => Effect::Element,
         OpKind::Call { callee, args, .. } => match callee {
             Callee::Direct(name) => Effect::Calls(name),
             Callee::Virtual { slot, .. } => Effect::Dispatches(*slot),
@@ -139,7 +143,8 @@ pub(super) fn effect(func: &Func, op: ValueId, around: Around) -> Effect<'_> {
         // A subscription is one: it queues what runs once this function has
         // left, whether the promise has settled or not
         // (`nts_promise_subscribe`), and gives nothing up.
-        OpKind::PromiseSubscribe { .. }
+        OpKind::RecordSlot { .. }
+        | OpKind::PromiseSubscribe { .. }
         | OpKind::StringFragment { .. }
         | OpKind::ConcatParts { .. }
         | OpKind::Optional { .. }
@@ -748,8 +753,13 @@ fn summary_of_body(
         match (effect(func, op, around), kind) {
             (_, OpKind::FieldGet { object, .. } | OpKind::FieldSet { object, .. })
                 if fresh(object) => {}
-            (_, OpKind::ArrayGet { array, .. } | OpKind::ArraySet { array, .. })
-                if fresh(array) => {}
+            (
+                _,
+                OpKind::ArrayGet { array, .. }
+                | OpKind::ArraySet { array, .. }
+                | OpKind::RecordSlot { array, .. }
+                | OpKind::RecordField { array, .. },
+            ) if fresh(array) => {}
             (Effect::Calls(name), _) => {
                 if let Some(&callee) = index.get(name) {
                     calls.push(callee);

@@ -1,0 +1,6 @@
+ideal 26
+allocated 29
+candidates 0
+answer 22
+
+The closure observes the record that was in the slot before replacement.

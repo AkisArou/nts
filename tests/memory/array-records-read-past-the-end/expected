@@ -1,0 +1,6 @@
+ideal 25
+allocated 29
+candidates 0
+answer 2
+
+An optional element read can observe the out-of-range case.

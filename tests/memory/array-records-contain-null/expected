@@ -1,0 +1,6 @@
+ideal 2
+allocated 1
+candidates 0
+answer 0
+
+A nullable array stores an element that has no payload.

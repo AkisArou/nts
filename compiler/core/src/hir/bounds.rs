@@ -36,6 +36,8 @@ use super::{
 };
 use rustc_hash::FxHashMap;
 
+mod guarded_reads;
+
 /// What the whole program says about lengths that one function cannot see for
 /// itself: how long the arrays its fields point at are, and whether a typed
 /// array keeps the length it was made with.
@@ -137,6 +139,11 @@ pub fn eliminate_checks(func: &mut Func, analysis: &Analysis, lengths: &ProgramL
                 *checked = false;
                 removed += 1;
             }
+            OpKind::RecordSlot { checked, grow, .. } => {
+                *checked = false;
+                *grow = false;
+                removed += 1;
+            }
             kind @ OpKind::IndexPresent { .. } => {
                 *kind = OpKind::ConstBool(true);
                 removed += 1;
@@ -214,6 +221,12 @@ fn checked_accesses(func: &Func, growable: bool, reads: &Reads) -> Vec<Access> {
                 checked: true,
             }
             | OpKind::ArraySet {
+                array,
+                index: index_value,
+                checked: true,
+                ..
+            }
+            | OpKind::RecordSlot {
                 array,
                 index: index_value,
                 checked: true,
@@ -457,7 +470,13 @@ fn read_slots(func: &Func) -> Vec<Option<Vec<(ValueId, ValueId)>>> {
 /// nothing.
 fn stopping_read(func: &Func, value: ValueId, slots: &mut Vec<(ValueId, ValueId)>) {
     let op = &func.values[value.0 as usize];
-    if let OpKind::ArrayGet { array, index, .. } = op.kind
+    if let OpKind::ArrayGet { array, index, .. }
+    | OpKind::RecordSlot {
+        array,
+        index,
+        grow: false,
+        ..
+    } = op.kind
         && super::may_stop(op)
         && !answers_undefined_out_of_range(func, array, &op.ty)
         && !slots.contains(&(array, index))
@@ -481,7 +500,42 @@ fn answers_undefined_out_of_range(func: &Func, array: ValueId, result: &HirType)
 /// slot or is the current length. A larger index creates holes.
 pub(super) fn indexed_store_may_make_holes(
     func: &Func,
+    observes: impl FnMut(ValueId) -> bool,
+) -> bool {
+    indexed_store_can_leave_holes(func, observes, |_, _, _| false)
+}
+
+/// For an unpublished array whose only mutations are appends and index
+/// stores, certify dense writes and return the checked writes that replace an
+/// existing slot. In this case even a call without an effect summary cannot
+/// shorten the array: it has no reference to it.
+pub(super) fn record_store_bounds(
+    func: &Func,
+    array: ValueId,
+) -> Option<rustc_hash::FxHashSet<ValueId>> {
+    let mut existing = rustc_hash::FxHashSet::default();
+    let past = std::cell::OnceCell::new();
+    let makes_holes = indexed_store_can_leave_holes(
+        func,
+        |receiver| receiver == array,
+        |analysis, access, in_bounds| {
+            let existing_slot = in_bounds
+                || past
+                    .get_or_init(|| guarded_reads::Paths::of(func))
+                    .proves(func, analysis, access);
+            if existing_slot {
+                existing.insert(access.value);
+            }
+            existing_slot
+        },
+    );
+    (!makes_holes).then_some(existing)
+}
+
+fn indexed_store_can_leave_holes(
+    func: &Func,
     mut observes: impl FnMut(ValueId) -> bool,
+    mut accepts: impl FnMut(&Analysis, &Access, bool) -> bool,
 ) -> bool {
     // No program here: `Default` lets every field write store every field
     // and every call store anything.
@@ -515,20 +569,23 @@ pub(super) fn indexed_store_may_make_holes(
     let readers = super::ArrayReaders::new();
     let stale = StaleLengths::of(&lengths);
     candidates.any(|access| {
-        !appends_at_current_length(func, &reads, &access)
-            && !provably_in_bounds(
-                func,
-                &analysis,
-                &lengths,
-                &reads,
-                &least,
-                &readers,
-                &stale,
-                access.at,
-                access.array,
-                access.index,
-                access.guards_hold,
-            )
+        if appends_at_current_length(func, &reads, &access) {
+            return false;
+        }
+        let in_bounds = provably_in_bounds(
+            func,
+            &analysis,
+            &lengths,
+            &reads,
+            &least,
+            &readers,
+            &stale,
+            access.at,
+            access.array,
+            access.index,
+            access.guards_hold,
+        );
+        !accepts(&analysis, &access, in_bounds) && !in_bounds
     })
 }
 
@@ -796,6 +853,8 @@ pub(super) fn may_move_a_length(kind: &OpKind) -> bool {
         | OpKind::KeyIndex { .. }
         | OpKind::ArrayGet { .. }
         | OpKind::ArraySet { .. }
+        | OpKind::RecordSlot { .. }
+        | OpKind::RecordField { .. }
         | OpKind::Retain(..)
         | OpKind::Release(..)
         | OpKind::StringUnitAt { .. }

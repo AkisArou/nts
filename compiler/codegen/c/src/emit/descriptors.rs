@@ -496,6 +496,7 @@ pub(super) fn emit_object_descriptors(
     emit_view_class_descriptors(writer, origin, program, demand);
     emit_typed_releases(writer, origin, (program, demand), typed);
     emit_typed_array_descriptors(writer, origin, program, typed_arrays);
+    super::memory::emit_record_arrays(writer, origin, program);
     uses
 }
 
@@ -819,8 +820,9 @@ pub(super) fn typed_array_elements(
     let mut found = Vec::new();
     for func in bodies.iter().map(|(_, _, func, _)| *func) {
         for op in func.placed() {
-            if let (OpKind::ArrayNew { .. }, HirType::Managed(ManagedType::Array(element))) =
+            if let (OpKind::ArrayNew { fill, .. }, HirType::Managed(ManagedType::Array(element))) =
                 (&op.kind, &op.ty)
+                && !matches!(fill, nts_core::hir::ArrayFill::Record(_))
                 && let Some(at) = typed_array_element(typed, cycles, element)
                 && !found.contains(&at)
             {

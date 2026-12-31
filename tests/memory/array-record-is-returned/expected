@@ -1,0 +1,6 @@
+ideal 1
+allocated 30
+candidates 0
+answer 1
+
+The element survives the call that owns the array.

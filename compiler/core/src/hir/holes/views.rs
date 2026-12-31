@@ -295,6 +295,8 @@ impl<'p> Views<'p> {
             | OpKind::ConstTemplate { .. }
             | OpKind::TagOf { .. }
             | OpKind::ArrayNew { .. }
+            | OpKind::RecordSlot { .. }
+            | OpKind::RecordField { .. }
             | OpKind::Length(_)
             | OpKind::IndexPresent { .. }
             | OpKind::KeyIndex { .. }

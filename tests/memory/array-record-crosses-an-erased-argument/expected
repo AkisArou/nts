@@ -1,0 +1,6 @@
+ideal 27
+allocated 29
+candidates 0
+answer 3
+
+A call receives an erased reference to the record.

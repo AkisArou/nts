@@ -388,6 +388,8 @@ pub(super) fn emit_op(
         | OpKind::Length(_)
         | OpKind::ArrayGet { .. }
         | OpKind::ArraySet { .. }
+        | OpKind::RecordSlot { .. }
+        | OpKind::RecordField { .. }
         | OpKind::Await { .. }
         | OpKind::Yield { .. }
         | OpKind::OwnFrame

@@ -225,6 +225,8 @@ fn effect(op: &OpKind) -> Effect<'_> {
         | OpKind::OpenFieldGet { .. }
         | OpKind::OpenFieldSet { .. }
         | OpKind::FieldSet { .. }
-        | OpKind::ArraySet { .. } => Effect::Quiet,
+        | OpKind::ArraySet { .. }
+        | OpKind::RecordSlot { .. }
+        | OpKind::RecordField { .. } => Effect::Quiet,
     }
 }

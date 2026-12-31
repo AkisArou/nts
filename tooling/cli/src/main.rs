@@ -4224,9 +4224,30 @@ fn render_op(index: usize, op: &nts_core::hir::Op) -> String {
                 ArrayFill::Holes => "",
                 ArrayFill::Filled => " filled",
                 ArrayFill::Uninitialized => " uninitialized",
+                ArrayFill::Record(_) => " record",
             };
             format!("%{index} = array.new{fill} %{} : {ty}", length.0)
         }
+        OpKind::RecordSlot {
+            array,
+            index: slot,
+            layout,
+            ..
+        } => {
+            format!(
+                "%{index} = array.record.slot %{}[%{}] layout#{layout}",
+                array.0, slot.0
+            )
+        }
+        OpKind::RecordField {
+            slot,
+            field,
+            stored,
+            ..
+        } => match stored {
+            Some(value) => format!("array.record.set %{}.{field} = %{}", slot.0, value.0),
+            None => format!("%{index} = array.record.get %{}.{field} : {ty}", slot.0),
+        },
         OpKind::Length(array) => format!("%{index} = array.len %{} : {ty}", array.0),
         OpKind::IndexPresent { array, index: slot } => {
             format!("%{index} = index.present %{}[%{}] : {ty}", array.0, slot.0)

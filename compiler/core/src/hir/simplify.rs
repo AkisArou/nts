@@ -605,9 +605,22 @@ pub fn substitute(kind: &mut OpKind, of: impl Fn(ValueId) -> ValueId) {
             index,
         }
         | OpKind::ArrayGet { array, index, .. }
+        | OpKind::RecordSlot { array, index, .. }
         | OpKind::IndexPresent { array, index } => {
             *array = of(*array);
             *index = of(*index);
+        }
+        OpKind::RecordField {
+            array,
+            slot,
+            stored,
+            ..
+        } => {
+            *array = of(*array);
+            *slot = of(*slot);
+            if let Some(value) = stored {
+                *value = of(*value);
+            }
         }
         OpKind::NativeBitStore { pointer, value, .. } => {
             *pointer = of(*pointer);

@@ -1342,13 +1342,16 @@ pub enum ArrayFill {
     /// alone: worth 7% on `pipeline`, and worth being narrow about, because
     /// the failure is reading uninitialized memory rather than a zero.
     Uninitialized,
+    /// Headerless records in the array's own storage. The layout names the
+    /// payload fields. Only memory placement may select this representation.
+    Record(usize),
 }
 
 impl ArrayFill {
     /// Whether the allocator must zero the slots.
     #[must_use]
     pub fn zeroed(self) -> bool {
-        !matches!(self, Self::Uninitialized)
+        !matches!(self, Self::Uninitialized | Self::Record(_))
     }
 
     /// Whether every slot is written before code the source wrote can read
@@ -1904,6 +1907,23 @@ pub enum OpKind {
         /// eliminating a check is visible in the HIR and can be tested for. See
         /// [`super::bounds`].
         checked: bool,
+    },
+    /// Address a record slot after performing the original array access's
+    /// bounds check or growth. Only record field operations may use it.
+    RecordSlot {
+        array: ValueId,
+        index: ValueId,
+        layout: usize,
+        checked: bool,
+        grow: bool,
+    },
+    /// Access one field of a headerless record. The array operand anchors the
+    /// slot's storage through this access when ownership is made explicit.
+    RecordField {
+        array: ValueId,
+        slot: ValueId,
+        field: u32,
+        stored: Option<ValueId>,
     },
     /// Claim a reference. Produces nothing.
     ///
@@ -5264,6 +5284,11 @@ fn use_keeps_the_allocated_length(func: &Func, array: ValueId, kind: &OpKind) ->
             checked: true,
             ..
         } if *receiver == array => store_names_a_slot_that_exists(func, array, *index),
+        OpKind::RecordSlot {
+            array: receiver,
+            grow: true,
+            ..
+        } if *receiver == array => false,
         _ => true,
     }
 }
@@ -5301,10 +5326,18 @@ fn use_keeps_the_array_here(array: ValueId, kind: &OpKind) -> bool {
             index,
             ..
         }
+        | OpKind::RecordSlot {
+            array: receiver,
+            index,
+            ..
+        }
         | OpKind::IndexPresent {
             array: receiver,
             index,
         } => *receiver == array && *index != array,
+        OpKind::RecordField {
+            array: receiver, ..
+        } => *receiver == array,
         // A store *into* it. The array must be the receiver and neither the
         // index nor the value: `xs[0] = xs` puts it somewhere a later read can
         // reach with no call anywhere in the function.
@@ -5386,7 +5419,11 @@ fn shortens_array(name: &str, args: &[ValueId]) -> bool {
 /// be a scalar, a removed element, or an alias of this receiver.
 fn resized_array(func: &Func, kind: &OpKind) -> Option<ValueId> {
     match kind {
-        OpKind::ArraySet { array, .. } if store_may_grow(func, kind) => Some(*array),
+        OpKind::ArraySet { array, .. } | OpKind::RecordSlot { array, .. }
+            if store_may_grow(func, kind) =>
+        {
+            Some(*array)
+        }
         OpKind::Call {
             callee: Callee::External(name),
             args,
@@ -5691,6 +5728,10 @@ impl Cycles {
                     None => return self.buffers(&op.ty),
                 },
                 OpKind::Convert(source) => current = *source,
+                OpKind::ArrayNew {
+                    fill: ArrayFill::Record(_),
+                    ..
+                } => return false,
                 OpKind::ArrayNew { .. } | OpKind::ObjectNew { .. } => return self.buffers(&op.ty),
                 _ if is_array(&op.ty) => {
                     return true;
@@ -5866,6 +5907,7 @@ pub fn store_may_grow(func: &Func, kind: &OpKind) -> bool {
             array_write_may_grow(func, *array)
                 && !store_names_a_slot_that_exists(func, *array, *index)
         }
+        OpKind::RecordSlot { grow, .. } => *grow,
         _ => false,
     }
 }
@@ -6774,7 +6816,10 @@ fn reconcile(program: &mut Program) -> usize {
 /// `void`, which LLVM does not assemble (17 runtime modules, 2026-10-15).
 #[must_use]
 pub fn may_stop(op: &Op) -> bool {
-    matches!(op.kind, OpKind::ArrayGet { checked: true, .. }) && op.ty != HirType::Void
+    matches!(
+        op.kind,
+        OpKind::ArrayGet { checked: true, .. } | OpKind::RecordSlot { checked: true, .. }
+    ) && op.ty != HirType::Void
 }
 
 /// The class an operation makes an instance of: the one it allocates, a static
@@ -10659,7 +10704,9 @@ fn prepare_late(
         .filter(|op| {
             matches!(
                 op.kind,
-                OpKind::ArrayGet { checked: true, .. } | OpKind::ArraySet { checked: true, .. }
+                OpKind::ArrayGet { checked: true, .. }
+                    | OpKind::ArraySet { checked: true, .. }
+                    | OpKind::RecordSlot { checked: true, .. }
             )
         })
         .count();

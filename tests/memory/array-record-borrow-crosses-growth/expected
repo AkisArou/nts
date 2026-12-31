@@ -1,0 +1,6 @@
+ideal 91
+allocated 95
+candidates 0
+answer 3
+
+The original element is still read after the array grows.

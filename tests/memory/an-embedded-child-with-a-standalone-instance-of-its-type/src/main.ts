@@ -22,6 +22,8 @@ export function work(n: number): number {
     else ring[0] = parent;
     total += ring[0].child!.value + ring[0].value;
   }
-  total += other[0].value;
+  const standalone = other[0];
+  const repeated = other[0];
+  total += standalone.value + Number(standalone !== repeated);
   return total;
 }

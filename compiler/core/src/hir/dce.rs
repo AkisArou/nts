@@ -208,6 +208,8 @@ pub(super) fn has_effects(op: &Op) -> bool {
         // the frame to the runtime, which is both.
         // The guard's whole purpose is to end the program, which is the
         // strongest effect there is.
+        OpKind::RecordSlot { checked, grow, .. } => *checked || *grow,
+        OpKind::RecordField { stored, .. } => stored.is_some(),
         OpKind::CellReady { .. }
         | OpKind::Call { .. }
         | OpKind::NativeStore { .. }

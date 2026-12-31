@@ -1,0 +1,6 @@
+ideal 26
+allocated 29
+candidates 0
+answer 22
+
+The original element is still read after its slot is replaced.

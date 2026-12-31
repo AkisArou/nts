@@ -3328,6 +3328,42 @@ fn reads_call_or_continuation(kind: &OpKind) -> Reads<'_> {
     }
 }
 
+fn reads_indexed_memory(kind: &OpKind) -> Reads<'_> {
+    match kind {
+        OpKind::NativeIndexAddress {
+            pointer: array,
+            index,
+        }
+        | OpKind::NativeLoad {
+            pointer: array,
+            index,
+        }
+        | OpKind::ArrayGet { array, index, .. }
+        | OpKind::RecordSlot { array, index, .. }
+        | OpKind::IndexPresent { array, index } => Reads::Two(*array, *index),
+        OpKind::NativeStore {
+            pointer: array,
+            index,
+            value,
+        }
+        | OpKind::ArraySet {
+            array,
+            index,
+            value,
+            ..
+        } => Reads::Three(*array, *index, *value),
+        OpKind::RecordField {
+            array,
+            slot,
+            stored,
+            ..
+        } => stored.map_or(Reads::Two(*array, *slot), |value| {
+            Reads::Three(*array, *slot, value)
+        }),
+        _ => unreachable!("reads_indexed_memory requires an indexed operation"),
+    }
+}
+
 /// The values an operation reads: the one definition of them, which
 /// [`operands`] and every pass asking of an op's operands read.
 pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
@@ -3337,6 +3373,14 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
         | OpKind::Yield { .. }
         | OpKind::Suspend { .. }
         | OpKind::PromiseSubscribe { .. } => reads_call_or_continuation(kind),
+        OpKind::ArrayGet { .. }
+        | OpKind::ArraySet { .. }
+        | OpKind::IndexPresent { .. }
+        | OpKind::RecordSlot { .. }
+        | OpKind::RecordField { .. }
+        | OpKind::NativeIndexAddress { .. }
+        | OpKind::NativeLoad { .. }
+        | OpKind::NativeStore { .. } => reads_indexed_memory(kind),
         OpKind::Validation(witness) => Reads::Check(&witness.check),
         OpKind::Optional { defined, payload } => Reads::Two(*defined, *payload),
         OpKind::Erase { value, .. }
@@ -3414,25 +3458,8 @@ pub(crate) fn reads(kind: &OpKind) -> Reads<'_> {
         | OpKind::NativeBitLoad { pointer, .. }
         | OpKind::NativeFree { pointer }
         | OpKind::NativePointerBits { pointer } => Reads::One(*pointer),
-        OpKind::NativeIndexAddress { pointer, index } | OpKind::NativeLoad { pointer, index } => {
-            Reads::Two(*pointer, *index)
-        }
-        OpKind::NativeStore {
-            pointer,
-            index,
-            value,
-        } => Reads::Three(*pointer, *index, *value),
         OpKind::NativeBitStore { pointer, value, .. } => Reads::Two(*pointer, *value),
         OpKind::KeyIndex { key, .. } => Reads::One(*key),
-        OpKind::ArrayGet { array, index, .. } | OpKind::IndexPresent { array, index } => {
-            Reads::Two(*array, *index)
-        }
-        OpKind::ArraySet {
-            array,
-            index,
-            value,
-            ..
-        } => Reads::Three(*array, *index, *value),
         OpKind::Return(value) => value.map_or(Reads::None, Reads::One),
     }
 }

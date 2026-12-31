@@ -1,0 +1,6 @@
+ideal 73
+allocated 30
+candidates 0
+answer 8
+
+Both slots hold the same object and share its field update.
