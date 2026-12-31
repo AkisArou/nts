@@ -276,9 +276,9 @@ impl FuncBuilder<'_> {
         }
     }
 
-    /// Add to `plains` the objects laid out at `owner` that no class makes: its
-    /// literals, and the rest elements made at it. A type nothing makes one of
-    /// is left out but where the value is held at it.
+    /// Add to `plains` the objects laid out at `owner` that no class makes, which
+    /// are its literals'. A type nothing makes one of is left out but where the
+    /// value is held at it.
     fn plain_objects_at(
         &mut self,
         id: NodeId,

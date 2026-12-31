@@ -277,11 +277,9 @@ fn only_a_computed_key_is_looked_up() {
     let questions = |program: &str, name: &str| {
         let lowered = lowered(program);
         func(&lowered, name)
-            .blocks
+            .values
             .iter()
-            .flat_map(|block| &block.ops)
-            .map(|op| &op.kind)
-            .filter(|kind| matches!(kind, OpKind::KeyIndex { .. }))
+            .filter(|op| matches!(op.kind, OpKind::KeyIndex { .. }))
             .count()
     };
     let program = "a-key-asked-of-an-object-at-run-time";

@@ -135,8 +135,9 @@ impl FuncBuilder<'_> {
                 && self
                     .absences_of(receiver)
                     .is_none_or(|absent| !absent.is_empty());
-            (self.key_is_computed(key) || nullable)
-                && (nullable || self.type_of(receiver) == Some(super::HirType::Erased))
+            nullable
+                || self.key_is_computed(key)
+                    && self.type_of(receiver) == Some(super::HirType::Erased)
         })
     }
 }

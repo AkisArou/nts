@@ -24,7 +24,7 @@ use super::{
     BinOp, BlockId, ClassTest, Declares, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId,
     OpKind, PropertyKey, Terminator, TypeId, TypeKind, UnOp, ValueId,
 };
-use crate::hir::features::{RealmKey, compiler_realm_object};
+use crate::hir::features::{RealmKey, RealmObject, compiler_realm_object};
 use crate::hir::key_names::KeyNames;
 use crate::hir::tags;
 use nts_semantic_schema::WellKnownSymbol;
@@ -366,7 +366,7 @@ impl FuncBuilder<'_> {
                 id,
                 subject,
                 kinds,
-                |builder, has| builder.said(id, subject.value, *has),
+                |builder, has| Ok(builder.said(id, subject.value, *has)),
                 |builder| builder.of_no_known_kind(id, subject, Some(text), question),
             );
         }
@@ -389,7 +389,7 @@ impl FuncBuilder<'_> {
                     id,
                     subject,
                     kinds,
-                    |builder, has| builder.said(id, subject.value, *has),
+                    |builder, has| Ok(builder.said(id, subject.value, *has)),
                     |builder| builder.of_no_known_kind(id, subject, None, question),
                 )
             },
@@ -470,7 +470,7 @@ impl FuncBuilder<'_> {
             id,
             subject,
             kinds,
-            |builder, has| builder.said(id, subject.value, *has),
+            |builder, has| Ok(builder.said(id, subject.value, *has)),
             |builder| {
                 if held.is_none() {
                     builder.stop_at_an_unknown_kind(id);
@@ -578,8 +578,8 @@ impl FuncBuilder<'_> {
         }
     }
 
-    fn said(&mut self, id: NodeId, object: ValueId, has: Has) -> Result<ValueId, Diagnostic> {
-        Ok(match has {
+    fn said(&mut self, id: NodeId, object: ValueId, has: Has) -> ValueId {
+        match has {
             Has::Constant(value) => self.truth(id, value),
             Has::Bit(bit) => {
                 let index = self.push(
@@ -594,7 +594,7 @@ impl FuncBuilder<'_> {
                 self.stop_when(id, always, NOT_RECORDED);
                 self.truth(id, false)
             }
-        })
+        }
     }
 
     fn presence_bit(&mut self, id: NodeId, object: ValueId, index: ValueId) -> ValueId {
@@ -645,17 +645,17 @@ impl FuncBuilder<'_> {
             let unsure = self.compare_position(id, BinOp::Ge, position, sure);
             self.stop_when(id, unsure, NOT_RECORDED);
         }
-        let named = self.compare_position(id, BinOp::Ge, position, 0);
+        let listed = self.compare_position(id, BinOp::Ge, position, 0);
         if recorded == 0 {
-            return Ok(named);
+            return Ok(listed);
         }
         let join = self.new_block();
-        let (listed, missing) = (self.new_block(), self.new_block());
-        self.branch_empty(named, listed, missing);
+        let (there, missing) = (self.new_block(), self.new_block());
+        self.branch_empty(listed, there, missing);
         self.switch_to(missing);
         let no = self.truth(id, false);
         self.answer_with(join, no);
-        self.switch_to(listed);
+        self.switch_to(there);
         if sure > recorded {
             let always = self.compare_position(id, BinOp::Ge, position, recorded);
             let (there, asked) = (self.new_block(), self.new_block());
@@ -1019,7 +1019,7 @@ impl FuncBuilder<'_> {
             self.switch_to(next);
         }
         let there = match element {
-            Some(element) => self.holds_a_reference(id, node, value, index, element),
+            Some(element) => self.holds_a_reference(id, node, value, index, &element),
             None => self.truth(id, true),
         };
         self.answer_with(join, there);
@@ -1040,7 +1040,7 @@ impl FuncBuilder<'_> {
         node: NodeId,
         array: ValueId,
         index: ValueId,
-        element: HirType,
+        element: &HirType,
     ) -> ValueId {
         let origin = self.origin(id);
         let value = self.push(
@@ -1052,7 +1052,7 @@ impl FuncBuilder<'_> {
             element.clone(),
             origin.clone(),
         );
-        let hole = if tags::payload_is_a_reference(&element) && element.counting().is_none() {
+        let hole = if tags::payload_is_a_reference(element) && element.counting().is_none() {
             self.runtime_call(
                 crate::hir::holes::HOLE_IS,
                 vec![value],
@@ -1105,7 +1105,7 @@ const NOT_RECORDED: &str =
 fn array_prototype_keys() -> impl Iterator<Item = RealmKey<'static>> {
     compiler_realm_object("Array.prototype")
         .into_iter()
-        .flat_map(|prototype| prototype.own_properties())
+        .flat_map(RealmObject::own_properties)
         .map(|property| property.key)
 }
 
