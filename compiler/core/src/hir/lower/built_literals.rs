@@ -49,6 +49,22 @@ impl BuiltLiterals {
         index
     }
 
+    /// The literals built at `owner` itself, in source order.
+    fn built_as(&self, asker: &FuncBuilder, owner: TypeId) -> Vec<NodeId> {
+        let mut found = self.at.get(&owner).cloned().unwrap_or_default();
+        if !(asker.substitution.is_empty() && asker.sources.is_empty()) {
+            found.extend(
+                self.in_generics
+                    .iter()
+                    .copied()
+                    .filter(|literal| asker.built_at(*literal).any(|ty| ty == owner)),
+            );
+            found.sort_unstable();
+            found.dedup();
+        }
+        found
+    }
+
     /// The literals that make an object laid out as `owner`, in source order.
     fn laid_out_as(&self, asker: &FuncBuilder, owner: TypeId, layout: &Layout) -> Vec<NodeId> {
         let mut found: Vec<NodeId> = std::iter::once(&owner)
@@ -108,6 +124,18 @@ impl Literals {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Those built at the type `owner`, in source order, without asking where
+    /// it is laid out.
+    pub(super) fn built_as(&self, asker: &FuncBuilder, owner: TypeId) -> Vec<NodeId> {
+        self.built(asker).built_as(asker, owner)
+    }
+
+    /// Those written in a generic declaration, whose copies build them at types
+    /// of their own.
+    pub(super) fn in_generics(&self, asker: &FuncBuilder) -> &[NodeId] {
+        &self.built(asker).in_generics
+    }
+
     fn built(&self, asker: &FuncBuilder) -> &BuiltLiterals {
         self.built
             .get_or_init(|| BuiltLiterals::of(asker, &self.all))
@@ -138,7 +166,7 @@ impl<'a> FuncBuilder<'a> {
 
     /// The types the object `literal` makes may be built at: its context's and
     /// its own.
-    fn built_at(&self, literal: NodeId) -> impl Iterator<Item = TypeId> {
+    pub(super) fn built_at(&self, literal: NodeId) -> impl Iterator<Item = TypeId> {
         let context = self.contextual_union_member(literal).or_else(|| {
             match self.contextual_type(literal, 0) {
                 Some(HirType::Managed(ManagedType::Object(ty))) => Some(ty),

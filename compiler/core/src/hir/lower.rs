@@ -71,6 +71,7 @@ use self::gobject_class::{
 use self::gobject_templates::{
     StaticValue, gobject_template, known_handlers, property_fields, static_value, template_reader,
 };
+use self::held_members::HeldMembers;
 use self::hierarchy::{
     Hierarchy, Written, collect_carried_protocols, collect_hierarchy, declared_base_class,
     declared_record_parent, declares_stored, foreign_class_name, record_parents,
@@ -704,7 +705,7 @@ struct Naming {
     json_observers: std::rc::Rc<std::cell::OnceCell<json_parse::Observers>>,
     /// What an object held at a type may have besides the type's members, which
     /// a keyed read that finds no name asks for: see [`held_members`].
-    held_members: std::rc::Rc<std::cell::OnceCell<held_members::HeldMembers>>,
+    held_members: std::rc::Rc<std::cell::OnceCell<HeldMembers>>,
     /// See [`pattern_stepping::written_tuples`]; asked for by the first pattern
     /// that steps a value of unknown type.
     written_tuples: std::rc::Rc<std::cell::OnceCell<Vec<TypeId>>>,
@@ -2216,7 +2217,7 @@ struct FuncBuilder<'a> {
     /// [`Naming::json_observers`].
     json_observers: std::rc::Rc<std::cell::OnceCell<json_parse::Observers>>,
     /// [`Naming::held_members`].
-    held_members: std::rc::Rc<std::cell::OnceCell<held_members::HeldMembers>>,
+    held_members: std::rc::Rc<std::cell::OnceCell<HeldMembers>>,
     /// See [`pattern_stepping::written_tuples`]; asked for by the first pattern
     /// that steps a value of unknown type.
     written_tuples: std::rc::Rc<std::cell::OnceCell<Vec<TypeId>>>,
@@ -2960,8 +2961,10 @@ mod javascript_bindings;
 mod json;
 mod json_parse;
 mod kept_falsy;
+mod key_membership;
 mod keyed_fields;
 mod layout_collection;
+mod layout_keys;
 mod layout_slots;
 mod library_classes;
 mod literal_context;
@@ -2998,6 +3001,7 @@ mod object_layouts;
 mod object_literals;
 mod operators;
 mod optional_chains;
+mod own_key_calls;
 mod own_key_walks;
 mod own_keys;
 mod parameter_entries;

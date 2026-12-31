@@ -296,7 +296,10 @@ impl FuncBuilder<'_> {
             // that refusal.
             ("Object", "create", [prototype]) => Some(self.decide_object_create(id, *prototype)),
             ("Object", "is", [left, right]) => Some(self.decide_object_is(id, *left, *right)),
-            ("Object", "hasOwn", [argument, key]) => Some(self.decide_has_own(id, *argument, *key)),
+            ("Object", "hasOwn", [_, _]) => {
+                let call = self.key_call(id)?;
+                Some(self.lower_own_key_call(id, call))
+            }
             // `Object.assign(target, ...sources)` between dictionaries. React's
             // `cloneElement`, its class state merge and its props resolution are
             // all this shape, and it was 6 root refusals in that runtime.
@@ -352,6 +355,11 @@ impl FuncBuilder<'_> {
         }
         if let Some(result) = self.lower_native_special_call(id, callee, arguments) {
             return Some(result);
+        }
+        // `Object.prototype.hasOwnProperty.call(o, k)`: the callee is no value
+        // to read.
+        if let Some(call) = self.key_call(id).filter(|call| call.borrowed) {
+            return Some(self.lower_own_key_call(id, call));
         }
 
         // `Number.parseInt` and `Number.parseFloat` before the intrinsic table,

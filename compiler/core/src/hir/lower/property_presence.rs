@@ -2,11 +2,10 @@
 
 use super::{
     Absent, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType,
-    MemberKind, NodeData, NodeId, Op, OpKind, Origin, PropertyKey, PropertyRecord,
-    SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId, access,
-    built_literals::Literals, class_symbol, compound_operator, copied_keys,
-    error_keys::ErrorWrites, logical_assignment, own_keys::enumerated_optional_keys, property_keys,
-    syntax,
+    NodeData, NodeId, Op, OpKind, Origin, PropertyKey, PropertyRecord, SemanticSnapshot,
+    Terminator, TypeId, TypeKind, UnOp, ValueId, access, built_literals::Literals, class_symbol,
+    compound_operator, copied_keys, error_keys::ErrorWrites, logical_assignment,
+    own_key_calls::questioned_keys, own_keys::enumerated_optional_keys, property_keys, syntax,
 };
 
 /// The property names a write may add to an object after it was made.
@@ -32,7 +31,9 @@ pub(super) struct AddedKeys {
     pub(super) assigned: rustc_hash::FxHashSet<String>,
     pub(super) deleted: rustc_hash::FxHashSet<String>,
     pub(super) unknown: bool,
-    /// The object literals that take another object's keys.
+    /// Every object literal.
+    pub(super) literals: Literals,
+    /// Those that take another object's keys.
     pub(super) copies: Literals,
     /// What the writes say of the keys of an error.
     pub(super) errors: ErrorWrites,
@@ -161,7 +162,10 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
                     added.written_by(probe, *operand);
                 }
             }
-            Some(syntax::OBJECT_LITERAL_EXPRESSION) => added.errors.literal(probe, id),
+            Some(syntax::OBJECT_LITERAL_EXPRESSION) => {
+                added.literals.all.push(id);
+                added.errors.literal(probe, id);
+            }
             Some(syntax::DELETE_EXPRESSION) => {
                 let mut deleted = AddedKeys::default();
                 if let Some(operand) = children.first() {
@@ -231,9 +235,8 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
 /// why the key is a name rather than a (type, key) pair.
 ///
 /// A `BinaryExpression` holds its operator as a real token node, so the `in` is
-/// a child and this looks for it directly. A **computed** key contributes
-/// nothing and needs to: that form is refused, so no bit it would have wanted
-/// is ever read.
+/// a child and this looks for it directly. A **computed** key may be any of the
+/// optional names of what it is asked of ([`questioned_keys`]).
 pub(super) fn presence_keys(
     snapshot: &SemanticSnapshot,
     probe: &FuncBuilder,
@@ -290,6 +293,7 @@ pub(super) fn presence_keys(
             keys.insert(key);
         }
     }
+    questioned_keys(probe, &mut keys);
     keys
 }
 
@@ -535,7 +539,7 @@ impl FuncBuilder<'_> {
         {
             let index = self.lower_expecting(lhs, &HirType::NUMBER)?;
             let array = self.lower_expression(rhs)?;
-            return self.has_index(id, array, index).map(Some);
+            return self.has_element(id, rhs, array, index).map(Some);
         }
         if self.type_of(rhs) == Some(HirType::Managed(ManagedType::Template)) {
             return Err(
@@ -548,82 +552,23 @@ impl FuncBuilder<'_> {
         Ok(None)
     }
 
-    /// `index in array`: whether the array has an element there, which is a
-    /// range and a hole question (`hir::holes::values`). An array of erased
-    /// values marks its holes, and one of numbers or booleans has none unless
-    /// the program makes one (`hir::widened_arrays` answers which). A reference's
-    /// slot cannot say whether it is one, so the question is refused there.
-    fn has_index(
+    /// `Object.hasOwn(o, "k")` as the type `ty` that `o` is held at has it: a
+    /// constant, or its presence bit.
+    pub(super) fn own_as_held(
         &mut self,
         id: NodeId,
-        array: ValueId,
-        index: ValueId,
+        table: ValueId,
+        ty: TypeId,
+        wanted: &str,
     ) -> Result<ValueId, Diagnostic> {
-        if !matches!(&self.values[array.0 as usize].ty,
-            HirType::Managed(ManagedType::Array(element))
-                if crate::hir::widened_arrays::may_hold_values(element))
-        {
-            return Err(self.unsupported(
-                id,
-                "whether an array has an index, over elements with no room for a hole",
-            ));
-        }
-        let index = self.coerce(index, &HirType::NUMBER, id)?;
-        let origin = self.origin(id);
-        Ok(self.runtime_call(
-            crate::hir::holes::values::HAS_INDEX,
-            vec![array, index],
-            HirType::Bool,
-            origin,
-        ))
-    }
-
-    /// `Object.hasOwn(o, "k")`, which a layout answers with a constant.
-    pub(super) fn decide_has_own(
-        &mut self,
-        id: NodeId,
-        argument: NodeId,
-        key: NodeId,
-    ) -> Result<ValueId, Diagnostic> {
-        let table = self.lower_expression(argument)?;
-        // A table answers this at run time, and it is the only receiver that
-        // can: a layout's names are fixed when it is laid out, and a `Record`'s
-        // are whatever was put in it. So the computed key that a struct has to
-        // refuse is ordinary here.
-        if matches!(
-            self.values[table.0 as usize].ty,
-            HirType::Managed(ManagedType::Table(_, _))
-        ) {
-            let source = key;
-            let key = self.lower_expecting(source, &HirType::Erased)?;
-            let key = property_keys::capture(self, source, key)?;
-            return property_keys::apply(self, id, table, key, property_keys::Action::Has);
-        }
-        if self.type_of(key) == Some(HirType::NUMBER)
-            && matches!(
-                self.values[table.0 as usize].ty,
-                HirType::Managed(ManagedType::Array(_))
-            )
-        {
-            let index = self.lower_expecting(key, &HirType::NUMBER)?;
-            return self.has_index(id, table, index);
-        }
-        let Some(wanted) = self.constant_member_name(key) else {
-            // A computed key is a question about a *value*, and a layout cannot
-            // answer it. Named rather than guessed.
-            return Err(self.unsupported(key, "`Object.hasOwn` with a key the program computes"));
-        };
-        self.lower_selected_public_key(key, &wanted)?;
         // An **optional** property is answered from the header, exactly as `"k"
         // in o` is. `own_names` refuses on one -- rightly, while a layout was
         // the only thing to ask -- so this asks the value first and falls
         // through to the layout for every property whose presence the type
         // settles.
-        if let HirType::Managed(ManagedType::Object(ty)) = self.values[table.0 as usize].ty
-            && self.declares(ty, &PropertyKey::Name(wanted.clone())) == Declares::Optionally
-        {
+        if self.declares(ty, &PropertyKey::Name(wanted.to_owned())) == Declares::Optionally {
             let origin = self.origin(id);
-            let bit = match self.presence_of_key(ty, &PropertyKey::Name(wanted.clone())) {
+            let bit = match self.presence_of_key(ty, &PropertyKey::Name(wanted.to_owned())) {
                 Some(crate::hir::presence::Presence::Bit(bit)) => bit,
                 Some(crate::hir::presence::Presence::TooMany { optional }) => {
                     return Err(self.unsupported(
@@ -670,12 +615,6 @@ impl FuncBuilder<'_> {
         // `Object.hasOwn(o, "someMethod")` is false in JavaScript and a layout's
         // field list is what says so.
         let origin = self.origin(id);
-        let HirType::Managed(ManagedType::Object(ty)) = self.values[table.0 as usize].ty else {
-            return Err(self.unsupported(
-                id,
-                "an `Object` static over something that is not an object here",
-            ));
-        };
         self.require_layout_property_names(id, ty)?;
         if wanted == "name" && self.hierarchy.names_an_error(ty) {
             return self.an_error_has_its_own_name(id, table, ty);
@@ -691,11 +630,8 @@ impl FuncBuilder<'_> {
             // comment above says why: a method is declared and is not an own
             // property. `own` is what separates a literal's accessor from a
             // class's, which sits on the prototype and is not one either.
-            layout
-                .fields
-                .iter()
-                .any(|field| field.name.is_name(&wanted))
-                || self.own_accessor(ty, &wanted)
+            layout.fields.iter().any(|field| field.name.is_name(wanted))
+                || self.own_accessor(ty, wanted)
         };
         Ok(self.push(OpKind::ConstBool(present), HirType::Bool, origin))
     }
@@ -1263,7 +1199,9 @@ impl FuncBuilder<'_> {
         // `#private` member can answer it. `#m in o` is the ergonomic brand
         // check; `"#m" in o` asks for a string-keyed property of that name, and
         // a `#private` member is not one. See [`Self::declares`].
-        let (key, brand) = self.membership_key(lhs)?;
+        let Some((key, brand)) = self.membership_key(lhs)? else {
+            return self.lower_in_by_a_computed_key(id, (lhs, rhs));
+        };
         let Some(ty) = self.snapshot.node_types.get(&rhs).copied() else {
             return Err(self.unsupported(rhs, "an `in` on a value with no type"));
         };
@@ -1422,18 +1360,17 @@ impl FuncBuilder<'_> {
         self.in_over_the_arms(id, rhs, &members, declaring, &origin)
     }
 
-    fn membership_key(&mut self, node: NodeId) -> Result<(String, bool), Diagnostic> {
+    /// The key the source writes, and whether it is a private name. `None` for
+    /// one only the run knows.
+    fn membership_key(&mut self, node: NodeId) -> Result<Option<(String, bool)>, Diagnostic> {
         if let Some(key) = self.private_name_key(node) {
-            return Ok((key, true));
+            return Ok(Some((key, true)));
         }
-        let key = self.literal_key(node).ok_or_else(|| {
-            self.unsupported(
-                node,
-                "an `in` whose key is not a literal the compiler can see",
-            )
-        })?;
+        let Some(key) = self.literal_key(node) else {
+            return Ok(None);
+        };
         self.lower_selected_public_key(node, &key)?;
-        Ok((key, false))
+        Ok(Some((key, false)))
     }
 
     /// `in` on a receiver with an interface arm, or `None` where every arm is
@@ -1562,6 +1499,24 @@ impl FuncBuilder<'_> {
     /// for any other value.
     fn in_by_the_tag(&mut self, id: NodeId, rhs: NodeId, key: &str) -> Result<ValueId, Diagnostic> {
         let value = self.lower_expecting(rhs, &HirType::Erased)?;
+        self.require_an_object(
+            id,
+            value,
+            &format!(
+                "Cannot use 'in' operator to search for '{key}' in a value that is not an object"
+            ),
+        )?;
+        Ok(self.push(OpKind::ConstBool(true), HirType::Bool, self.origin(id)))
+    }
+
+    /// Throw a `TypeError` where the tagged `value` is no object, function or
+    /// handle, and go on where it is one.
+    pub(super) fn require_an_object(
+        &mut self,
+        id: NodeId,
+        value: ValueId,
+        message: &str,
+    ) -> Result<(), Diagnostic> {
         let origin = self.origin(id);
         let unsigned = HirType::Int {
             bits: 32,
@@ -1616,18 +1571,12 @@ impl FuncBuilder<'_> {
             else_args: Vec::new(),
         });
         self.switch_to(no);
-        self.throw_provided_error(
-            id,
-            "TypeError",
-            &format!(
-                "Cannot use 'in' operator to search for '{key}' in a value that is not an object"
-            ),
-        )?;
+        self.throw_provided_error(id, "TypeError", message)?;
         if !self.is_terminated() {
             self.terminate(Terminator::Unreachable);
         }
         self.switch_to(yes);
-        Ok(self.push(OpKind::ConstBool(true), HirType::Bool, origin))
+        Ok(())
     }
 
     /// `"k" in o` answered by which of the receiver's arms declare `k`: a
@@ -1821,133 +1770,6 @@ impl FuncBuilder<'_> {
             TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
             _ => None,
         }
-    }
-
-    /// A method call whose receiver is already lowered.
-    ///
-    /// Split out of [`Self::lower_method_call`] so the optional-chained form can
-    /// hand it a receiver that has been narrowed inside the present arm.
-    /// `o.hasOwnProperty(k)`, answered from the layout.
-    ///
-    /// **It is `in` minus everything inherited**, which is the whole of the
-    /// difference and the reason this cannot reuse `lower_in`. `in` walks the
-    /// prototype chain -- `"valueOf" in {}` is true, and `lower_in` carries the
-    /// list of `Object.prototype`'s names for it -- and `hasOwnProperty` asks
-    /// only about the object's own storage. So a *method* answers `false`:
-    /// `class C { m() {} }` puts `m` on the prototype, and
-    /// `new C().hasOwnProperty("m")` is `false` in every engine.
-    ///
-    /// Three answers and one refusal, which is the honest split:
-    ///
-    /// ```text
-    ///   a `Field` the type declares      true
-    ///   a `Method` or an `Accessor`      false -- on the prototype, not the object
-    ///   no property of that name         false
-    ///   an optional field                refused; the answer is a presence bit
-    /// ```
-    ///
-    /// A `#private` member answers `false` through the same test `declares`
-    /// makes for `"#m" in o` and `enumerable_fields` makes for `Object.keys`: it
-    /// is not a string-keyed property, and the snapshot spells it as though it
-    /// were. `private-method-is-not-a-own-property.js` asserts exactly that and
-    /// is one of the six files this closes.
-    ///
-    /// The optional case is refused rather than guessed because the object
-    /// header records whether an optional property was written --
-    /// `has_the_slot` reads that bit for `in` -- and answering from the type
-    /// alone would be `true` for a property never assigned.
-    /// The dispatch for [`Self::lower_has_own_property`], separated so that
-    /// `lower_method_on` stays one screen of receiver arms.
-    pub(super) fn own_property_call(
-        &mut self,
-        id: NodeId,
-        receiver: ValueId,
-        held: &HirType,
-        member: NodeId,
-        arguments: &[NodeId],
-    ) -> Option<Result<ValueId, Diagnostic>> {
-        let HirType::Managed(ManagedType::Object(ty)) = held else {
-            return None;
-        };
-        (self.literal_name(member).as_deref() == Some("hasOwnProperty"))
-            .then(|| self.lower_has_own_property(id, receiver, *ty, arguments))
-    }
-
-    fn lower_has_own_property(
-        &mut self,
-        id: NodeId,
-        receiver: ValueId,
-        type_id: TypeId,
-        arguments: &[NodeId],
-    ) -> Result<ValueId, Diagnostic> {
-        let [argument] = arguments else {
-            return Err(self.unsupported(id, "`hasOwnProperty` with no argument"));
-        };
-        let Some(key) = self.literal_key(*argument) else {
-            return Err(self.unsupported(
-                *argument,
-                "`hasOwnProperty` whose key is not a literal the compiler can see",
-            ));
-        };
-        self.lower_selected_public_key(*argument, &key)?;
-        if key == "name" && self.hierarchy.names_an_error(type_id) {
-            return self.an_error_has_its_own_name(id, receiver, type_id);
-        }
-        let ty = crate::hir::generics::concrete(self.snapshot, type_id);
-        self.require_layout_property_names(id, ty)?;
-        let properties = match self.snapshot.types.get(ty.0 as usize).map(|it| &it.kind) {
-            Some(TypeKind::Object { properties }) => properties.clone(),
-            #[expect(
-                clippy::match_same_arms,
-                reason = "keep audited semantic type variants explicit"
-            )]
-            Some(TypeKind::NonPrimitive | TypeKind::UniqueSymbol) => Vec::new(),
-            _ => Vec::new(),
-        };
-        let found = properties.iter().find(|property| {
-            property.name.is_name(key.as_ref()) && !self.declared_with_a_private_name(property)
-        });
-        if let Some(property) = found
-            && property.optional
-        {
-            return Err(self.unsupported(
-                id,
-                "`hasOwnProperty` of an optional property, whose answer is a presence bit",
-            ));
-        }
-        // A field is an own property and a class's method is on the
-        // prototype. That was the whole of the answer, and it was wrong for
-        // the third case: an object *literal's* method is an own property of
-        // the object -- node answers `true` for `{ read() {} }` -- and this
-        // answered `false` for it, on every literal, since the day it was
-        // written. Measured 2026-09-22 against the binary before the stored
-        // members landed: both named and anonymous literals disagreed with
-        // node. A member the type lays out as storage is the same case with
-        // the same answer, since only a literal ever builds one.
-        //
-        // A method the type declares as a *signature* has no answer here: the
-        // value is a literal or a class instance, and only the value knows.
-        // Refused rather than guessed, because the guess was `false` and it
-        // was a wrong answer rather than a missing one.
-        let answer = match found {
-            None => false,
-            Some(property) if property.kind == MemberKind::Field => true,
-            Some(property) if self.hierarchy.stores(ty, &property.name) => true,
-            Some(property) if self.declared_in_an_object_literal(property) => true,
-            Some(property) if self.declared_in_a_class(property) => false,
-            Some(_) => {
-                return Err(self.unsupported(
-                    id,
-                    "`hasOwnProperty` of a method the type declares as a signature, whose \
-                     answer is whether the value is a literal or a class instance",
-                ));
-            }
-        };
-        // The receiver is still evaluated: `f().hasOwnProperty("x")` calls `f`,
-        // and folding the answer must not fold the call away with it.
-        let _ = receiver;
-        let origin = self.origin(id);
-        Ok(self.push(OpKind::ConstBool(answer), HirType::Bool, origin))
     }
 
     /// `(x as T).p !== undefined` over a union of objects, answered by which of

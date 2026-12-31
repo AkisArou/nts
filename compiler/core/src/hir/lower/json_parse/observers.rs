@@ -204,7 +204,9 @@ fn call_observers(
         }
         return;
     }
-    if let Some((receiver, member)) = probe.member_access(callee)
+    if let Some(call) = probe.key_call(id) {
+        add(call.receiver, false);
+    } else if let Some((receiver, member)) = probe.member_access(callee)
         && matches!(member.as_str(), "hasOwnProperty" | "propertyIsEnumerable")
     {
         add(receiver, false);

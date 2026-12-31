@@ -122,21 +122,6 @@ export function reassignedFunction(n: number): number {
 // the distinction visible. Left as a note rather than deleted, because a
 // fixture losing an entry silently is the same failure it exists to catch.
 
-// `in` whose key is not a literal.
-//
-// The set of types declaring a property is computed from the name, so without
-// the name there is no set. Answering it would need the property table in the
-// descriptor that this design exists to avoid.
-interface Named {
-  a: number;
-}
-
-export function inWithAComputedKey(n: number): number {
-  const key = n > 0 ? "a" : "b";
-  const o: Named = { a: 1 };
-  return key in o ? 1 : 0;
-}
-
 // A `void` expression, which discards its operand and evaluates to
 // `undefined`.
 //

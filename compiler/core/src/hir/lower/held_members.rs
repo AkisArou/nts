@@ -145,6 +145,18 @@ impl HeldMembers {
             .collect()
     }
 
+    /// The object types of the program, in order.
+    pub(super) fn objects(&self) -> &[TypeId] {
+        &self.objects
+    }
+
+    /// Whether an object type of the program has a member of this name.
+    pub(super) fn some_has(&self, ty: TypeId, name: &str) -> bool {
+        self.with
+            .get(&PropertyKey::Name(name.to_owned()))
+            .is_some_and(|with| with.binary_search(&ty).is_ok())
+    }
+
     /// Whether a copy or a parse, which may have left a member behind, may be
     /// held as `face`.
     pub(super) fn may_lack_some(&self, snapshot: &SemanticSnapshot, face: TypeId) -> bool {

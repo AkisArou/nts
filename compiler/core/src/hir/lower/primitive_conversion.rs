@@ -130,13 +130,11 @@ fn conversion_accepts_symbol(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
                 )
             )
         }),
+        Some(syntax::CALL_EXPRESSION) if probe.key_call(at).is_some() => true,
         Some(syntax::CALL_EXPRESSION) => probe.invocation(at).is_some_and(|site| {
             probe
                 .builtin_global_reference(site.callee)
                 .is_some_and(|global| global.name == "String")
-                || probe
-                    .builtin_global_member(site.callee)
-                    .is_some_and(|(global, member)| global.name == "Object" && member == "hasOwn")
                 || probe
                     .member_access(site.callee)
                     .is_some_and(|(_, member)| member == "hasOwnProperty")
@@ -146,6 +144,9 @@ fn conversion_accepts_symbol(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
 }
 
 fn conversion_call_inputs(probe: &FuncBuilder<'_>, at: NodeId, callee: NodeId) -> Vec<NodeId> {
+    if let Some(call) = probe.key_call(at) {
+        return vec![call.key];
+    }
     if let Some(global) = probe.builtin_global_reference(callee)
         && matches!(
             global.name.as_str(),
@@ -181,7 +182,6 @@ fn conversion_call_inputs(probe: &FuncBuilder<'_>, at: NodeId, callee: NodeId) -
                 return probe.arguments_of(at);
             }
             ("Symbol", "for") => return probe.arguments_of(at),
-            ("Object", "hasOwn") => return probe.arguments_of(at).into_iter().skip(1).collect(),
             _ => {}
         }
     }

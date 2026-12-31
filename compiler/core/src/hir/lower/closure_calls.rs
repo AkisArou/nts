@@ -71,6 +71,10 @@ impl FuncBuilder<'_> {
     /// from `f` ended the program where node catches it -- a declared `f`, a
     /// `function` expression, and the same through a bound function's body.
     pub(super) fn through_call_or_apply(&self, call: NodeId) -> Option<NodeId> {
+        // `Object.prototype.hasOwnProperty.call(o, k)` calls no function value.
+        if self.key_call(call).is_some_and(|call| call.borrowed) {
+            return None;
+        }
         let member = self.call_site(call)?.member(self)?;
         let (function, name) = self.member_access(member.access)?;
         let ty = *self.snapshot.node_types.get(&function)?;

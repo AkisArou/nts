@@ -218,6 +218,9 @@ impl FuncBuilder<'_> {
                 access::require(self, callee, &guard, &key, false)?;
             }
         }
+        if let Some(answer) = self.own_key_method(id, receiver, receiver_node) {
+            return answer;
+        }
         // A method a binding declares on a C handle -- a boxed record's box
         // among them: the C function itself, or one of the program's own
         // functions that `@ntsCall` names.
@@ -395,9 +398,6 @@ impl FuncBuilder<'_> {
         // After the capability, which is a promise too and answers `resolve`.
         if let Some(reacted) = self.promise_reaction(id, receiver, &held) {
             return reacted;
-        }
-        if let Some(own) = self.own_property_call(id, receiver, &held, member, arguments) {
-            return own;
         }
         // A union of classes, erased: a test per arm and that arm's call. Before
         // the refusal below, and only for an erased receiver -- everything else

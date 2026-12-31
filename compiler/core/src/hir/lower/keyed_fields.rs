@@ -22,7 +22,6 @@ use nts_semantic_schema::{JsText, LiteralValue};
 
 use super::absence::parts_within;
 use super::assertions::{PayloadUse, read_payload};
-use super::held_members::HeldMembers;
 use super::property_keys::OBJECT_PROTOTYPE_MEMBERS;
 use super::representations::{Representation, representation_within, union_representation};
 use super::{
@@ -33,7 +32,7 @@ use super::{
 use crate::hir::key_names::KeyNames;
 use crate::hir::tags;
 
-const POSITION: HirType = HirType::Int {
+pub(super) const POSITION: HirType = HirType::Int {
     bits: 32,
     signed: true,
 };
@@ -533,11 +532,11 @@ impl FuncBuilder<'_> {
         Ok(position)
     }
 
-    fn position_constant(&mut self, at: NodeId, value: i128) -> ValueId {
+    pub(super) fn position_constant(&mut self, at: NodeId, value: i128) -> ValueId {
         self.push(OpKind::ConstInt(value), POSITION, self.origin(at))
     }
 
-    fn compare_position(
+    pub(super) fn compare_position(
         &mut self,
         at: NodeId,
         op: BinOp,
@@ -616,9 +615,8 @@ impl FuncBuilder<'_> {
             return None;
         }
         let snapshot = self.snapshot;
-        let members = self
-            .held_members
-            .get_or_init(|| HeldMembers::collect(&FuncBuilder::probe(snapshot)));
+        let held = self.held_members();
+        let members = held.get()?;
         if members.may_lack_some(snapshot, access.face) {
             return None;
         }

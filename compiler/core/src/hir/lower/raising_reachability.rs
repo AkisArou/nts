@@ -315,6 +315,7 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
         || probe.view_method_can_raise(at)
         || an_operator_that_can_raise(probe, at)
         || super::primitive_conversion::conversion_can_raise(probe, at)
+        || probe.key_question_can_raise(at)
         || super::string_lengths::an_operator_can_exceed_length(probe, at)
         || super::string_lengths::a_call_can_exceed_length(probe, at)
         || probe.iterators.close_can_raise(at)

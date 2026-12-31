@@ -270,21 +270,23 @@ fn in_on_an_optional_property_reads_a_presence_bit() {
     );
 }
 
-/// An `in` whose key the program computes is refused, and separately.
+/// A key only the run knows is looked up among the object's names, and a key the
+/// source writes is not.
 #[test]
-fn in_with_a_computed_key_is_refused() {
-    let lowered = lowered("unsupported");
-    let reasons: Vec<&str> = lowered
-        .diagnostics
-        .iter()
-        .map(|diagnostic| diagnostic.message.as_str())
-        .collect();
-    assert!(
-        reasons
+fn only_a_computed_key_is_looked_up() {
+    let questions = |program: &str, name: &str| {
+        let lowered = lowered(program);
+        func(&lowered, name)
+            .blocks
             .iter()
-            .any(|reason| reason.contains("an `in` whose key is not a literal")),
-        "a computed key is refused: {reasons:?}",
-    );
+            .flat_map(|block| &block.ops)
+            .map(|op| &op.kind)
+            .filter(|kind| matches!(kind, OpKind::KeyIndex { .. }))
+            .count()
+    };
+    let program = "a-key-asked-of-an-object-at-run-time";
+    assert!(questions(program, "literal") > 0);
+    assert_eq!(questions(&format!("{program}-control"), "written"), 0);
 }
 
 /// `"k" in value` where the value is `object` and nothing narrower.

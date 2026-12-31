@@ -1,0 +1,249 @@
+//! The calls that ask whether an object has a key, in every spelling, and the
+//! optional properties whose presence the ones with a computed key read.
+//!
+//! `Object.hasOwn(o, k)`, `Object.prototype.hasOwnProperty.call(o, k)` and
+//! `o.hasOwnProperty(k)` are one question, and `propertyIsEnumerable` is the
+//! same one but for the keys no loop lists. What scans a program for the
+//! question and what lowers it both read [`FuncBuilder::key_call`], so a
+//! spelling is known to all of them or to none.
+
+use rustc_hash::FxHashSet;
+
+use super::held_members::HeldMembers;
+use super::{FuncBuilder, NodeId, SemanticSnapshot, TypeId, TypeKind, syntax};
+use crate::hir::presence::BITS;
+
+/// What is asked of a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Question {
+    /// `Object.hasOwn`, `hasOwnProperty`: a property of the object itself.
+    Own,
+    /// `propertyIsEnumerable`: one of those a loop lists.
+    Enumerable,
+    /// `in`: a property of the object or of what it inherits from.
+    Member,
+}
+
+/// A call that asks [`Question::Own`] or [`Question::Enumerable`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OwnKeyCall {
+    pub(super) receiver: NodeId,
+    pub(super) key: NodeId,
+    pub(super) question: Question,
+    /// `f.call(o, k)`: the receiver is an argument, and may be anything.
+    pub(super) borrowed: bool,
+}
+
+/// The question a method of `Object.prototype` asks.
+fn asked_by(method: &str) -> Option<Question> {
+    match method {
+        "hasOwnProperty" => Some(Question::Own),
+        "propertyIsEnumerable" => Some(Question::Enumerable),
+        _ => None,
+    }
+}
+
+impl FuncBuilder<'_> {
+    pub(super) fn key_call(&self, id: NodeId) -> Option<OwnKeyCall> {
+        let site = self.call_site(id)?;
+        let arguments = site.arguments(self);
+        if arguments
+            .iter()
+            .any(|argument| self.kind_of(*argument) == Some(syntax::SPREAD_ELEMENT))
+        {
+            return None;
+        }
+        let callee = self.through_parentheses(site.callee);
+        if let [receiver, key] = *arguments.as_slice() {
+            if self
+                .builtin_global_member(callee)
+                .is_some_and(|(global, member)| global.name == "Object" && member == "hasOwn")
+            {
+                return Some(OwnKeyCall {
+                    receiver,
+                    key,
+                    question: Question::Own,
+                    borrowed: false,
+                });
+            }
+            let (method, call) = self.member_access(callee)?;
+            let (holder, method) = self.member_access(self.through_parentheses(method))?;
+            return (call == "call" && self.has_the_first_prototype(holder))
+                .then(|| asked_by(&method))
+                .flatten()
+                .map(|question| OwnKeyCall {
+                    receiver,
+                    key,
+                    question,
+                    borrowed: true,
+                });
+        }
+        let [key] = *arguments.as_slice() else {
+            return None;
+        };
+        let (receiver, method) = self.member_access(callee)?;
+        let question = asked_by(&method)?;
+        // A method of that name that the program declares is called.
+        let declared = self
+            .snapshot
+            .call_targets
+            .get(&id)
+            .is_some_and(|target| target.callee.is_some());
+        (!declared).then_some(OwnKeyCall {
+            receiver,
+            key,
+            question,
+            borrowed: false,
+        })
+    }
+
+    /// Whether `Object.prototype`'s methods are read off `holder` whatever the
+    /// program does: `Object.prototype`, `Object` and `{}`.
+    fn has_the_first_prototype(&self, holder: NodeId) -> bool {
+        let holder = self.through_parentheses(holder);
+        if self.kind_of(holder) == Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+            return self.children(holder).is_empty();
+        }
+        self.builtin_global_reference(holder)
+            .is_some_and(|global| global.name == "Object")
+            || self
+                .builtin_global_member(holder)
+                .is_some_and(|(global, member)| global.name == "Object" && member == "prototype")
+    }
+
+    /// Whether only the run knows the key `node` is.
+    pub(super) fn key_is_computed(&self, node: NodeId) -> bool {
+        self.private_name_key(node).is_none() && self.checked_expression_key(node).is_none()
+    }
+
+    /// The receiver and the key of a question at `id`, `in` among them.
+    fn key_question(&self, id: NodeId) -> Option<(NodeId, NodeId)> {
+        if self.kind_of(id) == Some(syntax::BINARY_EXPRESSION) {
+            let [key, operator, object] = *self.children(id).as_slice() else {
+                return None;
+            };
+            return (self.kind_of(operator) == Some(syntax::IN_KEYWORD)).then_some((object, key));
+        }
+        self.key_call(id).map(|call| (call.receiver, call.key))
+    }
+
+    /// Whether a question at `at` may throw because what it asks is no object:
+    /// a receiver whose type the run settles.
+    pub(super) fn key_question_can_raise(&self, at: NodeId) -> bool {
+        self.key_question(at).is_some_and(|(receiver, key)| {
+            let nullable = self.key_call(at).is_some_and(|call| call.borrowed)
+                && self
+                    .absences_of(receiver)
+                    .is_none_or(|absent| !absent.is_empty());
+            (self.key_is_computed(key) || nullable)
+                && (nullable || self.type_of(receiver) == Some(super::HirType::Erased))
+        })
+    }
+}
+
+/// Add to `keys` every name a question of the program asks for, but for those
+/// an `in` or an `Object.hasOwn` writes out, which are there already: the ones
+/// other spellings write, and for a computed key every optional property of
+/// what it may be asked of. Each one's presence is then recorded as it is
+/// written ([`crate::hir::presence`]).
+///
+/// An object header has room for [`BITS`] of them. A type a computed key alone
+/// would fill past that keeps the names it had, and asking it for one of the
+/// others stops by name.
+pub(super) fn questioned_keys(probe: &FuncBuilder, keys: &mut FxHashSet<String>) {
+    let snapshot = probe.snapshot;
+    let mut asked: Vec<NodeId> = Vec::new();
+    for id in (0..snapshot.nodes.len()).filter_map(|at| u32::try_from(at).ok().map(NodeId)) {
+        let Some((receiver, key)) = probe.key_question(id) else {
+            continue;
+        };
+        if probe.key_is_computed(key) {
+            asked.push(receiver);
+        } else if let Some(super::PropertyKey::Name(name)) = probe.checked_expression_key(key) {
+            keys.insert(name);
+        }
+    }
+    if asked.is_empty() {
+        return;
+    }
+    let held = HeldMembers::collect(probe);
+    let mut reached: FxHashSet<TypeId> = FxHashSet::default();
+    for receiver in asked {
+        match snapshot
+            .node_types
+            .get(&receiver)
+            .and_then(|ty| settled_objects(snapshot, *ty))
+        {
+            Some(faces) => {
+                reached.extend(faces.iter().flat_map(|face| held.held_as(snapshot, *face)));
+            }
+            None => reached.extend(held.objects()),
+        }
+    }
+    let mut computed: FxHashSet<String> = reached
+        .iter()
+        .flat_map(|ty| optional_names(snapshot, *ty))
+        .map(str::to_owned)
+        .collect();
+    let mut crowded: FxHashSet<String> = FxHashSet::default();
+    for ty in held.objects() {
+        let Some(TypeKind::Object { properties }) =
+            snapshot.types.get(ty.0 as usize).map(|record| &record.kind)
+        else {
+            continue;
+        };
+        let kept = || {
+            properties
+                .iter()
+                .filter_map(|property| property.name.public_name())
+                .filter(|name| keys.contains(*name) || computed.contains(*name))
+        };
+        if kept().count() > BITS as usize {
+            crowded.extend(kept().map(str::to_owned));
+        }
+    }
+    computed.retain(|name| !crowded.contains(name));
+    keys.extend(computed);
+}
+
+fn optional_names(snapshot: &SemanticSnapshot, ty: TypeId) -> impl Iterator<Item = &str> {
+    let properties = match snapshot.types.get(ty.0 as usize).map(|record| &record.kind) {
+        Some(TypeKind::Object { properties }) => properties.as_slice(),
+        _ => &[],
+    };
+    properties
+        .iter()
+        .filter(|property| property.optional)
+        .filter_map(|property| property.name.public_name())
+}
+
+/// The object types a value of type `ty` is one of, where its type says: `None`
+/// for `any`, `object`, a type parameter and what else any object may be.
+pub(super) fn settled_objects(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<Vec<TypeId>> {
+    let mut objects = Vec::new();
+    let mut pending = vec![ty];
+    while let Some(at) = pending.pop() {
+        match &snapshot.types.get(at.0 as usize)?.kind {
+            TypeKind::Object { properties } if properties.is_empty() => return None,
+            TypeKind::Object { .. } => objects.push(at),
+            TypeKind::Union(members) => pending.extend(members.iter().rev()),
+            TypeKind::TypeParameter {
+                constraint: Some(constraint),
+                is_this: true,
+                ..
+            } => pending.push(*constraint),
+            TypeKind::Undefined
+            | TypeKind::Null
+            | TypeKind::Boolean
+            | TypeKind::Number
+            | TypeKind::String
+            | TypeKind::BigInt
+            | TypeKind::Symbol
+            | TypeKind::UniqueSymbol
+            | TypeKind::Literal(_)
+            | TypeKind::Array(_) => {}
+            _ => return None,
+        }
+    }
+    Some(objects)
+}

@@ -207,6 +207,26 @@ pub(super) fn apply(
     if !string_record(builder, table) || already_string(builder, key) {
         return Ok(operate(builder, at, table, key, action));
     }
+    by_property_key(
+        builder,
+        at,
+        key,
+        action.result(),
+        |builder, key| Ok(operate(builder, at, table, key, action)),
+        |builder| Ok(symbol_result(builder, at, action)),
+    )
+}
+
+/// What a tagged key is once it is a property key: `on_string` answers for a
+/// string, still tagged, and `on_symbol` for a symbol, or stops.
+pub(super) fn by_property_key<'a>(
+    builder: &mut FuncBuilder<'a>,
+    at: NodeId,
+    key: ValueId,
+    result: HirType,
+    on_string: impl FnOnce(&mut FuncBuilder<'a>, ValueId) -> Result<ValueId, Diagnostic>,
+    on_symbol: impl FnOnce(&mut FuncBuilder<'a>) -> Result<Option<ValueId>, Diagnostic>,
+) -> Result<ValueId, Diagnostic> {
     let origin = builder.origin(at);
     let tag = builder.push(OpKind::TagOf { value: key }, I32, origin.clone());
     let string = builder.new_block();
@@ -278,15 +298,15 @@ pub(super) fn apply(
     });
 
     let merge = builder.new_block();
-    let result = builder.push_block_param(merge, action.result(), origin);
+    let result = builder.push_block_param(merge, result, origin);
     builder.switch_to(string);
-    let found = operate(builder, at, table, string_key, action);
+    let found = on_string(builder, string_key)?;
     builder.terminate(Terminator::Jump {
         target: merge,
         args: vec![found],
     });
     builder.switch_to(symbol);
-    if let Some(missing) = symbol_result(builder, at, action) {
+    if let Some(missing) = on_symbol(builder)? {
         builder.terminate(Terminator::Jump {
             target: merge,
             args: vec![missing],
