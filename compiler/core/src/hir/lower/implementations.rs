@@ -31,6 +31,10 @@ pub(super) struct LoweringSnapshot<'a> {
     /// What each body with an unwritten generic result returns, read once
     /// however many calls ask (`generic_results`).
     pub(super) returned: std::cell::RefCell<FxHashMap<NodeId, super::generic_results::Returned>>,
+    /// Every `x && y` whose `x` is typed by a type parameter, and every
+    /// expression one of them reaches (`kept_falsy`).
+    pub(super) generic_ands: std::cell::OnceCell<FxHashSet<NodeId>>,
+    pub(super) unresolved_falsy: std::cell::OnceCell<FxHashSet<NodeId>>,
     /// The longest string the program may build (`Options::string_limit`).
     pub(super) string_limit: crate::hir::string_limit::StringLimit,
     /// The files the project names as its product, by `SourceFile::uri`; none
@@ -60,6 +64,8 @@ impl<'a> LoweringSnapshot<'a> {
             written: OnceLock::new(),
             dictionary_members: OnceLock::new(),
             returned: std::cell::RefCell::default(),
+            generic_ands: std::cell::OnceCell::new(),
+            unresolved_falsy: std::cell::OnceCell::new(),
             string_limit: crate::hir::string_limit::StringLimit::default(),
             entry_files: Vec::new(),
             unreached: FxHashSet::default(),

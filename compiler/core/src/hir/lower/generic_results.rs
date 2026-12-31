@@ -13,11 +13,15 @@
 //! checker claims too much of, and each consumer takes it as it takes those
 //! ([`claimed_reads`](super::claimed_reads)): one with room for the absence
 //! has it, arithmetic converts it, and any other stops by name.
+//!
+//! What `x && y` keeps of a falsy `x: T` is the other thing the checker leaves
+//! out. [`kept_falsy`](super::kept_falsy) finds it and follows it; it is
+//! answered here, so that no consumer asks which of the two it reads.
 
 use super::representations::{Representation, representation_within};
 use super::{
     Diagnostic, FuncBuilder, HirType, NodeId, TypeId, TypeKind, ValueId, absence, assertions,
-    claimed_reads, names_a_body, provided, syntax,
+    claimed_reads, kept_falsy::Flow, names_a_body, provided, syntax,
 };
 use crate::hir::generics::{Sources, Substitution};
 
@@ -29,6 +33,8 @@ pub(super) struct Answer {
     pub(super) stored: HirType,
     pub(super) null: bool,
     pub(super) undefined: bool,
+    /// What of it an `x && y` kept of a falsy `x` ([`kept_falsy`]).
+    pub(super) kept: Option<Flow>,
 }
 
 /// The types a body's `return`s give, and whether it can end without one.
@@ -126,23 +132,45 @@ impl FuncBuilder<'_> {
             .then_some(HirType::Erased)
     }
 
-    /// What the call at `node`, or the name bound to one, hands back where the
-    /// copy it reaches may answer an absence the checker's type leaves out.
+    /// What the expression at `node` answers where this copy, or the copy a
+    /// call reaches, may give a value the checker's type leaves out: a call, a
+    /// name that holds one, and an operator that passes a falsy operand on.
     pub(super) fn copy_answer(&self, node: NodeId) -> Option<Answer> {
         let node = self.through_parentheses(node);
         match self.kind_of(node)? {
-            syntax::CALL_EXPRESSION => {}
+            syntax::CALL_EXPRESSION => match (self.call_answer(node), self.kept_result(node)) {
+                (Some(called), Some(kept)) => Some(Answer {
+                    stored: if called.stored == HirType::Erased {
+                        HirType::Erased
+                    } else {
+                        kept.stored
+                    },
+                    null: called.null || kept.null,
+                    undefined: called.undefined || kept.undefined,
+                    kept: kept.kept,
+                }),
+                (called, kept) => called.or(kept),
+            },
+            syntax::BINARY_EXPRESSION | syntax::CONDITIONAL_EXPRESSION => self.kept_operator(node),
             syntax::IDENTIFIER => {
+                if let Some(kept) = self.kept_name(node) {
+                    return Some(kept);
+                }
                 let symbol = self.node(node).symbol?;
                 let [declaration] = self.snapshot.symbols.get(symbol.0 as usize)?.declarations[..]
                 else {
                     return None;
                 };
                 let answer = self.copy_answer(self.called_initializer(declaration)?)?;
-                return self.has_its_own_storage(declaration).then_some(answer);
+                self.has_its_own_storage(declaration).then_some(answer)
             }
-            _ => return None,
+            _ => None,
         }
+    }
+
+    /// What the call at `node` hands back where its copy's declared result has
+    /// an absence the checker's type for the call leaves out.
+    fn call_answer(&self, node: NodeId) -> Option<Answer> {
         let checked = *self.snapshot.node_types.get(&node)?;
         let (declaration, substitution, sources) = self.copy_called_at(node)?;
         let result = self.declared_result_type(declaration)?;
@@ -183,6 +211,7 @@ impl FuncBuilder<'_> {
             stored,
             null: given.null,
             undefined: given.undefined,
+            kept: None,
         })
     }
 
@@ -197,6 +226,9 @@ impl FuncBuilder<'_> {
     /// What a function's own name holds what a copy answered as, which every
     /// later write of it takes too: a join of the two has one representation.
     pub(super) fn answer_storage(&self, symbol: u32) -> Option<HirType> {
+        if self.holds_a_kept_tag(symbol) {
+            return Some(HirType::Erased);
+        }
         let record = self.snapshot.symbols.get(symbol as usize)?;
         let [declaration] = record.declarations[..] else {
             return None;
@@ -239,9 +271,13 @@ impl FuncBuilder<'_> {
         }
     }
 
-    /// Whether the call at `id` fills a binding [`Self::answer_initializer`]
-    /// types by it, whose own readers take the absence.
+    /// Whether the value at `id` fills a binding [`Self::answer_initializer`]
+    /// types by it, or goes on to one that holds its tag: the readers of either
+    /// take the absence.
     pub(super) fn fills_an_answer(&self, id: NodeId) -> bool {
+        if self.passes_its_tag_on(id) {
+            return true;
+        }
         let mut at = id;
         while let Some(parent) = self.syntactic_parent(at) {
             if self.kind_of(parent) != Some(syntax::PARENTHESIZED_EXPRESSION) {
@@ -281,7 +317,7 @@ impl FuncBuilder<'_> {
 
     /// The instance of the generic class declaring `method` that the call's
     /// receiver is, itself or through its bases.
-    fn class_instance_called_on(
+    pub(super) fn class_instance_called_on(
         &self,
         call: NodeId,
         method: NodeId,
@@ -308,13 +344,13 @@ impl FuncBuilder<'_> {
         None
     }
 
-    /// The representation the call at `id` has: the copy's own, where the
-    /// checker's leaves out an absence.
+    /// The representation the expression at `id` has: the copy's own, where the
+    /// checker's leaves out a value it may be.
     pub(super) fn answered_type(&self, id: NodeId) -> Option<HirType> {
         self.copy_answer(id).map(|answer| answer.stored)
     }
 
-    /// The value the call at `id` answered, as its consumer takes it.
+    /// The value the expression at `id` answered, as its consumer takes it.
     pub(super) fn take_answer(
         &mut self,
         id: NodeId,
@@ -344,7 +380,7 @@ impl FuncBuilder<'_> {
 
     /// Whether the consumer of `id` reads a member or an element of it, or
     /// walks it, with no `?.` to ask first.
-    fn reads_through(&self, id: NodeId) -> bool {
+    pub(super) fn reads_through(&self, id: NodeId) -> bool {
         let mut at = id;
         while let Some(parent) = self.syntactic_parent(at) {
             match self.kind_of(parent) {

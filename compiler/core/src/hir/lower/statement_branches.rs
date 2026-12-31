@@ -74,6 +74,9 @@ pub(super) enum Branch {
         super::indexed_reads::IndexUse,
     ),
     Value(ValueId),
+    /// The operand at a node, evaluated before the branch and kept by this arm:
+    /// the node says which absence its null pointer is.
+    Kept(NodeId, ValueId),
     /// A supplied parameter payload, read only in the arm whose undefined
     /// test established that its default is not needed.
     Unerased(ValueId, HirType),

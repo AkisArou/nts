@@ -73,7 +73,9 @@ impl FuncBuilder<'_> {
         // A variant reads a re-typed capture at the copy's type: the same
         // answer the copy's own parameter has, which is what makes the field
         // agree with the value the copy stores in it.
-        if let Some(ty) = info.retyped_captures.get(&capture.symbol) {
+        if let Some(ty) = info.retyped_captures.get(&capture.symbol)
+            && !self.holds_a_kept_tag(capture.symbol)
+        {
             return Ok(ty.clone());
         }
         if capture.settles.is_some() {
@@ -119,7 +121,9 @@ impl FuncBuilder<'_> {
     /// a storage there is no type the cell could be. Anything else is the
     /// mention's type, which a declared name's every mention shares.
     pub(super) fn cell_holds(&self, symbol: u32, at: NodeId) -> Option<HirType> {
-        if super::claimed_reads::names_a_claim(self, nts_semantic_schema::SymbolId(symbol)) {
+        if self.holds_a_kept_tag(symbol)
+            || super::claimed_reads::names_a_claim(self, nts_semantic_schema::SymbolId(symbol))
+        {
             return Some(HirType::Erased);
         }
         // Use the declaration in both builders, so narrowing a reference in
@@ -1167,7 +1171,8 @@ impl FuncBuilder<'_> {
         let held = self.captured_as(info, capture)?;
         if have == HirType::Erased
             && held == HirType::Erased
-            && self.view_binding_storage(capture.symbol).is_some()
+            && (self.view_binding_storage(capture.symbol).is_some()
+                || self.holds_a_kept_tag(capture.symbol))
         {
             return Ok((value, held));
         }

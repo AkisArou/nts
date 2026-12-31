@@ -7185,3 +7185,15 @@ the type of the body's one `return`, and a tagged value where several `return`s
 differ.
 
 See [Types](../../language/types.md#decisions).
+
+### Falsy operands of a type parameter (12-31)
+
+For #1945. The checker knows no falsy part of a type parameter, so it types
+`x && y` with `x: T` as `y` alone. #1934 answered the direct uses by looking
+back at the operator; a `let`, a result and a parameter lost the value. The
+operator's own operands now decide what it answers in each copy, once, and a
+fixed point over the program gives each name, parameter and result the answer
+of what is put in it. No consumer looks at the operator. A program without such
+an `&&` skips the walk.
+
+See [Types](../../language/types.md#decisions).

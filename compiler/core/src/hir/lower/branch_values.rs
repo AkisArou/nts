@@ -759,7 +759,23 @@ impl FuncBuilder<'_> {
         else_branch: Branch,
     ) -> Result<ValueId, Diagnostic> {
         let ty = self.branch_value_type(id)?;
-        self.lower_branching_value_at(id, ty, condition, then_branch, else_branch)
+        let value = self.lower_branching_value_at(id, ty, condition, then_branch, else_branch)?;
+        self.take_answer(id, value)
+    }
+
+    /// The value of the one arm of the operator at `id` that runs, as the
+    /// whole of it is held.
+    fn the_only_arm(
+        &mut self,
+        id: NodeId,
+        arm: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let Some(stored) = self.answered_type(id) else {
+            return Ok(value);
+        };
+        let value = self.coerce_from(value, &stored, id, arm)?;
+        self.take_answer(id, value)
     }
 
     fn branch_value_type(&mut self, id: NodeId) -> Result<HirType, Diagnostic> {
@@ -769,6 +785,7 @@ impl FuncBuilder<'_> {
         // such a merge can carry.
         let ty = match self.snapshot.node_types.get(&id).copied() {
             Some(ty) if self.holds_only_absences(ty) => HirType::Erased,
+            _ if let Some(stored) = self.answered_type(id) => stored,
             _ => self
                 .type_of(id)
                 .ok_or_else(|| self.unrepresentable(id, "a conditional"))?,
@@ -867,7 +884,7 @@ impl FuncBuilder<'_> {
         // chain is `T | null | undefined` -- both absences at once, and so no
         // answer about which a null pointer means. See `coerce_from`.
         let arm_node = |branch: &Branch| match branch {
-            Branch::Expression(at) | Branch::Assigned(at, _) => Some(*at),
+            Branch::Expression(at) | Branch::Assigned(at, _) | Branch::Kept(at, _) => Some(*at),
             _ => None,
         };
         let (then_node, else_node) = (arm_node(&then_branch), arm_node(&else_branch));
@@ -1027,7 +1044,7 @@ impl FuncBuilder<'_> {
             Branch::Expression(node) => self.lower_expression(node),
             Branch::Truth(node) => self.lower_truth(node, node),
             Branch::Indexed(read, use_of_read) => self.observe_present_index(id, read, use_of_read),
-            Branch::Value(value) => Ok(value),
+            Branch::Value(value) | Branch::Kept(_, value) => Ok(value),
             Branch::ParameterDefault {
                 call,
                 default,
@@ -1203,7 +1220,9 @@ impl FuncBuilder<'_> {
 
     fn lower_decided_arm(&mut self, choice: NodeId, arm: NodeId) -> Result<ValueId, Diagnostic> {
         let value = self.lower_expression(arm)?;
-        if self.choice_needs_both_absences(choice) {
+        if self.answered_type(choice).is_some() {
+            self.the_only_arm(choice, arm, value)
+        } else if self.choice_needs_both_absences(choice) {
             // The chosen arm, not the whole choice, knows what its pointer means.
             self.coerce_from(value, &HirType::Erased, choice, arm)
         } else {
@@ -1211,12 +1230,19 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// Whether the arms of `choice` can each bring an absence of its own, which
+    /// two null pointers of one representation would not tell apart: `c ? a :
+    /// b`, and `a && b`, which is `a` where that is null.
     fn choice_needs_both_absences(&self, choice: NodeId) -> bool {
-        self.kind_of(choice) == Some(syntax::CONDITIONAL_EXPRESSION)
-            && self.snapshot.node_types.get(&choice).is_some_and(|&ty| {
-                let parts = self.parts_of(ty);
-                parts.null && parts.undefined && self.represent(ty) == Some(HirType::Erased)
-            })
+        let keeps_absences = self.kind_of(choice) == Some(syntax::CONDITIONAL_EXPRESSION)
+            || matches!(self.children(choice)[..], [_, operator, _]
+                if self.kind_of(operator) == Some(syntax::AMPERSAND_AMPERSAND_TOKEN));
+        self.answered_type(choice) == Some(HirType::Erased)
+            || keeps_absences
+                && self.snapshot.node_types.get(&choice).is_some_and(|&ty| {
+                    let parts = self.parts_of(ty);
+                    parts.null && parts.undefined && self.represent(ty) == Some(HirType::Erased)
+                })
     }
 
     /// `a ?? b` -- `a` unless `a` is absent.
@@ -1249,14 +1275,18 @@ impl FuncBuilder<'_> {
             // never evaluated -- which is what the specification says happens,
             // rather than an optimization of it. TypeScript permits the shape
             // and reports it as unnecessary.
+            if self.answered_type(id).is_some() {
+                return self.the_only_arm(id, left, first);
+            }
             return self.narrowed(id, first);
         };
-        self.lower_branching_value(
-            id,
-            absent,
-            Branch::Expression(right),
-            Branch::Present(first),
-        )
+        // A present value of another kind than its type's goes on as it is.
+        let present = if self.answered_type(id) == Some(HirType::Erased) {
+            Branch::Kept(left, first)
+        } else {
+            Branch::Present(first)
+        };
+        self.lower_branching_value(id, absent, Branch::Expression(right), present)
     }
 
     /// `a && b` and `a || b`, which do not evaluate `b` unless they have to.
@@ -1315,10 +1345,11 @@ impl FuncBuilder<'_> {
             // `false && b` is `false` and `true || b` is `true`: the answer is
             // the operand already lowered.
             if short_circuits {
-                return Ok(first);
+                return self.the_only_arm(id, left, first);
             }
             // `true && b` is `b`, and `false || b` is `b`, whatever `b`'s type.
-            return self.lower_expression(right);
+            let second = self.lower_expression(right)?;
+            return self.the_only_arm(id, right, second);
         }
         let condition = self.truthy(id, first);
         // `a && b` is `b` when `a` is truthy and `a` otherwise; `a || b` is the
@@ -1333,7 +1364,7 @@ impl FuncBuilder<'_> {
             } else {
                 first
             };
-            (Branch::Expression(right), Branch::Value(first))
+            (Branch::Expression(right), Branch::Kept(left, first))
         } else {
             (Branch::Present(first), Branch::Expression(right))
         };

@@ -74,6 +74,17 @@ pub(super) fn narrowed(
         return Ok(read);
     }
     let Some(null_is) = use_.null_reads_as(tag) else {
+        // A pointer has room for the one absence `&&` kept, which is what its
+        // reader would find there. It has none for a value of another kind,
+        // and cannot say which of two absences it is.
+        if let Some(want) = builder.type_of(at).filter(HirType::is_managed)
+            && answer
+                .is_some_and(|answer| answer.kept.is_some() && !(answer.null && answer.undefined))
+            && !builder.reads_through(at)
+        {
+            stop_unless_carried(builder, at, read, (&[tag], None, &want), what);
+            return builder.narrowed(at, read);
+        }
         let held = tag_of(builder, at, read);
         let other = compare(builder, at, held, BinOp::Ne, tag);
         super::assertions::decline_when(builder, at, other, what);

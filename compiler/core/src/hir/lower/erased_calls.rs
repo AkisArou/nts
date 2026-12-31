@@ -437,6 +437,10 @@ pub(super) fn produced(
     if kind == syntax::PARENTHESIZED_EXPRESSION {
         return produced(probe, *probe.children(argument).first()?, copied, depth + 1);
     }
+    // Nor does one that may be a falsy value of a type parameter.
+    if probe.snapshot.may_keep_a_parameter(argument) {
+        return None;
+    }
     let represented = probe.type_of(argument)?;
     // **A producer that can be absent proves nothing.** `Point | null` and
     // `string | null` are one pointer each, the same representation as the

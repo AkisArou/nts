@@ -314,15 +314,7 @@ impl FuncBuilder<'_> {
         let Some(&ty) = self.snapshot.node_types.get(&id) else {
             return Absent::Impossible;
         };
-        let absent = self.absence_of_type(ty, have, undefined_is_the_other_arm);
-        if absent != Absent::Impossible || !crate::hir::tags::payload_is_a_reference(have) {
-            return absent;
-        }
-        match self.kept_absence(id) {
-            Some(crate::hir::tags::NULL) => Absent::Null,
-            Some(_) => Absent::Undefined,
-            None => absent,
-        }
+        self.absence_of_type(ty, have, undefined_is_the_other_arm)
     }
 
     /// [`Self::absence_at_excluding`]'s question asked of a checker type: what
@@ -712,41 +704,7 @@ impl FuncBuilder<'_> {
         {
             carried.push(crate::hir::tags::UNDEFINED);
         }
-        if carried.is_empty() {
-            carried.extend(self.kept_absence(node));
-        }
         Some(carried)
-    }
-
-    /// The absence `x && y` keeps of its `x` where its own type leaves it out.
-    ///
-    /// The checker knows no falsy part of a type parameter: `x && "and"` is
-    /// `"and"` alone for an `x: T`. In the copy where `T` is `string | null`
-    /// the answer can still be that null, held as the null pointer it is.
-    /// `None` where the type names an absence of its own, which is what one
-    /// null pointer then means. A `const` holds what its initializer answers.
-    fn kept_absence(&self, node: NodeId) -> Option<u32> {
-        let mut at = self.through_parentheses(node);
-        if self.kind_of(at) == Some(syntax::IDENTIFIER) {
-            let initializer = self.const_initializer_of(self.node(at).symbol?)?;
-            at = self.through_parentheses(initializer);
-        }
-        if self.kind_of(at) != Some(syntax::BINARY_EXPRESSION) {
-            return None;
-        }
-        let children = self.children(at);
-        let [left, operator, _] = children.as_slice() else {
-            return None;
-        };
-        if self.kind_of(*operator) != Some(syntax::AMPERSAND_AMPERSAND_TOKEN)
-            || self.admits_absence(*self.snapshot.node_types.get(&at)?)
-        {
-            return None;
-        }
-        match self.absences_of(*left)?.as_slice() {
-            [absent] => Some(*absent),
-            _ => None,
-        }
     }
 
     /// [`Self::absences_of`], as the checker's type and a field's storage

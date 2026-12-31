@@ -536,6 +536,7 @@ impl FuncBuilder<'_> {
             .filter(|_| {
                 !claimed_reads::stays_erased(self, operand)
                     && !self.reads_an_unassigned_reference(operand)
+                    && !self.keeps_a_falsy_operand(operand)
                     && !self.reads_through_an_unassigned_link(operand)
                     && !self
                         .checked_type_of(operand)

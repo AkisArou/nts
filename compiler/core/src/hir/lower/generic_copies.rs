@@ -285,6 +285,20 @@ pub(super) struct Copy {
     pub(super) constructs: Option<TypeId>,
 }
 
+impl ClassCopy {
+    /// The context its bodies are lowered in.
+    pub(super) fn context(&self) -> Copy {
+        Copy {
+            suffix: self.suffix.clone(),
+            substitution: self.substitution.clone(),
+            sources: self.sources.clone(),
+            instance: self.instance,
+            declaration: self.function(),
+            ..Copy::default()
+        }
+    }
+}
+
 /// Whether a function declaration has type parameters of its own.
 ///
 /// A method is asked its [own signature](crate::hir::generics::own_signature), since

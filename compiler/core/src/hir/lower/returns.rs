@@ -444,6 +444,9 @@ impl FuncBuilder<'_> {
         if let Some(result) = self.contextual_view_result(id) {
             return Some(result);
         }
+        if self.returns_a_kept_tag(id) {
+            return Some(HirType::Erased);
+        }
         // A getter's node type is the property it defines, including when
         // that property type is inferred.
         if self.kind_of(id) == Some(syntax::GET_ACCESSOR) {

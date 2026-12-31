@@ -843,6 +843,7 @@ struct ProbeContext {
     module: ModuleScope,
     hierarchy: Hierarchy,
     naming: Naming,
+    kept: std::rc::Rc<kept_falsy::Kept>,
 }
 
 /// Program facts built once and borrowed by every body. Initializer refusal
@@ -877,6 +878,9 @@ struct Shared {
     /// Every copy of every generic, class and function alike: what an object
     /// literal written inside one lowers its members per (`per_copy_literals`).
     class_copies: Vec<ClassCopy>,
+    /// What each binding, parameter and result holds of a falsy operand past
+    /// its checker type, by copy.
+    kept: std::rc::Rc<kept_falsy::Kept>,
 }
 
 impl Shared {
@@ -962,7 +966,7 @@ impl Shared {
         promise_combinators::gatherings(&probe, &mut closures);
         bound_functions(&probe, &mut closures);
         module_jobs(snapshot, &module.roles, &mut closures);
-        Self {
+        let mut shared = Self {
             module,
             hierarchy,
             closures: SharedClosures::with_entries(closures, naming.parameter_entries.clone()),
@@ -975,7 +979,10 @@ impl Shared {
             target_copies: constructor_targets(&probe),
             sort_helpers: array_sort::Registry::default(),
             class_copies,
-        }
+            kept: std::rc::Rc::default(),
+        };
+        kept_falsy::settle(&mut shared, snapshot);
+        shared
     }
 
     /// A builder for one copy, wired to the program-wide naming.
@@ -1010,6 +1017,7 @@ impl Shared {
         builder.construct_target = copy.constructs;
         builder.class_instances = std::rc::Rc::clone(&self.class_instances);
         builder.thenables = std::rc::Rc::clone(&self.thenables);
+        builder.kept = std::rc::Rc::clone(&self.kept);
         builder.calls.generic = Some(&self.generics);
         // A structural call names its copy the same way a generic one does, so
         // the naming site needs no second question -- one map, two sources.
@@ -1858,6 +1866,8 @@ struct FuncBuilder<'a> {
     /// aliases) re-typed to one, which decide `typeof` tests on them.
     member_retyped: rustc_hash::FxHashSet<u32>,
     /// What each generic class instantiation binds, by the instance's type.
+    /// See `Shared::kept`.
+    kept: std::rc::Rc<kept_falsy::Kept>,
     /// See `Shared::class_instances`.
     class_instances: std::rc::Rc<rustc_hash::FxHashMap<TypeId, super::generics::Instantiation>>,
     /// Which classes are thenables, and how a promise is resolved with one.
@@ -2177,6 +2187,10 @@ struct FuncBuilder<'a> {
 /// The empty binding table, for the probe builders below.
 static NO_FOREIGN: std::sync::OnceLock<super::runtime::ForeignTable> = std::sync::OnceLock::new();
 
+fn no_foreign() -> &'static super::runtime::ForeignTable {
+    NO_FOREIGN.get_or_init(rustc_hash::FxHashMap::default)
+}
+
 impl<'a> FuncBuilder<'a> {
     /// A builder for asking the snapshot a question -- a name, a location, a
     /// refusal -- rather than for lowering a body.
@@ -2185,10 +2199,7 @@ impl<'a> FuncBuilder<'a> {
     /// already called `probe`. They cannot reach a foreign call, so they get no
     /// binding table rather than an argument threaded through them.
     fn probe(snapshot: &'a LoweringSnapshot<'a>) -> Self {
-        Self::new(
-            snapshot,
-            NO_FOREIGN.get_or_init(rustc_hash::FxHashMap::default),
-        )
+        Self::new(snapshot, no_foreign())
     }
 
     #[expect(
@@ -2244,6 +2255,7 @@ impl<'a> FuncBuilder<'a> {
             qualified: &context.naming.qualified,
             calls: CallContext::default(),
             member_retyped: rustc_hash::FxHashSet::default(),
+            kept: std::rc::Rc::clone(&context.kept),
             class_instances: std::rc::Rc::default(),
             thenables: std::rc::Rc::default(),
             retyped: Retyped::new(),
@@ -2874,6 +2886,7 @@ mod iterator_calls;
 mod iterator_close;
 mod json;
 mod json_parse;
+mod kept_falsy;
 mod layout_collection;
 mod layout_slots;
 mod literal_context;

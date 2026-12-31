@@ -1019,7 +1019,12 @@ impl FuncBuilder<'_> {
         // substituting the type. See [`Structural`]. Asked first, because a
         // union with no representation of its own is copied over the member
         // its callers pass.
+        let tagged = self
+            .node(name_node)
+            .symbol
+            .is_some_and(|symbol| self.holds_a_kept_tag(symbol.0));
         let ty = match (self.retyped.get(&index), rest_array) {
+            _ if tagged => HirType::Erased,
             (Some(retyped), _) => retyped.clone(),
             (None, Some(array)) => array,
             (None, None) if elision_patterns::takes_any_iterable(self, id) => HirType::Erased,

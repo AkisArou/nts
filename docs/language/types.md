@@ -229,6 +229,14 @@ Until each case meets the policy, a wrong answer that runs is recorded under
   takes it as it takes any claim that can be false. A member read off a value
   of type `T` reads the copy's own type for `T`, not its constraint (12-31,
   [log](../records/notebooks/decisions-log.md#generic-results-and-receivers-12-31)).
+- **`x && y` in a generic holds a falsy `x` of its copy too,** though the
+  checker types it as `y` alone: a name, a parameter and a result given that
+  value hold it as well. One absence is `y`'s null pointer and costs nothing;
+  two absences, or a falsy `x` of another kind than `y`, are the tagged value.
+  A place whose every reader the compiler does not see (a field, an element, a
+  method's result) keeps `y`'s representation, and what that has no room for
+  stops by name (12-31,
+  [log](../records/notebooks/decisions-log.md#falsy-operands-of-a-type-parameter-12-31)).
 - **A literal type is tested where an erased value enters it, and is never a
   proof:** an erased value asserted to a literal type or an `enum` tests its
   value as well as its tag, and a mismatch is the same catchable `TypeError`. A

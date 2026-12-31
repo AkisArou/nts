@@ -114,6 +114,34 @@ impl Functions {
         self.closed.contains(&declaration)
     }
 
+    /// Whether every mention of the function `declaration` calls it, or names
+    /// it for a module to import. A generic function has no copy but the ones
+    /// its calls ask for, so exporting it hands out no other way in.
+    pub(super) fn is_only_called(&self, probe: &FuncBuilder, declaration: NodeId) -> bool {
+        if self.is_closed(declaration) {
+            return true;
+        }
+        probe.kind_of(declaration) == Some(syntax::FUNCTION_DECLARATION)
+            && super::is_generic_function(probe.snapshot, declaration)
+            && probe.name_node(declaration).is_some_and(|name| {
+                probe.node(name).symbol.is_some_and(|symbol| {
+                    let symbol = walk::denoted(probe.snapshot, symbol);
+                    !self.namespace_exports.contains(&symbol)
+                        && has_one_plain_declaration(probe, declaration, symbol)
+                        && self
+                            .references
+                            .get(&symbol)
+                            .into_iter()
+                            .flatten()
+                            .all(|&reference| {
+                                reference == name
+                                    || names_a_module_binding(probe, reference)
+                                    || calls_directly(probe, declaration, reference)
+                            })
+                })
+            })
+    }
+
     pub(super) fn references(&self) -> &FxHashMap<SymbolId, Vec<NodeId>> {
         &self.references
     }
@@ -257,17 +285,11 @@ fn function_is_closed(
     };
     let symbol = walk::denoted(probe.snapshot, symbol);
     if exported.contains(&symbol)
-        || super::super::generics::declared_signature(probe.snapshot, declaration)
-            .is_none_or(|signature| signature.this_type.is_some())
         || probe
             .node(declaration)
             .modifiers
             .contains(nts_semantic_schema::DeclarationModifiers::EXPORT)
-        || probe
-            .snapshot
-            .symbols
-            .get(symbol.0 as usize)
-            .is_none_or(|record| record.declarations.as_slice() != [declaration])
+        || !has_one_plain_declaration(probe, declaration, symbol)
     {
         return false;
     }
@@ -275,20 +297,43 @@ fn function_is_closed(
         .get(&symbol)
         .into_iter()
         .flatten()
-        .all(|reference| {
-            *reference == name
-                || walk::parent(probe.snapshot, *reference).is_some_and(|call| {
-                    probe
-                        .call_site(call)
-                        .is_some_and(|site| site.callee == *reference)
-                        && probe
-                            .snapshot
-                            .call_targets
-                            .get(&call)
-                            .and_then(|target| target.callee)
-                            == Some(declaration)
-                })
-        })
+        .all(|&reference| reference == name || calls_directly(probe, declaration, reference))
+}
+
+/// Whether `declaration` is all `symbol` names, and takes no `this`.
+fn has_one_plain_declaration(probe: &FuncBuilder, declaration: NodeId, symbol: SymbolId) -> bool {
+    super::super::generics::declared_signature(probe.snapshot, declaration)
+        .is_some_and(|signature| signature.this_type.is_none())
+        && probe
+            .snapshot
+            .symbols
+            .get(symbol.0 as usize)
+            .is_some_and(|record| record.declarations.as_slice() == [declaration])
+}
+
+/// Whether `reference` is the callee of a call that runs `declaration`.
+fn calls_directly(probe: &FuncBuilder, declaration: NodeId, reference: NodeId) -> bool {
+    walk::parent(probe.snapshot, reference).is_some_and(|call| {
+        probe
+            .call_site(call)
+            .is_some_and(|site| site.callee == reference)
+            && probe
+                .snapshot
+                .call_targets
+                .get(&call)
+                .and_then(|target| target.callee)
+                == Some(declaration)
+    })
+}
+
+/// Whether `reference` is a name an import or an export clause lists.
+fn names_a_module_binding(probe: &FuncBuilder, reference: NodeId) -> bool {
+    probe.syntactic_parent(reference).is_some_and(|parent| {
+        matches!(
+            probe.kind_of(parent),
+            Some(syntax::IMPORT_CLAUSE | syntax::IMPORT_SPECIFIER | syntax::EXPORT_SPECIFIER)
+        )
+    })
 }
 
 pub(super) fn enclosing_function(probe: &FuncBuilder, node: NodeId) -> Option<NodeId> {

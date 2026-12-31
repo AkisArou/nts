@@ -384,6 +384,9 @@ impl FuncBuilder<'_> {
         {
             return Some(HirType::Erased);
         }
+        if self.passes_a_kept_tag(call, at) {
+            return Some(HirType::Erased);
+        }
         if let Some(bound) = self
             .calls
             .structural(call)

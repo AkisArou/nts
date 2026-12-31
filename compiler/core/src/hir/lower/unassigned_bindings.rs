@@ -225,6 +225,10 @@ impl FuncBuilder<'_> {
         }
         let at = self.through_parentheses(at);
         let expr = self.unassigned_result_initializer(at).unwrap_or(at);
+        // The copy's own answer has a representation of its own.
+        if self.keeps_a_falsy_operand(expr) {
+            return false;
+        }
         if self.reads_through_an_unassigned_link(expr) {
             return checked.is_scalar() || *checked == HirType::BigInt;
         }

@@ -40,4 +40,5 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/a-class-expression-outside-a-binding/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-refused-method-nothing-calls/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/an-array-pattern-over-any-iterable/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/an-and-in-a-generic-keeps-its-left-side/tsconfig.json", import.meta.url), "compiled-program"),
 ]);
