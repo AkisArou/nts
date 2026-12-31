@@ -1,2 +1,2 @@
 docs/records/notebooks/decisions-log.md merge=union
-tooling/conformance/jvm-verify-programs.ts merge=union
+tooling/conformance/jvm-verify-programs.list merge=union

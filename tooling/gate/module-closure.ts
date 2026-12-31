@@ -8,6 +8,7 @@ import {fileURLToPath, pathToFileURL} from "node:url";
 import {createRequire} from "node:module";
 import {execFileSync} from "node:child_process";
 import {SourceFacts} from './source-facts.ts';
+import {projectList} from './reader-inputs/main.ts';
 import {captureToolchain,type Capture,type InstalledTypeScript} from '../differential/oracle-toolchain.ts';
 import {projectInputOwner,type ProjectInputs} from './project-inputs.ts';
 import type {ProjectMatch,ProjectRequest} from './project-discovery.ts';
@@ -326,6 +327,13 @@ export function moduleGraph(options: ModuleClosureOptions = {}) {
         return;
       }
       if(kind==='optional-file'){optionalPresence(context,reader,path);return;}
+      if (kind === 'project-list') {
+        visit(context, path, false);
+        for (const config of projectList(pathToFileURL(path), projectRole(input.role))) {
+          asset(context, reader, fileURLToPath(config.url), {path: config.url.href, kind: config.kind, role: config.role});
+        }
+        return;
+      }
       if(kind==='membership'){
         if(path!==root)metadataParents(root,path,'membership input');
         const stat=lstatSync(path);

@@ -632,7 +632,8 @@ test("example-refusals attributes a new refusal across changes to passing projec
     writeFileSync(join(project, "tsconfig.json"), "{}");
   }
   copyModuleClosure([entry], root);
-  writeFileSync(join(root, "tooling/gate/example-refusals"), "# fixture limits\nknown 2 accepted refusals\n");
+  const limits = join(root, "tooling/gate/example-refusals"), live = "# fixture limits\nknown 2 accepted refusals\n";
+  writeFileSync(limits, live);
   const bin = join(root, "compiler");
   writeFileSync(bin, `#!/bin/sh
 case "$1:$2" in
@@ -673,6 +674,12 @@ done
   assert.match(incomplete, /known: nts hir NOT MEASURED/);
   assert.doesNotMatch(run(1, "rejected", 1), /nts failure identity/);
   assertFramedSearch(step, red, same, changed, incomplete, [["unlisted-refusal", "subject", "1"]]);
+  writeFileSync(limits, live + "gone 1 removed fixture\n");
+  const stale = run(0, "2", 1);
+  assert.match(stale, /gone: no measured project for this refusal limit/);
+  assert.deepEqual(readFailureIdentities("fixture", [step], () => stale), {
+    [step]: ['["missing-refusal-project","gone"]'],
+  });
 });
 
 const profileBaseline = fileInput(new URL("../../results/profile/node-refusal-pairs.tsv", import.meta.url));

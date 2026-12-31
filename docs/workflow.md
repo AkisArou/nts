@@ -219,9 +219,11 @@ tests its row gives, and neither ever moves to the full check.
 The decisions log is append-only: dated entries go at its end, and a correction
 or superseding decision adds a new entry referencing the old one. Its exact
 `.gitattributes` rule uses Git's built-in union merge driver, so concurrent
-appends keep both entries in landing order. The list of programs the JVM
-verifies (`tooling/conformance/jvm-verify-programs.ts`), one row per line,
-merges the same way. Every other file uses normal merges.
+appends keep both entries in landing order. The same driver merges
+`tooling/conformance/jvm-verify-programs.list`. Append one project per line.
+The reader rejects duplicate projects and missing configurations. Code and
+the exception lists use Git's normal merge, so a change to an exception can
+conflict with an adjacent addition.
 
 **Declared inputs serve fixtures and identities, never the selection.** A
 fixture that stages real modules and the oracle's dependency identity both
@@ -476,14 +478,14 @@ stays on its branch, marked landed in the pool's status, and the pool's next
 upkeep resets it once neither holds. Red: the change at fault goes back to its
 agent with the failing check's log.
 
-**A conflict in the JVM runtime's jar alone is no conflict.** Two changes to
-the runtime never merge as jar bytes, though their Java sources may. When
-`runtime/jvm/nts-runtime.jar` is the only path a commit conflicts in, the
-replay builds it again from the merged sources with `runtime/jvm/build.sh`,
-under the JDK they declare, in a directory of its own. The commit's jar is
-then its own sources', so nobody rebases for it. Sources that do not build
-together are refused, with the compiler's error; so is a conflict in any
-other path.
+**Landing generates the JVM runtime jar.** Submit changes to its sources and
+build inputs. Replay discards submitted edits to `runtime/jvm/nts-runtime.jar`
+and rebuilds it with `runtime/jvm/build.sh` after replaying each commit that
+changes its inputs. The build uses the declared JDK in a private directory.
+The landed commit carries the reproducible jar for Cargo builds without a
+JDK. During development, run `runtime/jvm/build.sh` with that JDK to exercise
+local runtime changes. A Java source conflict or a failed rebuild refuses
+the landing and reports the affected file or the build diagnostic.
 
 **A landing ends at the first change that cannot join it.** No change passes
 another, so none is starved. These end it:

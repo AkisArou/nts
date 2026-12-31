@@ -48,7 +48,10 @@ async function check(jobs: number): Promise<number> {
       notes.push(`${name} refuses ${count}, down from ${want} -- edit the table`);
     }
   }
-  for (const [name, want] of limits) notes.push(`${name} refuses nothing now, was ${want} -- remove it from the table`);
+  for (const name of limits.keys()) {
+    bad.push(`${name}: no measured project for this refusal limit -- remove it from the table`);
+    rows.push(["missing-refusal-project", name]);
+  }
   console.log(`  ${listed} example(s) carry a refusal${bad.length ? "" : ", all accounted for"}`);
   if (notes.length) console.log(`  progress, and the table is stale:\n    ${notes.join("\n    ")}`);
   if (bad.length) console.log(`  a fixture is measuring less than it says:\n    ${bad.join("\n    ")}`);

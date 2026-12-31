@@ -1,6 +1,9 @@
+import {readFileSync, statSync} from "node:fs";
+import {fileURLToPath} from "node:url";
+
 // Syntax adapters produce these same rows for module code and other readers.
 // A data directory is an explicit input, separate from module-owned bytes.
-export type InputKind='module'|'data'|'accepted-revision'|'inspection'|'conservative'|'file'|'optional-file'|'membership'|'directory-candidates'|'project-config'|'project-members'|'generated-project'|'fixture'|'members'|'installation-inputs'|'dependency-source-inputs'|'installation-status-inputs';
+export type InputKind='module'|'data'|'accepted-revision'|'inspection'|'conservative'|'file'|'optional-file'|'membership'|'directory-candidates'|'project-config'|'project-list'|'project-members'|'generated-project'|'fixture'|'members'|'installation-inputs'|'dependency-source-inputs'|'installation-status-inputs';
 /** Source suffixes the module visitor parses as executable code. Imported
  * JSON remains immutable input data, with no executable producer role. */
 export const executableModuleSource=(path:string)=>/\.[cm]?[jt]sx?$/.test(path);
@@ -91,6 +94,20 @@ export function directoryCandidates(url:URL,candidates:readonly DirectoryCandida
 }
 /** A compiler command that names its config selects that file directly. */
 export function projectConfig(url:URL,role:ProjectRole):ProjectConfig{return {kind:'project-config',url,role:projectRole(role)};}
+/** Read the same project list at execution and when discovering inputs. */
+export function projectList(url: URL, role: ProjectRole): ProjectConfig[] {
+  const configs = new Map<string, ProjectConfig>();
+  for (const row of readFileSync(url, "utf8").split(/\r?\n/)) {
+    const name = row.trim();
+    if (name === "" || name.startsWith("#")) continue;
+    const config = new URL(relativeProjectInput(name), url);
+    const path = fileURLToPath(config);
+    if (configs.has(path)) throw Error(`duplicate project ${name} in ${url.pathname}`);
+    if (!statSync(path, {throwIfNoEntry: false})?.isFile()) throw Error(`missing project ${name} in ${url.pathname}`);
+    configs.set(path, projectConfig(config, role));
+  }
+  return [...configs.values()];
+}
 /** A project a descriptor names stays relative to the descriptor's URL. */
 export function relativeProjectInput(value:unknown):string{
   if(typeof value!=='string'||!value||/^(?:\/|[a-z][a-z0-9+.-]*:)/i.test(value)||/[\\\x00-\x1f?#]/.test(value))

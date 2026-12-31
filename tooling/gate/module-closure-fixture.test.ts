@@ -639,11 +639,13 @@ test('a mixed data/member population keeps private metadata and immutable execut
   }finally{graph.close();}
 });
 
-test('an explicit project config uses the same parser without nearest-entry discovery',t=>{
+test('explicit configs and config lists use the same parser without nearest-entry discovery',t=>{
   const f=fixture(t);
   f.write('package.json','{"type":"module"}');
-  f.write('tooling/gate/reader-inputs/main.ts',"export const projectConfig=url=>({kind:'project-config',role:'compiled-program',url});");
+  f.write('tooling/gate/reader-inputs/main.ts',"export const projectConfig=url=>({kind:'project-config',role:'compiled-program',url});export const projectList=url=>url;");
   f.write('reader.ts',"import {projectConfig} from './tooling/gate/reader-inputs/main.ts';projectConfig(new URL('./project/tsconfig.solution.json',import.meta.url),'compiled-program');");
+  f.write('list-reader.ts',"import {projectList} from './tooling/gate/reader-inputs/main.ts';projectList(new URL('./projects.list',import.meta.url),'compiled-program');");
+  f.write('projects.list','# Chosen configurations\nproject/tsconfig.solution.json\n');
   f.write('base.json','{"compilerOptions":{"strict":true}}');
   f.write('project/tsconfig.json','{"files":["unrelated.ts"]}');f.write('project/unrelated.ts',"import './must-not-enter.ts';");
   f.write('project/tsconfig.solution.json','{"files":[],"references":[{"path":"./sub"}]}');
@@ -657,8 +659,14 @@ test('an explicit project config uses the same parser without nearest-entry disc
     assert.ok(!snapshot.moduleFiles.includes('project/sub/tsconfig.json'));
     const parsed=graph.describe(['reader.ts']);
     assert.deepEqual(parsed.files.filter(file=>file!=='reader.ts'&&file!=='tooling/gate/reader-inputs/main.ts'),snapshot.files);
+    const listed=graph.describe(['list-reader.ts']);
+    assert.deepEqual(listed.files,[...parsed.files.filter(file=>file!=='reader.ts'),'list-reader.ts','projects.list'].sort());
     assert.deepEqual(copyModuleClosure([descriptor],f.destination,{sourceRoot:f.source}),snapshot.files);
     assert.throws(()=>graph.describe([projectConfig(pathToFileURL(join(f.source,'project/missing.json')),'compiled-program')]),/ENOENT/);
+    f.write('projects.list','project/tsconfig.solution.json\n./project/tsconfig.solution.json\n');
+    assert.throws(()=>graph.describe(['list-reader.ts']),/duplicate project \.\/project\/tsconfig\.solution\.json/);
+    f.write('projects.list','project/missing.json\n');
+    assert.throws(()=>graph.describe(['list-reader.ts']),/missing project project\/missing\.json/);
   }finally{graph.close();}
 });
 

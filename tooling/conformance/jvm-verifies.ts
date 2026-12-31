@@ -1,6 +1,5 @@
-import {JVM_VERIFY_PROGRAMS} from "./jvm-verify-programs.ts";
 import {exitCommand,isCommandExit,registerCommandCloser, exitAfterOutput} from '../differential/command-entry/main.ts';
-import {dataDirectory} from "../gate/reader-inputs/main.ts";
+import {dataDirectory, projectList} from "../gate/reader-inputs/main.ts";
 import { vmToolFlags } from "../jvm/vm-flags.ts";
 import memberCatalogue from "../../compiler/codegen/jvm/member-names.json" with {type: "json"};
 import {sourceName, withoutRecordedMethods} from "../jvm/member-grammar.ts";
@@ -122,6 +121,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "../..");
 const NODE_RUNTIME=fileURLToPath(dataDirectory(new URL("../../runtime/node/",import.meta.url)));
 const WEB_RUNTIME=fileURLToPath(dataDirectory(new URL("../../runtime/web-platform/",import.meta.url)));
+const PROGRAMS = projectList(new URL("./jvm-verify-programs.list", import.meta.url), "compiled-program");
 const KNOWN = fileURLToPath(new URL("./jvm-verifies.known", import.meta.url));
 const DECLINES = fileURLToPath(new URL("./jvm-declines.known", import.meta.url));
 const DRIVER = fileURLToPath(new URL("./JvmVerify.java", import.meta.url));
@@ -217,7 +217,7 @@ const projects = (named.length > 0
       .filter((e) => e.isDirectory() && existsSync(join(NODE_RUNTIME, e.name, "tsconfig.json")))
       .map((e) => join(relative(ROOT,NODE_RUNTIME),e.name)),
     relative(ROOT,WEB_RUNTIME),
-    ...JVM_VERIFY_PROGRAMS.map((program) => relative(ROOT, dirname(fileURLToPath(program.url)))),
+    ...PROGRAMS.map((program) => relative(ROOT, dirname(fileURLToPath(program.url)))),
   ]).sort();
 
 let known;

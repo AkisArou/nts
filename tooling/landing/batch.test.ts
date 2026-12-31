@@ -565,15 +565,62 @@ test("two changes to the JVM runtime land together, and at every commit the jar 
   assert.equal(f.repo.git(["log", "-1", "--format=%an", commits[1]!]), "Agent", "and its author");
 });
 
-test("a jar whose merged sources do not build, or that is not the only conflict, is refused as any conflict", async t => {
+test("two source-only JVM changes land separately with reproducible jars", async t => {
+  const f = runtime(t), base = f.main();
+  const first = f.task("101-left", f.java("Left", "static int left() { return 1; }"), base);
+  const second = f.task("102-right", f.java("Right", "static int right() { return 2; }"), base);
+  for (const [sha, branch] of [[first, "101-left"], [second, "102-right"]] as const) {
+    assert.ok(!changedPaths(f.git, base, sha).includes(RUNTIME_JAR));
+    const previous = f.main(), entry = f.queue.submit(sha, {branch});
+    await drain(f.config);
+    const result = f.answer(entry);
+    assert.equal(result.state, "landed", result.message);
+    assert.equal(result.base, previous);
+    assert.ok(f.matches(f.main()));
+    assert.ok(changedPaths(f.git, previous, f.main()).includes(RUNTIME_JAR));
+  }
+});
+
+test("incompatible merged JVM sources and competing edits to one Java method refuse landing", async t => {
   const f = runtime(t);
   const renamed = f.change("101-renamed", f.java("Left", "static int moved() { return 1; }"));
   const caller = f.change("102-caller", f.java("Right", "static int right() { return Left.left(); }"));
   const other = f.change("103-other", f.java("Left", "static int left() { return 3; }"));
   await drain(f.config);
   assert.deepEqual(f.states(renamed, caller, other), ["landed", "refused", "refused"]);
-  assert.match(f.answer(caller).message, /does not rebase onto main [0-9a-f]{12}: [0-9a-f]{12} conflicts in runtime\/jvm\/nts-runtime\.jar, which does not build from the merged sources: [^]*Right\.java[^]*cannot find symbol/);
-  assert.match(f.answer(other).message, /conflicts with main [0-9a-f]{12} in runtime\/jvm\/nts-runtime\.jar, runtime\/jvm\/src\/Left\.java/);
+  assert.match(f.answer(caller).message, /could not rebuild runtime\/jvm\/nts-runtime\.jar from the replayed sources: [^]*Right\.java[^]*cannot find symbol/);
+  assert.match(f.answer(other).message, /conflicts with main [0-9a-f]{12} in runtime\/jvm\/src\/Left\.java/);
+});
+
+test("two branches add JVM verify projects and land in separate checks", async t => {
+  const f = service(t);
+  const attributes = fileInput(new URL("../../.gitattributes", import.meta.url));
+  const verifyList = "tooling/conformance/jvm-verify-programs.list";
+  const reader = "tooling/conformance/jvm-verifies.ts";
+  const fixture = (name: string) => ({
+    [`tests/programs/${name}/tsconfig.json`]: '{"files":["main.ts"]}\n',
+    [`tests/programs/${name}/main.ts`]: 'export const value = 1;\n',
+  });
+  const rows = (...names: string[]) => names.map(name => `../../tests/programs/${name}/tsconfig.json\n`).join("");
+  const base = f.repo.commit({
+    ".gitattributes": readFileSync(attributes, "utf8"), ...fixture("base"), [verifyList]: rows("base"),
+    [reader]: "export const projects = [];\n",
+  }, "list policy");
+  const first = f.task("101-first", {...fixture("one"), [verifyList]: rows("base", "one"), [reader]: "export const projects = [1];\n"}, base);
+  const second = f.task("102-second", {...fixture("two"), [verifyList]: rows("base", "two")}, base);
+  const disagreement = f.task("103-conflict", {[reader]: "export const projects = [2];\n"}, base);
+  for (const [sha, branch] of [[first, "101-first"], [second, "102-second"]] as const) {
+    const entry = f.queue.submit(sha, {branch});
+    await drain(f.config);
+    assert.equal(f.answer(entry).state, "landed", f.answer(entry).message);
+  }
+  assert.equal(f.checks.length, 2);
+  assert.equal(readFileSync(join(f.tree, verifyList), "utf8"), rows("base", "one", "two"));
+  const entry = f.queue.submit(disagreement, {branch: "103-conflict"});
+  await drain(f.config);
+  assert.equal(f.answer(entry).state, "refused");
+  assert.ok(f.answer(entry).message.includes(` in ${reader} `), f.answer(entry).message);
+  assert.equal(f.checks.length, 2);
 });
 
 /** A change built on another's commit, as a stack's members are, and submitted to land after it. */

@@ -16,6 +16,7 @@ const READER_FACTORIES:Readonly<Record<string,{owner:string;kind:InputKind}>>={
   optionalFile:{owner:INPUT_OWNER,kind:'optional-file'},
   directoryCandidates:{owner:INPUT_OWNER,kind:'directory-candidates'},
   projectConfig:{owner:INPUT_OWNER,kind:'project-config'},
+  projectList:{owner:INPUT_OWNER,kind:'project-list'},
   projectMembers:{owner:INPUT_OWNER,kind:'project-members'},
   fixtureInput:{owner:INPUT_OWNER,kind:'fixture'},
   moduleMembers:{owner:INPUT_OWNER,kind:'members'},
@@ -268,9 +269,9 @@ export class SourceFacts {
           if(!value||!ast.isStringLiteral(value))throw Error('project input needs a literal type-check or compiled-program role: '+this.file);
           return projectRole(value.text);
         };
-        if(owner&&factory!.name==='projectConfig'){
-          if(!parent||!ast.isCallExpression(parent)||parent.arguments.length!==2)throw Error('projectConfig needs a URL and literal role: '+this.file);
-          assets.push({path:literal.text,kind:'project-config',role:role(1)});
+        if(factory?.name==='projectConfig'||factory?.name==='projectList'){
+          if(!parent||!ast.isCallExpression(parent)||parent.arguments.length!==2)throw Error(factory.name+' needs a URL and literal role: '+this.file);
+          assets.push({path:literal.text,kind:factory.name==='projectConfig'?'project-config':'project-list',role:role(1)});
         }else if(owner&&factory!.name==='directoryCandidates'){
           const values=parent&&ast.isCallExpression(parent)&&parent.arguments.length===2?parent.arguments[1]:undefined;
           if(!values||!ast.isArrayLiteralExpression(values))throw Error('directoryCandidates needs one URL and literal candidates: '+this.file);

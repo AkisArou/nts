@@ -138,13 +138,15 @@ function recordsMeasuredAt(git:Git,commit:string,trailers:string):string|null{
   return revParse(git,measured[0]![1]!);
 }
 
-/** Remove generated inventories and stale oracle edits before replay.
+/** Remove generated artifacts and stale oracle edits before replay.
  * The private index never becomes a checkout's index or changes its files. */
-function filterSubmission(git:Git,commit:string,base:string,message:string):{commit:string|null;leftPending:string[];inventoriesDropped?:true;pendingTypeNomination?:true;missingOwnerFixes?:Record<string,number>}{
+function filterSubmission(git:Git,commit:string,base:string,message:string):{commit:string|null;leftPending:string[];inventoriesDropped?:true;pendingTypeNomination?:true;missingOwnerFixes?:Record<string,number>;rebuildJar?:true}{
   const trailers=checked(git,['interpret-trailers','--parse'],git.root,undefined,message);
   const measured=recordsMeasuredAt(git,commit,trailers);
   const parent=revParse(git,`${commit}^`);
-  const discard=changedPaths(git,parent,commit).filter(path=>inventories.includes(path));
+  const changed=changedPaths(git,parent,commit);
+  const discard=changed.filter(path=>inventories.includes(path)||path===RUNTIME_JAR);
+  const runtime=changed.some(runtimeJarInput)?{rebuildJar:true as const}:{};
   const owned=measured!==null&&fullCheckOwns(git,"records",measured,commit);
   const paths=measured===null?[]:checked(git,['diff','--name-only','--no-renames','--diff-filter=AMT','-z',parent,commit,'--',RECORDS]).split('\0').filter(Boolean);
   const shards=paths.flatMap(path=>{
@@ -152,7 +154,7 @@ function filterSubmission(git:Git,commit:string,base:string,message:string):{com
     try{return recordPath(fixture)===path?[{path,fixture}]:[];}catch{return [];}
   });
   const stale=measured!==null&&shards.length?staleOracleEdits(git,shards,measured,base,trailers):[];
-  if(!stale.length&&!discard.length)return {commit,leftPending:[]};
+  if(!stale.length&&!discard.length)return {commit,leftPending:[],...runtime};
   return privateIndex(git,'landing-replay-',env=>{
     checked(git,['read-tree',commit],git.root,env);
     if(discard.length||stale.length)
@@ -171,7 +173,7 @@ function filterSubmission(git:Git,commit:string,base:string,message:string):{com
       return `Oracle-left-pending: ${fixture} (${reason} at landing base ${base.slice(0,12)})`;
     });
     const filtered=copyCommit(git,commit,tree,parent,notes.length?`${message}\n${notes.join('\n')}\n`:message+'\n',env);
-    return {commit:filtered,...pending};
+    return {commit:filtered,...pending,...runtime};
   });
 }
 
@@ -223,16 +225,12 @@ export function rebaseOnto(git: Git, onto: string, sha: string, after?: string):
     Object.assign(missingOwnerFixes,filtered.missingOwnerFixes);
     if(filtered.pendingTypeNomination)pendingTypeNomination=true;
     if(filtered.commit===null){dropped++;inventoriesDropped||=filtered.inventoriesDropped===true;continue;}
-    if(revParse(git,`${filtered.commit}^`)===tip){tip=filtered.commit;continue;}
-    const replay = run(git, ["replay", "--onto", tip, "--ref", "refs/landing/replayed", "--ref-action", "print", `${filtered.commit}^..${filtered.commit}`]);
-    const update = /^update \S+ ([0-9a-f]{40,64}) /m.exec(replay.stdout);
-    if (replay.status !== 0 || !update) {
-      const { files, tree } = picked(git, filtered.commit, tip);
-      const rebuilt = files.length === 1 && files[0] === RUNTIME_JAR ? rebuildRuntimeJar(git, filtered.commit, tip, tree) : undefined;
-      if (rebuilt && "tip" in rebuilt) { tip = rebuilt.tip; continue; }
-      return { conflict: commit, files, ...rebuilt };
-    }
-    tip = update[1]!;
+    const replayed = replayCommit(git, filtered.commit, tip);
+    if ("files" in replayed) return { conflict: commit, files: replayed.files };
+    if (!filtered.rebuildJar) { tip = replayed.tip; continue; }
+    const rebuilt = rebuildRuntimeJar(git, replayed.tip, tip);
+    if ("reason" in rebuilt) return { conflict: commit, files: [], reason: rebuilt.reason };
+    tip = rebuilt.tip;
   }
   return {
     tip, replayed: onLine?0:pending.length, skipped: marks.length - pending.length,
@@ -242,6 +240,13 @@ export function rebaseOnto(git: Git, onto: string, sha: string, after?: string):
     ...(inventoriesDropped?{inventoriesDropped:true}:{}),
     ...(pendingTypeNomination?{pendingTypeNomination:true}:{}),
   };
+}
+
+function replayCommit(git: Git, commit: string, onto: string): { tip: string } | { files: string[] } {
+  if (revParse(git, `${commit}^`) === onto) return { tip: commit };
+  const replay = run(git, ["replay", "--onto", onto, "--ref", "refs/landing/replayed", "--ref-action", "print", `${commit}^..${commit}`]);
+  const update = /^update \S+ ([0-9a-f]{40,64}) /m.exec(replay.stdout);
+  return replay.status === 0 && update ? { tip: update[1]! } : { files: conflictedFiles(git, commit, onto) };
 }
 
 /**
@@ -294,50 +299,51 @@ export function landingReplay(git: Git, base: string, sha: string, issue: number
 
 /** The JVM runtime the compiler embeds, committed beside its sources; `runtime_jar.rs` holds it to them byte for byte. */
 export const RUNTIME_JAR = "runtime/jvm/nts-runtime.jar";
-/** What its `runtime/jvm/build.sh` reads. */
-const RUNTIME_JAR_INPUTS = ["runtime/jvm", "compiler/unicode/data/LICENSE"];
+/** What its `runtime/jvm/build.sh` reads. The recipe compiles the Java tree recursively. */
+const RUNTIME_JAVA_SOURCES = "runtime/jvm/src";
+const RUNTIME_JAR_RECIPE = ["runtime/jvm/build.sh", "runtime/jvm/jdk.txt", "runtime/jvm/jar-date.txt",
+  "runtime/jvm/test-vm-flags.txt", "compiler/unicode/data/LICENSE"];
+const runtimeJarInput = (path: string): boolean =>
+  RUNTIME_JAR_RECIPE.includes(path) || (path.startsWith(RUNTIME_JAVA_SOURCES + "/") && path.endsWith(".java"));
 const RUNTIME_JAR_BUILD_MS = 5 * 60_000;
 
 /**
- * `commit` on `onto` when `merged`, their tree, conflicts only in the runtime
- * jar: two changes to the runtime never merge as bytes, though their sources do. The jar is
- * built again from the merged sources, in a directory of its own under the
- * JDK they declare. Undefined when a side removed the jar, which no build
- * decides; a reason when the merged sources do not build.
+ * Stage the jar built from the replayed commit's sources under its declared
+ * JDK, without a checkout. Every landed commit carries its own runtime bytes
+ * so a checkout can build the compiler without Java.
  */
-function rebuildRuntimeJar(git: Git, commit: string, onto: string, merged: string): { tip: string } | { reason: string } | undefined {
-  if (![commit, onto].every(side => run(git, ["cat-file", "-e", `${side}:${RUNTIME_JAR}`]).status === 0)) return undefined;
+function rebuildRuntimeJar(git: Git, commit: string, onto: string): { tip: string } | { reason: string } {
   return privateIndex(git, "landing-jar-", index => {
+    const merged = treeOf(git, commit);
     const dir = dirname(index.GIT_INDEX_FILE!), sources = join(dir, "sources"), archive = join(dir, "sources.tar"), jar = join(dir, "runtime.jar");
     mkdirSync(sources);
-    checked(git, ["archive", "--format=tar", `--output=${archive}`, merged, "--", ...RUNTIME_JAR_INPUTS]);
+    const packaged = run(git, ["archive", "--format=tar", `--output=${archive}`, merged, "--", RUNTIME_JAVA_SOURCES, ...RUNTIME_JAR_RECIPE]);
     const { GIT_INDEX_FILE: _index, ...host } = index;
     const env: NodeJS.ProcessEnv = { ...host, TMPDIR: dir };
     const failed = (r: { status: number | null; error?: Error; stderr: string | null }) =>
-      ({ reason: `conflicts in ${RUNTIME_JAR}, which does not build from the merged sources: ${r.error?.message ?? (r.stderr?.trim() || `exit ${r.status}`)}` });
+      ({ reason: `could not rebuild ${RUNTIME_JAR} from the replayed sources: ${r.error?.message ?? (r.stderr?.trim() || `exit ${r.status}`)}` });
+    if (packaged.status !== 0) return failed(packaged);
     const unpacked = spawnSync("tar", ["-xf", archive, "-C", sources], { env, encoding: "utf8" });
     if (unpacked.status !== 0) return failed(unpacked);
-    chooseJdk(env, host, sources);
+    try { chooseJdk(env, host, sources); }
+    catch (error) { return failed({ status: null, stderr: String(error) }); }
     const built = spawnSync("sh", [join(sources, "runtime/jvm/build.sh"), jar], { env, encoding: "utf8", timeout: RUNTIME_JAR_BUILD_MS });
     if (built.status !== 0) return failed(built);
     const blob = checked(git, ["hash-object", "-w", "--no-filters", "--", jar]);
     checked(git, ["read-tree", merged], git.root, index);
-    checked(git, ["update-index", "--cacheinfo", "100644", blob, RUNTIME_JAR], git.root, index);
-    return { tip: copyCommit(git, commit, checked(git, ["write-tree"], git.root, index), onto, `${commitMessage(git, commit).trimEnd()}\n`) };
+    checked(git, ["update-index", "--add", "--cacheinfo", "100644", blob, RUNTIME_JAR], git.root, index);
+    const tree = checked(git, ["write-tree"], git.root, index);
+    return { tip: tree === merged ? commit : copyCommit(git, commit, tree, onto, commitMessage(git, commit)) };
   });
 }
 
 /** The files `commit` conflicts in when picked onto `onto`. */
-export const conflictedFiles = (git: Git, commit: string, onto: string): string[] => picked(git, commit, onto).files;
-
-/** `commit` picked onto `onto`: the tree git writes, and the files it could not merge there. */
-function picked(git: Git, commit: string, onto: string): { tree: string; files: string[] } {
+export function conflictedFiles(git: Git, commit: string, onto: string): string[] {
   const r = run(git, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "--merge-base", `${commit}^`, onto, commit]);
-  const lines = r.stdout.split("\n"), tree = lines[0]!;
-  if (r.status !== 1) return { tree, files: [] };
+  if (r.status !== 1) return [];
   const files: string[] = [];
-  for (const line of lines.slice(1)) { if (line === "") break; files.push(line); }
-  return { tree, files: [...new Set(files)] };
+  for (const line of r.stdout.split("\n").slice(1)) { if (line === "") break; files.push(line); }
+  return [...new Set(files)];
 }
 
 export type Worktree = { path: string; head: string; branch: string | null };

@@ -466,6 +466,19 @@ function integrityKey(project: string, rule: string, subject: string) {
   return `${project}\t${rule}\t${sourceBinding ? subject : stable(subject)}`;
 }
 
+function readKnown(text: string): Map<string, string> {
+  const known = new Map<string, string>();
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim() === "" || line.startsWith("#")) continue;
+    const [project, rule, subject, why] = line.split("\t");
+    if (!project || !rule || !subject || !why) throw Error(`malformed integrity.known row: ${line}`);
+    const key = integrityKey(project, rule, subject);
+    if (known.has(key)) throw Error(`duplicate integrity.known row: ${key.replaceAll("\t", " | ")}`);
+    known.set(key, why);
+  }
+  return known;
+}
+
 type BindingCollision = {
   subject: string;
   legacy: boolean;
@@ -1509,9 +1522,17 @@ function selfTest() {
     fromArray.replace("unerase %3 : managed<obj#20>", "unerase %2 : managed<obj#20>"),
     fromArray.replace("  call element(%1)", "  call element(%1)\n  call element(%0)"),
   ]) if (unbuiltUnerases(bad, arrays).length !== 1) return "an unproved array element reconstruction was not caught";
-  // The known file's order: a sorted file passes, an appended entry is named.
   if (firstDisorder(["# h", "a\t1", "b\t2"]) !== null) return "a sorted known file read as out of order";
   if (firstDisorder(["a\t1", "c\t3", "b\t2"])?.at !== 3) return "an out-of-order known entry was not named";
+  const knownRows = "# h\na\tcascade-has-root\tf\tfirst\nz\tcascade-has-root\tClosure1\tsecond\n";
+  if (readKnown(knownRows).size !== 2) return "two distinct known rows did not survive";
+  try {
+    readKnown(knownRows + "z\tcascade-has-root\tClosure2\tother reason\n");
+    return "a duplicate normalized known row was accepted";
+  } catch (error) {
+    if (isCommandExit(error)) throw error;
+    if (!(error instanceof Error) || !error.message.startsWith("duplicate integrity.known row:")) return String(error);
+  }
   const rules = (t) => (judge(t).violations ?? []).map((v) => v.rule);
   if (!rules({ ...clean, prepared: clean.prepared.replace("  %2 = call total(%1) : f64", "  %2 = call nowhere(%1) : f64") }).includes("call-resolves")) return "a direct call to a function nothing defines was not caught";
   if (!rules({ ...clean, prepared: clean.prepared.replace("func total(t: f64) -> f64 {", "func total(t: f64) -> f64 {\n}\nfunc total(t: f64) -> f64 {").replace(summary(5), summary(6)) }).includes("call-resolves")) return "a function defined twice was not caught";
@@ -1647,19 +1668,13 @@ const projects = (named.length > 0
  */
 const DOES_NOT_TYPECHECK = new Map([["tests/programs/invalid", "does not typecheck on purpose"]]);
 
-/**
- * The first entry of a known file out of byte order, as `{ at, line, before }`,
- * or null. The file is sorted (LC_ALL=C), so an addition is inserted where it
- * sorts: an appended one reorders nothing today and forces a reorder later,
- * and a large reorder is how a real change hides in a diff. Compared as UTF-8
- * bytes, which is what `sort` compares.
- */
-export function firstDisorder(lines) {
-  const entries = lines.map((l, i) => [l, i + 1]).filter(([l]) => l.trim() !== "" && !l.startsWith("#"));
-  for (let i = 1; i < entries.length; i++) {
-    if (Buffer.compare(Buffer.from(entries[i - 1][0]), Buffer.from(entries[i][0])) > 0) {
-      return { at: entries[i][1], line: entries[i][0], before: entries[i - 1][0] };
-    }
+/** The C locale's byte ordering keeps inserts and edits local in the diff. */
+export function firstDisorder(lines: readonly string[]) {
+  let before = "";
+  for (const [index, line] of lines.entries()) {
+    if (line.trim() === "" || line.startsWith("#")) continue;
+    if (Buffer.compare(Buffer.from(before), Buffer.from(line)) > 0) return {at: index + 1, line, before};
+    before = line;
   }
   return null;
 }
@@ -1672,16 +1687,8 @@ function onlyAnExecutable(refusals: string) {
   return /^module#init\t.*; an executable \(`--main`\) waits for it/m.test(refusals);
 }
 
-/** Known violations: `project<TAB>rule<TAB>detail` -> why. */
-const known = new Map<string, string>(
-  (existsSync(KNOWN) ? readFileSync(KNOWN, "utf8") : "")
-    .split("\n")
-    .filter((l) => l.trim() !== "" && !l.startsWith("#"))
-    .map((l) => l.split("\t"))
-    .map(([project, rule, subject, why]) => [integrityKey(project!, rule!, subject ?? ""), why ?? ""]),
-);
-
-const disorder = firstDisorder(existsSync(KNOWN) ? readFileSync(KNOWN, "utf8").split("\n") : []);
+const knownText = existsSync(KNOWN) ? readFileSync(KNOWN, "utf8") : "";
+const disorder = firstDisorder(knownText.split(/\r?\n/));
 if (disorder) {
   console.log(`  integrity.known is out of order at line ${disorder.at}: this entry sorts before the one above it`);
   console.log(`    ${disorder.line.slice(0, 140)}`);
@@ -1689,6 +1696,7 @@ if (disorder) {
   console.log("  insert entries where they sort (LC_ALL=C); the order keeps a reorder out of every later diff");
   exitCommand(1);
 }
+const known = readKnown(knownText);
 
 // **One pool of `WORKERS` nts processes, shared by every project's four
 // listings**, which run at once rather than one after another. The four are
@@ -1874,9 +1882,10 @@ for (const message of knownRowMessages(known, found, projects)) console.log(mess
 for (const k of gone) console.log(`  ^ names no project, move or remove it in tooling/conformance/integrity.known: ${k.replaceAll("\t", " | ")}`);
 for (const u of unmeasured.sort()) console.log(`  NOT MEASURED       ${u}`);
 for (const s of skipped.sort()) console.log(`  skipped            ${s}`);
-const ok = fresh.length === 0 && unmeasured.length === 0 && measured > 0;
+const stale = named.length ? 0 : gone.length;
+const ok = fresh.length === 0 && stale === 0 && unmeasured.length === 0 && measured > 0;
 console.log(ok ? `  whole: no violation beyond the ${held.length} known`
   : measured === 0 ? `  NOT MEASURED: none of ${projects.length} project(s) was measured, so no violation count means anything`
-  : `  ${fresh.length} violation(s), ${unmeasured.length} project(s) not measured`);
+  : `  ${fresh.length} violation(s), ${stale} row(s) naming missing projects, ${unmeasured.length} project(s) not measured`);
 if(measured===0&&!incomplete.length)incomplete.push(new ToolingInstrumentError("tooling-setup","integrity measured no projects"));
-exitAfterOutput(finishIntegrity(incomplete,fresh.length));
+exitAfterOutput(finishIntegrity(incomplete,fresh.length+stale));

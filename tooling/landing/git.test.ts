@@ -11,8 +11,16 @@ import {recordsMessage} from '../full-check/records.ts';
 import {GENERATOR,recordPath,SCOPED_RECORD} from '../differential/oracle-record-paths.ts';
 
 const DECISIONS_LOG = "docs/records/notebooks/decisions-log.md";
-/** One independent row per line, so two added rows both stay. */
-const JVM_VERIFY_LIST = "tooling/conformance/jvm-verify-programs.ts";
+const JVM_VERIFY_LIST = "tooling/conformance/jvm-verify-programs.list";
+const LEGACY_JVM_VERIFY_LIST = "tooling/conformance/jvm-verify-programs.ts";
+const EXCEPTION_ROWS = {
+  "tooling/conformance/integrity.known": [
+    "tests/programs/first\ttop-level-cut\tmodule#init\tfirst reason\n",
+    "tests/programs/second\ttop-level-cut\tmodule#init\tsecond reason\n",
+    "tests/programs/third\ttop-level-cut\tmodule#init\tthird reason\n",
+  ],
+  "tooling/gate/example-refusals": ["first 1 first reason\n", "second 1 second reason\n", "third 1 third reason\n"],
+} as const;
 const ATTRIBUTES = readFileSync(new URL("../../.gitattributes", import.meta.url), "utf8");
 
 test('oracle replay drops changed fixture, declaration and generator measurements, preserving other records and the base shard',t=>{
@@ -118,24 +126,47 @@ function concurrentAppends(t: TestContext, union: boolean, path = DECISIONS_LOG)
   return {s,git,base,first,second,main,change};
 }
 
-test("only the decisions log and the JVM verify list select Git's built-in union driver",t=>{
-  assert.equal(ATTRIBUTES,`${DECISIONS_LOG} merge=union\n${JVM_VERIFY_LIST} merge=union\n`);
+test("only the decisions log and JVM project list select Git's built-in union driver",t=>{
+  const union = [DECISIONS_LOG, JVM_VERIFY_LIST];
+  assert.equal(ATTRIBUTES, union.map(path => `${path} merge=union\n`).join(""));
   const s=scratchRepo(t,"landing-attributes");s.commit({".gitattributes":ATTRIBUTES},"merge policy");
-  assert.equal(s.git(["check-attr","merge","--",DECISIONS_LOG,JVM_VERIFY_LIST,"docs/workflow.md","README.md"]),
-    `${DECISIONS_LOG}: merge: union\n${JVM_VERIFY_LIST}: merge: union\ndocs/workflow.md: merge: unspecified\nREADME.md: merge: unspecified`);
+  const ordinary = [...Object.keys(EXCEPTION_ROWS), "tooling/conformance/jvm-verifies.ts", "compiler/core/src/hir/mod.rs"];
+  assert.equal(s.git(["check-attr","merge","--",...union,...ordinary]),
+    [...union.map(path => `${path}: merge: union`), ...ordinary.map(path => `${path}: merge: unspecified`)].join("\n"));
 });
 
-test("landing replay keeps both rows two changes add to the JVM verify list",t=>{
-  const s=scratchRepo(t,"landing-rows"),git:Git={root:s.root,env:s.env};
-  const list=(...rows:string[])=>`export const LIST = [\n${["base",...rows].map(row=>`  "${row}",\n`).join("")}];\n`;
-  s.commit({".gitattributes":ATTRIBUTES,[JVM_VERIFY_LIST]:list()},"list");
-  s.git(["switch","-q","-c","second-task"]);
-  const change=s.commit({[JVM_VERIFY_LIST]:list("second")},"second task");
-  s.git(["switch","-q","main"]);
-  const main=s.commit({[JVM_VERIFY_LIST]:list("first")},"first task lands");
-  const rebased=rebaseOnto(git,main,change);assert.ok("tip" in rebased,JSON.stringify(rebased));
-  assert.equal(s.git(["show",`${rebased.tip}:${JVM_VERIFY_LIST}`])+"\n",list("first","second"));
+test("moving the JVM verify list refuses a legacy row edit under either merge policy", t => {
+  const s = scratchRepo(t, "jvm-list-cutover"), git = {root: s.root, env: s.env};
+  const oldAttributes = ATTRIBUTES.replace(JVM_VERIFY_LIST, LEGACY_JVM_VERIFY_LIST);
+  const legacy = (rows: string[]) => `export const JVM_VERIFY_PROGRAMS = [\n${rows.map(row => `  "${row}",\n`).join("")}];\n`;
+  s.commit({".gitattributes": oldAttributes, [LEGACY_JVM_VERIFY_LIST]: legacy(["existing"])}, "legacy JVM verify list");
+  s.git(["switch", "-q", "-c", "legacy-addition"]);
+  const appended = s.commit({[LEGACY_JVM_VERIFY_LIST]: legacy(["existing", "new"])}, "append a legacy row");
+  s.git(["switch", "-q", "main"]);
+  const migrated = s.commit({
+    ".gitattributes": ATTRIBUTES,
+    [LEGACY_JVM_VERIFY_LIST]: null,
+    [JVM_VERIFY_LIST]: "existing\n",
+  }, "move JVM verify rows into data");
+  assert.deepEqual(rebaseOnto(git, migrated, appended), {conflict: appended, files: [LEGACY_JVM_VERIFY_LIST]});
+  s.git(["switch", "-q", "legacy-addition"]);
+  assert.deepEqual(rebaseOnto(git, appended, migrated), {conflict: migrated, files: [LEGACY_JVM_VERIFY_LIST]});
 });
+
+for (const [path, [first, last, added]] of Object.entries(EXCEPTION_ROWS)) {
+  for (const [edit, row] of [["delete", ""], ["reword", last.replace("second reason", "updated reason")]] as const) {
+    test(`${path} refuses an append next to a landed ${edit}`, t => {
+      const s = scratchRepo(t, "exception-edits"), git = {root: s.root, env: s.env};
+      s.commit({".gitattributes": ATTRIBUTES, [path]: first + last}, "two exceptions");
+      s.git(["switch", "-q", "-c", "append"]);
+      const change = s.commit({[path]: first + last + added}, "append a third exception");
+      s.git(["switch", "-q", "main"]);
+      const main = s.commit({[path]: first + row}, `${edit} the last exception`);
+      assert.deepEqual(rebaseOnto(git, main, change), {conflict: change, files: [path]});
+      assert.equal(readFileSync(join(s.root, path), "utf8"), first + row);
+    });
+  }
+}
 
 test("landing replay keeps concurrent decisions-log appends in landing order",t=>{
   const {s,git,base,first,second,main,change}=concurrentAppends(t,true);
