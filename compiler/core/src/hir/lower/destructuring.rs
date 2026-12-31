@@ -1,10 +1,10 @@
 //! Extract, default, and bind or assign values of array and object patterns.
 
 use super::{
-    Absent, AsyncResult, BinOp, Branch, Callee, CapabilityBinding, Diagnostic, FuncBuilder,
-    HirType, ManagedType, MethodAccessor, NodeId, OpKind, Place, Settler, SymbolId, Terminator,
-    TypeKind, ValueId, a_pattern_that_requires_coercion, abstract_generator_kind,
-    binding_element_parts, claimed_reads, elision_patterns, in_javascript,
+    Absent, AsyncResult, BinOp, Branch, CapabilityBinding, Diagnostic, FuncBuilder, HirType,
+    ManagedType, MethodAccessor, NodeId, OpKind, Place, Settler, SymbolId, Terminator, TypeKind,
+    ValueId, a_pattern_that_requires_coercion, abstract_generator_kind, binding_element_parts,
+    claimed_reads, elision_patterns, in_javascript,
     pattern_stepping::{Into, index_of_key, keeps_what_it_steps, names_an_index, steps_an_arrival},
     syntax,
 };
@@ -1738,7 +1738,6 @@ impl FuncBuilder<'_> {
             let walk = self.collection_walk(element, value, None)?;
             return self.collect_a_walk(element, element, value, walk, &built);
         }
-        let origin = self.origin(element);
         // An exhausted tuple rest has type `[]`: build its empty array at the
         // target's representation. A slice keeps the source's element width,
         // which can differ -- an exhausted string tuple still binds `[]`,
@@ -1755,30 +1754,24 @@ impl FuncBuilder<'_> {
             )
             && let Some(empty @ HirType::Managed(ManagedType::Array(_))) = self.type_of(target)
         {
-            return self.lower_empty_array(element, empty);
+            if !self.is_a_claimed_tuple(value, position) {
+                return self.lower_empty_array(element, empty);
+            }
+            if ty != empty {
+                self.stop_where_longer(
+                    element,
+                    value,
+                    position,
+                    "a rest element of an array with more elements than its tuple type says, held \
+                     otherwise than the type's empty rest",
+                );
+                return self.lower_empty_array(element, empty);
+            }
         }
-        #[allow(clippy::cast_precision_loss)]
-        let at = position as f64;
-        let HirType::Managed(ManagedType::Array(items)) = &ty else {
-            unreachable!("a rest over anything but an array is collected above");
-        };
-        let helper = self.slice_helper(element, items, "a rest element")?;
-        let from = self.push(OpKind::ConstFloat(at), HirType::NUMBER, origin.clone());
-        let to = self.push(OpKind::Length(value), HirType::NUMBER, origin.clone());
-        let tail = self.push(
-            OpKind::Call {
-                callee: Callee::External(helper.to_owned()),
-                args: vec![value, from, to],
-                frame: None,
-            },
-            ty,
-            origin.clone(),
-        );
         let checked = self
             .rest_target(element)
             .and_then(|target| self.snapshot.node_types.get(&target).copied());
-        self.iterated_copy(checked, tail, helper, &origin);
-        Ok(tail)
+        self.array_from_position(element, value, position, checked, "a rest element")
     }
 
     /// What a rest element binds: a name, or a pattern destructured again.

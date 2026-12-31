@@ -3033,6 +3033,7 @@ mod table_contents;
 mod table_methods;
 mod table_reads;
 mod thenable_jobs;
+mod tuple_claims;
 mod tuples;
 mod type_tests;
 mod typed_arrays;

@@ -786,7 +786,7 @@ impl FuncBuilder<'_> {
         )
     }
 
-    fn branch_before(
+    pub(super) fn branch_before(
         &mut self,
         lhs: ValueId,
         rhs: ValueId,

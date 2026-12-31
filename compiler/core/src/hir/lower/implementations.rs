@@ -53,6 +53,9 @@ pub(super) struct LoweringSnapshot<'a> {
     /// What the program reads of the objects its tables keep, asked only where
     /// one of another layout is stored (`table_reads`).
     pub(super) table_reads: std::cell::OnceCell<super::table_reads::TableReads>,
+    /// The tuple types assertions give arrays of any length, asked only where an
+    /// array is spread as a tuple (`tuple_claims`).
+    pub(super) tuple_claims: std::cell::OnceCell<super::tuple_claims::TupleClaims>,
 }
 
 impl<'a> LoweringSnapshot<'a> {
@@ -83,6 +86,7 @@ impl<'a> LoweringSnapshot<'a> {
             unreached: FxHashSet::default(),
             json_array_writers: super::json::ArrayWriters::default(),
             table_reads: std::cell::OnceCell::new(),
+            tuple_claims: std::cell::OnceCell::new(),
         }
     }
 

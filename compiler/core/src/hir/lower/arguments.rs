@@ -3,6 +3,7 @@
 use nts_semantic_schema::TupleElementKind;
 
 use super::absence::Absence;
+use super::tuple_claims::ClaimedSpread;
 use super::uniform_inputs::{SpreadAbsence, packed_arguments_type};
 use super::{
     Absent, ArrayFill, Callee, Diagnostic, Facts, FuncBuilder, HirType, ManagedType, NodeId,
@@ -222,6 +223,23 @@ impl FuncBuilder<'_> {
             {
                 let positions = shape.elements.clone();
                 let array = self.lower_expression(operand)?;
+                if !uniform && self.is_a_claimed_tuple(array, positions.len()) {
+                    let spread = ClaimedSpread {
+                        call,
+                        operand,
+                        array,
+                        positions: &positions,
+                        prefix: args.len(),
+                    };
+                    if at + 1 < arguments.len() {
+                        self.stop_unless_as_long(&spread);
+                    } else if rest.is_none_or(|rest| args.len() + positions.len() <= rest) {
+                        let given = self.claimed_arguments(spread, rest, arity)?;
+                        args.extend(given.values);
+                        sources.extend(given.sources);
+                        continue;
+                    }
+                }
                 // A position past the last parameter is dropped like any other
                 // excess argument; reading it has no effect to keep.
                 let taken = arity.map_or(positions.len(), |arity| arity.saturating_sub(args.len()));
@@ -427,7 +445,7 @@ impl FuncBuilder<'_> {
         self.read_a_position(tuple, offset, &want, operand)
     }
 
-    fn rest_array_type(&self, call: NodeId, at: usize) -> Result<HirType, Diagnostic> {
+    pub(super) fn rest_array_type(&self, call: NodeId, at: usize) -> Result<HirType, Diagnostic> {
         // The declaration and the call have to agree, and they ask two different
         // questions to get there. `lower_param` decided this parameter is an
         // array of `element`; if the call did not apply the same rule it would
@@ -675,7 +693,7 @@ impl FuncBuilder<'_> {
     }
 
     /// A direct call knows its implementation's array type and rest offset.
-    fn gather_rest(
+    pub(super) fn gather_rest(
         &mut self,
         call: NodeId,
         at: usize,
