@@ -251,7 +251,7 @@ pub(super) fn arrival(probe: &FuncBuilder<'_>, pattern: NodeId) -> Option<Arriva
     }
     let parent = probe.syntactic_parent(pattern)?;
     let mut found = Arrival::default();
-    let mut from = |node: NodeId| match probe.type_of(node) {
+    let mut from = |ty: Option<HirType>| match ty {
         Some(HirType::Erased) => found.anything = true,
         Some(ty) if probe.is_a_synchronous_generator(&ty) => {
             found.generator |= keeps_what_it_steps(probe, pattern);
@@ -267,22 +267,22 @@ pub(super) fn arrival(probe: &FuncBuilder<'_>, pattern: NodeId) -> Option<Arriva
     let within = |outer: Option<NodeId>| outer.is_some_and(|outer| steps_an_arrival(probe, outer));
     match probe.kind_of(parent) {
         Some(syntax::PARAMETER) => {
-            from(pattern);
+            from(probe.type_of(pattern));
             if let Some(default) = probe.default_of(parent) {
-                from(default);
+                from(probe.type_of(default));
             }
             found.anything |= super::elision_patterns::takes_any_iterable(probe, parent);
         }
         Some(syntax::VARIABLE_DECLARATION) => {
-            from(pattern);
+            from(probe.type_of(pattern));
             if let Some(initializer) = probe.children(parent).last()
                 && *initializer != pattern
             {
-                from(*initializer);
+                from(probe.type_of(*initializer));
             }
         }
         Some(syntax::BINDING_ELEMENT) => {
-            from(pattern);
+            from(probe.type_of(pattern));
             found.anything |= within(probe.syntactic_parent(parent));
         }
         Some(syntax::ARRAY_LITERAL_EXPRESSION | syntax::SPREAD_ELEMENT) => {
@@ -290,9 +290,19 @@ pub(super) fn arrival(probe: &FuncBuilder<'_>, pattern: NodeId) -> Option<Arriva
         }
         Some(syntax::BINARY_EXPRESSION) if probe.written_target(parent) == Some(pattern) => {
             if let Some(assigned) = probe.children(parent).last() {
-                from(*assigned);
+                from(probe.type_of(*assigned));
             }
             found.anything |= within(Some(parent));
+        }
+        // `for ([a, b] of pairs)`: each element of what the loop walks.
+        Some(syntax::FOR_OF_STATEMENT) => {
+            if let Some((_, [head, walked, _])) = super::for_each_parts(probe, parent)
+                && head == pattern
+                && let Some(HirType::Managed(ManagedType::Array(ty) | ManagedType::Set(ty))) =
+                    probe.type_of(walked)
+            {
+                from(Some(*ty));
+            }
         }
         _ => {}
     }
@@ -1128,7 +1138,7 @@ impl FuncBuilder<'_> {
         Ok(self.erased(elements, Absent::Impossible, &origin))
     }
 
-    fn has_tag(&mut self, value: ValueId, tag: u32, origin: &Origin) -> ValueId {
+    pub(super) fn has_tag(&mut self, value: ValueId, tag: u32, origin: &Origin) -> ValueId {
         let unsigned = HirType::Int {
             bits: 32,
             signed: false,

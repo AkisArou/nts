@@ -1407,6 +1407,69 @@ fn symbol_keyed_properties_preserve_the_unique_key_type_and_declaration() {
     }
 }
 
+/// JavaScript's `it[Symbol.iterator] = f` gives an empty literal a member by the
+/// rule `it.next = f` does, and one that is absent until it runs.
+#[test]
+fn a_symbol_assigned_to_an_empty_javascript_object_is_an_optional_member() {
+    let expected: [(&str, &[(&str, bool)]); 5] = [
+        ("both", &[("next", false), ("Symbol.iterator", true)]),
+        ("twice", &[("Symbol.iterator", true)]),
+        // The controls: a literal that is not empty takes neither spelling, a
+        // symbol whose readers are not compiled stays out, and so does a symbol of
+        // the program's own.
+        ("filled", &[("a", false)]),
+        ("unread", &[]),
+        ("own", &[]),
+    ];
+    run(options(1), |session| {
+        let mut project = spec("");
+        project.overlays.insert("tsconfig.json".into(), r#"{"compilerOptions":{"allowJs":true,"checkJs":false,"target":"ESNext"},"files":["main.js"]}"#.to_owned());
+        project.overlays.insert(
+            "main.js".into(),
+            "const key = Symbol('key');
+export var both = {}; both.next = 1; both[Symbol.iterator] = function () {};
+export var twice = {}; twice[Symbol.iterator] = 1; twice[Symbol.iterator] = 'a';
+export var filled = { a: 1 }; filled[Symbol.iterator] = 1;
+export var unread = {}; unread[Symbol.replace] = 1;
+export var own = {}; own[key] = 1;
+"
+            .to_owned(),
+        );
+        let checked = session.open(project).expect("JS program");
+        let file = checked
+            .projects()
+            .next()
+            .expect("program")
+            .files()
+            .find(|f| f.path().ends_with("main.js"))
+            .expect("JS file");
+        let exports = file.module_symbol().expect("module").exports();
+        for (name, members) in expected {
+            let object = exports
+                .iter()
+                .find(|entry| matches!(entry.name, SymbolName::Plain(text) if text.utf8() == Some(name)))
+                .expect("export")
+                .symbol
+                .ty();
+            let found: Vec<_> = object
+                .properties()
+                .into_iter()
+                .map(|property| {
+                    let name = match property.name {
+                        SymbolName::Keyed(key) => {
+                            assert_eq!(key.well_known_symbol(), Some(WellKnownSymbol::Iterator));
+                            "Symbol.iterator"
+                        }
+                        name => plain(name),
+                    };
+                    (name, property.optional)
+                })
+                .collect();
+            assert_eq!(found, members, "{name}");
+        }
+    });
+}
+
 #[test]
 fn well_known_keys_require_the_default_library_property_identity() {
     let expected = [

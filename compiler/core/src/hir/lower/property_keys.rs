@@ -954,9 +954,31 @@ impl FuncBuilder<'_> {
             PropertyKey::Name(name) => Some(name),
             // The description is for dispatch diagnostics. The layout uses
             // the semantic symbol identity in `access_key`.
-            PropertyKey::Symbol(_) => self.literal_name(index),
+            key @ PropertyKey::Symbol(_) => self
+                .literal_name(index)
+                .or_else(|| self.name_of_an_assigned_symbol(index, &key)),
             PropertyKey::Private(_) => None,
         }
+    }
+
+    /// What to call the key `Symbol.iterator` in `it[Symbol.iterator]`, where `it`
+    /// is an object an assignment gives that member. The key is a member itself and
+    /// has no name of its own.
+    fn name_of_an_assigned_symbol(&self, index: NodeId, key: &PropertyKey) -> Option<String> {
+        if self.kind_of(index) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
+            return None;
+        }
+        let [holder, name] = *self.children(index).as_slice() else {
+            return None;
+        };
+        let object = *self.children(self.syntactic_parent(index)?).first()?;
+        let ty = *self.snapshot.node_types.get(&object)?;
+        super::object_layouts::symbol_assigned(self.snapshot, ty, key)?;
+        Some(format!(
+            "{}.{}",
+            self.literal_name(holder)?,
+            self.literal_name(name)?
+        ))
     }
 
     /// Whether an index expression denotes exactly one member name.

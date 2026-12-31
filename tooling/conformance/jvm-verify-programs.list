@@ -107,3 +107,7 @@
 ../../tests/programs/a-missing-record-entry-passed-to-a-callback/tsconfig.json
 ../../tests/programs/a-typed-json-object-keeps-its-text-keys/tsconfig.json
 ../../tests/programs/a-typed-json-object-keeps-its-text-keys-control/tsconfig.json
+../../tests/programs/an-array-pattern-steps-an-own-iterator/tsconfig.json
+../../tests/programs/a-walk-calls-a-next-held-in-a-field/tsconfig.json
+../../tests/programs/an-iterable-an-interface-method-answers/tsconfig.json
+../../tests/programs/a-symbol-member-assigned-to-an-empty-object/tsconfig.json

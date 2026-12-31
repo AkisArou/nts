@@ -9,6 +9,7 @@
 //   erased       the same patterns over `any`
 //   arrays       the control: the same functions handed an array
 //   assigned     places that exist, evaluated before the step that fills them
+//   heads        a pattern a `for…of` writes, declared and assigned
 //   thrown       a throw from the iterator, a step, a default and the close
 //   closes       a `return` that is absent, `undefined` or throws
 //   inherited    a class whose base declares the iterator, and one that overrides
@@ -135,6 +136,16 @@ export function assigned(n: number): string {
   say(`${a} ${others.length};`);
   [target().x, , a] = new Counted(4, 9) as any;
   say(`${box.x} ${a};`);
+  return done(n);
+}
+
+export function heads(n: number): string {
+  for (const [a, b] of [new Counted(4, 9), new Counted(1, 9)]) say(`${a} ${b};`);
+  let a = 0;
+  let others: number[] = [];
+  for ([a] of [new Counted(4, 9)]) say(`${a};`);
+  for ([a, ...others] of new Set([new Counted(4, 9)])) say(`${a} ${others.length};`);
+  for (const [key, [c]] of new Map([["k", new Counted(4, 9)]])) say(`${key} ${c};`);
   return done(n);
 }
 

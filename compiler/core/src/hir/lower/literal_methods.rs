@@ -722,21 +722,22 @@ fn returned_by_an_iterable(probe: &FuncBuilder, literal: NodeId) -> bool {
     let Some(function) = function else {
         return false;
     };
-    let member = if probe.kind_of(function) == Some(syntax::METHOD_DECLARATION) {
-        Some(function)
+    let key = if probe.kind_of(function) == Some(syntax::METHOD_DECLARATION) {
+        probe.member_key(function)
     } else {
-        outside(function).filter(|holder| {
-            matches!(
-                probe.kind_of(*holder),
-                Some(syntax::PROPERTY_ASSIGNMENT | syntax::PROPERTY_DECLARATION)
-            )
+        outside(function).and_then(|holder| match probe.kind_of(holder)? {
+            syntax::PROPERTY_ASSIGNMENT | syntax::PROPERTY_DECLARATION => probe.member_key(holder),
+            // `it[Symbol.iterator] = function () { … }`
+            syntax::BINARY_EXPRESSION => {
+                let target = probe.written_target(holder)?;
+                probe.checked_expression_key(probe.member_reference(target)?.key)
+            }
+            _ => None,
         })
     };
-    member
-        .and_then(|member| probe.member_key(member))
-        .is_some_and(|key| {
-            probe
-                .snapshot
-                .key_is_well_known(&key, nts_semantic_schema::WellKnownSymbol::Iterator)
-        })
+    key.is_some_and(|key| {
+        probe
+            .snapshot
+            .key_is_well_known(&key, nts_semantic_schema::WellKnownSymbol::Iterator)
+    })
 }

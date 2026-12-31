@@ -530,7 +530,12 @@ pub(super) fn collect_class_identities(program: &mut Program, snapshot: &Semanti
                     source: None,
                     types: vec![*ty],
                 },
-                (None, None) => continue,
+                (None, None) => {
+                    let Some(symbol) = assigned_iterable(snapshot, *ty) else {
+                        continue;
+                    };
+                    class_identity(snapshot, symbol, *ty, None)
+                }
             };
             let at = *declared.entry(identity.symbol).or_insert(here.len());
             if let Some(known) = here.get_mut(at) {
@@ -541,6 +546,57 @@ pub(super) fn collect_class_identities(program: &mut Program, snapshot: &Semanti
         }
         program.classes.extend(here);
     }
+}
+
+/// The identity of an object given its `[Symbol.iterator]` by an assignment:
+/// `var it = {}; it[Symbol.iterator] = f`.
+///
+/// The member is absent until the assignment runs, so its slot is an erased one
+/// and says nothing of the function it holds: every such object has one shape. A
+/// walk over a value of unknown type asks which of them arrived before it calls
+/// that function, and the shape alone answers yes for any of them.
+///
+/// The assignment tells them apart. The literal's types, the fresh one and the
+/// widened one, both name it, and an anonymous type has no symbol, so the
+/// identity is keyed past the snapshot's symbols, as a provided error's is.
+fn assigned_iterable(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<u32> {
+    use nts_semantic_schema::{PropertyKey, WellKnownSymbol};
+    let iterator = *snapshot
+        .well_known_symbols
+        .get(&WellKnownSymbol::Iterator)?;
+    let assignment = symbol_assigned(snapshot, ty, &PropertyKey::Symbol(iterator))?;
+    u32::try_from(snapshot.symbols.len())
+        .ok()?
+        .checked_add(assignment.0)
+}
+
+/// The assignment that gives an object of type `ty`, an empty literal of a
+/// JavaScript file, its member under the symbol `key`.
+pub(super) fn symbol_assigned(
+    snapshot: &SemanticSnapshot,
+    ty: TypeId,
+    key: &nts_semantic_schema::PropertyKey,
+) -> Option<NodeId> {
+    let super::TypeKind::Object { properties } = &snapshot.types.get(ty.0 as usize)?.kind else {
+        return None;
+    };
+    properties
+        .iter()
+        .find(|member| member.optional && member.name == *key)?
+        .declaration
+        .filter(|assignment| {
+            snapshot
+                .nodes
+                .get(assignment.0 as usize)
+                .is_some_and(|node| {
+                    matches!(
+                        node.kind,
+                        NodeKind::Syntax(
+                            syntax::BINARY_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION
+                        )
+                    )
+                })
+        })
 }
 
 /// The object types allocated in a class's layout that are not the class: what

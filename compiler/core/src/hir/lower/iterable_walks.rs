@@ -590,7 +590,8 @@ impl FuncBuilder<'_> {
         let (callee, raises) = match &acquired.entry {
             Entry::Method(callee, raises) => (callee.clone(), *raises),
             Entry::Held(held) => {
-                let function = self.held_function(value, held, &origin);
+                let function =
+                    self.held_function(sequence, value, held, "the value is not iterable")?;
                 return self.call_held(sequence, value, function, &acquired.iterator);
             }
         };
@@ -619,12 +620,16 @@ impl FuncBuilder<'_> {
         let HirType::Managed(ManagedType::Object(ty)) = self.values[iterator.0 as usize].ty else {
             return Err(self.unsupported(sequence, "an iterator that is not an object"));
         };
-        let origin = self.origin(sequence);
         Ok(match self.stepping(sequence, ty)?.next {
             Entry::Method(..) => None,
             Entry::Held(held) => {
                 self.stop_at_another_layout(sequence, iterator, ty)?;
-                Some(self.held_function(iterator, &held, &origin))
+                Some(self.held_function(
+                    sequence,
+                    iterator,
+                    &held,
+                    "undefined is not a function",
+                )?)
             }
         })
     }

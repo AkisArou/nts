@@ -111,6 +111,9 @@ pub(super) enum Entry {
 pub(super) struct Held {
     field: u32,
     pub ty: HirType,
+    /// Whether the slot may hold no function yet: JavaScript's `it[Symbol.iterator] =
+    /// f` gives the object one when it runs.
+    optional: bool,
 }
 
 /// Whether an object of type `receiver` holds its member `key` in a field, as
@@ -1012,10 +1015,22 @@ impl FuncBuilder<'_> {
         let layout = self.layout_of(at, receiver)?;
         let field = self.field_named(receiver, &layout, &key.key);
         let held = field.and_then(|field| {
-            let ty = layout.fields.get(field as usize)?.ty.clone();
-            let always = self.member_return_type(receiver, &key.key).is_some()
-                && matches!(ty, HirType::Managed(ManagedType::Object(_)));
-            always.then_some(Held { field, ty })
+            let slot = &layout.fields.get(field as usize)?.ty;
+            let property = super::interfaces::property(self.snapshot, receiver, &key.key)?;
+            self.member_return_type(receiver, &key.key)?;
+            // An optional function is held erased, so that its slot can say there is
+            // none.
+            let optional = property.optional && *slot == HirType::Erased;
+            let ty = if optional {
+                self.represent(property.ty)?
+            } else {
+                slot.clone()
+            };
+            matches!(ty, HirType::Managed(ManagedType::Object(_))).then_some(Held {
+                field,
+                ty,
+                optional,
+            })
         });
         let Some(held) = held else {
             return Err(self.unsupported(
@@ -1051,21 +1066,44 @@ impl FuncBuilder<'_> {
             .or_else(|| Method::resolve(self, receiver, key).map(Rc::new))
     }
 
-    /// The function `object` holds as `held` says.
+    /// The function `object` holds as `held` says, for the walk at `at`. Where it
+    /// holds none, that throws `missing` as a `TypeError`.
     pub(super) fn held_function(
         &mut self,
+        at: NodeId,
         object: ValueId,
         held: &Held,
-        origin: &Origin,
-    ) -> ValueId {
-        self.push(
+        missing: &str,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(at);
+        let slot = if held.optional {
+            HirType::Erased
+        } else {
+            held.ty.clone()
+        };
+        let value = self.push(
             OpKind::FieldGet {
                 object,
                 field: held.field,
             },
-            held.ty.clone(),
+            slot,
             origin.clone(),
-        )
+        );
+        if !held.optional {
+            return Ok(value);
+        }
+        let absent = self.has_tag(value, crate::hir::tags::UNDEFINED, &origin);
+        let (none, one) = self.split_on(absent);
+        self.switch_to(none);
+        self.lower_arm(|this| this.throw_provided_error(at, "TypeError", missing))?;
+        if !self.is_terminated() {
+            self.terminate(Terminator::Unreachable);
+        }
+        self.switch_to(one);
+        if let HirType::Managed(ManagedType::Object(function)) = held.ty {
+            self.layout_of(at, function)?;
+        }
+        Ok(self.push(OpKind::unerase(value), held.ty.clone(), origin))
     }
 
     pub(super) fn implicit_method(

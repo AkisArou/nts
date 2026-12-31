@@ -1,7 +1,8 @@
 //! Structured type facts; graph budgets and traversal remain capture policy.
 
-use super::{Declaration, JsString, Symbol, SymbolName, Type};
+use super::{Declaration, JsString, Symbol, SymbolName, Type, WellKnownSymbol};
 use tsrs_checker::{ObjectFlags, TypeData, TypeFlags};
+use tsrs_core::P;
 
 #[derive(Debug, Clone)]
 pub struct Reference<'p> {
@@ -86,6 +87,18 @@ pub struct Tuple<'p> {
     pub readonly: bool,
 }
 
+/// Whether what the language reads under `key` is compiled, or refused where it is
+/// read.
+fn is_read_where_it_counts(key: WellKnownSymbol) -> bool {
+    matches!(
+        key,
+        WellKnownSymbol::Iterator
+            | WellKnownSymbol::AsyncIterator
+            | WellKnownSymbol::ToPrimitive
+            | WellKnownSymbol::ToStringTag
+    )
+}
+
 fn tuple_element_kind(flags: tsrs_checker::ElementFlags) -> TupleElementKind {
     use tsrs_checker::ElementFlags as F;
     [
@@ -100,7 +113,7 @@ fn tuple_element_kind(flags: tsrs_checker::ElementFlags) -> TupleElementKind {
 }
 
 impl<'p> Type<'p> {
-    fn view(self, native: tsrs_core::P<tsrs_checker::Type>) -> Self {
+    fn view(self, native: P<tsrs_checker::Type>) -> Self {
         Self {
             native,
             file: self.file,
@@ -327,33 +340,93 @@ impl<'p> Type<'p> {
     }
     #[must_use]
     pub fn properties(self) -> Vec<Property<'p>> {
-        self.file
+        let mut properties: Vec<_> = self
+            .file
             .with_checker(|c| c.get_properties_of_type_exported(self.native))
             .iter()
-            .map(|&native| {
-                let symbol = Symbol::new(native, self.file);
-                let classification = symbol.classification();
-                let kind = match (classification.getter, classification.setter) {
-                    (true, true) => PropertyKind::GetterSetter,
-                    (true, false) => PropertyKind::Getter,
-                    (false, true) => PropertyKind::Setter,
-                    (false, false) if classification.method => PropertyKind::Method,
-                    (false, false) => PropertyKind::Field,
+            .map(|&native| self.property(native))
+            .collect();
+        properties.extend(self.assigned_symbol_members());
+        properties
+    }
+
+    fn property(self, native: P<tsrs_ast::Symbol>) -> Property<'p> {
+        let symbol = Symbol::new(native, self.file);
+        let classification = symbol.classification();
+        let kind = match (classification.getter, classification.setter) {
+            (true, true) => PropertyKind::GetterSetter,
+            (true, false) => PropertyKind::Getter,
+            (false, true) => PropertyKind::Setter,
+            (false, false) if classification.method => PropertyKind::Method,
+            (false, false) => PropertyKind::Field,
+        };
+        let declarations: Vec<_> = symbol.declarations().collect();
+        let declared_readonly = declarations
+            .iter()
+            .any(|d| d.attributes().modifiers.readonly);
+        Property {
+            symbol,
+            name: symbol.name_in(super::names::NameTable::Member),
+            ty: symbol.ty(),
+            optional: classification.optional,
+            readonly: symbol.readonly(),
+            declared_readonly,
+            kind,
+            declarations,
+        }
+    }
+
+    /// The members JavaScript gives an empty object literal under a well-known
+    /// symbol: `var it = {}; it[Symbol.iterator] = f`.
+    ///
+    /// The checker declares `it.next = f` as a member of the literal's type. It
+    /// binds the symbol's assignment in the same table, by the same rule for which
+    /// literals have one, and leaves it out of the type, since it takes the table
+    /// before the late-bound names are in it. The object has the member once the
+    /// assignment ran and not before, so it is optional.
+    ///
+    /// Only under a symbol whose every reader the compiler has or refuses by name.
+    /// `"a".replace(it)` asks for `it[Symbol.replace]`, and here it would not ask, so
+    /// that write stays refused.
+    fn assigned_symbol_members(self) -> Vec<Property<'p>> {
+        let assigned: Vec<_> = self.file.with_checker(|c| {
+            let literal = self.native.symbol().filter(|symbol| {
+                self.native
+                    .object_flags()
+                    .intersects(ObjectFlags::JSLiteral)
+                    && symbol
+                        .flags()
+                        .intersects(tsrs_ast::SymbolFlags::ObjectLiteral)
+                    && symbol.exports().is_some_and(|exports| {
+                        exports
+                            .lookup(tsrs_ast::INTERNAL_SYMBOL_NAME_ASSIGNMENT_DECLARATION)
+                            .is_some()
+                    })
+            });
+            literal
+                .and_then(|symbol| c.get_exports_of_symbol_exported(symbol))
+                .map(|exports| {
+                    exports
+                        .values()
+                        .into_iter()
+                        .filter(|member| {
+                            member.check_flags().intersects(tsrs_ast::CheckFlags::Late)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        assigned
+            .into_iter()
+            .map(|native| Property {
+                optional: true,
+                ..self.property(native)
+            })
+            .filter(|property| {
+                let SymbolName::Keyed(key) = property.name else {
+                    return false;
                 };
-                let declarations: Vec<_> = symbol.declarations().collect();
-                let declared_readonly = declarations
-                    .iter()
-                    .any(|d| d.attributes().modifiers.readonly);
-                Property {
-                    symbol,
-                    name: symbol.name_in(super::names::NameTable::Member),
-                    ty: symbol.ty(),
-                    optional: classification.optional,
-                    readonly: symbol.readonly(),
-                    declared_readonly,
-                    kind,
-                    declarations,
-                }
+                key.well_known_symbol().is_some_and(is_read_where_it_counts)
             })
             .collect()
     }

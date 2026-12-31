@@ -194,6 +194,12 @@ impl Checker {
         self.get_properties_of_type(t)
     }
 
+    // The members assignments declare on a symbol, `f.a = 1`, with the ones bound late,
+    // `f[Symbol.iterator] = v`.
+    pub fn get_exports_of_symbol_exported(&mut self, symbol: P<Symbol>) -> Option<P<SymbolTable>> {
+        self.get_exports_of_symbol(symbol)
+    }
+
     // exports.go:155
     pub fn get_property_of_type_exported(&mut self, t: P<Type>, name: &str) -> Option<P<Symbol>> {
         self.get_property_of_type(t, name)

@@ -14,5 +14,13 @@
     "sha256": "fbb196a40bbcd454d124bc9d6291e2fdb7634aba0f5f666816a2605e2419e40e",
     "rationale": "Restore merge_compiler_options' public visibility (crate-private since the move into parsinghelpers): nts's ExtendedConfigCache observer merges extended config sources under per-option provenance, on upstream's own merge semantics.",
     "remove_when": "Upstream exposes the merge, or an extended-config observer API that subsumes it, publicly again. Review and re-hash at each change."
+  },
+  {
+    "id": "exports-of-a-symbol-visible",
+    "base": "86de03ae428a956686af29177b50f0fdf4aee059",
+    "path": "patches/exports-of-a-symbol-visible.patch",
+    "sha256": "a227c52aba8ca3bfada96492894a83f1dfad5156fc52f43970ec9f2e1313ab22",
+    "rationale": "Expose the checker's own late binding of the members assignments declare on a symbol: upstream types an empty JavaScript object literal from the early-bound ones alone, so `x[Symbol.iterator] = f` is bound and then dropped.",
+    "remove_when": "Upstream types an expando object literal with its late-bound members, or exposes get_exports_of_symbol. Review and re-hash at each change."
   }
 ]
