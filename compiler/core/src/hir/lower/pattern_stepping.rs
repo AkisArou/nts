@@ -1210,11 +1210,20 @@ impl FuncBuilder<'_> {
                 this.no_more(stepped, origin);
                 this.switch_to(going);
                 let element = this.walk_element(walk, step, done, Some(step), origin)?;
-                let absent = walk.answer().and_then(Answer::absent).unwrap_or_else(|| {
-                    this.element_of_a_source(source)
-                        .map_or(Absent::Undefined, |ty| absent_of_result(this.snapshot, ty))
-                });
-                let element = this.erased(element, absent, origin);
+                let declared = this
+                    .element_of_a_source(source)
+                    .map(|ty| absent_of_result(this.snapshot, ty));
+                let absent = match walk.answer().and_then(Answer::absent) {
+                    Some(answered) => declared
+                        .filter(|declared| *declared != Absent::Impossible)
+                        .unwrap_or(answered),
+                    None => declared.unwrap_or(Absent::Undefined),
+                };
+                let element = if tags::payload_is_a_reference(&this.values[element.0 as usize].ty) {
+                    this.erased(element, absent, origin)
+                } else {
+                    this.erased(element, Absent::Impossible, origin)
+                };
                 this.terminate(Terminator::Jump {
                     target: stepped,
                     args: vec![element, done],

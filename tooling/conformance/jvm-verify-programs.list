@@ -113,3 +113,4 @@
 ../../tests/programs/a-symbol-member-assigned-to-an-empty-object/tsconfig.json
 ../../tests/programs/a-walk-reads-the-record-each-body-returns/tsconfig.json
 ../../tests/programs/a-walk-calls-a-next-of-two-classes/tsconfig.json
+../../tests/programs/a-walk-reads-which-absence-a-record-holds/tsconfig.json
