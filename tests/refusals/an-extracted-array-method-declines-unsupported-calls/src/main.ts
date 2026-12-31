@@ -1,15 +1,10 @@
-// expect: an extracted call of builtin `Array.prototype.at`, which requires an array receiver
 // expect: an extracted call of builtin `Array.prototype.every`, which has no extracted call implementation
-
-export function arrayLike(): unknown {
-  const at = Array.prototype.at;
-  return at.call({ 0: 7, length: 1 }, 0);
-}
-
-export function arrayControl(): unknown {
-  const at = Array.prototype.at;
-  return at.call([7], 0);
-}
+//
+// `Array.prototype.every` read as a value and called: the callback walk is
+// compiled only at a direct call, so the extracted one is refused by name. The
+// control is the direct call. An extracted method that is implemented, on a
+// receiver that is no array, is
+// tests/refusals/an-extracted-array-method-declines-an-array-like.
 
 export function unsupportedEntry(): boolean {
   const every = Array.prototype.every;

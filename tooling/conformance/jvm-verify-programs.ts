@@ -37,4 +37,5 @@ export const JVM_VERIFY_PROGRAMS = Object.freeze([
   projectConfig(new URL("../../tests/programs/a-generic-result-nobody-wrote-keeps-its-absence/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/an-optional-member-read-through-a-type-parameter/tsconfig.json", import.meta.url), "compiled-program"),
   projectConfig(new URL("../../tests/programs/a-record-value-kept-at-the-record-s-layout/tsconfig.json", import.meta.url), "compiled-program"),
+  projectConfig(new URL("../../tests/programs/a-class-expression-outside-a-binding/tsconfig.json", import.meta.url), "compiled-program"),
 ]);

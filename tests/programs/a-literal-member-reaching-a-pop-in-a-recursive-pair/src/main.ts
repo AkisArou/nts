@@ -1,10 +1,8 @@
-// expect: NTS1001 an indexed read after a captured literal member changes its index or storage (see #1296)
-//
 // The member calls into a pair of mutually recursive helpers, and only the
 // second of them pops the captured array. Whether the member can mutate is
-// decided once for the whole component, so the pop counts for the member,
-// and the read after it must refuse. The control without the pop is
-// tests/programs/a-literal-member-calling-a-reading-recursive-pair.
+// decided once for the whole component, so the pop counts for the member and
+// the read after it has to ask the array's length again. The control without
+// the pop is tests/programs/a-literal-member-calling-a-reading-recursive-pair.
 
 interface Target {
   touch(): void;

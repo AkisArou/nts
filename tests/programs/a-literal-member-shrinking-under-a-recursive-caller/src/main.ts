@@ -1,10 +1,8 @@
-// expect: NTS1001 an indexed read after a captured literal member changes its index or storage (see #1296)
-//
 // A captured literal member pops an array while a recursive caller is on the
 // stack, and an outer activation of that caller reads the array afterwards.
-// In node, readAfterRecursiveShrink(7) answers -5 and readAfterBackEdgeShrink(7)
-// answers 660 + (-5 * 10) = 610: the read misses the popped element. Both must
-// refuse.
+// The read misses the popped element: readAfterRecursiveShrink(7) is -5 and
+// readAfterBackEdgeShrink(7) is 660 + (-5 * 10) = 610. An argument that is not
+// positive pops nothing, which is the control.
 //
 // readAfterBackEdgeShrink binds the popped array to the reading parameter only
 // through the recursive call (the arguments are swapped on each level), never
