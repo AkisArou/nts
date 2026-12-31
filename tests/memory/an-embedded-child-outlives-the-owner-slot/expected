@@ -1,0 +1,7 @@
+ideal 11
+allocated 8
+candidates 2
+pair-deaths 6
+answer 20
+
+The child load remains live across replacement of the array element that held its owner.

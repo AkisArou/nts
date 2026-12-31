@@ -1,0 +1,7 @@
+ideal 16
+allocated 11
+candidates 3
+pair-deaths 6
+answer 15
+
+The suspended frame holds the child and reads its parent when it resumes.

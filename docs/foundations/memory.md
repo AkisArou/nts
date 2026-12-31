@@ -503,6 +503,29 @@ loaded out of.
 A program that counts foreign handles keeps a value only in a `readonly` slot:
 a release of a handle can run program code, which can write any other.
 
+### Children stored in their owner
+
+Native placement can put a child's fields in the allocation of its owner.
+The owner has the one managed header. A child field access becomes an access
+at the corresponding offset in that allocation. If the child's back edge
+always names the owner, the access uses the owner's reference directly.
+Neither edge appears in the descriptor's list of counted references.
+
+The solved memory graph identifies the possible allocation at each access
+and the slots that can hold it. A construction witness pairs the instances
+by requiring both allocations and the establishing stores on one straight
+path before either object is published. A read may use the child only to
+access payload fields or test presence. A separate holder, writes to either
+established link, an uncovered call or observer, an exceptional or suspended
+construction, and an incompatible layout keep ordinary objects. The native
+rewrite verifies that every use of a removed reference has disappeared
+before counting.
+
+The current placement rewrites one always present, scalar-payload child per
+owner layout. A distinct child layout can still be allocated on its own
+elsewhere. All allocations and accesses that use the rewritten owner layout
+must agree on the placement.
+
 ### Closed pairs
 
 A release that leaves one count can reclaim a fixed-layout self edge or a

@@ -35,6 +35,7 @@ mod runtime_effect_tests;
 
 #[path = "build/dispatch.rs"]
 mod dispatch;
+mod embedded;
 
 #[path = "build/cohort.rs"]
 mod cohort;
@@ -3392,6 +3393,7 @@ pub(in crate::hir) struct Placement {
     pub plan: super::placement::FramePlan,
     /// The cohorts proved over the same revision (`cohort`).
     pub cohorts: super::CohortPlan,
+    pub embedded: embedded::Plan,
     pub work: usize,
     pub report: Option<Report>,
 }
@@ -9272,11 +9274,17 @@ impl<'p> Builder<'p> {
                 );
             }
         }
+        let embedded = if provider == Memory::ReferenceCounting && cohorts.cohorts.is_empty() {
+            embedded::plan(&mut self)
+        } else {
+            embedded::Plan::default()
+        };
         let work = self.graph.work;
         if !observe {
             return Placement {
                 plan,
                 cohorts,
+                embedded,
                 work,
                 report: None,
             };
@@ -9634,6 +9642,7 @@ impl<'p> Builder<'p> {
         Placement {
             plan,
             cohorts,
+            embedded,
             work,
             report: Some(report),
         }

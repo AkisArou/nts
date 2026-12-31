@@ -1,0 +1,7 @@
+ideal 13
+allocated 8
+candidates 3
+pair-deaths 0
+answer 27
+
+The exception path can publish a child with no back edge.

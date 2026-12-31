@@ -1,0 +1,7 @@
+ideal 7
+allocated 8
+candidates 0
+pair-deaths 0
+answer 15
+
+A later store can leave the optional field absent.

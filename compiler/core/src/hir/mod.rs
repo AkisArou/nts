@@ -10285,6 +10285,7 @@ fn prepare_early(
             work: placement.work,
         });
         let framed = placement.plan.apply(&mut program);
+        simplified += placement.embedded.apply(&mut program);
         // Cohorts are placed where the plan was solved, before anything
         // renumbers the revision, and only reference counting resets a
         // region (`regions::place_cohorts`).

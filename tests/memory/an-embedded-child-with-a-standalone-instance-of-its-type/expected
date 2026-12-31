@@ -1,0 +1,7 @@
+ideal 6
+allocated 8
+candidates 0
+pair-deaths 0
+answer 66
+
+The independent child keeps its object layout while owned children are embedded.

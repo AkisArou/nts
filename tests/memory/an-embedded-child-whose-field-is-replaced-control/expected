@@ -1,0 +1,7 @@
+ideal 4
+allocated 5
+candidates 0
+pair-deaths 0
+answer 22
+
+The same owning field is only read after construction.

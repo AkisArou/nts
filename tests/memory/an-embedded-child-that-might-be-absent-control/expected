@@ -1,0 +1,7 @@
+ideal 7
+allocated 8
+candidates 0
+pair-deaths 0
+answer 15
+
+Even with one assignment per owner, an optional slot keeps its own representation.

@@ -1,0 +1,7 @@
+ideal 4
+allocated 5
+candidates 0
+pair-deaths 0
+answer 15
+
+One allocation holds the owner and its child payload.

@@ -303,6 +303,10 @@ fn decide_with(func: &mut Func, primitive_dispatch: bool) -> usize {
         func.values[index].kind = OpKind::ConstBool(answer);
         decided += 1;
     }
+    decided + constant_branches(func)
+}
+
+pub(super) fn constant_branches(func: &mut Func) -> usize {
     // Collected first: the decision reads the value arena and the rewrite writes
     // the block list, and one loop cannot hold both.
     let taken: Vec<(usize, super::Terminator)> = func
@@ -337,7 +341,7 @@ fn decide_with(func: &mut Func, primitive_dispatch: bool) -> usize {
             ))
         })
         .collect();
-    decided += taken.len();
+    let decided = taken.len();
     for (at, terminator) in taken {
         func.blocks[at].terminator = terminator;
     }

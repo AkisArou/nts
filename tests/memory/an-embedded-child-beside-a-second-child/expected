@@ -1,0 +1,7 @@
+ideal 7
+allocated 8
+candidates 0
+pair-deaths 0
+answer 21
+
+One payload is embedded. The second keeps its own allocation.

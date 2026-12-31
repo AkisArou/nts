@@ -1,0 +1,7 @@
+ideal 14
+allocated 10
+candidates 3
+pair-deaths 6
+answer 17
+
+A second array holds the children independently of the owners.
