@@ -455,15 +455,19 @@ impl FuncBuilder<'_> {
         if !self.is_a_statement(id) {
             return Err(self.unsupported(id, "the value of a `yield`"));
         }
-        let operand = *self
-            .children(id)
-            .iter()
-            .find(|child| self.kind_of(**child) != Some(syntax::ASTERISK_TOKEN))
-            .ok_or_else(|| self.unsupported(id, "a `yield` of nothing"))?;
         let yields = self
             .generator
             .as_ref()
             .map_or(HirType::Void, |frame| frame.yields.clone());
+        let Some(operand) = self.children(id).first().copied() else {
+            // `yield;` hands over `undefined`. A frame whose element has no
+            // room for it yields nothing else either (`Generator<void>`), and
+            // nothing can read that slot (`suspend::yielded_slot`), so its zero
+            // fills it, as the async form's does.
+            let origin = self.origin(id);
+            let nothing = self.push(crate::hir::zero_of(&yields), yields, origin.clone());
+            return self.suspend_at_yield(nothing, &origin);
+        };
         let value = self.lower_expression(operand)?;
         // At the frame's representation, exactly as a `return` is at the
         // function's: the store and the walk's load are the same field, and
