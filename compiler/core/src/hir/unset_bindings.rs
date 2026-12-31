@@ -11,8 +11,9 @@ use nts_semantic_schema::Origin;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Callee, Doom, Func, HirType, ManagedType, OpKind, Terminator, TypeId, ValueId, dce,
-    has_a_closure_body, lower, operands_of, reachable, refused,
+    Callee, Doom, Func, OpKind, Terminator, TypeId, ValueId, dce, has_a_closure_body,
+    held_functions::{self, Fate, Held, Uses},
+    lower, operands_of, reachable, refused,
 };
 
 /// Why a binding is not what the program would have computed, and from where.
@@ -25,19 +26,45 @@ pub struct Stale {
     pub from: Option<Location>,
 }
 
+/// Bindings foreseen to end up without a value the program can use.
+#[derive(Debug, Default)]
+pub(super) struct Bindings {
+    /// Those evaluation will not assign.
+    pub(super) assigned_nowhere: FxHashSet<u32>,
+    /// Those that will hold a refused function ([`super::held_functions`]).
+    pub(super) held: FxHashSet<u32>,
+}
+
+impl Bindings {
+    pub(super) fn extend(&mut self, more: Self) {
+        self.assigned_nowhere.extend(more.assigned_nowhere);
+        self.held.extend(more.held);
+    }
+}
+
 /// The bindings a round treats as unset.
 #[derive(Debug, Default)]
 pub(super) struct Unset {
     globals: FxHashSet<u32>,
+    /// Those holding a refused function: set for module evaluation, which keeps
+    /// it, and not for a function, which is refused for reading one as it is for
+    /// making one.
+    held: FxHashSet<u32>,
     from: FxHashMap<u32, Location>,
 }
 
 impl Unset {
     /// What evaluation does not assign, and `more`.
-    pub(super) fn of(lowered: &lower::Lowered, more: &FxHashSet<u32>) -> Self {
+    pub(super) fn of(lowered: &lower::Lowered, more: &Bindings) -> Self {
         let mut globals = super::unwritten_globals(lowered);
-        globals.extend(more);
-        Self::made_of(lowered, globals)
+        globals.extend(&more.assigned_nowhere);
+        let refused = super::uncallable_closures(lowered, &super::present_names(lowered));
+        let mut held = Held::of(lowered, &refused).bindings;
+        held.extend(&more.held);
+        Self {
+            held,
+            ..Self::made_of(lowered, globals)
+        }
     }
 
     /// Only what a skipped or cut statement would have assigned.
@@ -51,11 +78,30 @@ impl Unset {
             .iter()
             .filter_map(|(&global, stale)| Some((global, stale.from?)))
             .collect();
-        Self { globals, from }
+        Self {
+            globals,
+            held: FxHashSet::default(),
+            from,
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.globals.is_empty()
+        self.globals.is_empty() && self.held.is_empty()
+    }
+
+    /// Whether `global` is assigned, and only a function it holds is gone.
+    pub(super) fn holds_a_refused_function(&self, global: u32) -> bool {
+        self.held.contains(&global) && !self.globals.contains(&global)
+    }
+
+    /// Whether a function still reads one of these.
+    pub(super) fn read_in_a_function(&self, lowered: &lower::Lowered) -> bool {
+        !self.is_empty()
+            && lowered
+                .program
+                .funcs
+                .iter()
+                .any(|func| func.name != lower::MODULE_INIT && self.read_in(func).is_some())
     }
 
     /// Whether a read of `global` in the function `reader` finds it unset.
@@ -64,6 +110,9 @@ impl Unset {
     /// one that stands before the skipped statement in its file still reads the
     /// right value. A function can be called from anywhere, so it never does.
     pub(super) fn reads(&self, reader: &str, global: u32, origin: &Origin) -> bool {
+        if reader != lower::MODULE_INIT && self.held.contains(&global) {
+            return true;
+        }
         self.globals.contains(&global)
             && !(reader == lower::MODULE_INIT
                 && origin.generated.is_none()
@@ -120,10 +169,8 @@ fn completes(func: &Func, value: ValueId) -> Option<ValueId> {
 /// making it.
 ///
 /// Half made it would hold a null that nothing marks: kept, `const o = { a: t }`
-/// was a SIGSEGV at `o.a`. **A function it was given is the exception**:
-/// `const api = { f, g }` with `g` refused is a table whose `f` works, and most
-/// of what a module exports is such a table (`querystring`'s `stringify` reads
-/// its functions through one).
+/// was a SIGSEGV at `o.a`. A refused function is not such a part: it is a value,
+/// which the object holds ([`super::held_functions`]).
 pub(super) fn unmakes(
     func: &Func,
     value: ValueId,
@@ -141,17 +188,8 @@ pub(super) fn unmakes(
     let unmade = constructs
         || operands_of(&op.kind)
             .into_iter()
-            .any(|part| part != made && lost(part) && !is_a_function(func, part));
+            .any(|part| part != made && lost(part));
     unmade.then_some(made)
-}
-
-/// Whether `value` is a function the program makes, boxed or not.
-fn is_a_function(func: &Func, value: ValueId) -> bool {
-    let op = func.value(value);
-    match op.kind {
-        OpKind::Erase { value, .. } => is_a_function(func, value),
-        _ => closure_made(op).is_some_and(has_a_closure_body),
-    }
 }
 
 /// Something the program loses, still to be followed to what needs it.
@@ -182,16 +220,6 @@ struct Evaluation<'a> {
     uses: FxHashMap<ValueId, Vec<ValueId>>,
 }
 
-fn closure_made(op: &super::Op) -> Option<TypeId> {
-    match (&op.kind, &op.ty) {
-        (
-            OpKind::ClosureStatic | OpKind::ObjectNew { .. },
-            HirType::Managed(ManagedType::Object(ty)),
-        ) => Some(*ty),
-        _ => None,
-    }
-}
-
 impl<'a> Needs<'a> {
     fn of(lowered: &'a lower::Lowered) -> Self {
         let mut needs = Self::default();
@@ -215,7 +243,7 @@ impl<'a> Needs<'a> {
                     }
                     _ => {}
                 }
-                if let Some(ty) = closure_made(op) {
+                if let Some(ty) = held_functions::made(op) {
                     needs.makers.entry(ty).or_default().push(at);
                 }
             }
@@ -240,7 +268,7 @@ impl<'a> Evaluation<'a> {
             } => self.calls.entry(name).or_default().push(value),
             _ => {}
         }
-        if let Some(ty) = closure_made(op) {
+        if let Some(ty) = held_functions::made(op) {
             self.makes.entry(ty).or_default().push(value);
         }
         for operand in operands_of(&op.kind) {
@@ -260,18 +288,33 @@ impl<'a> Evaluation<'a> {
 /// It foresees only what the passes that cut and refuse are certain to do; they
 /// run once on its answer, and [`super::drop_readers_of_unwritten_globals`] asks
 /// again about anything they lost beyond it.
-pub(super) fn all_unset(lowered: &lower::Lowered) -> FxHashSet<u32> {
-    let unset = Unset::of(lowered, &FxHashSet::default());
+pub(super) fn all_unset(lowered: &lower::Lowered) -> Bindings {
+    let unset = Unset::of(lowered, &Bindings::default());
     if unset.is_empty() {
-        return FxHashSet::default();
+        return Bindings::default();
     }
     let funcs = &lowered.program.funcs;
     let init = funcs.iter().find(|func| func.name == lower::MODULE_INIT);
     let needs = Needs::of(lowered);
-    let mut lost: Vec<Lost> = unset.globals.iter().copied().map(Lost::Binding).collect();
-    let mut bindings = unset.globals.clone();
     let mut functions = FxHashSet::default();
+    let mut lost: Vec<Lost> = unset.globals.iter().copied().map(Lost::Binding).collect();
+    let mut bindings = Bindings {
+        assigned_nowhere: unset.globals.clone(),
+        held: unset.held.clone(),
+    };
+    for global in &unset.held {
+        lost.extend(gone(&mut functions, needs.readers.get(global)));
+    }
+    let uses = init.map(Uses::collect).unwrap_or_default();
+    // A function evaluation makes, refused: what is lost with it.
+    let refused = |value: ValueId| {
+        init.map_or_else(Fate::default, |init| {
+            let stops = |op: &super::Op| held_functions::may_stop_at(lowered, op);
+            held_functions::fate(init, &uses, value, stops)
+        })
+    };
     let mut values = FxHashSet::default();
+    let mut kept = FxHashSet::default();
     while let Some(next) = lost.pop() {
         match next {
             Lost::Binding(global) => {
@@ -291,10 +334,36 @@ pub(super) fn all_unset(lowered: &lower::Lowered) -> FxHashSet<u32> {
             Lost::Function(at) => {
                 let name = funcs[at].name.as_str();
                 lost.extend(gone(&mut functions, needs.callers.get(name)));
-                lost.extend(values_of(needs.evaluation.calls.get(name)));
+                // A call of a function's own body stops the program where it may.
+                let function = needs.closures.get(name).is_some_and(|ty| !ty.is_empty());
+                let calls = needs.evaluation.calls.get(name).into_iter().flatten();
+                lost.extend(
+                    calls
+                        .filter(|call| {
+                            !function
+                                || !init.is_some_and(|init| {
+                                    held_functions::may_stop_at(lowered, init.value(**call))
+                                })
+                        })
+                        .map(|call| Lost::Value(*call)),
+                );
                 for ty in needs.closures.get(name).into_iter().flatten() {
                     lost.extend(gone(&mut functions, needs.makers.get(ty)));
-                    lost.extend(values_of(needs.evaluation.makes.get(ty)));
+                    for &made in needs.evaluation.makes.get(ty).into_iter().flatten() {
+                        if !kept.insert(made) {
+                            continue;
+                        }
+                        let fate = refused(made);
+                        lost.extend(fate.lost.into_iter().map(Lost::Value));
+                        if !fate.held {
+                            lost.push(Lost::Value(made));
+                        }
+                        for global in fate.bindings {
+                            if bindings.held.insert(global) {
+                                lost.extend(gone(&mut functions, needs.readers.get(&global)));
+                            }
+                        }
+                    }
                 }
             }
             Lost::Value(value) => {
@@ -302,7 +371,7 @@ pub(super) fn all_unset(lowered: &lower::Lowered) -> FxHashSet<u32> {
                     continue;
                 };
                 if let OpKind::GlobalSet { global, .. } = init.value(value).kind
-                    && bindings.insert(global)
+                    && bindings.assigned_nowhere.insert(global)
                 {
                     lost.push(Lost::Binding(global));
                 }
@@ -313,6 +382,12 @@ pub(super) fn all_unset(lowered: &lower::Lowered) -> FxHashSet<u32> {
                     parts
                         .chain([&value])
                         .filter_map(|part| unmakes(init, *part, |at| values.contains(&at)))
+                        // One that keeps a function without what it captured
+                        // is the next round's to find.
+                        .filter(|made| {
+                            held_functions::made(init.value(*made)).is_none()
+                                || !kept.contains(made) && !refused(*made).held
+                        })
                         .map(Lost::Value),
                 );
                 lost.extend(values_of(needs.evaluation.uses.get(&value)));
@@ -351,7 +426,7 @@ pub(super) struct Stops {
 /// Whether a cut statement of `lowered` may stop the program at all: only an
 /// executable's evaluation is the whole of what it runs. A library or an addon
 /// lives in another program, and what it exports may not need the binding.
-fn runs_alone(lowered: &lower::Lowered) -> bool {
+pub(super) fn runs_alone(lowered: &lower::Lowered) -> bool {
     matches!(lowered.program.roots, Some(reachable::OwnedRoots::Entry(_)))
 }
 

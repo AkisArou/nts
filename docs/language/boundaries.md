@@ -72,12 +72,24 @@ never runs on a value nothing computed:
 
 A statement of an imported module, or of a library or an addon, does not stop
 the program that uses it: the statement is skipped, and only the compiler's
-report says so. So is a call to a refused function, in any module.
+report says so. So is a call of a refused function by its own name, in any
+module.
 
-An object given a refused function while it is made is kept, because a table of
-functions is useful without one of them: `const api = { f, g }` with `g`
-refused still answers `api.f()`. Calling the refused one is a gap: it does not
-stop by name yet.
+**A refused function that something holds is still a value.** `const api = { f,
+g }` with `g` refused keeps both, and so does an array, a `Map` or a class's
+field: `api.f()` answers, `typeof api.g` is `"function"`, and `api.g()` stops
+the program with `g`'s name and its refusal
+(``nts: refused at run time: calling `g`, which was refused: ...``). It has no
+body to run, and no caller tests for one.
+
+- **Module evaluation holds one** wherever a statement stores, compares or
+  passes it. In an executable's entry modules that includes passing it to code
+  that may call it. Anywhere else such a statement is skipped, because a stop
+  there would end every program that imports the module.
+- **A function that makes one is refused with it**, as a caller of it is, and so
+  is a function that reads a binding holding one.
+- **A function nothing holds** is not kept, so a program pays only for the stops
+  it can reach.
 
 ## The object model
 
@@ -237,6 +249,9 @@ a boundary:
   refused, not at the refused statement; an imported module, a library or an
   addon goes on without the statement (12-31,
   [log](../records/notebooks/decisions-log.md#a-refused-statement-at-module-scope-12-31)).
+- A refused function that module evaluation holds stops by name where it is
+  called; the object, array or `Map` holding it is whole (12-31,
+  [log](../records/notebooks/decisions-log.md#a-refused-function-held-as-a-value-12-31)).
 - There are three permanent boundaries, and nothing else is one: code made
   from text while the program runs, changing an existing object's prototype,
   and sloppy mode, `with` included. Everything else JavaScript defines is in

@@ -1,7 +1,7 @@
 // run: check
 //
 // The control for a-call-through-a-shorthand-property-of-a-refused-function-
-// crashes: the same program without the `ArrayLike<number>` overload, so
+// stops-by-name: the same program without the `ArrayLike<number>` overload, so
 // `size` compiles, and a call through the shorthand `{ size }` agrees.
 function size(value: number): number;
 function size(value: string): number;

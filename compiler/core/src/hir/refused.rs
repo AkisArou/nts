@@ -3,7 +3,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Block, Callee, Func, HirType, ManagedType, Op, OpKind, Origin, Program, Terminator, ValueId,
+    Block, Callee, Func, FunctionName, HirType, Layout, ManagedType, Op, OpKind, Origin, Param,
+    ParamShape, Program, Terminator, ValueId, operands_of,
 };
 
 /// The same named stop for guarded interface fields and refused virtual bodies.
@@ -92,9 +93,85 @@ fn resumed_generator<'a>(func: &'a Func, name: &str, args: &[ValueId]) -> Option
     }
 }
 
-/// Fill each refused ordinary receiver's slot at the slot's declared ABI.
-/// Run before pruning clears missing names. The original name stays absent:
-/// a direct call or closure still takes the existing refusal cascade.
+/// The class of the function whose body `method` names, if it names one's.
+pub(super) fn closure_of<'a>(program: &'a Program, method: &str) -> Option<&'a Layout> {
+    let (class, _) = method.split_once('#')?;
+    program.layouts.iter().find(|layout| {
+        layout.name == class && layout.types.iter().any(|ty| super::has_a_closure_body(*ty))
+    })
+}
+
+/// What the program says when it stops at a call of a refused function: its
+/// name in the source and the refusal, which is its body's whichever entry
+/// `method` the call takes.
+pub(super) fn why_not_called(program: &Program, class: &Layout, method: &str) -> String {
+    let reason = |wanted: &str| {
+        let entry = program
+            .uncompiled
+            .iter()
+            .find(|entry| entry.name == wanted)?;
+        Some(entry.reason.as_str())
+    };
+    let why = ["call", "call_this"]
+        .into_iter()
+        .find_map(|body| reason(&format!("{}#{body}", class.name)))
+        .or_else(|| reason(method))
+        .unwrap_or("nothing defines its body");
+    match program.function_names.get(&class.name) {
+        Some(FunctionName::Is(name)) if !name.is_empty() => {
+            // A function used as a value calls the declaration it stands for,
+            // and the reader knows both by one name.
+            let why = why
+                .strip_prefix(&format!("it calls `{name}`, and "))
+                .unwrap_or(why);
+            format!("calling `{name}`, which was refused: {why}")
+        }
+        _ => format!("calling a function that was refused: {why}"),
+    }
+}
+
+/// A name for a stop that nothing in the program has.
+pub(super) fn fresh_name(program: &Program, role: &str) -> String {
+    let mut name = format!("nts$refused${role}");
+    while program.funcs.iter().any(|func| func.name == name) {
+        name.push('$');
+    }
+    name
+}
+
+/// An ordinary parameter of a stop, which reads none.
+pub(super) fn param(name: &str, ty: HirType, origin: &Origin) -> Param {
+    Param {
+        name: name.to_owned(),
+        ty,
+        origin: origin.clone(),
+        shape: ParamShape::Ordinary,
+        known: super::facts::Facts::TOP,
+        written: None,
+    }
+}
+
+/// The function `name` that the call `value` of `func` stops in, taking what
+/// the call passes and answering what it reads.
+pub(super) fn stopped_call(func: &Func, value: ValueId, name: &str, message: String) -> Func {
+    let call = func.value(value);
+    let params = operands_of(&call.kind)
+        .into_iter()
+        .enumerate()
+        .map(|(at, arg)| param(&format!("v{at}"), func.value(arg).ty.clone(), &call.origin))
+        .collect();
+    stopped(
+        name.to_owned(),
+        params,
+        call.ty.clone(),
+        message,
+        &call.origin,
+    )
+}
+
+/// Fill each refused receiver's slot at the slot's declared ABI. Run before
+/// pruning clears missing names. The original name stays absent: a direct call
+/// still takes the existing refusal cascade.
 pub(super) fn guard_slots(program: &mut Program) {
     if program.uncompiled.is_empty() {
         return;
@@ -135,8 +212,7 @@ pub(super) fn guard_slots(program: &mut Program) {
         proofs: std::collections::BTreeMap::new(),
     };
     for (owner, layout) in program.layouts.iter().enumerate() {
-        // A closure with a refused body is rejected when it is constructed,
-        // not repaired by making an otherwise uncallable closure constructible.
+        // A function's own class is `held_functions::guard`'s.
         if layout
             .types
             .iter()
@@ -233,7 +309,7 @@ impl<'a> GuardedEntries<'a> {
             self.bodies.push(stopped_entry(
                 name,
                 contract,
-                receiver,
+                HirType::Managed(ManagedType::Object(receiver)),
                 format!("`{}` was refused: {reason}", key.1),
             ));
             self.chosen.insert(key, at);
@@ -362,9 +438,36 @@ fn contract_in_chain(
 }
 
 /// Only the signature survives; a refused entry never executes the original body.
-fn stopped_entry(name: String, contract: &Func, receiver: super::TypeId, message: String) -> Func {
+pub(super) fn stopped_entry(
+    name: String,
+    contract: &Func,
+    receiver: HirType,
+    message: String,
+) -> Func {
     let mut params = contract.params.clone();
-    params[0].ty = HirType::Managed(ManagedType::Object(receiver));
+    params[0].ty = receiver;
+    let mut func = stopped(
+        name,
+        params,
+        contract.return_type.clone(),
+        message,
+        &contract.origin,
+    );
+    func.written_return = contract.written_return;
+    func.written_return_elements
+        .clone_from(&contract.written_return_elements);
+    func.result_absent = contract.result_absent;
+    func
+}
+
+/// A function of this signature that only stops.
+pub(super) fn stopped(
+    name: String,
+    params: Vec<Param>,
+    return_type: HirType,
+    message: String,
+    origin: &Origin,
+) -> Func {
     let values = params
         .iter()
         .enumerate()
@@ -374,18 +477,17 @@ fn stopped_entry(name: String, contract: &Func, receiver: super::TypeId, message
             origin: param.origin.clone(),
         })
         .collect();
-    // Copy only the signature, never the contract's whole body.
     let mut func = Func {
         name,
         params,
-        return_type: contract.return_type.clone(),
-        written_return: contract.written_return,
+        return_type,
+        written_return: None,
         validation: None,
-        written_return_elements: contract.written_return_elements.clone(),
-        result_absent: contract.result_absent,
+        written_return_elements: Vec::new(),
+        result_absent: super::Absent::Impossible,
         values,
         blocks: Vec::new(),
-        origin: contract.origin.clone(),
+        origin: origin.clone(),
         exported: false,
         raises: false,
         initializes_receiver: false,
@@ -395,7 +497,7 @@ fn stopped_entry(name: String, contract: &Func, receiver: super::TypeId, message
         obligations: Vec::new(),
         exact: rustc_hash::FxHashMap::default(),
     };
-    let block = stop(&mut func, message, &contract.origin);
+    let block = stop(&mut func, message, origin);
     func.blocks.push(block);
     func
 }

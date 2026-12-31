@@ -1057,18 +1057,24 @@ fn declare_raising_entries(hierarchy: &Hierarchy, program: &mut Program) {
     }
 }
 
+/// Make each closure's class extend the layout of the signature it is written to.
+///
+/// Answers the base of each closure class whose body was refused, by its name.
+/// Nothing calls the class unless something holds the function, and
+/// `held_functions::guard` relates it where something does.
 pub(super) fn relate_closures_to_signatures(
     snapshot: &SemanticSnapshot,
     closures: &[ClosureInfo],
     hierarchy: &Hierarchy,
     program: &mut Program,
-) {
+) -> rustc_hash::FxHashMap<String, TypeId> {
+    let mut refused = rustc_hash::FxHashMap::default();
     let Some(slot) = hierarchy.closure_slot else {
-        return;
+        return refused;
     };
     // Collected first and applied after, because deciding needs the funcs and
     // the layouts at once and applying mutates both.
-    let mut relate: Vec<(usize, TypeId, String)> = Vec::new();
+    let mut relate: Vec<(usize, TypeId)> = Vec::new();
     let mut declare: Vec<(usize, Func)> = Vec::new();
     // One declaration per signature, not per closure. Every closure of a type
     // queues the same relation, and the layout is only written after the loop,
@@ -1171,9 +1177,6 @@ pub(super) fn relate_closures_to_signatures(
         let [signature] = matching[..] else {
             continue;
         };
-        let Some(call) = program.funcs.iter().find(|func| func.name == method) else {
-            continue;
-        };
         // The id the *signature's layout* carries, not the arrow's. `base` is
         // resolved by finding the layout that holds the id, and no layout holds
         // the arrow's own -- which is the whole reason the two had to be
@@ -1185,6 +1188,10 @@ pub(super) fn relate_closures_to_signatures(
             continue;
         };
         let declared = format!("{}#call", program.layouts[signature].name);
+        let Some(call) = program.funcs.iter().find(|func| func.name == method) else {
+            refused.insert(class, base);
+            continue;
+        };
         if declared_for.insert(signature) && !program.layouts[signature].methods.contains_key(&slot)
         {
             declare.push((
@@ -1197,7 +1204,7 @@ pub(super) fn relate_closures_to_signatures(
             .or_insert_with(|| (key.1, Vec::new()))
             .1
             .push(call.return_type.clone());
-        relate.push((at, base, declared));
+        relate.push((at, base));
     }
 
     for (signature, mut shell) in declare {
@@ -1211,9 +1218,10 @@ pub(super) fn relate_closures_to_signatures(
             .insert(slot, shell.name.clone());
         program.funcs.push(shell);
     }
-    for (at, ty, _) in relate {
+    for (at, ty) in relate {
         program.layouts[at].base = Some(ty);
     }
+    refused
 }
 
 /// Lay out every function type the program holds a value of.

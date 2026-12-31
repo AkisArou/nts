@@ -22,6 +22,18 @@ reads the `process` its refused constructor never made. Stopping at the
 refused statement itself was rejected, because 77 of `tests/programs` have one
 and run usefully past it.
 [Boundaries](../../language/boundaries.md#a-refused-statement-at-module-scope)
+## A refused function held as a value (12-31)
+
+For #1970. A table made in module evaluation used to keep a null where a
+refused function stood, and calling it was a SIGSEGV. The function now has a
+body that stops the program with its name and its refusal, at the signature its
+own body had. The rejected form tests for null at each call through a function
+value, which every program would pay for. A function that makes a refused one is
+still refused whole, so its callers are known when the program is built. Outside
+an entry module a statement that passes one to code that may call it is skipped,
+as a call by its name is.
+[Boundaries](../../language/boundaries.md#a-refused-statement-at-module-scope)
+
 ## A field named by a run-time key (12-31)
 
 For #1943, the coordinator approved reading and writing `table[key]` as an

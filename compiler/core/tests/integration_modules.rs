@@ -55,6 +55,9 @@ mod settled_globals;
 #[path = "test_scratch.rs"]
 mod test_scratch;
 
+#[path = "held_functions.rs"]
+mod held_functions;
+
 #[path = "unset_bindings.rs"]
 mod unset_bindings;
 

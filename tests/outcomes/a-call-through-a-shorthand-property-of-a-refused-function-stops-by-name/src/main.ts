@@ -5,10 +5,11 @@
 // `size` made over that member and agrees. `api.size(n)` reaches `size`
 // through the shorthand property `{ size }`, which records only the
 // property's own symbol, not the function its value names. So nothing makes
-// `throughShorthand` depend on the refused declaration, it is not refused with
-// it, the program builds, and the call crashes (signal 11, 29 of 29). The
-// control is the same program with that overload removed, where `size`
-// compiles and both exports agree.
+// `throughShorthand` depend on the refused declaration, and it is not refused
+// with it. The call used to crash (signal 11, 29 of 29), because the table held
+// null where `size` stood; now it ends the program with `size`'s name and its
+// refusal. The control is the same program with that overload removed, where
+// `size` compiles and both exports agree.
 function size(value: number): number;
 function size(value: string): number;
 function size(value: number | string | ArrayLike<number>): number;

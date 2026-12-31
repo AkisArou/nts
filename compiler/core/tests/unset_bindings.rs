@@ -313,7 +313,9 @@ fn a_table_keeps_its_functions_beside_a_refused_one() {
             "#
         );
         let config = project(&root, &[("main.ts", &source)]);
-        for (roots, stopped) in [(Roots::Entry(&main), !kept), (Roots::EveryExport, false)] {
+        // A table that is kept has one stop, the refused function's own entry
+        // (`held_functions`); one that is lost has one where it is read.
+        for (roots, stopped) in [(Roots::Entry(&main), true), (Roots::EveryExport, kept)] {
             let prepared = prepare(&config, Backend::C, roots);
             let context = format!("{table} {roots:?}: {:?}", prepared.diagnostics);
             assert_eq!(
@@ -326,6 +328,8 @@ fn a_table_keeps_its_functions_beside_a_refused_one() {
                 !kept,
                 "{context}"
             );
+            let holds = |text: &str| strings(&prepared).iter().any(|held| held == text);
+            assert_eq!(holds("past it"), kept || !stopped, "{context}");
             assert_eq!(stops(&prepared), usize::from(stopped), "{context}");
         }
     }

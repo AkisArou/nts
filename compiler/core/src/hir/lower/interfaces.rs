@@ -2139,7 +2139,7 @@ fn separate_contextual_suppliers(
 /// goes -- with the obligations the lowering recorded about those values,
 /// which would name values the shell no longer has -- and the single block
 /// says so.
-pub(super) fn declaration_shell(body: &Func, name: &str, receiver: HirType) -> Func {
+pub(in crate::hir) fn declaration_shell(body: &Func, name: &str, receiver: HirType) -> Func {
     let mut shell = body.clone();
     name.clone_into(&mut shell.name);
     if let Some(parameter) = shell.params.first_mut() {

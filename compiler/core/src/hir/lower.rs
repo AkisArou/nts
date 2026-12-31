@@ -75,9 +75,10 @@ use self::hierarchy::{
     Hierarchy, Written, collect_carried_protocols, collect_hierarchy, declared_base_class,
     declared_record_parent, declares_stored, foreign_class_name, record_parents,
 };
+pub(super) use self::interfaces::declaration_shell;
 use self::interfaces::{
-    collect_interfaces, declaration_shell, declare_interface_methods, infer_implements,
-    interface_family_can_raise, interface_member_of, members_filling,
+    collect_interfaces, declare_interface_methods, infer_implements, interface_family_can_raise,
+    interface_member_of, members_filling,
 };
 use self::iterable_walks::{
     Binds, NativeBy, NativeWalk, Over, VectorMethods, Walk, for_each_parts,
@@ -552,6 +553,8 @@ pub struct Lowered {
     /// The files of the program's entry modules: those nothing imports, or the
     /// ones the project names.
     pub(super) entry_sources: rustc_hash::FxHashSet<nts_diagnostics::SourceId>,
+    /// See [`super::held_functions::Refused`].
+    pub(super) refused_functions: super::held_functions::Refused,
     /// Literal-null slots and whether an export needs their storage. A raw
     /// read of one may have the representation of the null at its use.
     pub(super) null_globals: rustc_hash::FxHashMap<u32, bool>,
@@ -1555,7 +1558,8 @@ fn lower_indexed(
         &shared.builder(snapshot, foreign, Copy::default()),
         &lowered.program,
     );
-    relate_closures_to_signatures(snapshot, &closures, hierarchy, &mut lowered.program);
+    lowered.refused_functions.bases =
+        relate_closures_to_signatures(snapshot, &closures, hierarchy, &mut lowered.program);
     declare_uniform_entries(snapshot, hierarchy, &mut lowered.program, &shared);
 
     // Stage 0: count what a fix would have to convert, before anything converts.
