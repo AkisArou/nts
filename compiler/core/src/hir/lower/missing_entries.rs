@@ -16,8 +16,13 @@
 //! are read off the program's syntax once ([`sources`]). Whether a read is of a
 //! record is asked of its base's type, which a generic copy decides.
 //!
-//! **A field and an element are not followed.** `box.cell = rec[k]` stores the
-//! null pointer, and `box.cell` is read as the `Cell` its type says.
+//! A field the program can read before it writes it is the same null pointer
+//! ([`unset_fields`](super::unset_fields)), and its reads are claims like an
+//! entry's.
+//!
+//! **What a field or an element was given is not followed.** `box.cell =
+//! rec[k]` stores the null pointer, and `box.cell` is read as the `Cell` its
+//! type says.
 //!
 //! Where the entry's own type admits `null`, one null pointer would mean both
 //! absences. [`claimed_reads`](super::claimed_reads) keeps such a read tagged where its consumer
@@ -36,7 +41,7 @@ pub(super) enum Holder {
     Answer(NodeId),
 }
 
-/// Per holder, the reads with no declared member its value can come from.
+/// Per holder, the reads of a member its value can come from.
 pub(super) type Sources = FxHashMap<Holder, Vec<NodeId>>;
 
 /// What an expression answers as it is, with nothing computed from it.
@@ -83,10 +88,12 @@ fn leaves(snapshot: &SemanticSnapshot, node: NodeId) -> Vec<Leaf> {
                     _ => {}
                 }
             }
-            Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION) => {
-                if reads_an_undeclared_member(snapshot, at) {
-                    found.push(Leaf::Read(at));
-                }
+            Some(
+                syntax::PROPERTY_ACCESS_EXPRESSION
+                | syntax::ELEMENT_ACCESS_EXPRESSION
+                | syntax::BINDING_ELEMENT,
+            ) => {
+                found.push(Leaf::Read(at));
             }
             Some(syntax::CALL_EXPRESSION) => {
                 found.extend(callee(snapshot, at).map(|callee| Leaf::Held(Holder::Answer(callee))));
@@ -117,6 +124,20 @@ fn reads_an_undeclared_member(snapshot: &SemanticSnapshot, node: NodeId) -> bool
         .and_then(|ty| snapshot.types.get(ty.0 as usize))
         .is_some_and(|record| matches!(record.kind, TypeKind::Array(_) | TypeKind::Tuple(_)));
     !declared && !array
+}
+
+/// Whether `node` reads a field the program only promised to write.
+fn reads_a_promised_field(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
+    walk::child(snapshot, node, "name")
+        .or_else(|| walk::child(snapshot, node, "argumentExpression"))
+        .and_then(|name| snapshot.nodes[name.0 as usize].symbol)
+        .and_then(|symbol| snapshot.symbols.get(symbol.0 as usize))
+        .is_some_and(|symbol| {
+            symbol
+                .declarations
+                .iter()
+                .any(|&at| super::unset_fields::promises_a_write(snapshot, at))
+        })
 }
 
 /// Whether the base of the member read `node` can be a record, by its checker
@@ -185,7 +206,7 @@ fn is_a_function(kind: Option<u16>) -> bool {
 }
 
 /// The holder and the value of each store the node at `node` makes: a
-/// declaration, an assignment of a plain name, a `return`, or a call's
+/// declaration, a name a pattern gives a member, an assignment of a plain name, a `return`, or a call's
 /// arguments.
 fn stores(snapshot: &SemanticSnapshot, node: NodeId) -> Vec<(Holder, NodeId)> {
     let child = |at, name| walk::child(snapshot, at, name);
@@ -199,6 +220,10 @@ fn stores(snapshot: &SemanticSnapshot, node: NodeId) -> Vec<(Holder, NodeId)> {
         holder.zip(value).into_iter().collect()
     };
     match walk::kind_of(snapshot, node) {
+        // `{ t }` reads the member itself.
+        Some(syntax::BINDING_ELEMENT) if child(node, "initializer").is_none() => {
+            one(child(node, "name").and_then(named), Some(node))
+        }
         Some(syntax::VARIABLE_DECLARATION) => one(
             child(node, "name").and_then(named),
             child(node, "initializer"),
@@ -261,8 +286,18 @@ fn stores(snapshot: &SemanticSnapshot, node: NodeId) -> Vec<(Holder, NodeId)> {
     }
 }
 
-/// Read every holder's sources, through the holders it is given.
-fn sources(snapshot: &SemanticSnapshot) -> Sources {
+/// Read every holder's sources, through the holders it is given: the reads of
+/// a member no declaration names, and those of a member called one of `unset`.
+fn sources(snapshot: &SemanticSnapshot, unset: &FxHashSet<&str>) -> Sources {
+    let claims = |read| {
+        reads_an_undeclared_member(snapshot, read)
+            || !unset.is_empty()
+                && walk::child(snapshot, read, "propertyName")
+                    .or_else(|| walk::child(snapshot, read, "name"))
+                    .and_then(|name| snapshot.nodes[name.0 as usize].text.as_ref())
+                    .and_then(|text| text.as_utf8())
+                    .is_some_and(|name| unset.contains(name))
+    };
     let mut reads: FxHashMap<Holder, FxHashSet<NodeId>> = FxHashMap::default();
     let mut copies: FxHashMap<Holder, Vec<Holder>> = FxHashMap::default();
     for at in (0..=u32::MAX)
@@ -272,6 +307,7 @@ fn sources(snapshot: &SemanticSnapshot) -> Sources {
         for (holder, value) in stores(snapshot, at) {
             for leaf in leaves(snapshot, value) {
                 match leaf {
+                    Leaf::Read(read) if !claims(read) => {}
                     Leaf::Read(read) => {
                         reads.entry(holder).or_default().insert(read);
                     }
@@ -302,7 +338,7 @@ fn sources(snapshot: &SemanticSnapshot) -> Sources {
 }
 
 /// Whether `condition` tests a `const` for truth that may hold a missing
-/// entry. The checker types `!cell` as `false` where `cell` is an object, and
+/// entry, or a field that may be unset. The checker types `!cell` as `false` where `cell` is an object, and
 /// that literal is then the claim over again, not a proof.
 pub(super) fn denies_a_missing_entry(snapshot: &SemanticSnapshot, condition: NodeId) -> bool {
     let mut negated = Vec::new();
@@ -321,7 +357,13 @@ pub(super) fn denies_a_missing_entry(snapshot: &SemanticSnapshot, condition: Nod
     while let Some(at) = negated.pop() {
         for leaf in leaves(snapshot, at) {
             match leaf {
-                Leaf::Read(read) if reads_a_record(snapshot, read) => return true,
+                Leaf::Read(read)
+                    if reads_an_undeclared_member(snapshot, read)
+                        && reads_a_record(snapshot, read)
+                        || reads_a_promised_field(snapshot, read) =>
+                {
+                    return true;
+                }
                 Leaf::Held(holder) if seen.insert(holder) => {
                     negated.extend(given(snapshot, holder));
                 }
@@ -364,19 +406,14 @@ fn given(snapshot: &SemanticSnapshot, holder: Holder) -> Vec<NodeId> {
 }
 
 impl FuncBuilder<'_> {
-    /// Whether `node` reads an entry of a string record at a reference type
-    /// that does not admit `undefined`: `rec[k]`, or `rec.k` where the type
-    /// declares no `k`.
+    /// Whether `node` reads, at a reference type that does not admit
+    /// `undefined`, an entry of a string record -- `rec[k]`, or `rec.k` where
+    /// the type declares no `k` -- or a field that can be unset.
     pub(super) fn reads_a_claimed_entry(&self, node: NodeId) -> bool {
-        if !reads_an_undeclared_member(self.snapshot, node) {
-            return false;
-        }
         let Some(&ty) = self.snapshot.node_types.get(&node) else {
             return false;
         };
-        walk::child(self.snapshot, node, "expression")
-            .and_then(|base| self.type_of(base))
-            .is_some_and(|ty| property_keys::string_record_type(&ty))
+        (self.reads_an_entry(node) || self.reads_an_unset_member(node))
             && match self.type_of(node) {
                 Some(HirType::Managed(_)) => true,
                 // A union of references. What admits anything admits absence.
@@ -392,6 +429,13 @@ impl FuncBuilder<'_> {
             && !self.parts_of(ty).undefined
     }
 
+    fn reads_an_entry(&self, node: NodeId) -> bool {
+        reads_an_undeclared_member(self.snapshot, node)
+            && walk::child(self.snapshot, node, "expression")
+                .and_then(|base| self.type_of(base))
+                .is_some_and(|ty| property_keys::string_record_type(&ty))
+    }
+
     /// Whether the value of `node`, whose type admits no absence, can be the
     /// `undefined` a missing key reads as.
     pub(super) fn may_be_a_missing_entry(&self, node: NodeId) -> bool {
@@ -401,7 +445,7 @@ impl FuncBuilder<'_> {
                 Leaf::Read(read) => self.reads_a_claimed_entry(read),
                 Leaf::Held(holder) => self
                     .snapshot
-                    .missing_entries(|| sources(self.snapshot))
+                    .missing_entries(|| sources(self.snapshot, &self.unset_names()))
                     .get(&holder)
                     .is_some_and(|reads| {
                         reads.iter().any(|&read| self.reads_a_claimed_entry(read))
@@ -409,10 +453,11 @@ impl FuncBuilder<'_> {
             })
     }
 
-    /// Whether `node` is an entry whose type admits `null`, so that one null
-    /// pointer cannot say which absence it is.
+    /// Whether `node` is an entry or a field whose type admits `null`, so that
+    /// one null pointer cannot say which absence it is.
     pub(super) fn reads_a_nullable_entry(&self, node: NodeId) -> bool {
-        self.reads_a_claimed_entry(node)
+        (self.reads_an_entry(node) || self.reads_an_unset_member(node))
+            && self.reads_a_claimed_entry(node)
             && self
                 .snapshot
                 .node_types

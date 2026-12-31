@@ -7264,3 +7264,22 @@ Aligning only innermost loops, and bounding the padding, each left a row slow.
 
 See [Numbers](../../foundations/numbers.md#how-native-code-is-built) and
 [the measurements](../loop-alignment-1978.md).
+### Fields only promised to be written (12-31)
+
+For #1974. `class H { t!: T }` starts `t` as `undefined`, and a read before the
+write followed a null pointer or answered zero. Marking every such field as
+absent would tag its number and test its reference on every read, though most
+programs write it at once. So the write is proved where the program's syntax
+shows it, for every place that makes the object, and only a field without that
+proof is a claim. Its reads are the missing record entry's (#1951): the same
+tests, the same messages, the same folding of a test already answered. No
+benchmark row declares one.
+
+`declare t: T` has the same gap and is left with it. The converted benchmark
+programs declare about 5,000 fields this way, and the proof covers few in some
+of them: none of 472 in esprima-next, 28 of 217 in babylon, 140 of 377 in
+espree, 70 of 179 in acorn. The rest would be tagged or tested in the loops
+those rows measure. It waits for a representation of an absent number that
+costs a number's own reads nothing.
+
+See [Types](../../language/types.md#decisions).

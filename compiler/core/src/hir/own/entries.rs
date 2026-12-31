@@ -174,6 +174,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         outlined: _,
         string_limit: _,
         member_origins: _,
+        unset_references: _,
         closure_slot: _,
         erased_call_slot: _,
         supplied_call_slots: _,

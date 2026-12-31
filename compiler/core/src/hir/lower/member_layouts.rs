@@ -781,7 +781,12 @@ impl FuncBuilder<'_> {
             // the union has to be reconstructed here. A fresh allocation is
             // zeroed and zero is the `undefined` tag, which is what makes an
             // omitted property already correct.
-            let field_ty = if property.optional && field_ty != HirType::Erased {
+            //
+            // A field the program can read before it writes it is absent the
+            // same way until then (`unset_fields`).
+            let field_ty = if field_ty != HirType::Erased
+                && (property.optional || self.holds_its_unset_state(property, &field_ty))
+            {
                 HirType::Erased
             } else {
                 field_ty
@@ -1217,7 +1222,7 @@ impl FuncBuilder<'_> {
                 ty,
                 origin,
             );
-            return self.narrowed(id, read);
+            return self.narrowed_field(id, read);
         }
 
         if let HirType::Managed(ManagedType::Map(_, _) | ManagedType::Set(_)) =
@@ -1289,7 +1294,8 @@ impl FuncBuilder<'_> {
             && let Some((arms, field, ty)) = self.shared_field(id, member_name)
         {
             let origin = self.origin(id);
-            return Ok(self.push(OpKind::SharedFieldGet { value, arms, field }, ty, origin));
+            let read = self.push(OpKind::SharedFieldGet { value, arms, field }, ty, origin);
+            return self.claimed_field(id, read);
         }
         // **And the case that one declines.** Every arm declares the member and
         // they disagree about where it sits, so there is no single index -- which
@@ -1305,14 +1311,21 @@ impl FuncBuilder<'_> {
             && let Some((arms, ty)) = self.open_field(id, member_name)
         {
             let origin = self.origin(id);
-            return Ok(self.push(
+            let read = self.push(
                 OpKind::OpenFieldGet {
                     object: value,
                     arms,
                 },
                 ty,
                 origin,
-            ));
+            );
+            return self.claimed_field(id, read);
+        }
+        if fields
+            && self.values[value.0 as usize].ty == HirType::Erased
+            && let Some(read) = self.field_of_either(id, value, member_name)
+        {
+            return self.claimed_field(id, read);
         }
         if member_name != "length" {
             return Err(self.not_a_length(id, value, member_name, sequence));

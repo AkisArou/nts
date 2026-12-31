@@ -83,6 +83,10 @@ pub(super) struct Family {
     /// User code and changed read representations must be visible to source
     /// lowering, before handlers and static typeof/absence answers are chosen.
     pub eager: bool,
+    /// Whether `returns` is erased for nothing but the `undefined` an unset
+    /// field of a supplier starts as, so that a read is of the face's type as
+    /// that field's own is ([`unset_fields`](super::unset_fields)).
+    pub claimed: bool,
 }
 
 impl Family {
@@ -514,7 +518,7 @@ impl FuncBuilder<'_> {
         if self.hierarchy.cast_faces.contains(&face) {
             self.cast_family_result(at, read, face, member).map(Some)
         } else {
-            self.narrowed(at, read).map(Some)
+            self.narrowed_field(at, read).map(Some)
         }
     }
 
@@ -819,10 +823,16 @@ impl FuncBuilder<'_> {
     /// runs again and answers what it answers (see `read_type`). And the read
     /// itself, not an assertion around it: `x as string` is the program's
     /// claim, not its check.
+    ///
+    /// And where only an unset field's `undefined` erased the read, the
+    /// declaration is the claim to keep.
     pub(super) fn narrowing_holds(&self, at: NodeId, read: &Read<'_>) -> bool {
         let Read::Family(family) = read else {
             return false;
         };
+        if family.claimed {
+            return true;
+        }
         // An arm of a keyed read is one member; the checker's type is every
         // member's together, which narrows none of them.
         if self.selected_at(at).is_some() {
@@ -1556,8 +1566,8 @@ fn owns_the_same_shape(
                     .is_none_or(|at| probe.kind_of(at) != Some(syntax::PARAMETER))
                 && !mine.optional
                 && !wanted.optional
-                && storage(probe, mine.ty) == storage(probe, wanted.ty)
-                && type_absences(probe, mine.ty) == type_absences(probe, wanted.ty)
+                && property_storage(probe, mine) == property_storage(probe, wanted)
+                && property_absences(probe, mine) == property_absences(probe, wanted)
         })
 }
 
@@ -2233,6 +2243,17 @@ fn family(
     if returns == HirType::Erased && supplies.iter().any(|supply| !result_crosses(&supply.ty)) {
         return Err("a supplier has no erased representation");
     }
+    let claimed = returns == HirType::Erased
+        && !hierarchy.cast_faces.contains(&face)
+        && candidates.iter().zip(&supplies).all(|(owner, supply)| {
+            matches!(supply.reader, Reader::Stored)
+                && interfaces::property(probe.snapshot, *owner, &wanted.name).is_some_and(|found| {
+                    type_absences(probe, found.ty) == declared_absences
+                        && (supply.ty == declared
+                            || probe.starts_unset(found)
+                                && storage(probe, found.ty).as_ref() == Some(&declared))
+                })
+        });
     let eager = hierarchy.cast_faces.contains(&face)
         || supplies.iter().any(|supply| supply.ty != declared)
         || !same_absences
@@ -2264,6 +2285,7 @@ fn family(
         read_type,
         supplies,
         eager,
+        claimed,
     })
 }
 
@@ -2329,7 +2351,7 @@ fn supply(
                         .any(|member| probe.member_key(*member).as_ref() == Some(&found.name))
                 })
             });
-            let admits_undefined = type_absences(probe, found.ty)
+            let admits_undefined = property_absences(probe, found)
                 .is_none_or(|absences| absences.contains(&super::super::tags::UNDEFINED));
             let class_field = found.declaration.is_some_and(|at| {
                 matches!(
@@ -2339,7 +2361,7 @@ fn supply(
             });
             let all_ready = (!sources.literals.contains_key(&owner) || literal_ready)
                 && if class_field {
-                    sources.ready.contains(found)
+                    sources.ready.contains(found) || probe.promises_a_write(found)
                 } else {
                     literal_ready
                 };
@@ -2409,9 +2431,13 @@ fn storage(probe: &FuncBuilder<'_>, ty: TypeId) -> Option<HirType> {
 /// undefined value as a tag, including when the non-absent value is a pointer.
 fn property_storage(probe: &FuncBuilder<'_>, property: &PropertyRecord) -> Option<HirType> {
     if property.optional {
+        return Some(HirType::Erased);
+    }
+    let held = storage(probe, property.ty)?;
+    if probe.holds_its_unset_state(property, &held) {
         Some(HirType::Erased)
     } else {
-        storage(probe, property.ty)
+        Some(held)
     }
 }
 
@@ -2507,7 +2533,10 @@ fn read_members(probe: &FuncBuilder<'_>, ty: TypeId, optional: bool) -> Vec<Opti
 
 fn property_absences(probe: &FuncBuilder<'_>, property: &PropertyRecord) -> Option<Vec<u32>> {
     let mut absences = type_absences(probe, property.ty);
-    if property.optional {
+    let unset = || {
+        storage(probe, property.ty).is_some_and(|held| probe.holds_its_unset_state(property, &held))
+    };
+    if property.optional || unset() {
         join_absences(&mut absences, Some(vec![super::super::tags::UNDEFINED]));
     }
     absences

@@ -9,7 +9,7 @@ use nts_semantic_schema::DeclarationModifiers as Modifiers;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    FuncBuilder, NodeId, PropertyRecord, SemanticSnapshot, TypeId, children_that_run,
+    FuncBuilder, NodeId, PropertyRecord, SemanticSnapshot, SymbolId, TypeId, children_that_run,
     declares_a_class, instance_type_of, interfaces, is_static_member, parameters_of, syntax,
     the_constructor_declared_by,
 };
@@ -192,12 +192,33 @@ fn class_exposes(probe: &FuncBuilder<'_>, class: NodeId) -> bool {
     })
 }
 
+/// What a stretch of code calls the object whose fields it writes: the class's
+/// own code says `this`, and the code that made it uses the name it gave it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Receiver {
+    This,
+    Name(SymbolId),
+}
+
+impl Receiver {
+    pub(super) fn is(self, probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+        match self {
+            Self::This => probe.kind_of(at) == Some(syntax::THIS_KEYWORD),
+            Self::Name(name) => {
+                probe.kind_of(at) == Some(syntax::IDENTIFIER) && probe.node(at).symbol == Some(name)
+            }
+        }
+    }
+
+    pub(super) fn in_subtree(self, probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+        let mut nodes = Vec::new();
+        probe.subtree(at, &mut nodes);
+        nodes.into_iter().any(|node| self.is(probe, node))
+    }
+}
+
 fn contains_receiver(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
-    let mut nodes = Vec::new();
-    probe.subtree(at, &mut nodes);
-    nodes
-        .into_iter()
-        .any(|node| probe.kind_of(node) == Some(syntax::THIS_KEYWORD))
+    Receiver::This.in_subtree(probe, at)
 }
 
 /// Whether evaluating `root` can let anything observe the object before its
@@ -216,11 +237,33 @@ fn contains_receiver(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
 /// capturing it anywhere else, is a publication. A nested function or class
 /// has its own receiver and is not this evaluation.
 pub(super) fn exposes_receiver(probe: &FuncBuilder<'_>, root: NodeId) -> bool {
+    exposes_within(probe, root, Receiver::This, |at| {
+        children_that_run(probe, at)
+    })
+}
+
+/// [`exposes_receiver`] of an object by either of its names. A nested function
+/// or class has a `this` of its own, and sees a name as it stands. Every branch
+/// counts here: which of them run is read off types, which can depend on the
+/// answer ([`unset_fields`](super::unset_fields)).
+pub(super) fn exposes(probe: &FuncBuilder<'_>, root: NodeId, receiver: Receiver) -> bool {
+    exposes_within(probe, root, receiver, |at| probe.children(at))
+}
+
+fn exposes_within(
+    probe: &FuncBuilder<'_>,
+    root: NodeId,
+    receiver: Receiver,
+    children: impl Fn(NodeId) -> Vec<NodeId>,
+) -> bool {
     let mut pending = vec![root];
     while let Some(at) = pending.pop() {
         match probe.kind_of(at) {
             Some(syntax::ARROW_FUNCTION) => {
-                if at != root && !stored_whole(probe, at) && contains_receiver(probe, at) {
+                if at != root
+                    && !stored_whole(probe, at, receiver)
+                    && receiver.in_subtree(probe, at)
+                {
                     return true;
                 }
                 continue;
@@ -230,13 +273,24 @@ pub(super) fn exposes_receiver(probe: &FuncBuilder<'_>, root: NodeId) -> bool {
                 | syntax::FUNCTION_DECLARATION
                 | syntax::CLASS_DECLARATION
                 | syntax::CLASS_EXPRESSION,
-            ) => continue,
+            ) => {
+                if receiver != Receiver::This && receiver.in_subtree(probe, at) {
+                    return true;
+                }
+                continue;
+            }
             // A field initializer that is the receiver itself stores it whole.
-            Some(syntax::THIS_KEYWORD) if at != root && !stays(probe, at) => return true,
-            Some(syntax::SUPER_KEYWORD) if !constructs_the_base(probe, at) => return true,
+            _ if at != root && receiver.is(probe, at) && !stays(probe, at, receiver) => {
+                return true;
+            }
+            Some(syntax::SUPER_KEYWORD)
+                if receiver == Receiver::This && !constructs_the_base(probe, at) =>
+            {
+                return true;
+            }
             _ => {}
         }
-        pending.extend(children_that_run(probe, at));
+        pending.extend(children(at));
     }
     false
 }
@@ -245,15 +299,15 @@ pub(super) fn exposes_receiver(probe: &FuncBuilder<'_>, root: NodeId) -> bool {
 /// the access is not what a call calls -- a method or a function-valued field
 /// called through the receiver runs with it. Or the receiver stored whole into
 /// its own field.
-fn stays(probe: &FuncBuilder<'_>, receiver: NodeId) -> bool {
-    let Some(access) = probe.node(receiver).parent else {
+fn stays(probe: &FuncBuilder<'_>, at: NodeId, receiver: Receiver) -> bool {
+    let Some(access) = probe.node(at).parent else {
         return false;
     };
     match probe.member_access_key(access) {
-        Some((object, name)) if object == receiver => {
-            own_field(probe, receiver, &name) && !called(probe, access)
+        Some((object, name)) if object == at => {
+            own_field(probe, at, &name) && !called(probe, access)
         }
-        _ => stored_whole(probe, receiver),
+        _ => stored_whole(probe, at, receiver),
     }
 }
 
@@ -282,7 +336,7 @@ fn called(probe: &FuncBuilder<'_>, access: NodeId) -> bool {
 }
 
 /// The right operand of a plain `=` into one of the receiver's own fields.
-fn stored_whole(probe: &FuncBuilder<'_>, value: NodeId) -> bool {
+pub(super) fn stored_whole(probe: &FuncBuilder<'_>, value: NodeId, receiver: Receiver) -> bool {
     let Some(assignment) = probe.node(value).parent else {
         return false;
     };
@@ -295,7 +349,7 @@ fn stored_whole(probe: &FuncBuilder<'_>, value: NodeId) -> bool {
     right == value
         && probe.kind_of(operator) == Some(syntax::EQUALS_TOKEN)
         && probe.member_access_key(left).is_some_and(|(object, name)| {
-            probe.kind_of(object) == Some(syntax::THIS_KEYWORD) && own_field(probe, object, &name)
+            receiver.is(probe, object) && own_field(probe, object, &name)
         })
 }
 

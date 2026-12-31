@@ -1677,6 +1677,7 @@ fn lower_indexed(
     // creates layouts as lowering proceeds and `canonicalize_objects` rewrites ids
     // afterwards. Filled earlier it was the checker's answer to a question the
     // program had not finished answering.
+    lowered.program.unset_references = unset_fields::references(snapshot, &lowered.program.layouts);
     lowered.program.record_parents = record_parents(snapshot, hierarchy, &lowered.program);
     member_origins::sources(
         snapshot,
@@ -3044,6 +3045,7 @@ mod typeof_expression;
 mod unassigned_bindings;
 mod uniform_inputs;
 mod unreached;
+mod unset_fields;
 mod view_methods;
 mod virtual_returns;
 

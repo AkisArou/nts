@@ -1024,28 +1024,35 @@ impl FuncBuilder<'_> {
         id: NodeId,
         member_name: &str,
     ) -> Option<(Vec<FieldArm>, HirType)> {
+        let slots = self.arm_slots(id, member_name)?;
+        let read = slots.first()?.1.clone();
+        slots
+            .iter()
+            .all(|(_, ty)| *ty == read)
+            .then(|| (slots.into_iter().map(|(arm, _)| arm).collect(), read))
+    }
+
+    /// Where each arm of the union `id` reads a member off keeps it, and as
+    /// what. `None` where one does not store it.
+    pub(super) fn arm_slots(
+        &mut self,
+        id: NodeId,
+        member_name: &str,
+    ) -> Option<Vec<(FieldArm, HirType)>> {
         let object = self.children(id).first().copied()?;
         let members = self.members_read_through(object)?;
         if members.len() < 2 {
             return None;
         }
         let members = self.union_holders(&members);
-        let mut arms = Vec::with_capacity(members.len());
-        let mut read: Option<HirType> = None;
-        for member in &members {
-            let layout = self.layout_of(id, *member).ok()?;
-            let at = layout.index_of_key(&self.access_key(id, member_name)?)?;
-            let slot = layout.fields.get(at as usize)?;
-            match &read {
-                Some(seen) if *seen != slot.ty => return None,
-                _ => read = Some(slot.ty.clone()),
-            }
-            arms.push(FieldArm {
-                ty: *member,
-                field: at,
-            });
+        let mut slots = Vec::with_capacity(members.len());
+        for member in members {
+            let layout = self.layout_of(id, member).ok()?;
+            let field = layout.index_of_key(&self.access_key(id, member_name)?)?;
+            let ty = layout.fields.get(field as usize)?.ty.clone();
+            slots.push((FieldArm { ty: member, field }, ty));
         }
-        Some((arms, read?))
+        Some(slots)
     }
 
     /// A known identity proves the receiver, not reference storage. Until that

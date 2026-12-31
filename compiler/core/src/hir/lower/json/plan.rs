@@ -760,9 +760,13 @@ impl FuncBuilder<'_> {
             }
             let field = &layout.fields[slot];
             let ty = field.ty.clone();
-            let plan = self
+            let unset = self.starts_unset(property);
+            let mut plan = self
                 .json_value(planning, &ty, Some(property_ty))
                 .map_err(|why| why.within(&format!("in the member `{name}`")))?;
+            if unset && plan.held == Held::Present && ty.is_managed() {
+                plan.held = Held::OrUndefined;
+            }
             members.push(Member {
                 key: format!("{}:", quoted(name)),
                 name: name.clone(),

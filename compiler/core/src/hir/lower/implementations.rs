@@ -39,6 +39,8 @@ pub(super) struct LoweringSnapshot<'a> {
     pub(super) unresolved_falsy: std::cell::OnceCell<FxHashSet<NodeId>>,
     /// The record entries each name may hold, read once (`missing_entries`).
     missing_entries: OnceLock<super::missing_entries::Sources>,
+    /// The fields that can be read before they are written.
+    pub(super) unset_fields: std::cell::OnceCell<super::unset_fields::UnsetFields>,
     /// The longest string the program may build (`Options::string_limit`).
     pub(super) string_limit: crate::hir::string_limit::StringLimit,
     /// The files the project names as its product, by `SourceFile::uri`; none
@@ -82,6 +84,7 @@ impl<'a> LoweringSnapshot<'a> {
             generic_ands: std::cell::OnceCell::new(),
             unresolved_falsy: std::cell::OnceCell::new(),
             missing_entries: OnceLock::new(),
+            unset_fields: std::cell::OnceCell::new(),
             string_limit: crate::hir::string_limit::StringLimit::default(),
             linked_files: FxHashSet::default(),
             linked_arities: super::library_classes::Arities::default(),

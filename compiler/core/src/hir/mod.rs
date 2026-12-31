@@ -3720,6 +3720,9 @@ pub struct Program {
     pub string_limit: string_limit::StringLimit,
     /// Source identities published by the semantic member/site producers.
     pub member_origins: MemberOrigins,
+    /// The reference fields the program can read before it writes them, by the
+    /// class that declares each: null until then, and tested where read.
+    pub unset_references: rustc_hash::FxHashSet<(TypeId, PropertyKey)>,
     pub funcs: Vec<Func>,
     /// Methods kept for a virtual call's ABI whose implementations cannot run.
     /// Reachability retains their signatures in `funcs` and removes their CFGs.

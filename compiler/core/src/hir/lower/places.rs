@@ -1047,7 +1047,7 @@ impl FuncBuilder<'_> {
                 // answer: `if (o.limit !== undefined) o.limit * 2` reads a
                 // number, and the declaration says `number | undefined`.
                 let read = self.push(OpKind::FieldGet { object, field }, ty, origin);
-                self.narrowed(id, read)?
+                self.narrowed_field(id, read)?
             }
             // `xs.length -= 1` reads before it writes. Refused by name rather
             // than answered, and narrow: every one of the 62 `length =` sites
@@ -1106,7 +1106,14 @@ impl FuncBuilder<'_> {
                 // tracks the slot and narrows the read. A getter call is not a
                 // slot and has nothing to narrow, so this is refused by name
                 // rather than lowered into that cast.
-                if ty == HirType::Erased {
+                //
+                // Unless the field behind it can be unset and is of the type
+                // the member declares: that read is a claim, which keeps its
+                // tag only for the test.
+                let claimed = self
+                    .field_access_family(at)
+                    .is_some_and(|family| family.claimed);
+                if ty == HirType::Erased && !claimed {
                     return Err(self.unsupported(
                         id,
                         "a compound assignment through an accessor whose value is erased",
@@ -1114,7 +1121,7 @@ impl FuncBuilder<'_> {
                 }
                 let args = object.into_iter().collect();
                 let read = self.push_an_accessor_call(at, getter, args, ty, origin);
-                self.narrowed(id, read)?
+                self.narrowed_field(id, read)?
             }
             // A **write-only** accessor: `set x(v)` with no `get x`, which
             // TypeScript permits. A compound assignment on one reads something

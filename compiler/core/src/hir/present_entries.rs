@@ -1,4 +1,5 @@
-//! A record entry that is known to be there is read without asking.
+//! A record entry that is known to be there is read without asking, and so is
+//! a field that is known to be written.
 //!
 //! `rec[k]` of a `Record<string, Cell>` may be `undefined`, so a member read of
 //! it tests its pointer (`lower/missing_entries`). Three things a program
@@ -14,6 +15,12 @@
 //! every store's value is a proved reference, and every table is one this
 //! program made and filled.
 //!
+//! **A field that may be unset** ([`Program::unset_references`]) is asked the
+//! same way until the program has written it, and `h.t = made` or a test of
+//! `h.t` says it has. Where every store of the program to a field of that name
+//! is of a proved reference, a written one stays written ([`Unset`]), so no
+//! call and no other store ends what is known of it.
+//!
 //! What is known is a forward flow over the function's blocks ([`State`]): a
 //! fact holds where it holds on every way in, and ends at anything that could
 //! remove an entry, write a table, or give a name a new value. Operands are
@@ -22,7 +29,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustc_hash::FxHashSet;
+use nts_semantic_schema::{PropertyKey, TypeId};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::reachable::Roots;
 use super::reference_presence::{Guards, MAKES_A_STRING, null_test};
@@ -105,6 +113,8 @@ struct State {
     asked: BTreeMap<u32, Entry>,
     /// The table an array of keys was read from.
     keys: BTreeMap<Term, Term>,
+    /// The field holds a reference, and whether it does from here on.
+    written: BTreeMap<Term, bool>,
 }
 
 impl State {
@@ -117,6 +127,22 @@ impl State {
         self.asked.retain(|_, entry| kept(entry));
         self.keys
             .retain(|array, table| !array.any(&gone) && !table.any(&gone));
+        self.written.retain(|field, stays| match field {
+            Term::Field(object, ..) if *stays => !object.any(&gone),
+            _ => !field.any(&gone),
+        });
+    }
+
+    /// Anything the program holds may have been written.
+    fn forget_all(&mut self) {
+        let mut written = std::mem::take(&mut self.written);
+        written.retain(|field, stays| {
+            *stays && matches!(field, Term::Field(object, ..) if matches!(**object, Term::Value(_)))
+        });
+        *self = Self {
+            written,
+            ..Self::default()
+        };
     }
 
     /// `value` is defined again: a loop's next turn gives it another value.
@@ -135,13 +161,111 @@ impl State {
             .retain(|at, entry| other.asked.get(at) == Some(entry));
         self.keys
             .retain(|array, table| other.keys.get(array) == Some(table));
+        self.written
+            .retain(|field, stays| other.written.get(field) == Some(stays));
+    }
+}
+
+/// The fields that may be unset, by each object type that has them, and
+/// whether one stays written.
+struct Unset(FxHashMap<(TypeId, u32), bool>);
+
+impl Unset {
+    fn of(program: &Program) -> Self {
+        if program.unset_references.is_empty() {
+            return Self(FxHashMap::default());
+        }
+        let fields = |layout: &super::Layout| {
+            let types = layout.types.clone();
+            layout
+                .fields
+                .iter()
+                .enumerate()
+                .filter_map(|(at, field)| Some((u32::try_from(at).ok()?, field.clone())))
+                .flat_map(move |(at, field)| {
+                    types
+                        .clone()
+                        .into_iter()
+                        .map(move |ty| ((ty, at), field.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let all: FxHashMap<(TypeId, u32), super::Field> =
+            program.layouts.iter().flat_map(fields).collect();
+        // By name: one object can be written at a type that is not its own.
+        let mut stays: FxHashSet<&PropertyKey> = program
+            .unset_references
+            .iter()
+            .map(|(_, name)| name)
+            .collect();
+        for func in &program.funcs {
+            let values = References::of(func);
+            let guards = Guards::of(func);
+            for (block, body) in func.blocks.iter().enumerate() {
+                let block = BlockId(u32::try_from(block).unwrap_or(u32::MAX));
+                for (position, &op) in body.ops.iter().enumerate() {
+                    match func.value(op).kind {
+                        OpKind::FieldSet {
+                            object,
+                            field,
+                            value,
+                        } if !values.present(func, value)
+                            && !guards.at(func, through_erasure(func, value), block, position) =>
+                        {
+                            match object_type(func, object).and_then(|ty| all.get(&(ty, field))) {
+                                Some(field) => {
+                                    stays.remove(&field.name);
+                                }
+                                None => stays.clear(),
+                            }
+                        }
+                        OpKind::OpenFieldSet { .. } => stays.clear(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Self(
+            all.iter()
+                .filter(|(_, field)| {
+                    field.declared_by.is_some_and(|class| {
+                        program
+                            .unset_references
+                            .contains(&(class, field.name.clone()))
+                    })
+                })
+                .map(|(at, field)| (*at, stays.contains(&field.name)))
+                .collect(),
+        )
+    }
+
+    /// Whether the field of `object` stays written once it is, where it may
+    /// be unset at all.
+    fn stays(&self, func: &Func, object: ValueId, field: u32) -> Option<bool> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(&(object_type(func, object)?, field)).copied()
+    }
+
+    fn read(&self, func: &Func, value: ValueId) -> bool {
+        matches!(func.value(value).kind, OpKind::FieldGet { object, field }
+            if self.stays(func, object, field).is_some())
+    }
+}
+
+fn object_type(func: &Func, object: ValueId) -> Option<TypeId> {
+    match func.value(object).ty {
+        HirType::Managed(ManagedType::Object(ty)) => Some(ty),
+        _ => None,
     }
 }
 
 /// Fold the tests this pass proves, returning how many.
 pub(super) fn fold(program: &mut Program, roots: Roots<'_>) -> usize {
+    let unset = Unset::of(program);
     let asking: Vec<usize> = (0..program.funcs.len())
-        .filter(|&at| asks_an_entry(&program.funcs[at]))
+        .filter(|&at| asks_a_claim(&program.funcs[at], &unset))
         .collect();
     if asking.is_empty() {
         return 0;
@@ -150,7 +274,7 @@ pub(super) fn fold(program: &mut Program, roots: Roots<'_>) -> usize {
     let foreign_counts = super::own::holds_foreign_counts(program);
     let mut folded = 0;
     for at in asking {
-        let answers = Flow::of(&program.funcs[at], full, foreign_counts).answers();
+        let answers = Flow::of(&program.funcs[at], &unset, full, foreign_counts).answers();
         folded += answers.len();
         for (test, answer) in answers {
             program.funcs[at].values[test.0 as usize].kind = OpKind::ConstBool(answer);
@@ -159,14 +283,24 @@ pub(super) fn fold(program: &mut Program, roots: Roots<'_>) -> usize {
     folded
 }
 
-/// Whether `func` tests a reference it read out of a string-keyed table.
-fn asks_an_entry(func: &Func) -> bool {
+/// Whether `func` tests a reference it read out of a string-keyed table, or of
+/// a field that may be unset.
+fn asks_a_claim(func: &Func, unset: &Unset) -> bool {
     func.values.iter().enumerate().any(|(at, _)| {
         u32::try_from(at)
             .ok()
             .and_then(|at| null_test(func, ValueId(at)))
-            .is_some_and(|(tested, _)| entry_read(func, tested).is_some())
+            .is_some_and(|(tested, _)| claimed_read(func, unset, tested).is_some())
     })
+}
+
+/// The read `value` was taken from: a `get`, or `value` itself where it is a
+/// field's.
+fn claimed_read(func: &Func, unset: &Unset, value: ValueId) -> Option<ValueId> {
+    if unset.read(func, value) {
+        return Some(value);
+    }
+    entry_read(func, value)
 }
 
 /// The `get` behind a reference read out of a string-keyed table.
@@ -334,6 +468,7 @@ impl References {
 
 struct Flow<'f> {
     func: &'f Func,
+    unset: &'f Unset,
     /// The values a table or key operand is read through.
     relevant: FxHashSet<ValueId>,
     references: References,
@@ -343,7 +478,7 @@ struct Flow<'f> {
 }
 
 impl<'f> Flow<'f> {
-    fn of(func: &'f Func, full: bool, foreign_counts: bool) -> Self {
+    fn of(func: &'f Func, unset: &'f Unset, full: bool, foreign_counts: bool) -> Self {
         let mut pending: Vec<ValueId> = func
             .blocks
             .iter()
@@ -355,6 +490,21 @@ impl<'f> Flow<'f> {
             })
             .flatten()
             .collect();
+        for &op in func.blocks.iter().flat_map(|block| &block.ops) {
+            match func.value(op).kind {
+                OpKind::FieldGet { object, field }
+                    if unset.stays(func, object, field).is_some() =>
+                {
+                    pending.push(op);
+                }
+                OpKind::FieldSet { object, field, .. }
+                    if unset.stays(func, object, field).is_some() =>
+                {
+                    pending.push(object);
+                }
+                _ => {}
+            }
+        }
         let mut relevant = FxHashSet::default();
         while let Some(at) = pending.pop() {
             if relevant.insert(at) {
@@ -368,6 +518,7 @@ impl<'f> Flow<'f> {
         }
         Self {
             func,
+            unset,
             relevant,
             references: References::of(func),
             guards: Guards::of(func),
@@ -390,6 +541,11 @@ impl<'f> Flow<'f> {
                         known.insert(op);
                     }
                 }
+                if let Some((field, _)) = self.unset_field(&state, op)
+                    && state.written.contains_key(&field)
+                {
+                    known.insert(op);
+                }
                 self.step(&mut state, op, position);
             }
         }
@@ -402,7 +558,7 @@ impl<'f> Flow<'f> {
             .flat_map(|block| &block.ops)
             .filter_map(|&op| {
                 let (tested, absent_on_true) = null_test(self.func, op)?;
-                let read = entry_read(self.func, tested)?;
+                let read = claimed_read(self.func, self.unset, tested)?;
                 known.contains(&read).then_some((op, !absent_on_true))
             })
             .collect()
@@ -455,13 +611,19 @@ impl<'f> Flow<'f> {
                 ..
             } => {
                 let mut edges = [state.clone(), state.clone()];
-                if let Some((asked, on_true, reference)) = self.question(*cond)
-                    && let Some(entry) = state.asked.get(&asked.0)
-                {
+                if let Some((asked, on_true, reference)) = self.question(*cond) {
                     let holds = &mut edges[usize::from(!on_true)];
-                    holds.exists.insert(entry.clone());
-                    if reference {
-                        holds.present.insert(entry.clone());
+                    if let Some(entry) = state.asked.get(&asked.0) {
+                        holds.exists.insert(entry.clone());
+                        if reference {
+                            holds.present.insert(entry.clone());
+                        }
+                    }
+                    if let OpKind::FieldGet { object, field } = self.func.value(asked).kind
+                        && let Some(stays) = self.unset.stays(self.func, object, field)
+                        && let Some(field) = state.names.get(&asked.0)
+                    {
+                        holds.written.insert(field.clone(), stays);
                     }
                 }
                 let [then, other] = edges;
@@ -471,15 +633,15 @@ impl<'f> Flow<'f> {
         }
     }
 
-    /// The lookup `cond` is the answer of, whether true says the entry is
-    /// there, and whether it then is a reference.
+    /// The lookup or the field's read `cond` is the answer of, whether true
+    /// says the entry is there, and whether it then is a reference.
     fn question(&self, cond: ValueId) -> Option<(ValueId, bool, bool)> {
         let mut at = cond;
         let mut on_true = true;
         // Bounded by the function: a chain of copies visits a value once.
         for _ in 0..self.func.values.len() {
             if let Some((tested, absent_on_true)) = null_test(self.func, at) {
-                let read = entry_read(self.func, tested)?;
+                let read = claimed_read(self.func, self.unset, tested)?;
                 return Some((read, on_true != absent_on_true, true));
             }
             at = match &self.func.value(at).kind {
@@ -488,7 +650,7 @@ impl<'f> Flow<'f> {
                     op: UnOp::Truthy,
                     operand,
                 } => {
-                    let read = entry_read(self.func, *operand)?;
+                    let read = claimed_read(self.func, self.unset, *operand)?;
                     return on_true.then_some((read, true, true));
                 }
                 OpKind::Unary {
@@ -540,6 +702,24 @@ impl<'f> Flow<'f> {
         }
     }
 
+    /// The field `op` reads or writes, by name, where it is one that may be
+    /// unset, and whether it stays written.
+    fn unset_field(&self, state: &State, op: ValueId) -> Option<(Term, bool)> {
+        let (object, field, held) = match self.func.value(op).kind {
+            OpKind::FieldGet { object, field } => (object, field, op),
+            OpKind::FieldSet {
+                object,
+                field,
+                value,
+            } => (object, field, value),
+            _ => return None,
+        };
+        let stays = self.unset.stays(self.func, object, field)?;
+        let slot = Slot::of(&self.func.value(held).ty);
+        let object = Box::new(self.term(state, object));
+        Some((Term::Field(object, field, slot), stays))
+    }
+
     /// What `op` changes.
     fn step(&self, state: &mut State, op: ValueId, position: usize) {
         if let Some((name, args)) = external(self.func, op) {
@@ -574,16 +754,27 @@ impl<'f> Flow<'f> {
             }
             OpKind::FieldSet { value, .. } => {
                 let stored = Slot::of(&self.func.value(*value).ty);
+                let written = self.unset_field(state, op).filter(|_| {
+                    self.references.present(self.func, *value) || self.guarded(op, *value, position)
+                });
                 state.forget(|term| matches!(term, Term::Field(_, _, slot) if slot.may_be(stored)));
+                // The object may be named by a field of the kind written.
+                if let Some((field, stays)) = written
+                    && let Term::Field(object, ..) = &field
+                    && !object
+                        .any(&|term| matches!(term, Term::Field(_, _, slot) if slot.may_be(stored)))
+                {
+                    state.written.insert(field, stays);
+                }
             }
             OpKind::OpenFieldSet { .. } => {
                 state.forget(|term| matches!(term, Term::Field(..)));
             }
             OpKind::ArraySet { .. } => state.keys.clear(),
             OpKind::Await { .. } | OpKind::Yield { .. } | OpKind::Suspend { .. } => {
-                *state = State::default();
+                state.forget_all();
             }
-            _ if super::dce::has_effects(self.func.value(op)) => *state = State::default(),
+            _ if super::dce::has_effects(self.func.value(op)) => state.forget_all(),
             _ => {}
         }
     }
@@ -622,7 +813,7 @@ impl<'f> Flow<'f> {
                             | MemoryEffect::StringFacts
                     )
                 ) => {}
-            _ => *state = State::default(),
+            _ => state.forget_all(),
         }
     }
 

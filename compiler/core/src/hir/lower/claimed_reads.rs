@@ -1,6 +1,6 @@
 //! An erased value read where the checker claims a scalar.
 //!
-//! Two reads hand back an erased value at a type that says it is a number or a
+//! Three reads hand back an erased value at a type that says it is a number or a
 //! boolean. A string record's entry: without `noUncheckedIndexedAccess` the
 //! checker types `rec[k]` of a `Record<string, number>` as `number`, and a
 //! missing key is `undefined` all the same. And a non-null assertion over an
@@ -9,7 +9,8 @@
 //! blindly read whatever payload the runtime put beside `undefined` -- 0 for a
 //! map miss on C, LLVM and the JVM, NaN for an array miss, a stop on Wasm --
 //! while the checker's type folded `=== undefined` to `false` and `typeof` to
-//! "number".
+//! "number". And a field the program can read before it writes it
+//! ([`unset_fields`](super::unset_fields)): `undefined` until then.
 //!
 //! One question decides every such read: what its consumer does with it
 //! ([`use_of`]).
@@ -25,7 +26,9 @@
 //!   `undefined` is NaN and `null` is 0.
 //! * It compares with a number, where `null` and `undefined` equal no number:
 //!   both are NaN there, never `ToNumber`'s 0 for `null`.
-//! * Anything else -- a store, a return, an argument, `String(v)` -- would see
+//! * It has room for an absence: a parameter or a place typed `unknown`,
+//!   `console.log(v)`, `String(v)`, a template. It takes the read as it came.
+//! * Anything else -- a store, a return, an argument -- would see
 //!   `undefined` where a number was read, so the case declines by name, in the
 //!   words Wasm's own unerase uses: the program's own promise failed, as an
 //!   index its `!` promised was in range does.
@@ -54,8 +57,8 @@ use crate::hir::{
 };
 
 /// The erased `read` produced at `at`, where the checker claims `at` is a
-/// scalar, as its consumer takes it: a string record's entry, or a non-null
-/// assertion's operand.
+/// scalar, as its consumer takes it: a string record's entry, a non-null
+/// assertion's operand, or a field nothing may have written.
 pub(super) fn narrowed(
     builder: &mut FuncBuilder<'_>,
     at: NodeId,
@@ -65,7 +68,10 @@ pub(super) fn narrowed(
         return Ok(read);
     }
     let scalar = scalar(builder, at);
-    if builder.values[read.0 as usize].ty == HirType::Erased && keeps_which_absence(builder, at) {
+    if builder.values[read.0 as usize].ty == HirType::Erased
+        && (keeps_which_absence(builder, at)
+            || builder.reads_a_nullable_entry(at) && keeps_an_absence(builder, at, None))
+    {
         return Ok(read);
     }
     let (Some((tag, what)), HirType::Erased) = (scalar, &builder.values[read.0 as usize].ty) else {
@@ -76,7 +82,9 @@ pub(super) fn narrowed(
         return Ok(read);
     }
     let answer = builder.copy_answer(at);
-    if answer.is_some() && keeps_an_absence(builder, at, answer.as_ref()) {
+    // Arithmetic takes the claim as the number it converts to, below.
+    let keeps = answer.is_some() || use_.null_reads_as(tag).is_none() && claimed(builder, at);
+    if keeps && keeps_an_absence(builder, at, answer.as_ref()) {
         return Ok(read);
     }
     let Some(null_is) = use_.null_reads_as(tag) else {
@@ -103,8 +111,8 @@ pub(super) fn narrowed(
     }
 }
 
-/// Whether the consumer of `at` has room for the absences of `answer`, what a
-/// generic copy handed back: it asks, or writes the value's text, or puts it
+/// Whether the consumer of `at` has room for the absences of a claim, or of
+/// `answer`, what a generic copy handed back: it asks, or writes the value's text, or puts it
 /// where a type admits what the copy may have answered.
 pub(super) fn keeps_an_absence(
     builder: &FuncBuilder<'_>,
@@ -395,7 +403,7 @@ pub(super) fn read_as_number(builder: &FuncBuilder<'_>, read: NodeId) -> bool {
     false
 }
 
-/// Whether `read` is one of the two claimed reads, at a scalar type.
+/// Whether `read` is one of the three claimed reads, at a scalar type.
 fn claimed(builder: &FuncBuilder<'_>, read: NodeId) -> bool {
     let kind = builder.kind_of(read);
     if !matches!(
@@ -415,7 +423,8 @@ fn claimed(builder: &FuncBuilder<'_>, read: NodeId) -> bool {
     match kind {
         Some(syntax::NON_NULL_EXPRESSION) => base == Some(HirType::Erased),
         Some(syntax::ELEMENT_ACCESS_EXPRESSION | syntax::PROPERTY_ACCESS_EXPRESSION) => {
-            matches!(base, Some(HirType::Managed(ManagedType::Table(..))))
+            (matches!(base, Some(HirType::Managed(ManagedType::Table(..))))
+                || builder.reads_an_unset_member(read))
                 && !parts
                     .iter()
                     .any(|part| builder.kind_of(*part) == Some(syntax::QUESTION_DOT_TOKEN))
@@ -441,8 +450,8 @@ pub(super) fn names_a_claim(
     )
 }
 
-/// Whether `declaration` is a name an array pattern gives an element that may
-/// not be there, at a scalar type: `const [a, b] = gen()` types `b` as the
+/// Whether `declaration` is a name a pattern gives a field that can be unset,
+/// or an element that may not be there, at a scalar type: `const [a, b] = gen()` types `b` as the
 /// generator's `number` however few it yields. It holds the element as it came,
 /// where nothing assigns it again and no closure or module slot, whose storage
 /// is the scalar's, holds it.
@@ -468,6 +477,7 @@ fn holds_an_element(
         && builder.syntactic_parent(element).is_some_and(|pattern| {
             super::pattern_stepping::steps_an_arrival(builder, pattern)
                 || super::pattern_stepping::names_an_index(builder, element)
+                || builder.reads_an_unset_member(element)
         })
         && owner.is_some()
         && !super::module_bindings::reassigned_anywhere(builder, name)
@@ -592,6 +602,7 @@ fn scalar(builder: &FuncBuilder<'_>, at: NodeId) -> Option<(u32, &'static str)> 
     match claimed {
         HirType::Float { .. } | HirType::Int { .. } => Some((tags::NUMBER, declined(tags::NUMBER))),
         HirType::Bool => Some((tags::BOOLEAN, declined(tags::BOOLEAN))),
+        HirType::BigInt => Some((tags::BIGINT, declined(tags::BIGINT))),
         _ if builder.answered_type(at) == Some(HirType::Erased) => {
             crate::hir::claims::claimed_tag(&claimed).map(|tag| (tag, declined(tag)))
         }

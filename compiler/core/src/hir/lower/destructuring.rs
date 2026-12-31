@@ -1456,7 +1456,11 @@ impl FuncBuilder<'_> {
                         // evaluated.
                         None => read,
                     },
-                    None if object && symbol.is_some() && names_an_index(self, element) => {
+                    None if object
+                        && symbol.is_some()
+                        && (names_an_index(self, element)
+                            || self.reads_an_unset_member(element)) =>
+                    {
                         claimed_reads::element(self, binding, read)?
                     }
                     None => read,
@@ -1645,9 +1649,11 @@ impl FuncBuilder<'_> {
             // is refused rather than answered by the nearest available test,
             // which would take the default for a `null` the language keeps.
             HirType::Managed(_) => {
-                let only_missing = self
-                    .absences_of(property)
-                    .is_some_and(|tags| tags == vec![crate::hir::tags::UNDEFINED]);
+                // An unset field that admits `null` is held tagged.
+                let only_missing = self.reads_an_unset_member(at)
+                    || self
+                        .absences_of(property)
+                        .is_some_and(|tags| tags == vec![crate::hir::tags::UNDEFINED]);
                 if only_missing {
                     Ok(self.absence_of(at, value))
                 } else {

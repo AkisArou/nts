@@ -57,10 +57,16 @@ export function make(n: number): unknown {
 }
 
 interface UnreadyFace { name: string }
+// Its constructor hands it out before the write, so the field may be read unset.
 class Unready implements UnreadyFace {
   extra: number = 1;
-  name!: string;
+  name: string;
+  constructor() {
+    made.push(this);
+    this.name = "ready";
+  }
 }
+const made: Unready[] = [];
 export function unreadyName(held: unknown): string {
   return (held as UnreadyFace).name;
 }

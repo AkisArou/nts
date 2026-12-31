@@ -1,5 +1,5 @@
-//! A record entry the program proved is read without a test
-//! (`hir::present_entries`).
+//! A record entry the program proved is read without a test, and so is a field
+//! it wrote (`hir::present_entries`).
 //!
 //! `tests/programs/a-record-entry-known-to-be-there` compares every shape with
 //! node, which a tested read answers as well, so which reads keep their test is
@@ -99,5 +99,22 @@ fn a_key_that_may_hold_nothing_proves_no_entry() {
     }
     for name in ["inside", "filled", "overKeys", "forIn"] {
         assert_eq!(kept(&program, name), 1, "{name}");
+    }
+}
+
+/// `tests/programs/a-field-written-before-it-is-shown` compares every answer
+/// with node.
+#[test]
+fn a_written_field_is_read_without_a_test() {
+    let program = prepared("a-field-written-before-it-is-shown");
+    for (name, tests) in [
+        ("throughAWrite", 0),
+        // The program's own.
+        ("throughATest", 1),
+        // Every store of a `value` in the program is of an object it made.
+        ("throughACall", 0),
+        ("throughNothing", 1),
+    ] {
+        assert_eq!(kept(&program, name), tests, "{name}");
     }
 }

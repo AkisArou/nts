@@ -185,7 +185,7 @@ claim reads the wrong bytes. Today's behaviour, case by case:
 |---|---|---|---|
 | an index past the end of an array the type says is full | `undefined` | a tested read takes the absence arm. An untested read stops by name: `nts: refused: index 5 is outside [0, 3)` | L4, [decided](#decisions) |
 | a hole in a `number[]` or `boolean[]` (`new Array(n)`, a slot never written) | `undefined` | reads as `0` or `false` on C (`tests/outcomes/a-hole-in-an-array-of-numbers-reads-as-zero`) | L4 |
-| a field declared `x!: T` and never written | `undefined` | reads as a zero value (`tests/outcomes/a-required-field-with-no-initializer-starts-as-undefined`) | L4 |
+| a field declared `x!: T`, read before it is written | `undefined` | `undefined`, wherever a missing entry of a `Record<string, T>` is (the next row), and a `TypeError` for a member read, a member write, a call or a walk of it (`tests/programs/a-field-read-before-it-is-written`). A number, boolean or `bigint` read whose use needs the type stops by name. A field declared `declare x: T`, and one with no mark that the constructor hands out before writing it, still read as a zero value (`tests/outcomes/a-required-field-with-no-initializer-starts-as-undefined`) | L4, [decided](#decisions) |
 | a key never written, read from a `Record<string, T>` | `undefined` | `undefined` where the entry, or a name, a parameter or a direct call's answer that holds it, is compared, tested, chained on, or given where any value will do; a member read, a member write, a call, a `for`-`of` or a spread throws the `TypeError` node throws (`tests/programs/a-missing-record-entry-of-an-object`, `tests/programs/absent-record-keys-asked-whether-present`). A number or boolean read whose use needs the type stops by name. A reference stored in a field or an element of type `T`, or passed through a callback, is a null pointer there, which `=== undefined` calls present and a member read follows | L4, [decided](#decisions) |
 | a `var` read before its assignment | `undefined` | at module scope a wrong answer (`tests/outcomes/a-var-read-before-its-declaration`); through a closure, a stop by name | L4 |
 | a `Sub[]` widened to `Base[]`, then given a `Base` | the `Base` behaves as a `Base` | widening between different element layouts is refused (NTS1001) on every backend; between equal layouts, C and LLVM call the `Base` as a `Sub` (`tests/outcomes/a-base-pushed-through-a-covariant-array-dispatches-as-the-subclass`), and the JVM declines (NTS4001) | L5, [decided](#decisions) |
@@ -246,6 +246,22 @@ Until each case meets the policy, a wrong answer that runs is recorded under
   where no table can hold an absent reference, inside `k in rec` and over the
   record's own keys (12-31,
   [log](../records/notebooks/decisions-log.md#missing-record-entries-12-31)).
+- **A field a program only promises to write is `undefined` until it does.**
+  `x!: T` asks the checker to take the write on trust, so the compiler looks
+  for it. The field is an ordinary one where every object that
+  has it is written before other code can see it: by its constructor, or by the
+  statements right after `const h = new H()`, a method that writes it first on
+  every path among them (`h.init(v)`). A path that raises, a method that reads
+  the field, hands the object on or awaits first, a call that can reach a body
+  without the write, a class the program does not see made, a `delete` and a
+  subclass that defines the field again each end the proof. Any other field is
+  a claim, read as a missing entry of a record is: a reference starts as the
+  null pointer and is tested where it is used, unless the program has written
+  or tested it there; a number, a boolean, a `bigint` and a type that admits
+  `null` are stored tagged, as `x?: T` is. `declare x: T` is left out: programs
+  converted from JavaScript declare every field so, most cannot be proved, and
+  the tag would cost each read of a number in their hot loops (12-31,
+  [log](../records/notebooks/decisions-log.md#fields-only-promised-to-be-written-12-31)).
 - **A literal type is tested where an erased value enters it, and is never a
   proof:** an erased value asserted to a literal type or an `enum` tests its
   value as well as its tag, and a mismatch is the same catchable `TypeError`. A
