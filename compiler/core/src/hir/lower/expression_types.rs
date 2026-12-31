@@ -661,11 +661,25 @@ impl FuncBuilder<'_> {
         let name = self
             .children(parent)
             .into_iter()
-            .find(|child| self.kind_of(*child) == Some(syntax::IDENTIFIER))?;
+            .find(|child| self.kind_of(*child) == Some(syntax::IDENTIFIER));
+        // `const {} = null`: a pattern with no type but the absence itself,
+        // which it throws for.
+        let Some(name) = name else {
+            return self.is_a_pattern_of(parent).then_some(HirType::Erased);
+        };
         if let Some(ty) = self.type_of(name) {
             return Some(ty);
         }
         self.evolving_storage(self.node(name).symbol?.0)
+    }
+
+    fn is_a_pattern_of(&self, declaration: NodeId) -> bool {
+        self.children(declaration).into_iter().any(|child| {
+            matches!(
+                self.kind_of(child),
+                Some(syntax::ARRAY_BINDING_PATTERN | syntax::OBJECT_BINDING_PATTERN)
+            )
+        })
     }
 
     /// The type an argument at position `argument` fills in `signature`.

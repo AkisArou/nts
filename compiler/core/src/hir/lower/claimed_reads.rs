@@ -45,7 +45,7 @@
 //! or compares, that form is the whole answer ([`read_as_number`]).
 
 use super::{
-    BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator, UnOp,
+    Absent, BinOp, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator, UnOp,
     ValueId, syntax,
 };
 use crate::hir::{
@@ -377,7 +377,81 @@ pub(super) fn names_a_claim(
     matches!(
         builder.snapshot.symbols[symbol.0 as usize].declarations[..],
         [declaration] if holds_a_claim(builder, declaration)
+            || holds_an_element(builder, declaration, symbol)
     )
+}
+
+/// Whether `declaration` is a name an array pattern gives an element that may
+/// not be there, at a scalar type: `const [a, b] = gen()` types `b` as the
+/// generator's `number` however few it yields. It holds the element as it came,
+/// where nothing assigns it again and no closure or module slot, whose storage
+/// is the scalar's, holds it.
+fn holds_an_element(
+    builder: &FuncBuilder<'_>,
+    declaration: NodeId,
+    symbol: nts_semantic_schema::SymbolId,
+) -> bool {
+    let element = if builder.kind_of(declaration) == Some(syntax::BINDING_ELEMENT) {
+        declaration
+    } else {
+        match builder.syntactic_parent(declaration) {
+            Some(parent) if builder.kind_of(parent) == Some(syntax::BINDING_ELEMENT) => parent,
+            _ => return false,
+        }
+    };
+    let Some((_, name, None)) = super::binding_element_parts(builder, element) else {
+        return false;
+    };
+    let owner = super::closed_calls::enclosing_function(builder, element);
+    builder.node(name).symbol == Some(symbol)
+        && scalar(builder, name).is_some()
+        && builder.syntactic_parent(element).is_some_and(|pattern| {
+            super::pattern_stepping::steps_an_arrival(builder, pattern)
+                || super::pattern_stepping::names_an_index(builder, element)
+        })
+        && owner.is_some()
+        && !super::module_bindings::reassigned_anywhere(builder, name)
+        && builder
+            .snapshot
+            .mentions_of(symbol)
+            .iter()
+            .all(|&at| super::closed_calls::enclosing_function(builder, at) == owner)
+}
+
+/// The erased `read` of an element a pattern gives `target`, as `target` holds
+/// it: itself where the name holds a claim ([`names_a_claim`]). Any other place
+/// has the storage its type says, so an element that is not of that type, one
+/// that is not there above all, stops by name.
+pub(super) fn element(
+    builder: &mut FuncBuilder<'_>,
+    target: NodeId,
+    read: ValueId,
+) -> Result<ValueId, Diagnostic> {
+    if builder
+        .node(target)
+        .symbol
+        .is_some_and(|symbol| names_a_claim(builder, symbol))
+    {
+        return Ok(read);
+    }
+    let present =
+        matches!(builder.type_of(target), Some(HirType::Managed(_)))
+            && builder.snapshot.node_types.get(&target).is_some_and(|ty| {
+                super::absent_of_result(builder.snapshot, *ty) == Absent::Impossible
+            });
+    if present && builder.values[read.0 as usize].ty == HirType::Erased {
+        let held = tag_of(builder, target, read);
+        for tag in [tags::UNDEFINED, tags::NULL] {
+            let absent = compare(builder, target, held, BinOp::Eq, tag);
+            super::assertions::decline_when(
+                builder,
+                target,
+                absent,
+                "an element of an array pattern that is not there, where its type says it is",
+            );
+        }
+    }
+    narrowed(builder, target, read)
 }
 
 /// Whether `declaration` is `const held = rec[k]` and the program asks `held`
@@ -635,7 +709,7 @@ fn typed_array_element(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
 }
 
 /// `null` or `undefined`, written.
-fn absent_literal(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
+pub(super) fn absent_literal(builder: &FuncBuilder<'_>, node: NodeId) -> bool {
     builder.kind_of(node) == Some(syntax::NULL_KEYWORD) || builder.is_the_undefined_literal(node)
 }
 

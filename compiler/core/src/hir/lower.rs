@@ -683,6 +683,9 @@ struct Naming {
     /// typed `JSON.parse` may drop their order: see [`json_parse::observers`].
     /// Found on the first typed parse, so a program without one pays nothing.
     json_observers: std::rc::Rc<std::cell::OnceCell<json_parse::Observers>>,
+    /// See [`pattern_stepping::written_tuples`]; asked for by the first pattern
+    /// that steps a value of unknown type.
+    written_tuples: std::rc::Rc<std::cell::OnceCell<Vec<TypeId>>>,
 
     /// Which generator each `function*` is, in source order.
     ///
@@ -1069,6 +1072,7 @@ fn wire_naming<'a>(builder: &mut FuncBuilder<'a>, naming: &'a Naming) {
     builder.written_order = &naming.written_order;
     builder.added_keys = naming.added_keys.clone();
     builder.json_observers = naming.json_observers.clone();
+    builder.written_tuples = naming.written_tuples.clone();
     builder.class_tokens = &naming.class_tokens;
 }
 
@@ -2156,6 +2160,9 @@ struct FuncBuilder<'a> {
     json_readers: Vec<json_parse::Reader>,
     /// [`Naming::json_observers`].
     json_observers: std::rc::Rc<std::cell::OnceCell<json_parse::Observers>>,
+    /// See [`pattern_stepping::written_tuples`]; asked for by the first pattern
+    /// that steps a value of unknown type.
+    written_tuples: std::rc::Rc<std::cell::OnceCell<Vec<TypeId>>>,
     /// Program-wide typed sort helper requests, shared with other builders.
     sort_helpers: array_sort::Registry,
     /// See [`Arrivals`]; drained by [`FuncBuilder::harvest`].
@@ -2283,6 +2290,7 @@ impl<'a> FuncBuilder<'a> {
             json_writers: Vec::new(),
             json_readers: Vec::new(),
             json_observers: std::rc::Rc::default(),
+            written_tuples: std::rc::Rc::default(),
             sort_helpers: array_sort::Registry::default(),
             arrivals: Arrivals::default(),
             evolving_storages: std::cell::RefCell::default(),

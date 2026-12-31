@@ -4,7 +4,9 @@ use super::{
     Absent, AsyncResult, BinOp, Branch, Callee, CapabilityBinding, Diagnostic, FuncBuilder,
     HirType, ManagedType, MethodAccessor, NodeId, OpKind, Place, Settler, SymbolId, Terminator,
     TypeKind, ValueId, a_pattern_that_requires_coercion, abstract_generator_kind,
-    binding_element_parts, elision_patterns, in_javascript, pattern_stepping::Into, syntax,
+    binding_element_parts, claimed_reads, elision_patterns, in_javascript,
+    pattern_stepping::{Into, index_of_key, keeps_what_it_steps, names_an_index, steps_an_arrival},
+    syntax,
 };
 
 /// The caller knows whether a pattern initializes module storage or local
@@ -197,6 +199,9 @@ impl FuncBuilder<'_> {
             if let Some(read) = self.erased_cast_field_read(element, value, &key)? {
                 return Ok(read);
             }
+            if let Some(read) = self.array_member_read(element, value, &key) {
+                return Ok(read);
+            }
             let HirType::Managed(ManagedType::Object(type_id)) =
                 self.values[value.0 as usize].ty.clone()
             else {
@@ -337,7 +342,7 @@ impl FuncBuilder<'_> {
         if self.guard_an_assignment_pattern(target, value, object)? {
             return Ok(());
         }
-        if !object && self.values[value.0 as usize].ty == HirType::Erased {
+        if !object && self.steps_its_source(target, value) {
             return self.step_an_arrival(target, value, Into::Places);
         }
         for (position, element) in self.children(target).into_iter().enumerate() {
@@ -457,6 +462,16 @@ impl FuncBuilder<'_> {
                     None => read,
                 },
                 None => read,
+            };
+            let read = if object
+                && self.values[read.0 as usize].ty == HirType::Erased
+                && self
+                    .property_key(property)
+                    .is_some_and(|key| index_of_key(&key).is_some())
+            {
+                claimed_reads::element(self, destination, read)?
+            } else {
+                read
             };
             let place = self.place_of(destination)?;
             self.write_place(destination, &place, read)?;
@@ -796,6 +811,50 @@ impl FuncBuilder<'_> {
         .map(Some)
     }
 
+    /// `{ 0: first, length }` over an array: an object pattern names an array's
+    /// `length` and its elements, which are not fields. An element past the end
+    /// is `undefined`, so what is read is erased and a default can take its
+    /// place. An array of references is read at its element's type, as `[a]`
+    /// reads it: which absence its null slot stands for is not known here.
+    /// `None` for any other source or key.
+    fn array_member_read(
+        &mut self,
+        element: NodeId,
+        value: ValueId,
+        key: &super::PropertyKey,
+    ) -> Option<ValueId> {
+        let HirType::Managed(ManagedType::Array(item)) = self.values[value.0 as usize].ty.clone()
+        else {
+            return None;
+        };
+        let origin = self.origin(element);
+        if key.public_name() == Some("length") {
+            return Some(self.push(OpKind::Length(value), HirType::NUMBER, origin));
+        }
+        let index = index_of_key(key)?;
+        let index = self.push(
+            OpKind::ConstFloat(f64::from(index)),
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        if item.is_managed() || matches!(*item, HirType::NativePointer(_)) {
+            let read = OpKind::ArrayGet {
+                array: value,
+                index,
+                checked: true,
+            };
+            return Some(self.push(read, *item, origin));
+        }
+        let array = self.erased(value, Absent::Impossible, &origin);
+        let null_slot = self.null_slot(None, &origin);
+        Some(self.runtime_call(
+            "nts_array_element",
+            vec![array, index, null_slot],
+            HirType::Erased,
+            origin,
+        ))
+    }
+
     /// `const { y = 2 } = {}`: a key an object literal's allocation lacks.
     ///
     /// A literal with no members gets no layout, so its value arrives erased
@@ -850,19 +909,8 @@ impl FuncBuilder<'_> {
             if let Some(read) = self.erased_cast_field_read(element, value, &key)? {
                 return Ok(read);
             }
-            // **`length` off an array, in an object pattern.**
-            // `function f([...{ length }])` is ordinary JavaScript and the tail
-            // is an array, which has no *fields* — so this refused as
-            // "destructuring something with no fields", true of the
-            // representation and useless about the program.
-            //
-            // Only `length`, and only for an array. An object pattern over an
-            // array can also name numeric keys (`{ 0: x }`), which is a
-            // different read and stays refused rather than guessed at.
-            if let HirType::Managed(ManagedType::Array(_)) = self.values[value.0 as usize].ty
-                && key.public_name() == Some("length")
-            {
-                return Ok(self.push(OpKind::Length(value), HirType::NUMBER, origin));
+            if let Some(read) = self.array_member_read(element, value, &key) {
+                return Ok(read);
             }
             let HirType::Managed(ManagedType::Object(type_id)) =
                 self.values[value.0 as usize].ty.clone()
@@ -1205,6 +1253,17 @@ impl FuncBuilder<'_> {
         self.bind_pattern_from(pattern, value, scope, None)
     }
 
+    /// Whether an array pattern over `value` steps it and keeps what it steps:
+    /// a value of unknown type, or a generator, in a pattern the analyses of
+    /// what a step reaches counted ([`steps_an_arrival`]).
+    fn steps_its_source(&self, pattern: NodeId, value: ValueId) -> bool {
+        let ty = &self.values[value.0 as usize].ty;
+        *ty == HirType::Erased
+            || (self.is_a_synchronous_generator(ty)
+                && keeps_what_it_steps(self, pattern)
+                && steps_an_arrival(self, pattern))
+    }
+
     fn bind_pattern_from(
         &mut self,
         pattern: NodeId,
@@ -1251,7 +1310,7 @@ impl FuncBuilder<'_> {
         {
             return self.step_what_arrived(pattern, value, scope);
         }
-        if !object && self.values[value.0 as usize].ty == HirType::Erased {
+        if !object && self.steps_its_source(pattern, value) {
             return self.step_an_arrival(pattern, value, Into::Names(scope));
         }
         // **An array pattern over a generator is a step per element**, elisions included,
@@ -1312,6 +1371,12 @@ impl FuncBuilder<'_> {
                 None => return Err(self.unsupported(element, "a binding of unexpected shape")),
             };
             let symbol = self.binding_element_symbol(element, binding)?;
+            // `{ w: { x } = undefined }`: the default leaves an absent value
+            // absent, and the nested pattern throws for one by itself.
+            let default = default.filter(|default| {
+                !(a_pattern_that_requires_coercion(self, binding)
+                    && claimed_reads::absent_literal(self, *default))
+            });
 
             // **A promise capability has no fields to read.** `{ promise,
             // resolve, reject }` over a `PromiseWithResolvers<T>` destructures
@@ -1374,6 +1439,9 @@ impl FuncBuilder<'_> {
                         // evaluated.
                         None => read,
                     },
+                    None if object && symbol.is_some() && names_an_index(self, element) => {
+                        claimed_reads::element(self, binding, read)?
+                    }
                     None => read,
                 }
             };

@@ -225,7 +225,7 @@ impl FuncBuilder<'_> {
             self.step_what_arrived(pattern, value, scope)?;
             return Ok(true);
         }
-        if assigned && self.is_a_synchronous_generator(value) {
+        if assigned && self.is_a_synchronous_generator(&self.values[value.0 as usize].ty) {
             self.bind_array_pattern_by_stepping(pattern, value, scope)?;
             return Ok(true);
         }
@@ -239,11 +239,11 @@ impl FuncBuilder<'_> {
         Ok(false)
     }
 
-    fn is_a_synchronous_generator(&self, value: ValueId) -> bool {
-        let HirType::Managed(ManagedType::Object(ty)) = self.values[value.0 as usize].ty else {
+    pub(super) fn is_a_synchronous_generator(&self, ty: &HirType) -> bool {
+        let HirType::Managed(ManagedType::Object(ty)) = ty else {
             return false;
         };
-        let declared = self.generator_declared(ty).unwrap_or(ty);
+        let declared = self.generator_declared(*ty).unwrap_or(*ty);
         abstract_generator_kind(self.snapshot, declared) == Some(GeneratorKind::Sync)
     }
 

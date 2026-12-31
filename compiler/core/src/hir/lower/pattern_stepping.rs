@@ -22,7 +22,7 @@ use nts_semantic_schema::{NodeId, TypeId, TypeKind, syntax};
 use super::{
     Absent, BinOp, BlockId, Branch, ClassTest, Diagnostic, Exit, FuncBuilder, HirType, ManagedType,
     Native, OpKind, Origin, PatternScope, Place, Step, Terminator, UnOp, ValueId, absent_of_result,
-    binding_element_parts, iterable_walks::Walk,
+    binding_element_parts, claimed_reads, iterable_walks::Walk,
 };
 use crate::hir::tags;
 use rustc_hash::FxHashSet;
@@ -47,15 +47,18 @@ pub(super) enum Into {
     Places,
 }
 
-/// An iterable of a type nothing said, once it is known which it is.
+/// The iterable a pattern steps, once it is known which it is.
 #[derive(Clone)]
 pub(super) struct Arrived {
     /// The pattern, for the origin of what a close emits.
     at: NodeId,
-    /// The value stepped, erased: what arrived, or the array a string's or a
-    /// table's elements were collected into.
+    /// The value stepped: what arrived, or the array the elements of a string,
+    /// a table or a tuple were collected into. Erased, unless its own type said
+    /// what it is.
     value: ValueId,
-    kind: ValueId,
+    /// Which it is, where that was asked. `None` for a value whose type is a
+    /// generator's: `generators` holds that type alone, and nothing asks.
+    kind: Option<ValueId>,
     generators: Vec<TypeId>,
 }
 
@@ -190,12 +193,24 @@ pub(super) fn steps_an_arrival(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool
     ) {
         return false;
     }
-    let erased = |node: NodeId| probe.type_of(node) == Some(HirType::Erased);
+    let keeps = std::cell::OnceCell::new();
+    let erased = |node: NodeId| match probe.type_of(node) {
+        Some(HirType::Erased) => true,
+        Some(ty) => {
+            probe.is_a_synchronous_generator(&ty)
+                && *keeps.get_or_init(|| keeps_what_it_steps(probe, pattern))
+        }
+        None => false,
+    };
     let Some(parent) = probe.syntactic_parent(pattern) else {
         return false;
     };
     match probe.kind_of(parent) {
-        Some(syntax::PARAMETER) => erased(pattern) || probe.stepped_parameters.contains(&parent),
+        Some(syntax::PARAMETER) => {
+            erased(pattern)
+                || probe.stepped_parameters.contains(&parent)
+                || probe.default_of(parent).is_some_and(erased)
+        }
         Some(syntax::VARIABLE_DECLARATION) => {
             erased(pattern)
                 || probe
@@ -222,6 +237,62 @@ pub(super) fn steps_an_arrival(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool
         }
         _ => false,
     }
+}
+
+/// Whether `pattern` keeps an element of a generator it steps: it names one, or
+/// its rest has no array type of its own to collect into. A pattern of holes,
+/// and a rest that says what it holds, are the generator's own walk
+/// ([`FuncBuilder::bind_array_pattern_by_stepping`]).
+pub(super) fn keeps_what_it_steps(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
+    probe
+        .children(pattern)
+        .into_iter()
+        .any(|element| match probe.stepped_element(element) {
+            Ok(Element::Hole) => false,
+            Ok(Element::Rest(target)) => {
+                probe.kind_of(element) == Some(syntax::SPREAD_ELEMENT)
+                    || !matches!(
+                        probe.type_of(target),
+                        Some(HirType::Managed(ManagedType::Array(_)))
+                    )
+            }
+            Ok(Element::One { .. }) | Err(_) => true,
+        })
+}
+
+/// Whether `element` of an object pattern names an array's element, by its
+/// index: `{ 0: first }`.
+pub(super) fn names_an_index(probe: &FuncBuilder<'_>, element: NodeId) -> bool {
+    probe
+        .syntactic_parent(element)
+        .is_some_and(|pattern| probe.kind_of(pattern) == Some(syntax::OBJECT_BINDING_PATTERN))
+        && binding_element_parts(probe, element).is_some_and(|(property, _, _)| {
+            probe
+                .property_key(property)
+                .is_some_and(|key| index_of_key(&key).is_some())
+        })
+}
+
+/// The array index `key` is, written as an index is.
+pub(super) fn index_of_key(key: &super::PropertyKey) -> Option<u32> {
+    let name = key.public_name()?;
+    name.parse::<u32>().ok().filter(|at| at.to_string() == name)
+}
+
+/// The tuples the program writes, whose elements are the fields of a layout
+/// rather than the slots of an array: what a tuple of unknown type can be.
+pub(super) fn written_tuples(probe: &FuncBuilder<'_>) -> Vec<TypeId> {
+    let mut tuples: Vec<TypeId> = (0..probe.snapshot.nodes.len())
+        .filter_map(|at| u32::try_from(at).ok().map(NodeId))
+        .filter(|node| probe.kind_of(*node) == Some(syntax::ARRAY_LITERAL_EXPRESSION))
+        .filter_map(|node| match probe.type_of(node) {
+            Some(HirType::Managed(ManagedType::Object(ty))) => Some(ty),
+            _ => None,
+        })
+        .collect();
+    tuples.sort_unstable_by_key(|ty| ty.0);
+    tuples.dedup();
+    tuples
 }
 
 /// What runs between two steps of `pattern`: each element's default, nested
@@ -279,7 +350,8 @@ fn may_change_what_is_stepped(probe: &FuncBuilder<'_>, node: NodeId) -> bool {
 }
 
 impl FuncBuilder<'_> {
-    /// Lower `pattern`, which names something, over the erased `value`.
+    /// Lower `pattern`, which names something, over `value`: erased, or a
+    /// synchronous generator.
     ///
     /// The rest element steps to the end, so nothing is closed after it; a
     /// pattern without one closes what its last step did not finish.
@@ -289,7 +361,15 @@ impl FuncBuilder<'_> {
         value: ValueId,
         into: Into,
     ) -> Result<(), Diagnostic> {
-        let arrived = self.what_arrived(pattern, value)?;
+        let arrived = match self.values[value.0 as usize].ty.clone() {
+            HirType::Managed(ManagedType::Object(ty)) => Arrived {
+                at: pattern,
+                value,
+                kind: None,
+                generators: vec![ty],
+            },
+            _ => self.what_arrived(pattern, value)?,
+        };
         let closes = self.closes_between_steps(pattern, &arrived)?;
         let origin = self.origin(pattern);
         let mut done = None;
@@ -396,7 +476,7 @@ impl FuncBuilder<'_> {
             return if nested {
                 Ok(read)
             } else {
-                self.narrowed(target, read)
+                claimed_reads::element(self, target, read)
             };
         };
         let Some(absent) = self.defaulted_when(target, target, read)? else {
@@ -505,6 +585,11 @@ impl FuncBuilder<'_> {
         let stepped = self.push_block_param(known, HirType::Erased, origin.clone());
         let kind = self.push_block_param(known, KIND, origin.clone());
 
+        let changes = self
+            .children(pattern)
+            .into_iter()
+            .any(|element| may_change_what_is_stepped(self, element));
+        self.a_tuple_arrives(known, pattern, value, changes)?;
         let array = self.native_test(Native::Array, value, &origin);
         self.arrives_as(known, (array, ARRAY), &origin, |_| Ok(value))?;
         let string = self.has_tag(value, tags::STRING, &origin);
@@ -525,10 +610,6 @@ impl FuncBuilder<'_> {
         }
         let view = self.native_test(Native::TypedArray, value, &origin);
         self.arrives_as(known, (view, VIEW), &origin, |_| Ok(value))?;
-        let changes = self
-            .children(pattern)
-            .into_iter()
-            .any(|element| may_change_what_is_stepped(self, element));
         let any = || Box::new(HirType::Erased);
         for (native, table) in [
             (Native::Set, ManagedType::Set(any())),
@@ -573,9 +654,84 @@ impl FuncBuilder<'_> {
         Ok(Arrived {
             at: pattern,
             value: stepped,
-            kind,
+            kind: Some(kind),
             generators,
         })
+    }
+
+    /// Ask whether `value` is a tuple the program writes, whose elements are
+    /// copied out of its fields into an array. Asked before the array test,
+    /// which a tuple passes. Code between two steps could change the tuple, and
+    /// there the program stops by name rather than answer from the copy.
+    fn a_tuple_arrives(
+        &mut self,
+        known: BlockId,
+        pattern: NodeId,
+        value: ValueId,
+        changes: bool,
+    ) -> Result<(), Diagnostic> {
+        let origin = self.origin(pattern);
+        let tuples = self.written_tuples.clone();
+        for tuple in tuples.get_or_init(|| written_tuples(self)) {
+            let is = self.push(
+                OpKind::InstanceOf {
+                    value,
+                    classes: vec![*tuple],
+                    test: ClassTest::Class,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            if changes {
+                self.stop_when(
+                    pattern,
+                    is,
+                    "an array pattern over a tuple of unknown type, with code between two \
+                     elements that could change it",
+                );
+            } else {
+                self.arrives_as(known, (is, ARRAY), &origin, |this| {
+                    this.tuple_elements(pattern, value, *tuple)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The fields of `value`, a `tuple`, as a new array of erased elements.
+    fn tuple_elements(
+        &mut self,
+        pattern: NodeId,
+        value: ValueId,
+        tuple: TypeId,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(pattern);
+        let layout = self.layout_of(pattern, tuple)?;
+        let elements = match self.snapshot.types.get(tuple.0 as usize).map(|r| &r.kind) {
+            Some(TypeKind::Tuple(shape)) => shape.elements.clone(),
+            _ => Vec::new(),
+        };
+        let any = HirType::Managed(ManagedType::Array(Box::new(HirType::Erased)));
+        let array = self.lower_empty_array(pattern, any)?;
+        let object = self.push(
+            OpKind::unerase(value),
+            HirType::Managed(ManagedType::Object(tuple)),
+            origin.clone(),
+        );
+        for (field, slot) in (0..).zip(&layout.fields) {
+            let read = self.push(
+                OpKind::FieldGet { object, field },
+                slot.ty.clone(),
+                origin.clone(),
+            );
+            let absent = elements
+                .get(field as usize)
+                .map_or(Absent::Undefined, |ty| absent_of_result(self.snapshot, *ty));
+            let element = self.erased(read, absent, &origin);
+            let append = self.collection_append(pattern, &HirType::Erased, None)?;
+            self.append_collection_value(append, array, element, &origin);
+        }
+        Ok(self.erased(array, Absent::Impossible, &origin))
     }
 
     /// Where `is` holds, what `lower` answers is what is stepped, as `kind`;
@@ -685,6 +841,7 @@ impl FuncBuilder<'_> {
             this.no_more(stepped, origin);
             this.switch_to(going);
             let element = this.walk_element(walk, step, done, Some(step), origin)?;
+            let declared = this.generator_declared(declared).unwrap_or(declared);
             let absent = this
                 .snapshot
                 .type_arguments
@@ -698,7 +855,10 @@ impl FuncBuilder<'_> {
             });
             Ok(())
         })?;
-        let array = self.kind_is(arrived, ARRAY, origin);
+        let Some(kind) = arrived.kind else {
+            return Ok(());
+        };
+        let array = self.kind_is(kind, ARRAY, origin);
         let (array, view) = self.split_on(array);
         self.switch_to(array);
         let count = HirType::Int {
@@ -739,22 +899,30 @@ impl FuncBuilder<'_> {
         )
     }
 
-    fn kind_is(&mut self, arrived: &Arrived, kind: i32, origin: &Origin) -> ValueId {
+    fn kind_is(&mut self, held: ValueId, kind: i32, origin: &Origin) -> ValueId {
         let kind = self.push(OpKind::ConstInt(i128::from(kind)), KIND, origin.clone());
-        self.compare(BinOp::Eq, arrived.kind, kind, origin)
+        self.compare(BinOp::Eq, held, kind, origin)
     }
 
     /// Run `lower` in the arm where the source is each generator it can be,
-    /// with that generator's walk, and leave the block where it is none.
-    /// `lower` ends its arm.
+    /// with that generator's walk, and leave the block where it is none: no
+    /// block at all where the source's type is the one generator's. `lower`
+    /// ends its arm.
     fn each_generator(
         &mut self,
         arrived: &Arrived,
         origin: &Origin,
         mut lower: impl FnMut(&mut Self, &Walk, TypeId) -> Result<(), Diagnostic>,
     ) -> Result<(), Diagnostic> {
+        let Some(held) = arrived.kind else {
+            for declared in &arrived.generators {
+                let walk = self.walk_of(arrived.at, arrived.value, None, 1)?;
+                lower(self, &walk, *declared)?;
+            }
+            return Ok(());
+        };
         for (kind, declared) in (GENERATORS..).zip(&arrived.generators) {
-            let is = self.kind_is(arrived, kind, origin);
+            let is = self.kind_is(held, kind, origin);
             let (taken, otherwise) = self.split_on(is);
             self.switch_to(taken);
             self.lower_arm(|this| {
@@ -849,7 +1017,9 @@ impl FuncBuilder<'_> {
             }
             Ok(())
         })?;
-        self.jump_to(closed);
+        if !self.is_terminated() {
+            self.jump_to(closed);
+        }
         self.switch_to(closed);
         Ok(())
     }
