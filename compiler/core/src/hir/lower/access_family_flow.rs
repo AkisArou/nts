@@ -120,6 +120,14 @@ impl Bound {
             .filter(|owner| self.actual.contains(owner))
     }
 
+    /// Every type `owner` was seen to reach, in type order.
+    pub(super) fn reached_by(&self, owner: TypeId) -> impl Iterator<Item = TypeId> + '_ {
+        (0u32..)
+            .zip(&self.suppliers)
+            .filter(move |(_, suppliers)| suppliers.contains(&owner))
+            .map(|(face, _)| TypeId(face))
+    }
+
     fn suppliers_of(&self, face: TypeId) -> &FxHashSet<TypeId> {
         static NONE: std::sync::LazyLock<FxHashSet<TypeId>> =
             std::sync::LazyLock::new(FxHashSet::default);

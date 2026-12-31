@@ -45,7 +45,9 @@ pub(super) fn collect(
     sites
 }
 
-fn reads(probe: &FuncBuilder<'_>, at: NodeId) -> Vec<(TypeId, super::PropertyKey)> {
+/// The members `at` reads or writes, each of the type its receiver is held at:
+/// an access's own, and every one a spread or a pattern takes.
+pub(super) fn reads(probe: &FuncBuilder<'_>, at: NodeId) -> Vec<(TypeId, super::PropertyKey)> {
     if let Some((receiver, member)) = probe.member_access_key(at) {
         return probe
             .snapshot

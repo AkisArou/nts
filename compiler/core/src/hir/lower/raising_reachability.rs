@@ -1165,13 +1165,12 @@ pub(super) fn a_copy_can_contain(
     // ([`FuncBuilder::members_run_at_each_argument`]).
     if let Some(groups) = probe.members_run_at_each_argument(call) {
         return groups.iter().all(|group| match group {
-            ArgumentMembers::Named(members) => {
-                members.iter().all(|member| {
-                    !probe
+            ArgumentMembers::Named(members) => members.iter().all(|member| {
+                eligible.contains(member)
+                    || !probe
                         .member_symbol(*member)
                         .is_some_and(|symbol| throwing.any.contains(&symbol))
-                }) || members.iter().all(|member| eligible.contains(member))
-            }
+            }),
             ArgumentMembers::Stored(_) => value_held_is_carried,
             ArgumentMembers::Unresolved => true, // Refused before emitting a call.
         });
@@ -1182,19 +1181,21 @@ pub(super) fn a_copy_can_contain(
     {
         return value_held_is_carried;
     }
-    let keyed = probe.keyed_accessor_symbols(call);
-    if probe.reads_an_accessor(call)
-        && (!keyed.is_empty() || probe.hierarchy.access_families.at(call).next().is_some())
-    {
-        return probe
-            .hierarchy
-            .access_families
-            .at(call)
+    // Each accessor is asked for itself, since each call names the entry of the one
+    // it runs: a quiet getter has no copy and needs none beside one that throws.
+    if let Some(symbols) = probe.accessor_symbols_run_by(call) {
+        let mut families = probe.hierarchy.access_families.at(call).peekable();
+        let named = if families.peek().is_some() {
+            probe.accessors_beside_a_family(call)
+        } else {
+            symbols
+        };
+        return families
             .flat_map(access_families::Family::accessor_records)
             .all(|accessor| {
                 !throwing.any.contains(&accessor.symbol) || eligible.contains(&accessor.declaration)
             })
-            && keyed
+            && named
                 .into_iter()
                 .filter(|symbol| throwing.any.contains(symbol))
                 .flat_map(|symbol| probe.accessor_declarations_of(symbol))

@@ -232,8 +232,6 @@ impl FuncBuilder<'_> {
     /// The value's runtime descriptor owns its fixed message projection, so an
     /// uncaught throw needs no separate read of the unerased value.
     pub(super) fn throw_erased(&mut self, id: NodeId, erased: ValueId) -> Result<(), Diagnostic> {
-        let origin = self.origin(id);
-
         // A `throw` with a handler in this function is a jump to it and nothing
         // more. The value rides the edge as a block argument, so it never
         // reaches the runtime's slot -- which is the common case worth making
@@ -249,12 +247,27 @@ impl FuncBuilder<'_> {
             .exits
             .iter()
             .rposition(|exit| matches!(exit, Exit::Handler(_)));
-        self.unwind_to(caught_at.map_or(0, |at| at + 1), Some(erased))?;
+        //
+        // What the cleanup assigns goes with the throw. A check in the middle of
+        // an expression throws on one arm and carries on in the other, which the
+        // `finally` never ran before: `s += e.message` in a `catch` read the `s`
+        // the `finally` of the arm before it had written.
+        let entry = self.bindings.clone();
+        let left = self
+            .unwind_to(caught_at.map_or(0, |at| at + 1), Some(erased))
+            .map(|()| self.leave_by_throwing(id, erased, caught_at));
+        self.bindings = entry;
+        left
+    }
+
+    /// The end of a `throw` whose cleanup has run: the jump into the handler at
+    /// `caught_at`, or the way out of the function where nothing here catches.
+    fn leave_by_throwing(&mut self, id: NodeId, erased: ValueId, caught_at: Option<usize>) {
         if self.is_terminated() {
             // A `finally` left by itself, so this `throw` never arrives.
-            return Ok(());
+            return;
         }
-
+        let origin = self.origin(id);
         if let Some(at) = caught_at {
             let mut target = match &self.exits[at] {
                 Exit::Handler(frame) => frame.block,
@@ -282,7 +295,7 @@ impl FuncBuilder<'_> {
                 target,
                 args: Vec::new(),
             });
-            return Ok(());
+            return;
         }
 
         // An `async` function's `throw` rejects the promise it already owns and
@@ -311,7 +324,7 @@ impl FuncBuilder<'_> {
                 origin,
             );
             self.terminate(Terminator::Return(Some(result.promise)));
-            return Ok(());
+            return;
         }
 
         // **A raising copy records it and returns**, which is the whole of what
@@ -329,7 +342,7 @@ impl FuncBuilder<'_> {
             self.runtime_call("nts_raise", vec![erased], HirType::Void, origin.clone());
             let value = self.raised_return(&origin);
             self.terminate(Terminator::Return(value));
-            return Ok(());
+            return;
         }
 
         // The descriptor owns the fixed string-message projection. Reading it
@@ -352,7 +365,6 @@ impl FuncBuilder<'_> {
         // Control does not continue. Saying so is what lets the C compiler
         // treat the code after a throw as unreachable, which it is.
         self.terminate(Terminator::Unreachable);
-        Ok(())
     }
 
     /// `try { … } catch (e) { … }`.

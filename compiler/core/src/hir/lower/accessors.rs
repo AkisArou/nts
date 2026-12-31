@@ -64,12 +64,11 @@ impl FuncBuilder<'_> {
             return Some(Err(self.unrepresentable(id, "a static accessor")));
         };
         let origin = self.origin(id);
-        Some(Ok(self.push(
-            OpKind::Call {
-                callee: Callee::Direct(format!("{owner}.{name}")),
-                args: receiver.into_iter().collect(),
-                frame: None,
-            },
+        let suffix = self.raising_suffix_of(id);
+        Some(Ok(self.push_an_accessor_call(
+            id,
+            Callee::Direct(format!("{owner}.{name}{suffix}")),
+            receiver.into_iter().collect(),
             ty,
             origin,
         )))
@@ -795,8 +794,9 @@ impl FuncBuilder<'_> {
     /// write, a compound assignment, a spread, a destructuring and an object-literal
     /// column, and none of them goes through `push_call`.
     ///
-    /// `test_for_a_raise` is a no-op unless this site names a raising copy, so every
-    /// caller may use it unconditionally -- which is the point of there being one.
+    /// The test follows the entry the callee names, which is chosen for the accessor
+    /// that runs ([`Self::accessor_suffix`]), so every caller may use this
+    /// unconditionally -- which is the point of there being one.
     pub(super) fn push_an_accessor_call(
         &mut self,
         site: NodeId,
@@ -805,11 +805,7 @@ impl FuncBuilder<'_> {
         ty: HirType,
         origin: Origin,
     ) -> ValueId {
-        let raising = if self.super_access_key(site).is_some() {
-            names_a_raising_copy(&callee)
-        } else {
-            self.tested_for_a_raise(site)
-        };
+        let raising = names_a_raising_copy(&callee);
         let answer = self.push(
             OpKind::Call {
                 callee,
@@ -837,7 +833,55 @@ impl FuncBuilder<'_> {
         member: &PropertyKey,
         accessor: MethodAccessor,
     ) -> Result<Option<Callee>, Diagnostic> {
-        self.accessor_callee_with_suffix(id, ty, member, accessor, self.raising_suffix_of(id))
+        let callee =
+            self.accessor_callee_with_suffix(id, ty, member, accessor, self.raising_suffix_of(id))?;
+        // What this names would end the program under a `try` that has a handler for
+        // it, so a throw no raising entry carries is refused by name, as one through
+        // `super` is ([`Self::super_accessor_callee`]).
+        if let Some(callee) = &callee
+            && !names_a_raising_copy(callee)
+            && (self.raises
+                || self.raising_calls.contains(&id)
+                || self.a_try_in_this_function_would_catch())
+            && let Some(declaring) = self.declaring_at(
+                id,
+                ty,
+                &MemberKey {
+                    key: member.clone(),
+                    accessor,
+                },
+            )
+            && self
+                .declared_accessor_symbol(declaring, member)
+                .is_some_and(|symbol| self.throwing.contains(&symbol))
+        {
+            return Err(self.unsupported(
+                id,
+                &format!("a throwing accessor `{member}` with no raising copy inside a `try`"),
+            ));
+        }
+        Ok(callee)
+    }
+
+    /// The symbol of the accessor `declaring` declares under `key`.
+    fn declared_accessor_symbol(&self, declaring: TypeId, key: &PropertyKey) -> Option<u32> {
+        let declaration = self.member_declaration(declaring, key)?;
+        self.hierarchy.accessor_symbols.get(&declaration).copied()
+    }
+
+    /// The suffix of the accessor a site runs, where the site's is `suffix`: none
+    /// for one that cannot raise. A site may run several, and only those that raise
+    /// have a raising entry.
+    fn accessor_suffix(
+        &self,
+        declaring: TypeId,
+        key: &PropertyKey,
+        suffix: &'static str,
+    ) -> &'static str {
+        let quiet = self
+            .declared_accessor_symbol(declaring, key)
+            .is_some_and(|symbol| !self.throwing.contains(&symbol));
+        if quiet { "" } else { suffix }
     }
 
     pub(super) fn accessor_callee_with_suffix(
@@ -879,6 +923,7 @@ impl FuncBuilder<'_> {
         let Some(declaring) = self.declaring_at(id, ty, &key) else {
             return Ok(None);
         };
+        let suffix = self.accessor_suffix(declaring, member, suffix);
         // **The layout's name where the hierarchy has none**, which is what
         // `callee_for` has always done for a method. Only a *declared* type gets
         // a `hierarchy.name`, so an object literal's accessor resolved its

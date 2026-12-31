@@ -97,7 +97,15 @@ answer, recorded as an outcome on C, LLVM and the JVM:
 A call through a value is carried: a callee held in a parameter, a variable
 (`const g = make(); g()`, `f.bind(...)`), a class field (`h.f()`), an object's
 field or an optional field is asked whether it can raise, and a `try` around
-it keeps its handler. Where a function's raising copy cannot
+it keeps its handler.
+
+A getter or setter is a call too, and its throw is carried however the member is
+reached: by name, `static` or through `super`, by a key the run decides, through
+an interface that one class implements with a getter and another with a field, and
+by the reads that name no member (`Object.values`, `Object.entries`, a spread, a
+pattern).
+
+Where a function's raising copy cannot
 be built at all, a `try` that would need it is refused at compile time
 instead, as ``a function that itself calls something whose `throw` cannot be
 carried``.

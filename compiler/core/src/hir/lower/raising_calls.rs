@@ -1011,9 +1011,13 @@ impl FuncBuilder<'_> {
     }
 
     /// Whether every accessor `access` may run that can raise has a raising copy to
-    /// name, where a family or a key only the run knows chooses among them. `None`
-    /// for any other access and for a call.
+    /// name. One that cannot raise has none and needs none: each call names the
+    /// entry of the accessor it runs ([`Self::accessor_suffix`]). `None` where none
+    /// can raise, for a call, and for an access through `super`, which has one.
     fn accessors_have_raising_copies(&self, access: NodeId) -> Option<bool> {
+        if !self.super_accessor_declarations(access).is_empty() {
+            return None;
+        }
         // The one its member is of, while an arm of a keyed access is lowered.
         let member = self.selected_at(access).map(|selected| &selected.name);
         let mut families = self
@@ -1022,13 +1026,16 @@ impl FuncBuilder<'_> {
             .at(access)
             .filter(|family| member.is_none_or(|member| family.key(false).key.is_name(member)))
             .peekable();
-        // One that cannot raise has no copy, and none to name.
-        let mut keyed = self
-            .keyed_accessor_symbols(access)
+        let named = if families.peek().is_some() {
+            self.accessors_beside_a_family(access)
+        } else {
+            self.accessed_accessor_symbols(access)
+        };
+        let mut named = named
             .into_iter()
             .filter(|symbol| self.throwing.contains(symbol))
             .peekable();
-        if families.peek().is_none() && keyed.peek().is_none() {
+        if families.peek().is_none() && named.peek().is_none() {
             return None;
         }
         Some(
@@ -1041,7 +1048,7 @@ impl FuncBuilder<'_> {
                             .slots
                             .contains_key(&(family.face, family.key(writes), true))
                     })
-            }) && keyed
+            }) && named
                 .flat_map(|symbol| self.accessor_declarations_of(symbol))
                 .all(|accessor| self.raising.contains(&accessor)),
         )
@@ -1103,7 +1110,7 @@ impl FuncBuilder<'_> {
                 .at(node)
                 .flat_map(access_families::Family::accessors)
                 .chain(
-                    self.keyed_accessor_symbols(node)
+                    self.accessors_beside_a_family(node)
                         .into_iter()
                         .flat_map(|symbol| self.accessor_declarations_of(symbol)),
                 )
@@ -1135,8 +1142,8 @@ impl FuncBuilder<'_> {
         }
         if self.hierarchy.access_families.at(node).next().is_some() {
             let families = || self.hierarchy.access_families.at(node);
-            let keyed = self.keyed_accessor_symbols(node);
-            let runs_one = !keyed.is_empty()
+            let beside = self.accessors_beside_a_family(node);
+            let runs_one = !beside.is_empty()
                 || families()
                     .flat_map(access_families::Family::accessors)
                     .next()
@@ -1144,7 +1151,7 @@ impl FuncBuilder<'_> {
             return runs_one.then(|| {
                 families()
                     .flat_map(access_families::Family::symbols)
-                    .chain(keyed)
+                    .chain(beside)
                     .collect()
             });
         }
@@ -1153,7 +1160,8 @@ impl FuncBuilder<'_> {
     }
 
     /// The accessor symbols a property or element access names, outside an access
-    /// family.
+    /// family, and those a node runs without naming them
+    /// ([`Self::accessor_symbols_read_in_bulk`]).
     ///
     /// **Through the receiver's type and the member key first**, which is how lowering
     /// resolves the same access (`accessor_callee`, through the hierarchy by type and
@@ -1181,7 +1189,7 @@ impl FuncBuilder<'_> {
             kind,
             Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
         ) {
-            return Vec::new();
+            return self.accessor_symbols_read_in_bulk(node);
         }
         if let Some(member) = self.snapshot.ambient_members.get(&node) {
             return member
@@ -1213,6 +1221,17 @@ impl FuncBuilder<'_> {
             .collect()
     }
 
+    /// The accessors a node with an access family may run outside it: a node that
+    /// takes several members can have a family for some of them only. An access
+    /// with one key is its family's.
+    pub(super) fn accessors_beside_a_family(&self, node: NodeId) -> Vec<u32> {
+        if self.member_reference(node).is_some() {
+            self.keyed_accessor_symbols(node)
+        } else {
+            self.accessor_symbols_read_in_bulk(node)
+        }
+    }
+
     /// The accessors `o[k]` may run, where the type of `k` lists names and only
     /// the run knows which: every one of them.
     pub(super) fn keyed_accessor_symbols(&self, node: NodeId) -> Vec<u32> {
@@ -1231,9 +1250,15 @@ impl FuncBuilder<'_> {
             .collect()
     }
 
-    /// The accessor symbols the object types a value of `ty` may be declare under
-    /// `key`, or `None` when none of them records the key at all. A field or a method
-    /// under the key is no accessor, and the type has said which.
+    /// The accessors a member `key` of a value of type `ty` may run, over every
+    /// object that can be there: the one answer named, keyed and bulk reads ask.
+    /// `None` when no object type `ty` may be records the key at all.
+    ///
+    /// The types a value of `ty` may be say what they declare. A field or a method
+    /// under the key is no accessor there, and an interface's property is one
+    /// class's field and another's getter, so the classes and literals the program
+    /// puts behind each type answer too
+    /// ([`Families::accessors_behind`](access_families::Families::accessors_behind)).
     fn accessor_symbols_declared_on(
         &self,
         ty: TypeId,
@@ -1254,17 +1279,80 @@ impl FuncBuilder<'_> {
                 continue;
             };
             recorded = true;
-            if let Some(symbol) = property
+            let declared = property
                 .declaration
-                .and_then(|declaration| self.hierarchy.accessor_symbols.get(&declaration))
-                .copied()
-                && !symbols.contains(&symbol)
-                && self.accessor_declarations_of(symbol).next().is_some()
+                .and_then(|declaration| self.hierarchy.accessor_symbols.get(&declaration));
+            for symbol in declared
+                .into_iter()
+                .chain(self.accessors_behind(object, key))
             {
-                symbols.push(symbol);
+                if !symbols.contains(symbol)
+                    && self.accessor_declarations_of(*symbol).next().is_some()
+                {
+                    symbols.push(*symbol);
+                }
             }
         }
         recorded.then_some(symbols)
+    }
+
+    /// What the objects behind `ty` supply for `key`, at each instance a copy of a
+    /// generic body makes of `ty` too.
+    fn accessors_behind<'a>(
+        &'a self,
+        ty: TypeId,
+        key: &'a nts_semantic_schema::PropertyKey,
+    ) -> impl Iterator<Item = &'a u32> {
+        let instances = self.hierarchy.template_instances.get(&ty);
+        std::iter::once(ty)
+            .chain(instances.into_iter().flatten().copied())
+            .flat_map(|at| self.hierarchy.access_families.accessors_behind(at, key))
+    }
+
+    /// The accessors `node` may run without naming one: the own properties
+    /// `Object.values(o)` and `Object.entries(o)` read, and the members a spread
+    /// or an object pattern takes.
+    fn accessor_symbols_read_in_bulk(&self, node: NodeId) -> Vec<u32> {
+        let mut symbols = Vec::new();
+        let mut read = |ty: TypeId, key: &nts_semantic_schema::PropertyKey| {
+            for symbol in self
+                .accessor_symbols_declared_on(ty, key)
+                .into_iter()
+                .flatten()
+            {
+                if !symbols.contains(&symbol) {
+                    symbols.push(symbol);
+                }
+            }
+        };
+        if let Some((argument, true)) = self.own_enumeration(node) {
+            let Some(ty) = self.snapshot.node_types.get(&argument) else {
+                return symbols;
+            };
+            for object in self.object_types_a_value_may_be(*ty) {
+                let owners = std::iter::once(object).chain(self.held_as(object));
+                for owner in owners {
+                    let Some(TypeKind::Object { properties }) = self
+                        .snapshot
+                        .types
+                        .get(owner.0 as usize)
+                        .map(|record| &record.kind)
+                    else {
+                        continue;
+                    };
+                    for property in properties {
+                        if self.declared_in_an_object_literal(property) {
+                            read(owner, &property.name);
+                        }
+                    }
+                }
+            }
+            return symbols;
+        }
+        for (ty, key) in super::access_family_sites::reads(self, node) {
+            read(ty, &key);
+        }
+        symbols
     }
 
     /// What a member call or accessor access runs **at each type argument** its

@@ -730,6 +730,8 @@ pub(super) fn raising_callees_of(
     } else if let Some(callee) = a_raising_callee_of(snapshot, probe, node) {
         callees.push(callee);
         callees.extend(the_methods_a_union_receiver_runs(snapshot, probe, node));
+        // `Object.values(o)` calls the getters it reads.
+        callees.extend(probe.accessors_run_by(node));
     } else {
         callees.extend(probe.accessors_run_by(node));
     }

@@ -930,9 +930,80 @@ pub(super) struct Families {
     spread_safe: FxHashSet<TypeId>,
     flow: super::access_family_flow::Bound,
     owners: Owners,
+    behind: AccessorsBehind,
+}
+
+/// The accessors a member of a type may run in an object the type only
+/// describes: an interface's property is one class's field and another's getter.
+/// Kept where some class or literal of the program has an accessor.
+#[derive(Debug, Clone, Default)]
+struct AccessorsBehind(FxHashMap<(TypeId, super::PropertyKey), Vec<u32>>);
+
+impl AccessorsBehind {
+    fn collect(
+        probe: &FuncBuilder<'_>,
+        hierarchy: &Hierarchy,
+        flow: &super::access_family_flow::Bound,
+        owners: &Owners,
+    ) -> Self {
+        let symbol_of = |property: &PropertyRecord| {
+            hierarchy
+                .accessor_symbols
+                .get(&property.declaration?)
+                .copied()
+        };
+        let supplies: Vec<(TypeId, Vec<(&PropertyRecord, u32)>)> = owners
+            .all
+            .iter()
+            .filter_map(|owner| {
+                let accessors: Vec<_> = properties(probe, *owner)?
+                    .iter()
+                    .filter_map(|property| Some((property, symbol_of(property)?)))
+                    .collect();
+                (!accessors.is_empty()).then_some((*owner, accessors))
+            })
+            .collect();
+        let mut behind: FxHashMap<_, Vec<u32>> = FxHashMap::default();
+        for (owner, accessors) in &supplies {
+            for face in flow.reached_by(*owner).filter(|face| face != owner) {
+                let Some(wanted) = properties(probe, face) else {
+                    continue;
+                };
+                if !fits_the_face(probe, hierarchy, face, *owner, wanted) {
+                    continue;
+                }
+                for (property, symbol) in accessors {
+                    // A subclass's override joins its base's accessor in the
+                    // throw analysis (`overriding_methods`).
+                    let Some(declared) = wanted.iter().find(|it| it.name == property.name) else {
+                        continue;
+                    };
+                    if symbol_of(declared).is_some() && hierarchy.descends_from(*owner, face) {
+                        continue;
+                    }
+                    let symbols = behind.entry((face, property.name.clone())).or_default();
+                    if !symbols.contains(symbol) {
+                        symbols.push(*symbol);
+                    }
+                }
+            }
+        }
+        Self(behind)
+    }
 }
 
 impl Families {
+    /// The accessors `member` of `face` may run in the objects held there.
+    pub(super) fn accessors_behind(&self, face: TypeId, member: &super::PropertyKey) -> &[u32] {
+        if self.behind.0.is_empty() {
+            return &[];
+        }
+        self.behind
+            .0
+            .get(&(face, member.clone()))
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// The owners the source flow proves reach `face`, in no particular order.
     pub(super) fn reaching(&self, face: TypeId) -> impl Iterator<Item = TypeId> + '_ {
         self.flow.reaching(face)
@@ -1045,17 +1116,20 @@ impl Families {
         // whatever storage a backend gives a face: every type is answered.
         let flow =
             super::access_family_flow::Bound::collect(probe, hierarchy, &owners.all, &literals);
+        let behind = AccessorsBehind::collect(probe, hierarchy, &flow, &owners);
         let before_read = add_supplied_callables(probe, hierarchy, &flow, &mut used);
         if used.is_empty() {
             return Self {
                 flow,
                 owners,
+                behind,
                 ..Self::default()
             };
         }
         let sources = Sources::collect(probe, literals);
         let mut result = Self {
             flow,
+            behind,
             ..Self::default()
         };
         for (face, members) in used {

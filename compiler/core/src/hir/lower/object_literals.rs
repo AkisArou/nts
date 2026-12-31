@@ -688,7 +688,7 @@ impl FuncBuilder<'_> {
                 continue;
             }
             let Some(callee) =
-                self.accessor_callee(source, from_type, &want.name, MethodAccessor::Get)?
+                self.accessor_callee(property, from_type, &want.name, MethodAccessor::Get)?
             else {
                 continue;
             };
@@ -697,7 +697,7 @@ impl FuncBuilder<'_> {
                 .and_then(|declared| self.represent(declared))
                 .unwrap_or_else(|| want.ty.clone());
             let read =
-                self.push_an_accessor_call(source, callee, vec![value], returns, origin.clone());
+                self.push_an_accessor_call(property, callee, vec![value], returns, origin.clone());
             let read = self.coerce(read, &want.ty.clone(), property)?;
             self.field_set(object, target, read, origin);
         }

@@ -177,7 +177,7 @@ impl FuncBuilder<'_> {
             } = own;
             lower.array_of_own_keys(object, keys, ty.clone(), &origin, |lower, from, name| {
                 let read = lower.own_value(
-                    (id, argument),
+                    id,
                     object,
                     (owner, &layout),
                     (from, &name),
@@ -195,7 +195,7 @@ impl FuncBuilder<'_> {
     /// The value `object`, laid out as `owner`, holds at its own key `name`.
     pub(super) fn own_value(
         &mut self,
-        (id, argument): (NodeId, NodeId),
+        id: NodeId,
         object: ValueId,
         (owner, layout): (TypeId, &Layout),
         (from, name): (Enumerated, &str),
@@ -240,7 +240,7 @@ impl FuncBuilder<'_> {
             // The same call a property read makes, which is what a getter
             // *is*. `Object.values` runs them, in the order it reports them.
             Enumerated::Getter => {
-                self.enumerated_getter(id, argument, object, (owner, name), (what, element))
+                self.enumerated_getter(id, object, (owner, name), (what, element))
             }
         }
     }
@@ -249,13 +249,12 @@ impl FuncBuilder<'_> {
     fn enumerated_getter(
         &mut self,
         id: NodeId,
-        argument: NodeId,
         object: ValueId,
         (owner, name): (TypeId, &str),
         (what, element): (&str, &HirType),
     ) -> Result<ValueId, Diagnostic> {
         let key = PropertyKey::Name(name.to_owned());
-        let Some(callee) = self.accessor_callee(argument, owner, &key, MethodAccessor::Get)? else {
+        let Some(callee) = self.accessor_callee(id, owner, &key, MethodAccessor::Get)? else {
             // Set-only. The name is enumerable and its value is `undefined`,
             // which this array's element has no width for -- so it is refused by
             // name rather than answered with a zero, which is the thing this
@@ -272,7 +271,7 @@ impl FuncBuilder<'_> {
             .and_then(|declared| self.represent(declared))
             .unwrap_or_else(|| element.clone());
         let origin = self.origin(id);
-        Ok(self.push_an_accessor_call(argument, callee, vec![object], returns, origin))
+        Ok(self.push_an_accessor_call(id, callee, vec![object], returns, origin))
     }
 
     /// One `[name, value]` of `Object.entries`: the name a constant, the pair

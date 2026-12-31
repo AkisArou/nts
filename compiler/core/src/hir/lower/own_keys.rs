@@ -58,13 +58,7 @@ pub(super) fn enumerated_optional_keys(
         let enumerated = if probe.kind_of(id) == Some(syntax::FOR_IN_STATEMENT) {
             probe.children(id).get(1).copied()
         } else {
-            probe.call_site(id).and_then(|site| {
-                let (global, member) = probe.builtin_global_member(site.callee)?;
-                (global.name == "Object"
-                    && matches!(member.as_str(), "keys" | "values" | "entries"))
-                .then(|| site.arguments(probe).first().copied())
-                .flatten()
-            })
+            probe.own_enumeration(id).map(|(argument, _)| argument)
         };
         let Some(TypeKind::Object { properties }) = enumerated
             .and_then(|node| probe.snapshot.node_types.get(&node))
@@ -84,6 +78,22 @@ pub(super) fn enumerated_optional_keys(
 }
 
 impl FuncBuilder<'_> {
+    /// The object whose own keys the call `at` lists, and whether it reads their
+    /// values too: `Object.keys(o)`, `Object.values(o)` and `Object.entries(o)`.
+    pub(super) fn own_enumeration(&self, at: NodeId) -> Option<(NodeId, bool)> {
+        let site = self.call_site(at)?;
+        let (global, member) = self.builtin_global_member(site.callee)?;
+        if global.name != "Object" {
+            return None;
+        }
+        let reads_values = match member.as_str() {
+            "keys" => false,
+            "values" | "entries" => true,
+            _ => return None,
+        };
+        Some((site.arguments(self).first().copied()?, reads_values))
+    }
+
     /// A single field walk needs the same own keys on every arrival. Reads
     /// additionally need matching storage, even where names and order agree.
     pub(super) fn fixed_own_keys(

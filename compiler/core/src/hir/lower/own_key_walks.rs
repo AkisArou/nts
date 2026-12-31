@@ -369,7 +369,7 @@ impl FuncBuilder<'_> {
             join
         });
         let value = self.own_value(
-            (iteration.site, iteration.argument),
+            iteration.site,
             object,
             (own.owner, &own.layout),
             (key.from, &key.name),
