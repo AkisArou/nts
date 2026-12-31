@@ -263,6 +263,31 @@ names: a `Record<"a" | "b", V>`, `keyof` an interface, an enum, or
 
 A key typed `string` lists nothing and is refused.
 
+## Whether an object has a run-time key
+
+`Object.hasOwn(o, k)`, `o.hasOwnProperty(k)`,
+`Object.prototype.hasOwnProperty.call(o, k)`, `propertyIsEnumerable` in the same
+spellings, and `k in o`. All of them are one question with one lowering
+(`hir/lower/key_membership.rs`).
+
+- **What made the object answers, never the type it is held at.** The kinds of
+  object the value may be are a closed set: the classes, whose fields are own
+  and whose methods and accessors are inherited, and the literals, which own all
+  they write. The object's descriptor says which kind it is, and each kind has
+  its own list of names (`hir/lower/layout_keys.rs`).
+- **The key becomes a position in that list,** by the same `OpKind::KeyIndex`
+  that chooses a field. Names every object of the kind has are answered by the
+  position; an optional one's position is its presence bit's, which is read.
+- **An array, a typed array or a string** is asked for an index where the key is
+  a number's own text, and otherwise for `length` and, by `in`, for its
+  prototype's members. A dictionary is asked its table.
+- **What the object does not record stops by name:** a getter that only some of
+  the literals of one layout write, a property a copy left behind, a key past the
+  room for presence bits.
+- **A key the source writes** folds to a constant or a presence bit, as its type
+  says. A kind of object the type is wrong about, such as a wider literal behind
+  an interface, is tested for first, and only where the program has one.
+
 ## Calls
 
 | call | how | cost |
@@ -707,6 +732,10 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 - **A run-time key chooses between ordinary accesses.** No operation loads a
   field at a computed offset, so no analysis has a second kind of field access
   to know ([A field named by a run-time key](#a-field-named-by-a-run-time-key)).
+- **An object carries no table of its own keys.** Its descriptor already says
+  what made it, so a question about a run-time key costs code where it is asked
+  and no object pays for it
+  ([Whether an object has a run-time key](#whether-an-object-has-a-run-time-key)).
 - **Nothing is fixed:** a representation that loses a benchmark row is replaced
   outright ([log](../records/notebooks/decisions-log.md#the-bar)).
 - **The bounds rule:** every index is proved in range or checked, and a read

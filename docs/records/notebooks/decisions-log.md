@@ -33,6 +33,15 @@ still refused whole, so its callers are known when the program is built. Outside
 an entry module a statement that passes one to code that may call it is skipped,
 as a call by its name is.
 [Boundaries](../../language/boundaries.md#a-refused-statement-at-module-scope)
+## Whether an object has a run-time key (12-31)
+
+For #1957, `hasOwnProperty`, `Object.hasOwn`, `propertyIsEnumerable` and `in`
+with a computed key are answered from the kind of object the descriptor names,
+with one list of names for each kind. The rejected forms are a table of keys in
+every descriptor, which programs that never ask would carry, and the names of
+the type the object is held at, which answered false for the fields of a wider
+object behind an interface. The page is
+[objects](../../foundations/objects.md#whether-an-object-has-a-run-time-key).
 
 ## A field named by a run-time key (12-31)
 
