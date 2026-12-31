@@ -1,0 +1,6 @@
+ideal 3
+allocated 3
+answer 53
+
+Reverse rewrites the array's elements. The parameter still owns the field
+that holds the array, and the original field load stays borrowed.

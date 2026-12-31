@@ -51,6 +51,7 @@
 use super::contents::slots::{self, Fresh, freshness, slot_of};
 use super::liveness;
 use super::memory::outcomes::{self, DirectEffects, Exit};
+use super::slot_effects::helpers::{Stores, helper_stores};
 use super::{BlockId, Func, HirType, Layout, ManagedType, OpKind, Program, ValueId};
 
 pub(super) mod entries;
@@ -264,7 +265,7 @@ pub(super) fn settled_globals(program: &Program) -> rustc_hash::FxHashSet<u32> {
 /// Every such handle enters as a value of its type -- a native call's result,
 /// a parameter, a load -- so a program none of whose values has one holds
 /// none, erased or not, and no release in it can run foreign code. That is
-/// what lets a table write end no borrow ([`HelperEffect::of`]): giving up a
+/// what lets a table write end no borrow ([`helper_ends`]): giving up a
 /// managed value frees memory and gives up its fields, and runs nothing.
 pub(super) fn holds_foreign_counts(program: &Program) -> bool {
     program.funcs.iter().any(|func| {
@@ -280,39 +281,16 @@ pub(super) fn holds_foreign_counts(program: &Program) -> bool {
     })
 }
 
-/// What a runtime helper can end of a borrow held across it.
-///
-/// One answer, read by both borrow decisions: the window of a borrow that
-/// crosses blocks ([`Effects::of`]) and the block-local one
-/// ([`Ends::of`]). Two readers deriving it apart is how a borrow is ended in
-/// one and survives in the other.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HelperEffect {
-    /// Nothing: it overwrites no storage a borrow depends on and runs no
-    /// program code (`runtime::stores_nothing`, including leaf-string cleanup).
-    /// Without foreign handles, keyed lookups and table writers preserve
-    /// borrows too. Key facts and reference counts do not overwrite slots, and
-    /// table reads do not lend table storage.
-    Nothing,
-    /// An element borrow: it writes element storage and releases elements,
-    /// but no field, and runs no program code (`keeps_field_borrows`).
-    Elements,
-    /// Every borrow: it may store anywhere or run program code.
-    Every,
-}
-
-impl HelperEffect {
-    fn of(kind: &OpKind, name: &str, exit: Exit, foreign_counts: bool) -> Self {
-        if exit.terminates(kind)
-            || super::runtime::leaves_slots_untouched(name, foreign_counts)
-            || (!foreign_counts && super::runtime::writes_only_its_table(name))
-        {
-            Self::Nothing
-        } else if super::keeps_field_borrows(name) {
-            Self::Elements
-        } else {
-            Self::Every
-        }
+/// What a runtime call can end of a borrow, used both across and within blocks.
+/// Without foreign handles, table writers only reach slots that lend no
+/// borrows. The access diagnostic gives up only strings it made itself.
+fn helper_ends(kind: &OpKind, name: &str, exit: Exit, foreign_counts: bool) -> Stores {
+    if exit.terminates(kind) || (!foreign_counts && super::runtime::writes_only_its_table(name)) {
+        Stores::Nothing
+    } else if name == "nts_access_key_description" {
+        Stores::Elements
+    } else {
+        helper_stores(name, foreign_counts)
     }
 }
 
@@ -1867,10 +1845,9 @@ impl Effects<'_> {
                 callee: super::Callee::External(callee),
                 ..
             } => {
-                let effect =
-                    HelperEffect::of(kind, callee, summaries.exit, summaries.foreign_counts);
-                ends[Self::ELEMENT_HELPER] = effect != HelperEffect::Nothing;
-                ends[Self::FIELD_HELPER] = effect == HelperEffect::Every;
+                let effect = helper_ends(kind, callee, summaries.exit, summaries.foreign_counts);
+                ends[Self::ELEMENT_HELPER] = effect != Stores::Nothing;
+                ends[Self::FIELD_HELPER] = effect == Stores::Every;
             }
             OpKind::Call { .. } => ends[Self::CALL] = true,
             OpKind::FieldSet { object, field, .. } => {
@@ -3417,18 +3394,13 @@ fn mutating(
                     callee: super::Callee::Virtual { slot, .. },
                     ..
                 } => slots.contains(slot),
-                // A helper the runtime marks `NTS_READS_ONLY` stores nothing,
-                // which is the whole of what a borrow needs to survive it. The
-                // comment above `mutating` named this as the coarse case and
-                // said where the fact should live; `hir::runtime` carries it
-                // now, checked against the header. So does one whose only
-                // effect is retaining what it returns (`stores_nothing`).
+                // A helper that leaves slots untouched cannot invalidate a
+                // borrow held by a caller.
                 OpKind::Call {
                     callee: super::Callee::External(name),
                     ..
                 } => {
-                    !exit.terminates(kind)
-                        && !super::runtime::leaves_slots_untouched(name, foreign_counts)
+                    !exit.terminates(kind) && helper_stores(name, foreign_counts) != Stores::Nothing
                 }
                 OpKind::Call { .. } => true,
                 _ => false,
@@ -5413,14 +5385,14 @@ impl Ends {
             } => every(around.mutating_slots.contains(slot)),
             // A helper that stores nothing and releases nothing, or writes
             // only its table, cannot overwrite a slot a borrow was read from
-            // ([`HelperEffect`]), so nothing borrowed can end in it.
+            // ([`helper_ends`]), so nothing borrowed can end in it.
             OpKind::Call {
                 callee: super::Callee::External(name),
                 ..
-            } => match HelperEffect::of(kind, name, around.exit, around.foreign_counts) {
-                HelperEffect::Nothing => Self::Nothing,
-                HelperEffect::Elements => Self::UnlessAParameterField,
-                HelperEffect::Every => Self::Every,
+            } => match helper_ends(kind, name, around.exit, around.foreign_counts) {
+                Stores::Nothing => Self::Nothing,
+                Stores::Elements | Stores::Extent => Self::UnlessAParameterField,
+                Stores::Every => Self::Every,
             },
             // A call nothing names, and a release: giving up a reference can
             // free what a borrow rests on.
@@ -7012,7 +6984,7 @@ MAKE_BOTH(pair)
     /// A table operation can end borrows when it calls foreign code.
     #[test]
     fn a_table_operation_ends_no_borrow_unless_it_can_run_foreign_code() {
-        use super::{Exit, HelperEffect};
+        use super::{Exit, Stores, helper_ends};
         use crate::hir::{Callee, OpKind};
         let effect = |name: &str, foreign| {
             let call = OpKind::Call {
@@ -7020,15 +6992,17 @@ MAKE_BOTH(pair)
                 args: Vec::new(),
                 frame: None,
             };
-            HelperEffect::of(&call, name, Exit::Unknown, foreign)
+            helper_ends(&call, name, Exit::Unknown, foreign)
         };
         for name in crate::hir::runtime::WRITES_ONLY_ITS_TABLE {
-            assert!(
-                effect(name, false) == HelperEffect::Nothing,
+            assert_eq!(
+                effect(name, false),
+                Stores::Nothing,
                 "{name} writes only its table"
             );
-            assert!(
-                effect(name, true) == HelperEffect::Every,
+            assert_eq!(
+                effect(name, true),
+                Stores::Every,
                 "{name} may release a foreign handle, whose code can write any slot"
             );
         }
@@ -7038,14 +7012,14 @@ MAKE_BOTH(pair)
             crate::hir::tables::GET_F64,
             crate::hir::tables::ENTRY_GET_F64,
         ] {
-            assert!(effect(name, false) == HelperEffect::Nothing, "{name}");
-            assert!(effect(name, true) == HelperEffect::Every, "{name}");
+            assert_eq!(effect(name, false), Stores::Nothing, "{name}");
+            assert_eq!(effect(name, true), Stores::Every, "{name}");
         }
         for foreign in [false, true] {
-            assert!(effect("nts_table_membership", foreign) == HelperEffect::Nothing);
-            assert!(effect("nts_array_splice", foreign) == HelperEffect::Elements);
-            assert!(effect("nts_array_extend_foreign", foreign) == HelperEffect::Every);
-            assert!(effect("nts_map_extend", foreign) == HelperEffect::Every);
+            assert_eq!(effect("nts_table_membership", foreign), Stores::Nothing);
+            assert_eq!(effect("nts_array_splice", foreign), Stores::Extent);
+            assert_eq!(effect("nts_array_extend_foreign", foreign), Stores::Every);
+            assert_eq!(effect("nts_map_extend", foreign), Stores::Every);
         }
     }
 

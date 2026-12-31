@@ -28,15 +28,18 @@
 //! subclass; an element by being one, since two values naming arrays may name
 //! one array; and an array's length and element storage, its extent, the same
 //! way: an append or a resize anywhere may move the storage a loop holds
-//! ([`super::array_storage`]). A runtime helper that resizes an array it is
-//! handed is one that may store, so it reaches every slot, the extent included;
-//! `helpers_that_resize_arrays_store_their_extent` checks that against every
-//! write to an array's storage or length in `runtime/c`.
+//! ([`super::array_storage`]). The helper contract distinguishes a change
+//! in extent from one that just replaces or reorders elements.
+//! `helpers_that_resize_arrays_store_their_extent` checks the contract
+//! against writes to an array's storage or length in `runtime/c`.
+
+pub(super) mod helpers;
 
 use rustc_hash::FxHashMap;
 
 use super::memory::outcomes::Exit;
 use super::{Callee, FieldArm, Func, HirType, ManagedType, OpKind, Program, TypeId, ValueId};
+use helpers::{Stores, array_stores, helper_stores};
 
 /// What the program around a function says about its calls: whether its
 /// entry ends the process on an uncaught throw, and whether giving up a value
@@ -86,6 +89,9 @@ pub(super) enum Effect<'f> {
     /// and may move the array's element storage: an element and the array's
     /// extent ([`Key::Extent`]).
     GrowsElement,
+    /// Reads inside the arguments and writes array elements, possibly
+    /// changing the length or moving their backing storage.
+    WritesArray { extent: bool },
     /// Calls a function of this program: what its closure does ([`Summaries`]).
     Calls(&'f str),
     /// Dispatches through this slot: what any implementation's closure does.
@@ -208,24 +214,28 @@ fn external_effect(
     foreign_counts: bool,
 ) -> Effect<'static> {
     let handed = |inside: fn(&HirType) -> bool| args.iter().any(|&arg| inside(&func.value(arg).ty));
-    if super::runtime::leaves_slots_untouched(name, foreign_counts)
-        || super::runtime::makes_a_view_or_buffer(name)
-    {
-        return if handed(can_look_into) {
-            Effect::LoadsThrough
-        } else {
-            Effect::Nothing
-        };
-    }
-    if handed(|ty| {
-        matches!(
-            ty,
-            HirType::Erased | HirType::Managed(ManagedType::Object(_))
-        )
-    }) {
-        Effect::Through
-    } else {
-        Effect::Runs
+    match helper_stores(name, foreign_counts) {
+        Stores::Nothing => {
+            if handed(can_look_into) {
+                Effect::LoadsThrough
+            } else {
+                Effect::Nothing
+            }
+        }
+        Stores::Elements => Effect::WritesArray { extent: false },
+        Stores::Extent => Effect::WritesArray { extent: true },
+        Stores::Every if super::runtime::makes_a_view_or_buffer(name) => Effect::LoadsThrough,
+        Stores::Every
+            if handed(|ty| {
+                matches!(
+                    ty,
+                    HirType::Erased | HirType::Managed(ManagedType::Object(_))
+                )
+            }) =>
+        {
+            Effect::Through
+        }
+        Stores::Every => Effect::Runs,
     }
 }
 
@@ -487,6 +497,14 @@ impl SlotEffects {
             Effect::Arms(arms) => (Reach::Nothing, Reach::Arms(arms)),
             Effect::Element => (Reach::Nothing, Reach::One(Key::Element)),
             Effect::GrowsElement => (Reach::Nothing, Reach::Grows),
+            Effect::WritesArray { extent } => (
+                Reach::Inside,
+                if extent {
+                    Reach::Grows
+                } else {
+                    Reach::One(Key::Element)
+                },
+            ),
             Effect::Calls(name) => {
                 return Self::closure(
                     self.summaries
@@ -534,7 +552,7 @@ impl SlotEffects {
                 called(self.summaries.as_ref().and_then(|all| all.slots.get(&slot)))
             }
             Effect::Suspends => Shortened::Any,
-            _ if runs_unseen_code(kind) => Shortened::Any,
+            _ if runs_unseen_code(kind, self.around.foreign_counts) => Shortened::Any,
             _ if shortens_itself(kind) => {
                 super::resized_array(func, kind).map_or(Shortened::Any, Shortened::Array)
             }
@@ -635,15 +653,18 @@ fn shortens_itself(kind: &OpKind) -> bool {
 /// Whether an operation runs code this cannot name, which may do anything the
 /// program does. A suspension inside a callee runs nothing before the callee
 /// returns, so only the caller asks about its own ([`SlotEffects::shortened`]).
-fn runs_unseen_code(kind: &OpKind) -> bool {
+fn runs_unseen_code(kind: &OpKind, foreign_counts: bool) -> bool {
     match kind {
         OpKind::Call {
             callee: Callee::External(name),
             ..
-        } => {
-            !(super::runtime::cannot_write_authored_bindings(name)
-                || super::keeps_field_borrows(name))
-        }
+        } => array_stores(name, foreign_counts).map_or_else(
+            || {
+                !(super::runtime::cannot_write_authored_bindings(name)
+                    || super::keeps_field_borrows(name, foreign_counts))
+            },
+            |stores| stores == Stores::Every,
+        ),
         OpKind::Call {
             callee: Callee::Native(_) | Callee::Closure { .. },
             ..
@@ -747,7 +768,7 @@ fn summary_of_body(
     let fresh = |object: &ValueId| super::own::allocated_here(func, *object);
     for &op in func.blocks.iter().flat_map(|block| &block.ops) {
         let kind = &func.values[op.0 as usize].kind;
-        summary.shortens |= runs_unseen_code(kind)
+        summary.shortens |= runs_unseen_code(kind, around.foreign_counts)
             || shortens_itself(kind)
                 && !matches!(kind, OpKind::Call { args, .. } if args.first().is_some_and(fresh));
         match (effect(func, op, around), kind) {
@@ -818,6 +839,13 @@ fn touched(effect: &Effect<'_>, storage: &FieldStorage) -> (Vec<Key>, Vec<Key>) 
         Effect::Arms(fields) => (Vec::new(), arms(fields)),
         Effect::Element => (Vec::new(), vec![Key::Element]),
         Effect::GrowsElement => (Vec::new(), vec![Key::Element, Key::Extent]),
+        Effect::WritesArray { extent } => {
+            let mut stores = vec![Key::Element];
+            if *extent {
+                stores.push(Key::Extent);
+            }
+            (vec![Key::Field(None), Key::Element], stores)
+        }
         // A suspension, a release, a native store or a validation inside a
         // callee stores no slot of the program's: `mutating` reads a callee
         // the same way. A call is an edge, and code that runs is everything.
@@ -836,6 +864,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::c_source::{Owner, Token};
+    use crate::hir::slot_effects::helpers::{Stores, helper_stores};
 
     /// Writes to an array's storage or length that change no array a program
     /// holds: the definition that makes them, why, and, where the reason
@@ -990,10 +1019,8 @@ mod tests {
 
     /// Guard: a view of an array's element storage held across a loop
     /// ([`super::super::array_storage`]) is right only while nothing in the
-    /// loop stores [`super::Key::Extent`]. A runtime helper stores it exactly
-    /// when it is not one that leaves the program's slots untouched, so every
-    /// helper that writes an array's storage or length, or calls one that
-    /// does, has to be such a helper. The scan reads `runtime/c` itself, so a
+    /// loop stores [`super::Key::Extent`]. Every helper that writes an array's
+    /// storage or length, or calls one that does, must carry that effect. The scan reads `runtime/c` itself, so a
     /// helper that starts resizing arrays the day it lands fails here by name,
     /// where a hand-kept list of resizing helpers would miss it.
     #[test]
@@ -1031,17 +1058,18 @@ mod tests {
             reaching.contains("nts_array_push_ref"),
             "the call closure reaches a helper the program calls"
         );
-        let untouched: Vec<&str> = super::super::runtime::helper_names()
+        let missing_extent: Vec<&str> = super::super::runtime::helper_names()
             .filter(|name| reaching.contains(name))
             .filter(|name| {
-                super::super::runtime::leaves_slots_untouched(name, false)
-                    || super::super::runtime::makes_a_view_or_buffer(name)
+                matches!(
+                    helper_stores(name, false),
+                    Stores::Nothing | Stores::Elements
+                ) || super::super::runtime::makes_a_view_or_buffer(name)
             })
             .collect();
         assert!(
-            untouched.is_empty(),
-            "these runtime helpers resize an array but count as leaving every slot \
-             untouched, so a loop calling one would keep a stale element view: {untouched:?}"
+            missing_extent.is_empty(),
+            "these helpers resize an array without an extent effect: {missing_extent:?}"
         );
     }
 

@@ -1,0 +1,6 @@
+ideal 4
+allocated 2
+answer 3
+
+Replacing the holder's field gives up the original array. The earlier
+field load must keep the original array alive through the later read.

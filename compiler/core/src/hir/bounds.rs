@@ -796,7 +796,7 @@ pub(super) fn may_move_a_length(kind: &OpKind) -> bool {
             super::changes_array_length(name, args)
                 || !(super::runtime::stores_nothing(name)
                     || super::runtime::makes_a_view_or_buffer(name)
-                    || super::keeps_field_borrows(name))
+                    || super::keeps_field_borrows(name, true))
         }
         OpKind::Call { .. }
         | OpKind::Await { .. }

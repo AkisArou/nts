@@ -1,0 +1,6 @@
+ideal 15
+allocated 5
+answer 20
+
+The recursive callee also clears the field. The stored item needs a
+count of its own for the read after the call.

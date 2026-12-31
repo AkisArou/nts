@@ -1,0 +1,6 @@
+ideal 3
+allocated 5
+answer 20
+
+The field takes the item's count. A recursive callee appends ten numbers,
+growing the storage more than once, and leaves the field's count in place.

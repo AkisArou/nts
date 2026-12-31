@@ -429,7 +429,7 @@ impl<'a> Effects<'a> {
     fn writes_only_array_storage(&mut self, probe: &FuncBuilder, name: &str) -> bool {
         // The same helper contract used by field borrows. With no counted
         // foreign handles, releasing a removed element cannot re-enter source.
-        crate::hir::keeps_field_borrows(name)
+        crate::hir::keeps_field_borrows(name, false)
             && probe.foreign.is_empty()
             && !*self
                 .foreign_counts

@@ -1,0 +1,6 @@
+ideal 7
+allocated 3
+answer 24
+
+An indexed store replaces the original slot while the old value is
+still read later. The value needs its own count.

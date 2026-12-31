@@ -40,7 +40,7 @@ use super::super::slot_effects::{Key, Reach};
 use super::super::{
     BlockId, Callee, Func, HirType, Layout, ManagedType, OpKind, Terminator, ValueId,
 };
-use super::{HelperEffect, Map, Ownership, Summaries, liveness};
+use super::{Map, Ownership, Stores, Summaries, helper_ends, liveness};
 
 /// Slot questions one block may ask: a write in a window, or a step to the
 /// container's own container. Past it every store read after takes a count.
@@ -315,7 +315,10 @@ impl<'a> MovedSlots<'a> {
             if slot.settled && matches!(func.value(op).kind, OpKind::Call { .. }) {
                 continue;
             }
-            if self.helper(func, op) == Some(HelperEffect::Elements) {
+            if matches!(
+                self.helper(func, op),
+                Some(Stores::Elements | Stores::Extent)
+            ) {
                 if matches!(slot.key, Key::Element) {
                     return false;
                 }
@@ -389,19 +392,14 @@ impl<'a> MovedSlots<'a> {
     }
 
     /// What a runtime helper may end of what a slot holds, as a borrowed load
-    /// asks it: an array helper that runs no program code writes elements only,
-    /// and here one that only reads them ends nothing.
-    fn helper(&self, func: &Func, op: ValueId) -> Option<HelperEffect> {
+    /// asks it.
+    fn helper(&self, func: &Func, op: ValueId) -> Option<Stores> {
         let kind = &func.value(op).kind;
         match kind {
             OpKind::Call {
                 callee: Callee::External(name),
                 ..
-            } if super::super::reads_elements(name) => Some(HelperEffect::Nothing),
-            OpKind::Call {
-                callee: Callee::External(name),
-                ..
-            } => Some(HelperEffect::of(
+            } => Some(helper_ends(
                 kind,
                 name,
                 self.summaries.exit,
@@ -426,7 +424,7 @@ impl<'a> MovedSlots<'a> {
                 _ => false,
             };
         !replaces_nothing
-            && self.helper(func, op) != Some(HelperEffect::Nothing)
+            && self.helper(func, op) != Some(Stores::Nothing)
             && (self.map.of(op) == Ownership::Taken
                 || !matches!(
                     self.summaries.effects.access(func, op).stores,

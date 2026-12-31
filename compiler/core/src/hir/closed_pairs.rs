@@ -152,7 +152,7 @@ fn runtime_call_may_store(func: &Func, name: &str, args: &[ValueId]) -> bool {
         && !super::runtime::leaves_slots_untouched(name, false)
         && !super::runtime::cannot_write_authored_bindings(name)
         && !super::runtime::writes_only_its_table(name)
-        && !super::keeps_field_borrows(name)
+        && !super::keeps_field_borrows(name, false)
 }
 
 fn effect(func: &Func, id: ValueId, exit: super::memory::outcomes::Exit) -> Effect {

@@ -1,0 +1,6 @@
+ideal 11
+allocated 4
+answer 21
+
+The reference read from the array stays borrowed across at, includes,
+indexOf, slice and join. The input array still owns the original slot.

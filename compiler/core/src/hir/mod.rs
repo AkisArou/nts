@@ -5470,47 +5470,13 @@ pub fn sets_length(name: &str) -> bool {
     )
 }
 
-/// Whether a runtime helper leaves a borrowed field of a parameter intact.
-///
-/// `own::borrows_safely` lets a load go without a retain across a stretch in
-/// which nothing can overwrite the slot it came from or give up its container,
-/// and a call it cannot see into ends that stretch. These are calls it can see
-/// into. Each reads, or writes, the element storage of an array it is handed --
-/// a write may release the elements it replaces or removes -- and none runs
-/// program code. An object's field is not element storage, so none of them can
-/// overwrite one; and a parameter is held by the caller for the whole call, so
-/// nothing a helper releases can be the last reference to it.
-///
-/// Found by a UI that keeps its rows in a field and changes them one event at a
-/// time. Retaining `app.rows` around `splice` and releasing it after left the
-/// array a cycle candidate, and the next checkpoint's trial deletion walked
-/// every row: removing one row of a thousand cost 16.7us, against 0.16us
-/// without the walk (`runtime/chromium/experiments/rows-standalone`).
-///
-/// By exact name, not by family, unlike [`changes_array_length`]: a name there
-/// by mistake costs an optimisation, and a name here by mistake is a
-/// use-after-free. The `_foreign` variants are absent because retaining or
-/// releasing a foreign element can run foreign code -- a `dispose` handler --
-/// that reaches back into the program, and so is `set_length_value`, whose
-/// truncated elements may be foreign handles; the loans to C are absent because
-/// C runs while the block is lent. What remains releases only managed objects.
-/// One of those can hold a foreign field in turn, and its release reach foreign
-/// code that way: `borrows_safely` already does not follow that path for a
-/// store into the borrowed container or a call that stores nothing, and this
-/// list makes the same assumption, no wider.
-fn keeps_field_borrows(name: &str) -> bool {
-    // And what `regions` puts around a served call: none runs program code or
-    // writes a field, and the hold after a walk of the result must not end the
-    // walk's borrows -- it is the walk's own handle.
-    KEEPS_FIELD_BORROWS.contains(&name)
-        || reads_elements(name)
-        || runtime::REGION_CALLS.contains(&name)
-}
+/// Whether a helper preserves fields, even when it changes element slots.
+fn keeps_field_borrows(name: &str, foreign_counts: bool) -> bool {
+    use slot_effects::helpers::{Stores, array_stores};
 
-/// Whether a helper reads arrays, or makes a new one or a string out of one,
-/// and writes and releases nothing else.
-fn reads_elements(name: &str) -> bool {
-    READS_ELEMENTS.contains(&name)
+    array_stores(name, foreign_counts).is_some_and(|stores| stores != Stores::Every)
+        || runtime::REGION_CALLS.contains(&name)
+        || name == "nts_access_key_description"
 }
 
 /// The strongly connected component of each node, by Tarjan's algorithm with
@@ -5749,129 +5715,6 @@ impl Cycles {
         true
     }
 }
-
-/// The part of [`keeps_field_borrows`] that writes nothing a program already
-/// holds: reads of an array, and arrays and strings made new out of one.
-const READS_ELEMENTS: &[&str] = &[
-    "nts_array_at",
-    "nts_array_at_bool",
-    "nts_array_at_element",
-    "nts_array_at_ref",
-    "nts_array_at_optional",
-    "nts_array_element",
-    "nts_array_length",
-    "nts_array_includes",
-    "nts_array_includes_ref",
-    "nts_array_includes_str",
-    "nts_array_includes_str_value",
-    "nts_array_index_of",
-    "nts_array_index_of_ref",
-    "nts_array_index_of_str",
-    "nts_array_index_of_str_value",
-    "nts_array_last_index_of",
-    "nts_array_includes_bool",
-    "nts_array_includes_value",
-    "nts_array_index_of_bool",
-    "nts_array_index_of_value",
-    "nts_array_last_index_of_bool",
-    "nts_array_last_index_of_ref",
-    "nts_array_last_index_of_str",
-    "nts_array_last_index_of_value",
-    "nts_array_slice",
-    "nts_array_slice_bool",
-    "nts_array_slice_ref",
-    "nts_array_slice_value",
-    "nts_array_concat",
-    "nts_array_concat_bool",
-    "nts_array_concat_ref",
-    "nts_array_concat_value",
-    "nts_array_new",
-    "nts_array_new_uninitialized",
-    "nts_array_new_in",
-    "nts_array_new_uninitialized_in",
-    // Join string or number elements into a new string, or answer null past
-    // the string limit. No element is converted by program code or released.
-    "nts_array_join_num_bounded",
-    "nts_array_join_str_bounded",
-];
-
-/// The rest of [`keeps_field_borrows`].
-const KEEPS_FIELD_BORROWS: &[&str] = &[
-    // A hole's questions about one element, and the stops, the flag copy and
-    // the fill around them: they compare or null a pointer or read and set a
-    // header flag, and a stop ends the process rather than running program
-    // code.
-    "nts_array_hole_is",
-    "nts_array_hole_at_value",
-    "nts_array_present_from_value",
-    "nts_array_hole_read",
-    "nts_array_hole_read_value",
-    "nts_array_hole_checked",
-    "nts_array_hole_checked_value",
-    "nts_array_dense",
-    "nts_array_dense_value",
-    "nts_array_holes_carried",
-    "nts_array_holes_filled",
-    "nts_array_holes_filled_value",
-    "nts_array_has_index_value",
-    // Mark slots of the array they are given, which own nothing yet.
-    "nts_array_hole_put_value",
-    "nts_array_holes_made_value",
-    // Writes into the element storage of the array they are given, releasing
-    // what they replace or remove.
-    "nts_array_push",
-    "nts_array_push_ref",
-    "nts_array_push_value",
-    // Appends write only new elements and grow the array in its own region.
-    "nts_array_push_in",
-    "nts_array_push_ref_in",
-    "nts_array_push_value_in",
-    "nts_array_push_bool",
-    // Each of these moves elements and counts none, whatever a slot holds.
-    "nts_array_pop",
-    "nts_array_pop_bool",
-    "nts_array_pop_value",
-    "nts_array_shift",
-    "nts_array_shift_bool",
-    "nts_array_shift_ref",
-    "nts_array_shift_optional",
-    "nts_array_shift_value",
-    "nts_array_unshift",
-    "nts_array_unshift_bool",
-    "nts_array_unshift_ref",
-    "nts_array_unshift_value",
-    "nts_array_open",
-    "nts_array_open_bool",
-    "nts_array_open_ref",
-    "nts_array_open_value",
-    "nts_array_splice",
-    "nts_array_splice_bool",
-    "nts_array_splice_ref",
-    "nts_array_splice_value",
-    "nts_array_reverse_bool",
-    "nts_array_reverse_value",
-    "nts_array_set_length",
-    "nts_array_set_length_ref",
-    // Drops slots nothing was stored in, from an array `filter` just made.
-    "nts_array_keep_first",
-    "nts_array_fill",
-    "nts_array_fill_bool",
-    "nts_array_extend",
-    "nts_array_extend_bool",
-    "nts_array_extend_ref",
-    "nts_array_extend_value",
-    "nts_array_sort_writeback_ref",
-    // Reorders the element storage of the array it is given, comparing strings
-    // and nothing else: no element is released and no other code runs.
-    "nts_array_sort_str",
-    // Describes a key for a TypeError's message without running program code
-    // -- V8's NoSideEffectsToMaybeString -- and releases only the strings it
-    // made. Every `x!.f` and `x?.f` on a null `x` calls it on the way to the
-    // throw, and a borrow out of `this.freeRows!` ended there:
-    // `awfy-queens` retained and released each of its three arrays on every
-    // `getRowColumn` and `setRowColumn` under reference counting.
-    "nts_access_key_description",
-];
 
 /// Whether any array in this program can change length.
 ///
@@ -11438,76 +11281,6 @@ mod tests {
              `false` and every array in the program take a representation that \
              cannot change length."
         );
-    }
-
-    /// Every `nts_array_` helper is decided for whether a field borrow survives it.
-    ///
-    /// [`keeps_field_borrows`] is a list of exact names, and a helper left off
-    /// it is merely retained around -- so silence is safe and this test is not
-    /// guarding against a wrong answer. It is guarding against an unasked
-    /// question: a new helper should be *decided*, and one that runs program
-    /// code, or releases a foreign element, must be decided **no** with a
-    /// reason beside it, or the next person to see the list short will add it.
-    #[test]
-    fn every_array_helper_is_decided_for_field_borrows() {
-        // Each of these can run code that is not a runtime array operation, so
-        // a borrow across it is not safe. Adding a name is a claim; say why.
-        const MAY_RUN_OTHER_CODE: &[&str] = &[
-            // Retaining or releasing a foreign element can call into the
-            // platform (a GObject `dispose`, a COM `Release`), which can call
-            // back into the program.
-            "nts_array_at_foreign",
-            "nts_array_concat_foreign",
-            "nts_array_extend_foreign",
-            "nts_array_set_length_foreign",
-            "nts_array_slice_foreign",
-            // Each releases or retains values, and a value can be a handle.
-            "nts_array_set_length_value",
-            "nts_array_at_value",
-            "nts_array_fill_value",
-            "nts_array_sort_writeback_value",
-            // Runs each element's printer, which is program code.
-            "nts_array_join_any",
-            // A loan of the element block to C for one call, and its end; C
-            // runs while the block is lent.
-            "nts_array_handles",
-            "nts_array_unlend",
-            // An array made from C's handles, retaining each.
-            "nts_array_from_handles",
-            // Checks the immutable flag before a store and returns the same
-            // array. Probably harmless; kept out until a measured borrow across
-            // it is wanted, since being wrong here is a use-after-free.
-            "nts_array_writable",
-        ];
-        let mut undecided = Vec::new();
-        for name in crate::hir::runtime::declared_names() {
-            if !name.starts_with("nts_array_") {
-                continue;
-            }
-            let keeps = keeps_field_borrows(name);
-            let refused = MAY_RUN_OTHER_CODE.contains(&name);
-            assert!(!(keeps && refused), "`{name}` is both kept and refused");
-            if !keeps && !refused {
-                undecided.push(name);
-            }
-        }
-        assert!(
-            undecided.is_empty(),
-            "these `nts_array_` helpers are decided nowhere for field borrows: \
-             {undecided:?}. Add each to `READS_ELEMENTS` if it writes nothing, to \
-             `KEEPS_FIELD_BORROWS` if it touches only element storage of its \
-             array and runs no other code, or to \
-             `MAY_RUN_OTHER_CODE` above with the reason it can."
-        );
-        // And nothing on the list that the runtime does not declare: a renamed
-        // helper must not leave a stale name standing for a contract nobody
-        // checks any more.
-        for name in READS_ELEMENTS.iter().chain(KEEPS_FIELD_BORROWS) {
-            assert!(
-                crate::hir::runtime::helper_names().any(|declared| declared == *name),
-                "`{name}` is listed as keeping field borrows but the runtime declares no such helper"
-            );
-        }
     }
 
     fn layout(name: &str, id: u32, fields: Vec<Field>) -> Layout {
