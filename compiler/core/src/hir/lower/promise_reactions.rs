@@ -62,15 +62,14 @@ pub(super) fn reactions(probe: &FuncBuilder, closures: &mut Vec<ClosureInfo>) {
 /// could name a site one reader subscribes and the other does not guard, and
 /// that is a `throw` that ends the program where node rejects.
 pub(super) fn a_reaction_site(probe: &FuncBuilder, site: NodeId) -> bool {
+    let Some(callee) = probe.call_site(site).map(|site| site.callee) else {
+        return false;
+    };
     probe
-        .call_site(site)
-        .and_then(|site| probe.member_access(site.callee))
+        .member_access(callee)
         .is_some_and(|(receiver, method)| {
             matches!(method.as_str(), "then" | "catch" | "finally")
-                && matches!(
-                    probe.type_of(receiver),
-                    Some(HirType::Managed(ManagedType::Promise(_)))
-                )
+                && probe.reaction_payload(callee, receiver).is_some()
         })
 }
 
@@ -177,6 +176,19 @@ impl ReactionShape {
 }
 
 impl FuncBuilder<'_> {
+    fn reaction_payload(&self, callee: NodeId, receiver: NodeId) -> Option<Box<HirType>> {
+        let held = self.type_of(receiver)?;
+        let present = if held == HirType::Erased && self.optional_chain_link(callee).1 {
+            self.present_payload_type(receiver, &held)?
+        } else {
+            held
+        };
+        match present {
+            HirType::Managed(ManagedType::Promise(payload)) => Some(payload),
+            _ => None,
+        }
+    }
+
     /// What the reaction at `site` holds and calls, or why there can be none.
     ///
     /// Asked by the site and by the body: see [`ReactionShape`]. Everything here is
@@ -184,13 +196,13 @@ impl FuncBuilder<'_> {
     /// two builders that share no values agree -- and why a generic's site, whose
     /// types the copy substitutes, is refused before this is asked.
     fn reaction_shape(&self, site: NodeId) -> Result<ReactionShape, Diagnostic> {
-        let Some((receiver, method)) = self
-            .call_site(site)
-            .and_then(|site| self.member_access(site.callee))
-        else {
+        let Some((callee, receiver, method)) = self.call_site(site).and_then(|site| {
+            let (receiver, method) = self.member_access(site.callee)?;
+            Some((site.callee, receiver, method))
+        }) else {
             return Err(self.unsupported(site, "a promise reaction whose method is not named"));
         };
-        let Some(HirType::Managed(ManagedType::Promise(payload))) = self.type_of(receiver) else {
+        let Some(payload) = self.reaction_payload(callee, receiver) else {
             return Err(self.unrepresentable(receiver, "the promise a reaction subscribes to"));
         };
         let Some(HirType::Managed(ManagedType::Promise(answer))) = self.type_of(site) else {

@@ -723,29 +723,7 @@ impl FuncBuilder<'_> {
         // wrapped in a settled promise and awaited -- the spelling the
         // specification gives it. Nothing here restates the ordering rule; the
         // runtime's queue does, as it does for every other resolved promise.
-        let promise = match self.values[promise.0 as usize].ty.clone() {
-            HirType::Managed(ManagedType::Promise(_)) => promise,
-            // A real promise in this value is awaited as-is, even when the
-            // other arms can require thenable resolution.
-            ty @ HirType::Erased if !self.thenable_candidates(&ty).is_empty() => {
-                self.promise_of_erased(id, promise)?
-            }
-            // **What it settles with is what `then` delivers**, where the
-            // operand can be a thenable -- and the checker already said what
-            // that is, as the `await` expression's own type. Otherwise the
-            // operand itself, as before: for a union that is the erased value
-            // the checker's narrower answer would have to be unerased from.
-            operand => {
-                let payload = if self.thenable_candidates(&operand).is_empty()
-                    && self.binding_thenable(id)?.is_none()
-                {
-                    operand
-                } else {
-                    self.type_of(id).unwrap_or(operand)
-                };
-                self.settled_around(id, promise, payload)?
-            }
-        };
+        let promise = self.promise_for_await(id, operand, promise)?;
         let HirType::Managed(ManagedType::Promise(payload)) =
             self.values[promise.0 as usize].ty.clone()
         else {
@@ -776,6 +754,40 @@ impl FuncBuilder<'_> {
             return Ok(self.erased(awaited, absent, &origin));
         }
         Ok(awaited)
+    }
+
+    fn promise_for_await(
+        &mut self,
+        id: NodeId,
+        operand: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        if let Some(promise) = self.promise_from_optional_value(id, operand, value) {
+            return promise;
+        }
+        match self.values[value.0 as usize].ty.clone() {
+            HirType::Managed(ManagedType::Promise(_)) => Ok(value),
+            // A real promise in this value is awaited as-is, even when the
+            // other arms can require thenable resolution.
+            ty @ HirType::Erased if !self.thenable_candidates(&ty).is_empty() => {
+                self.promise_of_erased(id, value)
+            }
+            // **What it settles with is what `then` delivers**, where the
+            // operand can be a thenable -- and the checker already said what
+            // that is, as the `await` expression's own type. Otherwise the
+            // operand itself, as before: for a union that is the erased value
+            // the checker's narrower answer would have to be unerased from.
+            operand => {
+                let payload = if self.thenable_candidates(&operand).is_empty()
+                    && self.binding_thenable(id)?.is_none()
+                {
+                    operand
+                } else {
+                    self.type_of(id).unwrap_or(operand)
+                };
+                self.settled_around(id, value, payload)
+            }
+        }
     }
 
     /// The layout of `Generator<T, …>`: the class every frame yielding `T`

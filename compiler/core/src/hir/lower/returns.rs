@@ -174,6 +174,7 @@ impl FuncBuilder<'_> {
 
     pub(super) fn call_result_type(&self, call: NodeId) -> Option<HirType> {
         self.type_of(call)
+            .map(|ty| self.result_of_chain_call(call, ty))
             .or_else(|| self.represent_result(*self.snapshot.node_types.get(&call)?))
     }
 

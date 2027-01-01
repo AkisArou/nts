@@ -1,12 +1,68 @@
 //! Preserve evaluation and short-circuiting across optional member, element, and call chains.
 
 use super::{
-    BlockId, Branch, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator,
-    TypeId, TypeKind, ValueId, absence_of_member, callable_fields, interfaces, present_parts,
-    readable_back, syntax, tested_parameter,
+    Absent, BlockId, Branch, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
+    Terminator, TypeId, TypeKind, ValueId, absence_of_member, callable_fields, interfaces,
+    present_parts, readable_back, syntax, tested_parameter,
 };
 
 impl FuncBuilder<'_> {
+    /// The call in a chain's present arm returns at its signature's ABI.
+    /// The merge adds its own `undefined` and tags the call's nullable
+    /// reference as `null` on the edge that ran the call.
+    pub(super) fn result_of_chain_call(&self, call: NodeId, whole: HirType) -> HirType {
+        if whole != HirType::Erased || !self.ends_an_optional_chain(call) {
+            return whole;
+        }
+        let Some(target) = self.snapshot.call_targets.get(&call) else {
+            return whole;
+        };
+        // The resolved signature can itself carry the short-circuit's
+        // `undefined`. Use the entry's declaration before that signature.
+        let returned = target
+            .callee
+            .and_then(|callee| self.declared_result_type(self.implementation_of(callee)))
+            .unwrap_or(self.snapshot.signatures[target.signature.0 as usize].return_type);
+        match self.represent_result(returned) {
+            Some(abi) if self.absence_of_type(returned, &abi, false) == Absent::Null => abi,
+            _ => whole,
+        }
+    }
+
+    /// An absent promise operand still suspends for a microtask. Both paths
+    /// supply a promise at the tagged payload ABI, which can read the original
+    /// promise's settlement or either absence.
+    pub(super) fn promise_from_optional_value(
+        &mut self,
+        id: NodeId,
+        operand: NodeId,
+        value: ValueId,
+    ) -> Option<Result<ValueId, Diagnostic>> {
+        let ty = self.values[value.0 as usize].ty.clone();
+        let tagged = match &ty {
+            HirType::Managed(ManagedType::Promise(payload))
+                if super::promise_settlement::reads_as(payload, &HirType::Erased) =>
+            {
+                let absent = self.absence_at_excluding(operand, &ty, false);
+                if absent == Absent::Impossible {
+                    return None;
+                }
+                self.erased(value, absent, &self.origin(operand))
+            }
+            HirType::Erased
+                if matches!(
+                    self.present_of(operand, value),
+                    Some(HirType::Managed(ManagedType::Promise(payload)))
+                        if super::promise_settlement::reads_as(&payload, &HirType::Erased)
+                ) =>
+            {
+                value
+            }
+            _ => return None,
+        };
+        Some(self.promise_of_erased(id, tagged))
+    }
+
     /// Whether a node is the tail of an **optional chain**.
     ///
     /// `a?.b.c` short-circuits the *whole* chain: when `a` is absent, `.c` is
