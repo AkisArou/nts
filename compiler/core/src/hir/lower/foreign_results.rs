@@ -330,19 +330,17 @@ impl FuncBuilder<'_> {
                     length_type,
                     origin.clone(),
                 );
+                let Some(kind) =
+                    crate::hir::builtin::ElementKind::from_runtime_number(f64::from(kind))
+                else {
+                    return Err(self.unsupported(id, "a received array without a typed-array kind"));
+                };
+                let view = HirType::Managed(ManagedType::View(kind));
                 let kind = self.push(
                     OpKind::ConstFloat(f64::from(kind)),
                     HirType::NUMBER,
                     origin.clone(),
                 );
-                let crate::hir::native::Pointee::Scalar(scalar) = element else {
-                    return Err(
-                        self.unsupported(id, "a received array of something other than numbers")
-                    );
-                };
-                let view = HirType::Managed(ManagedType::View(Box::new(
-                    crate::hir::native::Type::Scalar(scalar).representation(),
-                )));
                 self.runtime_call(
                     "nts_winrt_received",
                     vec![elements, length, kind],

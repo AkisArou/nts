@@ -164,7 +164,7 @@ The marks are features, not tests. The measured state is in `results/`
 | arrays, tuples, objects | compiled | |
 | `Map`, `Set` | partly | built from anything `for...of` walks; walked by `for...of`, `forEach` and `Array.from`; the set operations (`union` and its family) take a `Set` or a `Map` |
 | `ArrayBuffer`, including resizable and transferable; `DataView` | compiled | |
-| typed arrays | partly | the eight numeric kinds; `Uint8ClampedArray`, `Float16Array`, `BigInt64Array` and `BigUint64Array` are not provided |
+| typed arrays | partly | the nine numeric kinds; `Float16Array`, `BigInt64Array` and `BigUint64Array` are not provided |
 | `Date` | partly | the time value only: `new Date(ms)`, `getTime`, `valueOf` |
 | `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry` | not yet | no representation yet |
 | `SharedArrayBuffer`, `Atomics` | not yet | decided: on C11 atomics, with workers ([async.md](async.md#decisions)) |

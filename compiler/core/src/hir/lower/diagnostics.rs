@@ -1022,7 +1022,7 @@ impl FuncBuilder<'_> {
         // extends Error` and seen it work.
         if let Some(name) = record.name.public_name().filter(|name| {
             crate::hir::builtin::is_error(name)
-                || crate::hir::builtin::typed_array_element(name).is_some()
+                || crate::hir::builtin::typed_array_kind(name).is_some()
         }) {
             return match self.member_read_from(id) {
                 Some(member) => self

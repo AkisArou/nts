@@ -1,5 +1,7 @@
 //! Choose typed-array shapes and lower their construction, copying, and methods.
 
+use crate::hir::builtin::ElementKind;
+
 use super::{
     ArrayFill, BinOp, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, NodeId,
     NumericBuiltin, OpKind, Origin, SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId,
@@ -32,10 +34,13 @@ use super::{
 /// By the same walk `provided_error_base` uses, and for the same reason: the
 /// checker's property list is flattened, so nothing in it says a member came
 /// from a base whose storage this compiler models itself.
-pub(super) fn inherited_typed_array(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<HirType> {
+pub(super) fn inherited_typed_array(
+    snapshot: &SemanticSnapshot,
+    ty: TypeId,
+) -> Option<ElementKind> {
     type_bases::walk(snapshot, ty, type_bases::Order::Reversed)
         .filter_map(|base| provided(snapshot, base))
-        .find_map(crate::hir::builtin::typed_array_element)
+        .find_map(crate::hir::builtin::typed_array_kind)
 }
 
 /// Whether a type declares storage of its own.
@@ -74,15 +79,13 @@ pub(super) fn property_branded(snapshot: &SemanticSnapshot, parts: &[TypeId]) ->
 /// `typed_array_shape`, and handed whole to each way of making the view.
 struct ViewShape {
     width: f64,
-    kind: crate::hir::builtin::ElementKind,
+    kind: ElementKind,
     ty: HirType,
 }
 
 pub(super) fn numeric_view_element(ty: &HirType) -> Option<&HirType> {
     match ty {
-        HirType::Managed(ManagedType::View(element)) if **element != HirType::BigInt => {
-            Some(element)
-        }
+        HirType::Managed(ManagedType::View(kind)) => Some(kind.value_type()),
         _ => None,
     }
 }
@@ -105,26 +108,12 @@ impl FuncBuilder<'_> {
     /// One derivation, asked by the constructor and by the `of`/`from`
     /// factories -- which build the same object and would otherwise each decide
     /// what a `Uint8Array` is.
-    fn typed_array_shape(
-        &self,
-        id: NodeId,
-        class: &str,
-        element: HirType,
-    ) -> Result<ViewShape, Diagnostic> {
-        let (Some(width), Some(kind)) = (
-            crate::hir::builtin::element_width(&element),
-            crate::hir::builtin::element_kind(&element),
-        ) else {
-            return Err(self.unsupported(
-                id,
-                &format!("a `{class}`, whose element this compiler has no storage kind for"),
-            ));
-        };
-        Ok(ViewShape {
-            width: f64::from(width),
+    fn typed_array_shape(kind: ElementKind) -> ViewShape {
+        ViewShape {
+            width: f64::from(kind.width()),
             kind,
-            ty: HirType::Managed(ManagedType::View(Box::new(element))),
-        })
+            ty: HirType::Managed(ManagedType::View(kind)),
+        }
     }
 
     /// `Uint8Array.from(xs)` -- the constructor's array case, under its other
@@ -138,7 +127,7 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         class: &str,
-        element: HirType,
+        element: ElementKind,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let [source] = arguments else {
@@ -147,7 +136,7 @@ impl FuncBuilder<'_> {
                 &format!("a `{class}.from` with a mapping function or with no argument"),
             ));
         };
-        let shape = self.typed_array_shape(id, class, element)?;
+        let shape = Self::typed_array_shape(element);
         let wanted = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
         let values = if self.kind_of(*source) == Some(syntax::ARRAY_LITERAL_EXPRESSION) {
             self.lower_expecting(*source, &wanted)?
@@ -179,11 +168,11 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         class: &str,
-        element: HirType,
+        element: ElementKind,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        let bigint = element == HirType::BigInt;
-        let shape = self.typed_array_shape(id, class, element)?;
+        let bigint = *element.value_type() == HirType::BigInt;
+        let shape = Self::typed_array_shape(element);
         let arguments_values =
             self.builtin_arguments(id, NumericBuiltin::TypedOf { bigint }, arguments)?;
         let origin = self.origin(id);
@@ -232,15 +221,12 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         class: &str,
-        element: HirType,
+        element: ElementKind,
     ) -> Result<ValueId, Diagnostic> {
-        // Refused by name rather than defaulted. An element with no kind is a
-        // typed array this compiler does not know how to store, and saying so
-        // is the difference between a refusal and a silent `f64`.
         // Before any argument is lowered: a typed array built among them is
         // not the class being made.
         let made_as = self.view_made_as.take();
-        let shape = self.typed_array_shape(id, class, element)?;
+        let shape = Self::typed_array_shape(element);
         let origin = self.origin(id);
         let arguments = self.arguments_of(id);
 
@@ -270,7 +256,10 @@ impl FuncBuilder<'_> {
             // has an array type to be, rather than the constructor's
             // `ArrayLike<number> | Iterable<number>`.
             (true, HirType::Managed(ManagedType::View(element)))
-                if matches!(**element, HirType::Int { .. } | HirType::Float { .. }) =>
+                if matches!(
+                    element.value_type(),
+                    HirType::Int { .. } | HirType::Float { .. }
+                ) =>
             {
                 let wanted = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
                 self.lower_expecting(*first, &wanted)?
@@ -688,14 +677,17 @@ impl FuncBuilder<'_> {
         Ok(view)
     }
 
-    /// A new typed array of `count` elements of `element`, all zero.
+    /// A zero-filled typed array of the receiver's builtin kind.
     pub(super) fn fresh_view(
         &mut self,
         id: NodeId,
-        element: &HirType,
+        view: ValueId,
         count: ValueId,
     ) -> Result<ValueId, Diagnostic> {
-        let shape = self.typed_array_shape(id, "typed array", element.clone())?;
+        let HirType::Managed(ManagedType::View(kind)) = self.values[view.0 as usize].ty else {
+            unreachable!("fresh_view requires a typed-array receiver");
+        };
+        let shape = Self::typed_array_shape(kind);
         self.view_of_count(id, count, &shape, None)
     }
 
@@ -851,6 +843,21 @@ impl FuncBuilder<'_> {
             id,
             &format!("a typed array `{name}` call whose receiver may use a source override"),
         ))
+    }
+
+    pub(super) fn view_has_byte_member(
+        &self,
+        id: NodeId,
+        view: ValueId,
+        kind: ElementKind,
+        name: &str,
+    ) -> Result<bool, Diagnostic> {
+        if kind == ElementKind::Uint8 {
+            return Ok(true);
+        }
+        let key = MemberKey::method(super::PropertyKey::Name(name.to_owned()));
+        self.allocated_view_method_owner(id, view, &key, name)
+            .map(|owner| owner.is_some())
     }
 
     pub(super) fn view_member_owner(&self, receiver: NodeId, member: NodeId) -> Option<TypeId> {
@@ -1163,10 +1170,9 @@ impl FuncBuilder<'_> {
         let origin = self.origin(id);
         if member_name == "BYTES_PER_ELEMENT"
             && let HirType::Managed(ManagedType::View(element)) = &self.values[value.0 as usize].ty
-            && let Some(width) = crate::hir::builtin::element_width(element)
         {
             return Ok(self.push(
-                OpKind::ConstFloat(f64::from(width)),
+                OpKind::ConstFloat(f64::from(element.width())),
                 HirType::NUMBER,
                 origin,
             ));

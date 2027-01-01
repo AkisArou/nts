@@ -139,10 +139,10 @@ impl FuncBuilder<'_> {
                 self.lower_view_search(id, ArrayOp::Includes, receiver, (name, arguments))
             }
             "at" => self.lower_view_at(id, receiver, arguments),
-            "with" => self.lower_view_with(id, receiver, &element, arguments),
+            "with" => self.lower_view_with(id, receiver, arguments),
             "reverse" => self.lower_view_reverse(id, receiver, arguments),
-            "toReversed" => self.lower_view_to_reversed(id, receiver, &element, arguments),
-            "sort" | "toSorted" => self.lower_view_sort(id, receiver, &element, (name, arguments)),
+            "toReversed" => self.lower_view_to_reversed(id, receiver, arguments),
+            "sort" | "toSorted" => self.lower_view_sort(id, receiver, (name, arguments)),
             _ => return Ok(None),
         };
         answer.map(Some)
@@ -156,7 +156,7 @@ impl FuncBuilder<'_> {
 
     fn view_slot(&mut self, view: ValueId, at: ValueId, origin: &Origin) -> ValueId {
         let element = match &self.values[view.0 as usize].ty {
-            HirType::Managed(ManagedType::View(element)) => (**element).clone(),
+            HirType::Managed(ManagedType::View(element)) => element.value_type().clone(),
             other => unreachable!("a typed array's element read of {other:?}"),
         };
         self.push(
@@ -475,7 +475,6 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         view: ValueId,
-        element: &HirType,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let [index, value] = arguments else {
@@ -495,7 +494,7 @@ impl FuncBuilder<'_> {
         ] {
             self.refuse_when(id, outside, "RangeError", "Invalid typed array index")?;
         }
-        let copy = self.fresh_view(id, element, length)?;
+        let copy = self.fresh_view(id, view, length)?;
         self.copy_view(copy, view, zero, &origin);
         self.write_place(
             id,
@@ -561,7 +560,6 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         view: ValueId,
-        element: &HirType,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         if !arguments.is_empty() {
@@ -570,7 +568,7 @@ impl FuncBuilder<'_> {
         self.validate_view(id, view, "toReversed")?;
         let origin = self.origin(id);
         let length = self.push(OpKind::Length(view), HirType::NUMBER, origin.clone());
-        let copy = self.fresh_view(id, element, length)?;
+        let copy = self.fresh_view(id, view, length)?;
         let one = self.range_number(1.0, &origin);
         let last = self.range_arithmetic(BinOp::Sub, length, one, &origin);
         self.each_index(length, &origin, |lower, index| {
@@ -588,7 +586,6 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         view: ValueId,
-        element: &HirType,
         (name, arguments): (&str, &[NodeId]),
     ) -> Result<ValueId, Diagnostic> {
         let member = self
@@ -602,7 +599,7 @@ impl FuncBuilder<'_> {
         if arguments.is_empty() {
             let target = if name == "toSorted" {
                 let zero = self.range_number(0.0, &origin);
-                let copy = self.fresh_view(id, element, length)?;
+                let copy = self.fresh_view(id, view, length)?;
                 self.copy_view(copy, view, zero, &origin);
                 copy
             } else {
@@ -615,7 +612,7 @@ impl FuncBuilder<'_> {
         let ty = self.values[numbers.0 as usize].ty.clone();
         let sorted = self.lower_sort(id, (member, "sort"), (numbers, &ty, false), arguments)?;
         let (target, stored) = if name == "toSorted" {
-            (self.fresh_view(id, element, length)?, length)
+            (self.fresh_view(id, view, length)?, length)
         } else {
             // A comparator can shrink or detach the buffer. Only the slots
             // still present take a write from the sorted snapshot.

@@ -167,7 +167,7 @@
       },
       "es:Float32Array": {
         "compiler": true,
-        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No clamped or bigint element arrays, or static from/of.",
+        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
         "members": [
           "prototype.BYTES_PER_ELEMENT",
           "prototype.at",
@@ -210,7 +210,7 @@
       },
       "es:Float64Array": {
         "compiler": true,
-        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No clamped or bigint element arrays, or static from/of.",
+        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
         "members": [
           "prototype.BYTES_PER_ELEMENT",
           "prototype.at",
@@ -272,7 +272,7 @@
       },
       "es:Int16Array": {
         "compiler": true,
-        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No clamped or bigint element arrays, or static from/of.",
+        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
         "members": [
           "prototype.BYTES_PER_ELEMENT",
           "prototype.at",
@@ -315,7 +315,7 @@
       },
       "es:Int32Array": {
         "compiler": true,
-        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No clamped or bigint element arrays, or static from/of.",
+        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
         "members": [
           "prototype.BYTES_PER_ELEMENT",
           "prototype.at",
@@ -358,7 +358,7 @@
       },
       "es:Int8Array": {
         "compiler": true,
-        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No clamped or bigint element arrays, or static from/of.",
+        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
         "members": [
           "prototype.BYTES_PER_ELEMENT",
           "prototype.at",
@@ -691,7 +691,7 @@
       },
       "es:Uint16Array": {
         "compiler": true,
-        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No clamped or bigint element arrays, or static from/of.",
+        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
         "members": [
           "prototype.BYTES_PER_ELEMENT",
           "prototype.at",
@@ -734,7 +734,7 @@
       },
       "es:Uint32Array": {
         "compiler": true,
-        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No clamped or bigint element arrays, or static from/of.",
+        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
         "members": [
           "prototype.BYTES_PER_ELEMENT",
           "prototype.at",
@@ -777,7 +777,50 @@
       },
       "es:Uint8Array": {
         "compiler": true,
-        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No clamped or bigint element arrays, or static from/of.",
+        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
+        "members": [
+          "prototype.BYTES_PER_ELEMENT",
+          "prototype.at",
+          "prototype.buffer",
+          "prototype.byteLength",
+          "prototype.byteOffset",
+          "prototype.copyWithin",
+          "prototype.entries",
+          "prototype.every",
+          "prototype.fill",
+          "prototype.filter",
+          "prototype.find",
+          "prototype.findIndex",
+          "prototype.findLast",
+          "prototype.findLastIndex",
+          "prototype.forEach",
+          "prototype.includes",
+          "prototype.indexOf",
+          "prototype.join",
+          "prototype.keys",
+          "prototype.lastIndexOf",
+          "prototype.length",
+          "prototype.map",
+          "prototype.reduce",
+          "prototype.reduceRight",
+          "prototype.reverse",
+          "prototype.set",
+          "prototype.slice",
+          "prototype.some",
+          "prototype.sort",
+          "prototype.subarray",
+          "prototype.toReversed",
+          "prototype.toSorted",
+          "prototype.values",
+          "prototype.with"
+        ],
+        "uses": [
+          "construct"
+        ]
+      },
+      "es:Uint8ClampedArray": {
+        "compiler": true,
+        "limits": "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
         "members": [
           "prototype.BYTES_PER_ELEMENT",
           "prototype.at",

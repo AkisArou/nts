@@ -153,7 +153,7 @@ fn erasing_an_array_or_view_preserves_its_join_kind() {
             JoinedText::Array,
         ),
         (
-            HirType::Managed(ManagedType::View(Box::new(HirType::Float { bits: 64 }))),
+            HirType::Managed(ManagedType::View(crate::hir::builtin::ElementKind::Float64)),
             JoinedText::View,
         ),
         (STRING, JoinedText::None),

@@ -78,7 +78,6 @@ impl std::ops::IndexMut<usize> for ViewClasses {
 mod work {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::hir::HirType;
     use nts_semantic_schema::TypeId;
     use std::cell::Cell;
 
@@ -98,7 +97,7 @@ mod work {
                     class: TypeId(at),
                     name: format!("View{at}"),
                     source: None,
-                    element: HirType::NUMBER,
+                    element: crate::hir::builtin::ElementKind::Float64,
                     base: (at > 0).then(|| TypeId(at - 1)),
                     species: None,
                 })
@@ -112,8 +111,11 @@ mod work {
             let visits = VISITS.with(Cell::get);
             eprintln!("distinct view classes {size}: index+lookup visits {visits}");
             reports.push((size, visits));
-            classes[0].element = HirType::Bool;
-            assert_eq!(classes.get(TypeId(0)).unwrap().element, HirType::Bool);
+            classes[0].element = crate::hir::builtin::ElementKind::Int8;
+            assert_eq!(
+                classes.get(TypeId(0)).unwrap().element,
+                crate::hir::builtin::ElementKind::Int8
+            );
         }
         for (size, visits) in reports {
             assert_eq!(visits, size as usize * 3);

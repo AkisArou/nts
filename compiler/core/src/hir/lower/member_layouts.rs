@@ -668,12 +668,9 @@ impl FuncBuilder<'_> {
             Place::Closed { ref places, .. } => self.closed_slot_type(id, places)?,
             Place::NativeBits { pointer, field } => Some(self.native_bit_unit(id, pointer, field)?),
             Place::NativeElement { pointer, .. } => Some(self.native_element_type(id, pointer)?),
-            Place::Element { array, .. } => match self.values[array.0 as usize].ty.clone() {
-                HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) => {
-                    Some(*element)
-                }
-                _ => None,
-            },
+            Place::Element { array, .. } => {
+                self.values[array.0 as usize].ty.indexed_element().cloned()
+            }
             // The runtime takes the new length as a `double`, like every other
             // array helper that carries an index or a count. `Some`, because
             // the arms here answer with an optional declared width.

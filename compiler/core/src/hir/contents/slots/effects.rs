@@ -261,12 +261,7 @@ fn store_effects(
             (stored, old)
         }
         Effect::ElementWrite { array, stored, .. } => {
-            let old = match &func.value(array).ty {
-                HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) => {
-                    Some(element.as_ref())
-                }
-                _ => None,
-            };
+            let old = func.value(array).ty.indexed_element();
             (stored, old)
         }
         Effect::GlobalWrite { global, stored } => (

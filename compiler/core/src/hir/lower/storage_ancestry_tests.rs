@@ -1,6 +1,7 @@
 //! Physical storage discovery examines every base, including deep and shared bases.
 
 use super::{HirType, LoweringSnapshot, ManagedType, NodeId, TypeId, type_bases};
+use crate::hir::builtin::ElementKind;
 use nts_diagnostics::{Location, SourceId, Span};
 use nts_semantic_schema::{
     DeclarationModifiers, Library, NodeData, NodeKind, NodeRecord, Origin, SemanticSnapshot,
@@ -81,19 +82,11 @@ fn typed_array_storage_is_found_beyond_32_bases() {
         );
         assert_eq!(
             super::inherited_typed_array(&snapshot, leaf),
-            Some(HirType::Int {
-                bits: 8,
-                signed: false
-            })
+            Some(ElementKind::Uint8)
         );
         assert_eq!(
             super::representation(&snapshot, leaf),
-            Some(HirType::Managed(ManagedType::View(Box::new(
-                HirType::Int {
-                    bits: 8,
-                    signed: false
-                }
-            ))))
+            Some(HirType::Managed(ManagedType::View(ElementKind::Uint8)))
         );
     }
 }
@@ -169,7 +162,7 @@ fn base_graph_visits_shared_and_cyclic_edges_once_in_written_order() {
 fn provided_storage_preserves_the_existing_multiple_base_order() {
     for (first, last, expected) in [
         ("TypeError", "RangeError", None),
-        ("Uint8Array", "Uint16Array", Some(16)),
+        ("Uint8Array", "Uint16Array", Some(ElementKind::Uint16)),
     ] {
         let (mut snapshot, _) = graph(
             1,
@@ -202,13 +195,10 @@ fn provided_storage_preserves_the_existing_multiple_base_order() {
             .insert(TypeId(1), vec![TypeId(0), TypeId(2)]);
         let lowering = LoweringSnapshot::new(&snapshot);
         let builder = super::FuncBuilder::probe(&lowering);
-        if let Some(bits) = expected {
+        if let Some(kind) = expected {
             assert_eq!(
                 super::inherited_typed_array(&snapshot, TypeId(1)),
-                Some(HirType::Int {
-                    bits,
-                    signed: false
-                })
+                Some(kind)
             );
         } else {
             assert_eq!(

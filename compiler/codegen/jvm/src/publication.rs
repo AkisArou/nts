@@ -27,8 +27,8 @@ enum Owner {
     },
     View {
         declaration: ViewDeclaration,
-        element: Option<String>,
-        base: Option<String>,
+        element: String,
+        base: String,
     },
     Callable,
     InterfaceInstance(usize),
@@ -118,7 +118,7 @@ impl<'a, 'p> Plan<'a, 'p> {
                 types::view_class_name(package, view),
                 Owner::View {
                     declaration,
-                    element: types::view_class(&view.element).map(str::to_owned),
+                    element: types::view_class(view.element).to_owned(),
                     base: types::view_parent_class(package, program, view),
                 },
                 Factory::View(view),
@@ -287,7 +287,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::Plan;
     use crate::{DEFAULT_PACKAGE, JvmProgram, view_subclass, widen};
-    use nts_core::hir::{HirType, NamedClassSource, Program, ViewClass};
+    use nts_core::hir::{NamedClassSource, Program, ViewClass};
     use nts_semantic_schema::TypeId;
     use rustc_hash::{FxHashMap, FxHashSet};
     use std::cell::Cell;
@@ -309,10 +309,7 @@ mod tests {
                         module: "nts-workspace:///buffer/main.ts".to_owned(),
                         scopes: vec!["Buffer".to_owned()],
                     }),
-                    element: HirType::Int {
-                        bits: 8,
-                        signed: false,
-                    },
+                    element: nts_core::hir::builtin::ElementKind::Uint8,
                     base: None,
                     species: None,
                 })
@@ -391,10 +388,7 @@ mod tests {
     #[test]
     fn distinct_physical_view_instantiations_keep_distinct_classes() {
         let mut source = views();
-        source.view_classes[1].element = HirType::Int {
-            bits: 16,
-            signed: false,
-        };
+        source.view_classes[1].element = nts_core::hir::builtin::ElementKind::Uint16;
         let program = JvmProgram::new(&source);
         BUILDS.with(|count| count.set(0));
         let mut diagnostics = Vec::new();

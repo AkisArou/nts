@@ -96,10 +96,7 @@ fn length_expression(ty: &HirType, value: ValueId) -> String {
 fn element_declared(array: &HirType) -> Option<HirType> {
     match array {
         HirType::Managed(ManagedType::Template) => Some(HirType::Managed(ManagedType::String)),
-        HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) => {
-            Some((**element).clone())
-        }
-        _ => None,
+        _ => array.indexed_element().cloned(),
     }
 }
 

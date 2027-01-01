@@ -1120,8 +1120,14 @@ fn rewrite_erased_reads(func: &mut Func, answer_checked: bool) -> usize {
                         answered += 1;
                     }
                 } else if let HirType::Managed(ManagedType::View(element)) = &func.value(array).ty {
-                    let number =
-                        proved_view_payload(func, &mut ops, id, array, index, (**element).clone());
+                    let number = proved_view_payload(
+                        func,
+                        &mut ops,
+                        id,
+                        array,
+                        index,
+                        element.value_type().clone(),
+                    );
                     func.values[id.0 as usize].kind = erase(number);
                     proved_views.insert(id, number);
                 }

@@ -412,9 +412,8 @@ impl FuncBuilder<'_> {
             NativeConstructor::Builtin(global) => {
                 // A cast global as the root (`extends (Float64Array as unknown
                 // as Uint8ArrayConstructor)`) builds another element.
-                let builds = super::super::builtin::typed_array_element(&global.name).is_some_and(
-                    |element| ty == HirType::Managed(ManagedType::View(Box::new(element))),
-                );
+                let builds = super::super::builtin::typed_array_kind(&global.name)
+                    .is_some_and(|element| ty == HirType::Managed(ManagedType::View(element)));
                 if !builds {
                     return Err(self.unsupported(site, super::construction::NOT_ITS_STORAGE));
                 }

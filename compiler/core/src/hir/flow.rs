@@ -2470,9 +2470,9 @@ fn transfer_op(
             // (`tests/outcomes/a-negative-int32-element-read-as-unsigned`).
             super::HirType::Managed(super::ManagedType::View(element))
                 if op.ty != super::HirType::Erased
-                    && matches!(**element, super::HirType::Int { .. }) =>
+                    && matches!(element.value_type(), super::HirType::Int { .. }) =>
             {
-                match held_by(element) {
+                match held_by(element.value_type()) {
                     Some(width) => Facts::TOP.narrow(width),
                     None => Facts::TOP,
                 }
@@ -3973,7 +3973,9 @@ mod tests {
             args: vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3), ValueId(4)],
             frame: None,
         });
-        view.ty = HirType::Managed(super::super::ManagedType::View(Box::new(HirType::NUMBER)));
+        view.ty = HirType::Managed(super::super::ManagedType::View(
+            crate::hir::builtin::ElementKind::Float64,
+        ));
         let mut index = op(OpKind::ConstInt(0));
         index.ty = HirType::Int {
             bits: 32,
@@ -4311,7 +4313,7 @@ mod tests {
             signed: false,
         };
         for container in [
-            super::super::ManagedType::View(Box::new(byte.clone())),
+            super::super::ManagedType::View(crate::hir::builtin::ElementKind::Uint8),
             super::super::ManagedType::Array(Box::new(byte.clone())),
         ] {
             for checked in [false, true] {

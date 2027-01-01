@@ -121,10 +121,7 @@ fn every_managed_variant() -> Vec<ManagedType> {
         ManagedType::Date,
         ManagedType::RegExp,
         ManagedType::Buffer,
-        ManagedType::View(Box::new(HirType::Int {
-            bits: 8,
-            signed: false,
-        })),
+        ManagedType::View(nts_core::hir::builtin::ElementKind::Uint8),
         ManagedType::AnyView,
         ManagedType::DataView,
         ManagedType::Symbol,

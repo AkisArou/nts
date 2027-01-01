@@ -337,9 +337,9 @@ fn source_class_name(
 /// or of the view class it extends.
 #[must_use]
 pub fn view_class_name(package: &str, view: &nts_core::hir::ViewClass) -> String {
-    match (&view.source, view_class(&view.element)) {
-        (Some(source), Some(element)) => source_class_name(package, source, element),
-        _ => jvm_class_name(package, &view.name),
+    match &view.source {
+        Some(source) => source_class_name(package, source, view_class(view.element)),
+        None => jvm_class_name(package, &view.name),
     }
 }
 
@@ -347,13 +347,13 @@ pub(crate) fn view_parent_class(
     package: &str,
     program: &JvmProgram<'_>,
     view: &nts_core::hir::ViewClass,
-) -> Option<String> {
-    let element = view_class(&view.element)?;
-    Some(
-        view.base
-            .and_then(|base| program.view_classes.get(base))
-            .map_or_else(|| element.to_owned(), |base| view_class_name(package, base)),
-    )
+) -> String {
+    view.base
+        .and_then(|base| program.view_classes.get(base))
+        .map_or_else(
+            || view_class(view.element).to_owned(),
+            |base| view_class_name(package, base),
+        )
 }
 
 /// A promise: a settled-or-not value and the frames waiting on it.
@@ -795,46 +795,20 @@ pub const ANY_VIEW: &str = "nts/rt/NtsAnyView";
 /// through the generic pair, because a monomorphic call site inlines to a shift
 /// and a load and a switch on a kind does not.
 ///
-/// **Eight of the eleven.** `NtsViewU8C`, `NtsViewI64` and `NtsViewU64` exist in
-/// `runtime/jvm` and are reachable from Java, and `hir::builtin`'s
-/// `typed_array_element` names neither `Uint8ClampedArray` nor the two bigint
-/// arrays -- so no program can produce a `View` over them and this returns
-/// `None`, which is a refusal by name. When the middle end gains them, the
-/// runtime half is already written and oracle-verified; what it must *not* do
-/// is guess that an unsigned 8-bit element might have been the clamped one,
-/// because clamping and wrapping disagree on exactly the inputs typed-array
-/// code is written for.
 #[must_use]
-pub fn view_class(element: &HirType) -> Option<&'static str> {
-    Some(match element {
-        HirType::Int {
-            bits: 8,
-            signed: true,
-        } => "nts/rt/NtsViewI8",
-        HirType::Int {
-            bits: 8,
-            signed: false,
-        } => "nts/rt/NtsViewU8",
-        HirType::Int {
-            bits: 16,
-            signed: true,
-        } => "nts/rt/NtsViewI16",
-        HirType::Int {
-            bits: 16,
-            signed: false,
-        } => "nts/rt/NtsViewU16",
-        HirType::Int {
-            bits: 32,
-            signed: true,
-        } => "nts/rt/NtsViewI32",
-        HirType::Int {
-            bits: 32,
-            signed: false,
-        } => "nts/rt/NtsViewU32",
-        HirType::Float { bits: 32 } => "nts/rt/NtsViewF32",
-        HirType::Float { bits: 64 } => "nts/rt/NtsViewF64",
-        _ => return None,
-    })
+pub fn view_class(kind: nts_core::hir::builtin::ElementKind) -> &'static str {
+    use nts_core::hir::builtin::ElementKind;
+    match kind {
+        ElementKind::Int8 => "nts/rt/NtsViewI8",
+        ElementKind::Uint8 => "nts/rt/NtsViewU8",
+        ElementKind::Uint8Clamped => "nts/rt/NtsViewU8C",
+        ElementKind::Int16 => "nts/rt/NtsViewI16",
+        ElementKind::Uint16 => "nts/rt/NtsViewU16",
+        ElementKind::Int32 => "nts/rt/NtsViewI32",
+        ElementKind::Uint32 => "nts/rt/NtsViewU32",
+        ElementKind::Float32 => "nts/rt/NtsViewF32",
+        ElementKind::Float64 => "nts/rt/NtsViewF64",
+    }
 }
 pub const MAP_DESCRIPTOR: &str = "Lnts/rt/NtsMap;";
 /// The descriptor for [`SET`].
@@ -985,7 +959,7 @@ pub fn descriptor(shape: Shape<'_>, ty: &HirType) -> Option<String> {
         // backends, because a call per element is not a price a typed array can
         // pay", and a monomorphic receiver is what makes that inlining land.
         HirType::Managed(ManagedType::View(element)) => {
-            nts_jvm_emitter::descriptor::object(view_class(element)?)
+            nts_jvm_emitter::descriptor::object(view_class(*element))
         }
         // A `double` and an identity, which is what the `NtsDate` struct in
         // `nts_runtime.h` is once the collector's header is the platform's.
@@ -1138,7 +1112,7 @@ pub fn vtype(shape: Shape<'_>, ty: &HirType) -> Option<VType> {
             // one, and passing `Lnts/rt/NtsViewU8;` here is the
             // `ClassFormatError` that arm's comment names.
             HirType::Managed(ManagedType::View(element)) => {
-                VType::Object(view_class(element)?.to_owned())
+                VType::Object(view_class(*element).to_owned())
             }
             // The same answer as `descriptor`'s, and it has to be the same or
             // the frame and the field would disagree about a slot.
@@ -1209,7 +1183,7 @@ pub fn describe(ty: &HirType) -> String {
         // runtime has and the middle end has not, and "a typed array" three
         // times says nothing about which.
         HirType::Managed(ManagedType::View(element)) => {
-            format!("a typed array of {}", short(element))
+            format!("a typed array of {}", short(element.value_type()))
         }
         HirType::Managed(ManagedType::DataView) => "a data view".to_owned(),
         // The element, because the one message that most needs this is two

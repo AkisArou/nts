@@ -1014,6 +1014,11 @@ fn core_external(name: &str) -> Option<(&'static str, &'static str, &'static str
         "nts_to_int8" => (RUNTIME, "toInt8", "(D)I"),
         "nts_to_int16" => (RUNTIME, "toInt16", "(D)I"),
         "nts_to_int32" => (RUNTIME, "toInt32", "(D)I"),
+        "nts_to_uint8_clamped" => (
+            crate::program_runtime::CLAMPED_STORE,
+            "toUint8Clamp",
+            "(D)I",
+        ),
         "nts_to_uint8" => (RUNTIME, "toUint8", "(D)I"),
         "nts_to_uint16" => (RUNTIME, "toUint16", "(D)I"),
         "nts_to_uint32" => (RUNTIME, "toUint32", "(D)I"),
@@ -1615,7 +1620,7 @@ fn view_helper(
         return any_view_external(name);
     }
     let of = |ty: &HirType| match ty {
-        HirType::Managed(ManagedType::View(element)) => types::view_class(element),
+        HirType::Managed(ManagedType::View(element)) => Some(types::view_class(*element)),
         _ => None,
     };
     view_external(name, subject.and_then(of).or_else(|| of(result))?)
@@ -5343,9 +5348,9 @@ impl Emitter<'_> {
         };
         let (class, element) = self.view_receiver(array).expect("the arm tested this");
         let accessor = if value.is_some() {
-            view_write(&element)
+            view_write(element.value_type())
         } else {
-            view_read(&element)
+            view_read(element.value_type())
         };
         let Some((member, spelled)) = accessor else {
             return Err(refuse(
@@ -5353,10 +5358,13 @@ impl Emitter<'_> {
                 "a typed array whose element this backend has no accessor for",
             ));
         };
-        let member = match (checked, value.is_some()) {
-            (true, _) => member,
-            (false, false) => "getProved",
-            (false, true) => "setProved",
+        let clamped = element == nts_core::hir::builtin::ElementKind::Uint8Clamped;
+        let member = match (checked, value.is_some(), clamped) {
+            (true, true, true) => "storeByte",
+            (false, true, true) => "storeProvedByte",
+            (true, _, _) => member,
+            (false, false, _) => "getProved",
+            (false, true, _) => "setProved",
         };
         self.load(code, pool, array)?;
         self.view_subscript(code, pool, index, checked, origin)?;
@@ -5379,7 +5387,11 @@ impl Emitter<'_> {
         code.invoke_static(
             origin,
             pool,
-            &class,
+            if clamped {
+                crate::program_runtime::CLAMPED_STORE
+            } else {
+                &class
+            },
             member,
             &format!("(L{class};I{spelled})V"),
         );
@@ -5387,10 +5399,13 @@ impl Emitter<'_> {
     }
 
     /// The class and element of a value that is a typed array, or `None`.
-    fn view_receiver(&self, value: ValueId) -> Option<(String, HirType)> {
+    fn view_receiver(
+        &self,
+        value: ValueId,
+    ) -> Option<(String, nts_core::hir::builtin::ElementKind)> {
         match self.ty(value) {
             HirType::Managed(ManagedType::View(element)) => {
-                types::view_class(element).map(|class| (class.to_owned(), (**element).clone()))
+                Some((types::view_class(*element).to_owned(), *element))
             }
             _ => None,
         }

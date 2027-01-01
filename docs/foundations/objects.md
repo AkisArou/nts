@@ -634,7 +634,7 @@ a host reads, stops by name at the missing element.
 | type | representation |
 |---|---|
 | `ArrayBuffer` | a byte length and the bytes, in aligned storage |
-| `Int8Array`, `Uint8Array`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float32Array`, `Float64Array` | a view: a window onto a buffer, read and written at its element's width |
+| `Int8Array`, `Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float32Array`, `Float64Array` | a view: a window onto a buffer, read and written at its element's width |
 | `ArrayBufferView` | a view whose element type the declaration does not say: `byteLength`, `byteOffset` and `buffer` work, and it can be handed to native code; an indexed read is refused |
 | `DataView` | a window with no element type: the width and endianness are chosen per access |
 
@@ -673,8 +673,10 @@ a host reads, stops by name at the missing element.
   - A subclass with fields of its own, or a constructor that writes elements
     through `this`, is refused by name. The constructor runs today; the class
     test and species are decided and not built yet.
-- **Not provided:** `Uint8ClampedArray` (its clamping store is a different
-  operation), `Float16Array`, `BigInt64Array`, `BigUint64Array`.
+- `Uint8ClampedArray` stores into the same byte layout as `Uint8Array`. A store
+  clamps to 0–255 and rounds ties to even. An integer proved in range stores
+  directly.
+- **Not provided:** `Float16Array`, `BigInt64Array`, `BigUint64Array`.
 - Native code loads any width at any offset. A backend whose arrays are typed
   (Wasm GC) can store a view's elements at their own type where it is proved
   that nothing else sees the bytes (`hir::views`).

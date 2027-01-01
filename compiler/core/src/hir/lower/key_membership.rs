@@ -25,6 +25,7 @@ use super::{
     BinOp, BlockId, ClassTest, Declares, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId,
     OpKind, PropertyKey, Terminator, TypeId, TypeKind, UnOp, ValueId,
 };
+use crate::hir::builtin::ElementKind;
 use crate::hir::features::{RealmKey, RealmObject, compiler_realm_object};
 use crate::hir::key_names::KeyNames;
 use crate::hir::tags;
@@ -1149,7 +1150,7 @@ impl FuncBuilder<'_> {
                 return self.has_element(id, subject.node, subject.value, index);
             }
             let text = self.text(id, name);
-            return Ok(self.sequence_has_name(id, subject.value, text, question));
+            return self.sequence_has_name(id, subject.value, text, question);
         }
         self.by_key(
             id,
@@ -1190,7 +1191,7 @@ impl FuncBuilder<'_> {
         let has = self.has_element(id, subject.node, subject.value, number)?;
         self.answer_with(join, has);
         self.switch_to(member);
-        let has = self.sequence_has_name(id, subject.value, text, question);
+        let has = self.sequence_has_name(id, subject.value, text, question)?;
         self.answer_with(join, has);
         let answer = self.push_block_param(join, HirType::Bool, origin);
         self.switch_to(join);
@@ -1205,12 +1206,12 @@ impl FuncBuilder<'_> {
         value: ValueId,
         text: ValueId,
         question: Question,
-    ) -> ValueId {
+    ) -> Result<ValueId, Diagnostic> {
         let view = match &self.values[value.0 as usize].ty {
-            HirType::Managed(ManagedType::View(element)) => Some((**element).clone()),
+            HirType::Managed(ManagedType::View(element)) => Some(*element),
             _ => None,
         };
-        let names: Vec<&str> = match (question, &view) {
+        let mut names: Vec<&str> = match (question, &view) {
             (Question::Own, None) => vec!["length"],
             (Question::Enumerable, _) | (Question::Own, Some(_)) => Vec::new(),
             (Question::Member, None) => array_prototype_keys()
@@ -1222,21 +1223,18 @@ impl FuncBuilder<'_> {
             (Question::Member, Some(_)) => VIEW_MEMBERS.to_vec(),
         };
         if names.is_empty() {
-            return self.truth(id, false);
+            return Ok(self.truth(id, false));
         }
-        let bytes = HirType::Int {
-            bits: 8,
-            signed: false,
-        };
-        if view == Some(bytes) {
-            let position = self.place_among(id, text, BYTE_VIEW_MEMBERS.to_vec());
-            let either = self.compare_position(id, BinOp::Ge, position, 0);
-            self.stop_when(
-                id,
-                either,
-                "whether an array of bytes has a member that `Uint8Array` has and \
-                 `Uint8ClampedArray` does not",
-            );
+        match view {
+            Some(ElementKind::Uint8) => names.extend(BYTE_VIEW_MEMBERS),
+            Some(kind @ ElementKind::Uint8Clamped) => {
+                for &name in BYTE_VIEW_MEMBERS {
+                    if self.view_has_byte_member(id, value, kind, name)? {
+                        names.push(name);
+                    }
+                }
+            }
+            _ => {}
         }
         let inherited = OBJECT_PROTOTYPE_MEMBERS
             .iter()
@@ -1244,7 +1242,7 @@ impl FuncBuilder<'_> {
             .filter(|name| question == Question::Member && !names.contains(name));
         let names = names.iter().copied().chain(inherited).collect();
         let position = self.place_among(id, text, names);
-        self.compare_position(id, BinOp::Ge, position, 0)
+        Ok(self.compare_position(id, BinOp::Ge, position, 0))
     }
 
     fn sequence_has_symbol(
@@ -1481,6 +1479,9 @@ const VIEW_MEMBERS: &[&str] = &[
     "with",
 ];
 
-/// What `Uint8Array.prototype` has besides: the two arrays of bytes have one
-/// representation.
+/// The conversion methods specific to `Uint8Array.prototype`.
 const BYTE_VIEW_MEMBERS: &[&str] = &["setFromBase64", "setFromHex", "toBase64", "toHex"];
+
+pub(super) fn byte_view_member(name: &str) -> bool {
+    BYTE_VIEW_MEMBERS.contains(&name)
+}

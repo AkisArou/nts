@@ -343,25 +343,53 @@ fn planned_signature<'s>(
     Some((snapshot.signatures.get(target.signature.0 as usize)?, true))
 }
 
-/// Whether an implementation declares a parameter whose union has no
-/// representation of its own: one only its copies over a member compile.
-fn has_a_union_without_representation(probe: &FuncBuilder, implementation: NodeId) -> bool {
+/// A union that needs a concrete entry to use the representation of one member.
+fn needs_union_member_copy(probe: &FuncBuilder, ty: TypeId) -> bool {
+    let Some(TypeKind::Union(members)) = probe
+        .snapshot
+        .types
+        .get(ty.0 as usize)
+        .map(|record| &record.kind)
+    else {
+        return false;
+    };
+    match probe.represent(ty) {
+        None => true,
+        Some(HirType::Erased) => same_slot_view_union(probe, members),
+        _ => false,
+    }
+}
+
+/// Views that use the same value type can still have different kinds and
+/// store conversions. A call with a concrete view keeps its direct accesses
+/// through the same kind-specific entry as a call to a single-kind parameter.
+fn same_slot_view_union(probe: &FuncBuilder, members: &[TypeId]) -> bool {
+    let Some((first, rest)) = members.split_first() else {
+        return false;
+    };
+    let Some(HirType::Managed(ManagedType::View(first))) = probe.represent(*first) else {
+        return false;
+    };
+    let mut different_kind = false;
+    for member in rest {
+        let Some(HirType::Managed(ManagedType::View(kind))) = probe.represent(*member) else {
+            return false;
+        };
+        if kind.value_type() != first.value_type() {
+            return false;
+        }
+        different_kind |= kind != first;
+    }
+    different_kind
+}
+
+fn has_a_union_needing_member_copy(probe: &FuncBuilder, implementation: NodeId) -> bool {
     probe.has_a_body(implementation)
         && probe
             .parameters_declared_by(implementation)
             .iter()
             .any(|(declared, _, rest)| {
-                !rest
-                    && declared.is_some_and(|ty| {
-                        matches!(
-                            probe
-                                .snapshot
-                                .types
-                                .get(ty.0 as usize)
-                                .map(|record| &record.kind),
-                            Some(TypeKind::Union(_))
-                        ) && probe.represent(ty).is_none()
-                    })
+                !rest && declared.is_some_and(|ty| needs_union_member_copy(probe, ty))
             })
 }
 
@@ -435,7 +463,7 @@ fn reached_beyond_its_calls(probe: &FuncBuilder, declaration: NodeId) -> bool {
 
 /// The union members a call passes, by position, each with its spelling
 /// (`union_member_retype`). A copy over union members is made where some
-/// parameter whose union has no representation receives one member; it then
+/// parameter whose union needs a concrete entry receives one member; it then
 /// takes every union parameter at the member its argument is, one copy per
 /// tuple. Empty otherwise, and for a spread, whose positions are not the
 /// parameters'. Against the implementation's own parameters, the body a copy
@@ -466,7 +494,7 @@ fn member_retypes(
                 return None;
             };
             let (ty, spelling) = union_member_retype(probe, union, actual(*argument)?)?;
-            needed |= probe.represent(union).is_none();
+            needed |= needs_union_member_copy(probe, union);
             Some((u32::try_from(at).ok()?, (ty, format!("{at}{spelling}"))))
         })
         .collect();
@@ -483,8 +511,8 @@ fn member_retypes(
 /// argument's own type having a concrete representation, so a site whose
 /// argument is itself a union, an absence among its members included, keeps
 /// the declared parameter and its refusal.
-/// `record_call` makes such a copy only where some parameter's union has no
-/// representation, and then over every union parameter's member. In the copy,
+/// `record_call` makes such a copy only where some parameter's union needs
+/// a concrete entry, and then over every union parameter's member. In the copy,
 /// the `typeof` tests the member decides are folded (`decided_typeof`), so the
 /// other members' branches are never lowered.
 fn union_member_retype(
@@ -634,7 +662,7 @@ fn copy_retype(
 /// queued so its own body gets walked.
 impl StructuralPlanner<'_, '_> {
     /// The union members a call passes (`member_retypes`); a call passing none
-    /// to a union without a representation reaches the declaration as written.
+    /// to a union that needs a concrete entry reaches the declaration as written.
     fn plan_members(
         &mut self,
         implementation: NodeId,
@@ -642,7 +670,7 @@ impl StructuralPlanner<'_, '_> {
         actual: &impl Fn(NodeId) -> Option<TypeId>,
     ) -> std::collections::BTreeMap<u32, (HirType, String)> {
         let members = member_retypes(self.probe, implementation, arguments, actual);
-        if members.is_empty() && has_a_union_without_representation(self.probe, implementation) {
+        if members.is_empty() && has_a_union_needing_member_copy(self.probe, implementation) {
             self.found.declared_reached.insert(implementation);
         }
         members

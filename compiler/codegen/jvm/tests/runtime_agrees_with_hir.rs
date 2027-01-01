@@ -212,10 +212,8 @@ fn resolve(name: &str) -> Vec<(String, String)> {
     // holds. Not trying them counted every one as refused -- `length` and
     // `byteLength` among them, which this lane renders on every typed
     // array.
-    let float64 = nts_core::hir::HirType::Float { bits: 64 };
-    if let Some(class) = nts_codegen_jvm::types::view_class(&float64)
-        && let Some((owner, method, descriptor)) = nts_codegen_jvm::ops::view_external(name, class)
-    {
+    let class = nts_codegen_jvm::types::view_class(nts_core::hir::builtin::ElementKind::Float64);
+    if let Some((owner, method, descriptor)) = nts_codegen_jvm::ops::view_external(name, class) {
         found.push((format!("{owner}.{method}:{descriptor}"), "view".to_owned()));
     }
     found

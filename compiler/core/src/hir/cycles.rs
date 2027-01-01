@@ -77,10 +77,7 @@ fn has_erased_payload(ty: &HirType) -> bool {
         HirType::Erased => true,
         HirType::PossiblyUndefined(payload)
         | HirType::Managed(
-            ManagedType::Array(payload)
-            | ManagedType::View(payload)
-            | ManagedType::Set(payload)
-            | ManagedType::Promise(payload),
+            ManagedType::Array(payload) | ManagedType::Set(payload) | ManagedType::Promise(payload),
         ) => has_erased_payload(payload),
         HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)) => {
             has_erased_payload(key) || has_erased_payload(value)
@@ -608,11 +605,7 @@ impl<'a> Graph<'a> {
                 self.reference(from, payload);
                 self.reactions()
             }
-            HirType::Managed(
-                ManagedType::Array(element)
-                | ManagedType::View(element)
-                | ManagedType::Set(element),
-            ) => {
+            HirType::Managed(ManagedType::Array(element) | ManagedType::Set(element)) => {
                 self.reference(from, element);
                 return;
             }
@@ -646,6 +639,7 @@ impl<'a> Graph<'a> {
                 | ManagedType::RegExp
                 | ManagedType::Region
                 | ManagedType::Buffer
+                | ManagedType::View(_)
                 | ManagedType::AnyView
                 | ManagedType::DataView
                 | ManagedType::Symbol,
@@ -1171,11 +1165,9 @@ impl ForeignReleases {
             // A pending promise holds its reactions' states, which can be any
             // layout a subscription names.
             HirType::Managed(ManagedType::Promise(_)) => self.any,
-            HirType::Managed(
-                ManagedType::Array(element)
-                | ManagedType::View(element)
-                | ManagedType::Set(element),
-            ) => self.release_can_reenter(element),
+            HirType::Managed(ManagedType::Array(element) | ManagedType::Set(element)) => {
+                self.release_can_reenter(element)
+            }
             HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)) => {
                 self.release_can_reenter(key) || self.release_can_reenter(value)
             }
@@ -1187,6 +1179,7 @@ impl ForeignReleases {
                 | ManagedType::RegExp
                 | ManagedType::Region
                 | ManagedType::Buffer
+                | ManagedType::View(_)
                 | ManagedType::AnyView
                 | ManagedType::DataView
                 | ManagedType::Symbol,
@@ -1208,10 +1201,7 @@ fn holds_foreign(ty: &HirType) -> bool {
     match ty {
         HirType::PossiblyUndefined(payload)
         | HirType::Managed(
-            ManagedType::Array(payload)
-            | ManagedType::View(payload)
-            | ManagedType::Set(payload)
-            | ManagedType::Promise(payload),
+            ManagedType::Array(payload) | ManagedType::Set(payload) | ManagedType::Promise(payload),
         ) => holds_foreign(payload),
         HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)) => {
             holds_foreign(key) || holds_foreign(value)
@@ -1228,6 +1218,7 @@ fn holds_foreign(ty: &HirType) -> bool {
             | ManagedType::RegExp
             | ManagedType::Region
             | ManagedType::Buffer
+            | ManagedType::View(_)
             | ManagedType::AnyView
             | ManagedType::DataView
             | ManagedType::Symbol,

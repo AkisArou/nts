@@ -939,7 +939,7 @@ impl FuncBuilder<'_> {
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
         match &self.values[view.0 as usize].ty {
-            HirType::Managed(ManagedType::View(held)) if **held == *element => {}
+            HirType::Managed(ManagedType::View(held)) if held.value_type() == element => {}
             HirType::Managed(ManagedType::View(_)) => {
                 return Err(self.unsupported(
                     id,

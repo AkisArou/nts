@@ -1474,12 +1474,12 @@ fn load_slot(
             } else {
                 (*index, *checked)
             };
-            let ty = match &func.value(*array).ty {
-                HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) => {
-                    (**element).clone()
-                }
-                _ => func.value(*value).ty.clone(),
-            };
+            let ty = func
+                .value(*array)
+                .ty
+                .indexed_element()
+                .unwrap_or(&func.value(*value).ty)
+                .clone();
             (
                 OpKind::ArrayGet {
                     array: *array,

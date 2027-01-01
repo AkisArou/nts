@@ -706,9 +706,14 @@ impl FuncBuilder<'_> {
         // store becomes a C assignment of a `double` into a `uint8_t` slot --
         // which is undefined behaviour rather than the modulo the language
         // specifies, and produces no diagnostic anywhere.
-        let HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) =
-            self.values[array.0 as usize].ty.clone()
-        else {
+        let ty = &self.values[array.0 as usize].ty;
+        let clamped = matches!(
+            ty,
+            HirType::Managed(ManagedType::View(
+                crate::hir::builtin::ElementKind::Uint8Clamped
+            ))
+        );
+        let Some(element) = ty.indexed_element().cloned() else {
             return Ok(value);
         };
         let held = self.values[value.0 as usize].ty.clone();
@@ -718,10 +723,10 @@ impl FuncBuilder<'_> {
         // unchanged, and a `double` stored into an `NtsValue` slot is what the
         // C compiler then reports -- which is how this was found, four
         // conversion sites after the first.
-        if *element == HirType::Erased && held != HirType::Erased {
+        if element == HirType::Erased && held != HirType::Erased {
             return Ok(self.coerce(value, &HirType::Erased, id).unwrap_or(value));
         }
-        if held == *element {
+        if held == element {
             return Ok(value);
         }
         // **Two references are `coerce`'s question, not a pass-through.** A
@@ -735,19 +740,25 @@ impl FuncBuilder<'_> {
             return self.coerce(value, &element, id);
         }
         let origin = self.origin(id);
-        Ok(match crate::hir::builtin::element_coercion(&element) {
-            Some(helper) => self.push(
-                OpKind::Call {
-                    callee: Callee::External(helper.to_owned()),
-                    args: vec![value],
-                    frame: None,
-                },
-                (*element).clone(),
-                origin,
-            ),
-            // A defined narrowing — `double` to `float` — or nothing at all.
-            None => self.push(OpKind::Convert(value), (*element).clone(), origin),
-        })
+        Ok(
+            match if clamped {
+                Some("nts_to_uint8_clamped")
+            } else {
+                crate::hir::builtin::element_coercion(&element)
+            } {
+                Some(helper) => self.push(
+                    OpKind::Call {
+                        callee: Callee::External(helper.to_owned()),
+                        args: vec![value],
+                        frame: None,
+                    },
+                    element.clone(),
+                    origin,
+                ),
+                // A defined narrowing — `double` to `float` — or nothing at all.
+                None => self.push(OpKind::Convert(value), element.clone(), origin),
+            },
+        )
     }
 
     /// `const x = expr` / `let x = expr`.

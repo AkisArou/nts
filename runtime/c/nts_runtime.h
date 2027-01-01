@@ -3825,6 +3825,7 @@ NtsString *nts_str_substring_into_fn(NtsHeader *into, const NtsString *s,
  * the lowering emits all four. */
 int8_t nts_to_int8_fn(double x);
 uint8_t nts_to_uint8_fn(double x);
+uint8_t nts_to_uint8_clamped(double value);
 int16_t nts_to_int16_fn(double x);
 uint16_t nts_to_uint16_fn(double x);
 NTS_READS_ONLY uint16_t nts_unit_fn(const NtsString *s, uint32_t at);

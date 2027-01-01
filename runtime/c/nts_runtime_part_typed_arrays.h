@@ -246,6 +246,36 @@ double nts_view_get(const NtsView *view, double index) {
   }
 }
 
+static inline uint8_t view_clamped_byte(double value) {
+  /* Clamping, and the rounding is half-to-even rather than half-up: 0.5 is
+     0 and 1.5 is 2. `Math.round` agrees with this on every input except the
+     exact halves, which is why a pool without halves in it cannot tell the
+     two rules apart. */
+  uint8_t narrowed;
+  if (!(value > 0)) {
+    narrowed = 0u; /* NaN and everything at or below zero. */
+  } else if (value >= 255.0) {
+    narrowed = 255u;
+  } else {
+    /* Written out rather than `nearbyint`, which rounds by the *current*
+       floating-point mode -- correct today and silently wrong for anyone
+       who changes it. The rule is fixed by the language, so it is spelled
+       here. */
+    double below = floor(value);
+    double fraction = value - below;
+    double whole;
+    if (fraction < 0.5) {
+      whole = below;
+    } else if (fraction > 0.5) {
+      whole = below + 1.0;
+    } else {
+      whole = fmod(below, 2.0) == 0.0 ? below : below + 1.0;
+    }
+    narrowed = (uint8_t)whole;
+  }
+  return narrowed;
+}
+
 void nts_view_put(NtsView *view, double index, double value) {
   unsigned char *bytes = nts_view_bytes(view);
   if (!bytes || !(index >= 0) || index >= nts_view_length(view)) {
@@ -264,32 +294,7 @@ void nts_view_put(NtsView *view, double index, double value) {
     return;
   }
   case NTS_ELEMENT_U8_CLAMPED: {
-    /* Clamping, and the rounding is half-to-even rather than half-up: 0.5 is
-       0 and 1.5 is 2. `Math.round` agrees with this on every input except the
-       exact halves, which is why a pool without halves in it cannot tell the
-       two rules apart. */
-    uint8_t narrowed;
-    if (!(value > 0)) {
-      narrowed = 0u; /* NaN and everything at or below zero. */
-    } else if (value >= 255.0) {
-      narrowed = 255u;
-    } else {
-      /* Written out rather than `nearbyint`, which rounds by the *current*
-         floating-point mode -- correct today and silently wrong for anyone
-         who changes it. The rule is fixed by the language, so it is spelled
-         here. */
-      double below = floor(value);
-      double fraction = value - below;
-      double whole;
-      if (fraction < 0.5) {
-        whole = below;
-      } else if (fraction > 0.5) {
-        whole = below + 1.0;
-      } else {
-        whole = fmod(below, 2.0) == 0.0 ? below : below + 1.0;
-      }
-      narrowed = (uint8_t)whole;
-    }
+    uint8_t narrowed = view_clamped_byte(value);
     memcpy(at, &narrowed, 1);
     return;
   }
@@ -805,3 +810,5 @@ void nts_view_set(NtsView *view, const NtsView *source, double offset) {
     nts_release((NtsHeader *)snapshot);
   }
 }
+
+uint8_t nts_to_uint8_clamped(double value) { return view_clamped_byte(value); }

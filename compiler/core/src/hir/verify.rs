@@ -1136,10 +1136,8 @@ fn check_view_classes(program: &Program, problems: &mut Vec<Invalid>) {
                                 .and_then(|kind| func.values.get(kind.0 as usize));
                             match kind.map(|op| &op.kind) {
                                 Some(OpKind::ConstFloat(kind)) => {
-                                    super::builtin::element_kind(element).is_some_and(|expected| {
-                                        super::builtin::ElementKind::from_runtime_number(*kind)
-                                            == Some(expected)
-                                    })
+                                    super::builtin::ElementKind::from_runtime_number(*kind)
+                                        == Some(*element)
                                 }
                                 _ => false,
                             }
@@ -1157,7 +1155,7 @@ fn check_view_classes(program: &Program, problems: &mut Vec<Invalid>) {
                         Some("names a value that is not a typed-array view")
                     } else if known.is_some_and(|known| {
                         !matches!(actual,
-                        HirType::Managed(ManagedType::View(element)) if **element == known.element)
+                        HirType::Managed(ManagedType::View(element)) if *element == known.element)
                     }) {
                         Some("names a class with a different view element")
                     } else if made_at.is_none() {
@@ -4544,7 +4542,7 @@ mod tests {
             args: vec![ValueId(0), ValueId(1), ValueId(1), ValueId(2), ValueId(3)],
             frame: None,
         });
-        view.ty = HirType::Managed(ManagedType::View(Box::new(HirType::NUMBER)));
+        view.ty = HirType::Managed(ManagedType::View(crate::hir::builtin::ElementKind::Float64));
         let mut length_tracking = op(OpKind::ConstBool(false));
         length_tracking.ty = HirType::Bool;
         let mut class = op(OpKind::ViewOfClass {
@@ -4572,7 +4570,7 @@ mod tests {
             class: TypeId(1),
             name: "Bytes".to_owned(),
             source: None,
-            element: HirType::NUMBER,
+            element: crate::hir::builtin::ElementKind::Float64,
             base: None,
             species: None,
         }]
@@ -4661,7 +4659,7 @@ mod tests {
         use crate::hir::{ManagedType, ViewClass};
         use nts_semantic_schema::TypeId;
 
-        let view = HirType::Managed(ManagedType::View(Box::new(HirType::NUMBER)));
+        let view = HirType::Managed(ManagedType::View(crate::hir::builtin::ElementKind::Float64));
         let program = |between: Option<(OpKind, HirType)>| {
             let mut values = vec![
                 Op {
@@ -4737,7 +4735,7 @@ mod tests {
                 class: TypeId(1),
                 name: "Bytes".to_owned(),
                 source: None,
-                element: HirType::NUMBER,
+                element: crate::hir::builtin::ElementKind::Float64,
                 base: None,
                 species: None,
             }]
@@ -4753,7 +4751,7 @@ mod tests {
         };
         verify(&program(None)).expect("the control must verify");
         let mut mismatched = program(None);
-        mismatched.view_classes[0].element = HirType::Bool;
+        mismatched.view_classes[0].element = crate::hir::builtin::ElementKind::Int8;
         assert!(
             misplaced(&mismatched),
             "the class element must match the actual creation"
@@ -4781,14 +4779,8 @@ mod tests {
         let mut zero_kind = program(None);
         zero_kind.funcs[0].values[3].kind = OpKind::ConstFloat(-0.0);
         zero_kind.funcs[0].values[1].ty =
-            HirType::Managed(ManagedType::View(Box::new(HirType::Int {
-                bits: 8,
-                signed: true,
-            })));
-        zero_kind.view_classes[0].element = HirType::Int {
-            bits: 8,
-            signed: true,
-        };
+            HirType::Managed(ManagedType::View(crate::hir::builtin::ElementKind::Int8));
+        zero_kind.view_classes[0].element = crate::hir::builtin::ElementKind::Int8;
         assert!(
             !misplaced(&zero_kind),
             "negative zero encodes the integer tag zero"

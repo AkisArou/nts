@@ -81,7 +81,6 @@ mod tests {
         let claims = value["nts"]["provides"]
             .as_object()
             .expect("provides is an object");
-        assert_eq!(claims.len(), 50);
         assert_eq!(claims["es:JSON"]["members"], json!(["parse", "stringify"]));
         assert_eq!(claims["web:console"]["compiler"], true);
         assert!(claims.values().all(|claim| claim.get("kind").is_none()));

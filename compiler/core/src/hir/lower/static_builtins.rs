@@ -412,7 +412,7 @@ impl FuncBuilder<'_> {
                 }
             }
             if self.kind_of(callee) == Some(syntax::PROPERTY_ACCESS_EXPRESSION)
-                && let Some(element) = crate::hir::builtin::typed_array_element(&global.name)
+                && let Some(element) = crate::hir::builtin::typed_array_kind(&global.name)
             {
                 match member.as_str() {
                     "of" => {

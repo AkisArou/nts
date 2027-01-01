@@ -3669,6 +3669,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_to_uint8_clamped",
+        returns: "zeroext i8",
+        params: &["double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_to_uint8_fn",
         returns: "zeroext i8",
         params: &["double"],

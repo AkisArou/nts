@@ -111,7 +111,7 @@ pub(super) const OMITTED: &[(&str, &str)] = &[
 /// Whether this compiler has a lowering entry point for the library global.
 /// Member and call-shape restrictions live in the compiler provider table.
 pub(super) fn provides_global(name: &str) -> bool {
-    super::features::compiler_global(name) || is_error(name) || typed_array_element(name).is_some()
+    super::features::compiler_global(name) || is_error(name) || typed_array_kind(name).is_some()
 }
 
 /// Whether a name is one of the provided error classes.
@@ -312,140 +312,86 @@ pub(super) fn error_fields(class: &str) -> Vec<Field> {
     fields
 }
 
-/// What each typed array stores, if the name is one.
-///
-/// A typed array needs no representation of its own: it is an ordinary
-/// [`ManagedType::Array`] whose element width was *written down* rather than
-/// inferred. `hir::elements` decides that a `number[]` holding small whole
-/// numbers can be an `int32_t[]`; `Int32Array` is the same storage, chosen by
-/// the author instead of proved by the compiler. So the descriptors, the bounds
-/// checks, the escape analysis and the reference counting all already work on
-/// one.
-///
-/// `Uint8ClampedArray` is deliberately absent. It stores by *clamping* to
-/// `[0, 255]` where the others wrap, and giving it the wrapping conversion
-/// would be silently wrong for exactly the inputs anyone would notice.
-/// `BigInt64Array` and `BigUint64Array` are absent because `bigint` is.
+// A view's kind records storage width, signedness and conversion semantics.
+// Its register type describes the value read from a slot, so multiple kinds
+// can have the same register type. The discriminants match NTS_ELEMENT_*.
 macro_rules! typed_arrays {
-    ($($name:literal => $ty:expr),+ $(,)?) => {
-        /// Names and element representations come from the same enumeration.
+    ($($kind:ident = $tag:literal, $name:literal, $width:literal, $value:expr;)+) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(u32)]
+        pub enum ElementKind {
+            $($kind = $tag,)+
+        }
+
         pub const TYPED_ARRAYS: &[&str] = &[$($name),+];
 
-        /// The element representation of a compiler-provided typed array.
         #[must_use]
-        pub fn typed_array_element(name: &str) -> Option<HirType> {
-            Some(match name {
-                $($name => $ty,)+
-                _ => return None,
-            })
+        pub fn typed_array_kind(name: &str) -> Option<ElementKind> {
+            match name {
+                $($name => Some(ElementKind::$kind),)+
+                _ => None,
+            }
+        }
+
+        impl ElementKind {
+            #[must_use]
+            pub fn from_runtime_number(number: f64) -> Option<Self> {
+                match (number + 0.0).to_bits() {
+                    $(bits if bits == f64::from(Self::$kind).to_bits() => Some(Self::$kind),)+
+                    _ => None,
+                }
+            }
+
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self { $(Self::$kind => $name,)+ }
+            }
+
+            #[must_use]
+            pub const fn width(self) -> u32 {
+                match self { $(Self::$kind => $width,)+ }
+            }
+
+            #[must_use]
+            pub const fn value_type(self) -> &'static HirType {
+                match self { $(Self::$kind => &$value,)+ }
+            }
         }
     };
 }
 
 typed_arrays! {
-    "Int8Array" => HirType::Int { bits: 8, signed: true },
-    "Uint8Array" => HirType::Int { bits: 8, signed: false },
-    "Int16Array" => HirType::Int { bits: 16, signed: true },
-    "Uint16Array" => HirType::Int { bits: 16, signed: false },
-    "Int32Array" => HirType::Int { bits: 32, signed: true },
-    "Uint32Array" => HirType::Int { bits: 32, signed: false },
-    "Float32Array" => HirType::Float { bits: 32 },
-    "Float64Array" => HirType::Float { bits: 64 },
+    Int8 = 0, "Int8Array", 1, HirType::Int { bits: 8, signed: true };
+    Uint8 = 1, "Uint8Array", 1, HirType::Int { bits: 8, signed: false };
+    Uint8Clamped = 2, "Uint8ClampedArray", 1, HirType::Int { bits: 8, signed: false };
+    Int16 = 3, "Int16Array", 2, HirType::Int { bits: 16, signed: true };
+    Uint16 = 4, "Uint16Array", 2, HirType::Int { bits: 16, signed: false };
+    Int32 = 5, "Int32Array", 4, HirType::Int { bits: 32, signed: true };
+    Uint32 = 6, "Uint32Array", 4, HirType::Int { bits: 32, signed: false };
+    Float32 = 7, "Float32Array", 4, HirType::Float { bits: 32 };
+    Float64 = 8, "Float64Array", 8, HirType::Float { bits: 64 };
 }
 
-/// Which of the runtime's nine element kinds an element type is.
-///
-/// The width does not answer this: `Int16Array` and `Uint16Array` are two bytes
-/// each and differ on read, `Int32Array` and `Float32Array` are four each and
-/// differ on both. `set` between two views converts *values*, so the runtime
-/// stores the kind rather than inferring it from a width.
-///
-/// The numbers are `NTS_ELEMENT_*` in `nts_runtime.h`, and this is the one
-/// place that numbers them: a backend that needs the kind (Wasm guarding an
-/// erased value read back as a typed array) asks here rather than keeping a
-/// table of its own. `Uint8ClampedArray` is
-/// absent from [`typed_array_element`] -- clamping is a different store, and
-/// giving it the wrapping conversion would be silently wrong -- so its kind is
-/// unreachable from here until the name is accepted.
-///
-/// `Option`, and deliberately no catch-all. A `_ => 8` arm reads as a default
-/// and is a trap: an element this does not name would become `f64` silently, on
-/// C and LLVM, with no diagnostic anywhere. Every element reaches a real arm
-/// today, so the arm would be harmless -- and the day `BigInt64Array` gets a
-/// lowering its element becomes a double and nothing says so. That is the same
-/// shape as a `let else` on `ManagedType::Array` that a view falls through, and
-/// it cost a wrong answer once already this week.
-///
-/// Kind 2 is `Uint8ClampedArray`, which [`typed_array_element`] does not accept:
-/// clamping and wrapping disagree on exactly the inputs typed-array code is
-/// written for, so the slot is reserved rather than aliased onto `u8`.
-macro_rules! element_kinds {
-    ($($variant:ident = $number:literal => $element:pat),+ $(,)?) => {
-        /// A runtime view element tag, kept typed until the runtime ABI boundary.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[repr(u32)]
-        pub enum ElementKind {
-            $($variant = $number,)+
+// Preserve existing view spellings in HIR dumps.
+impl std::fmt::Debug for ElementKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Uint8Clamped => f.write_str(self.name()),
+            _ => self.value_type().fmt(f),
         }
-
-        impl ElementKind {
-            /// Decode the runtime helper's numeric ABI literal without truncation.
-            #[must_use]
-            pub fn from_runtime_number(number: f64) -> Option<Self> {
-                // The ABI uses doubles, but identity is an integer enum code.
-                // Signed zero has one tag; every other encoding stays exact.
-                let bits = match number.to_bits() {
-                    0x8000_0000_0000_0000 => 0,
-                    bits => bits,
-                };
-                match bits {
-                    $(bits if bits == f64::from(Self::$variant).to_bits() => Some(Self::$variant),)+
-                    _ => None,
-                }
-            }
-        }
-
-        impl From<ElementKind> for u32 {
-            fn from(kind: ElementKind) -> Self {
-                kind as Self
-            }
-        }
-
-        impl From<ElementKind> for f64 {
-            fn from(kind: ElementKind) -> Self {
-                Self::from(u32::from(kind))
-            }
-        }
-
-        /// Which runtime view element tag represents this element type.
-        #[must_use]
-        pub fn element_kind(element: &HirType) -> Option<ElementKind> {
-            Some(match element {
-                $($element => ElementKind::$variant,)+
-                _ => return None,
-            })
-        }
-    };
+    }
 }
 
-element_kinds! {
-    Int8 = 0 => HirType::Int { bits: 8, signed: true },
-    Uint8 = 1 => HirType::Int { bits: 8, signed: false },
-    Int16 = 3 => HirType::Int { bits: 16, signed: true },
-    Uint16 = 4 => HirType::Int { bits: 16, signed: false },
-    Int32 = 5 => HirType::Int { bits: 32, signed: true },
-    Uint32 = 6 => HirType::Int { bits: 32, signed: false },
-    Float32 = 7 => HirType::Float { bits: 32 },
-    Float64 = 8 => HirType::Float { bits: 64 },
+impl From<ElementKind> for u32 {
+    fn from(kind: ElementKind) -> Self {
+        kind as Self
+    }
 }
 
-/// Bytes per element, which the kind decides.
-#[must_use]
-pub(super) fn element_width(element: &HirType) -> Option<u32> {
-    Some(match element {
-        HirType::Int { bits, .. } | HirType::Float { bits } => u32::from(*bits) / 8,
-        _ => return None,
-    })
+impl From<ElementKind> for f64 {
+    fn from(kind: ElementKind) -> Self {
+        Self::from(u32::from(kind))
+    }
 }
 
 /// The runtime helper that turns a `number` into what a typed array stores.

@@ -26,7 +26,7 @@
 use super::made_instance::NativeConstructor;
 use super::typed_arrays::numeric_view_element;
 use super::{FuncBuilder, HirType, ManagedType, NodeId, syntax};
-use crate::hir::builtin::{element_width, typed_array_element};
+use crate::hir::builtin::{ElementKind, typed_array_kind};
 
 /// The most elements an `Array` has.
 const ARRAY_LIMIT: f64 = 4_294_967_295.0;
@@ -50,8 +50,8 @@ impl FuncBuilder<'_> {
                 [buffer] => !self.is_a_fresh_buffer(buffer),
                 _ => true,
             },
-            _ => typed_array_element(&name)
-                .is_some_and(|element| self.typed_array_can_raise(&element, &arguments)),
+            _ => typed_array_kind(&name)
+                .is_some_and(|element| self.typed_array_can_raise(element, &arguments)),
         }
     }
 
@@ -143,19 +143,17 @@ impl FuncBuilder<'_> {
     }
 
     /// `new Uint8Array(...)` over a length, a buffer's window, or a copy.
-    fn typed_array_can_raise(&self, element: &HirType, arguments: &[NodeId]) -> bool {
+    fn typed_array_can_raise(&self, element: ElementKind, arguments: &[NodeId]) -> bool {
         let Some(&first) = arguments.first() else {
             return false;
         };
         match self.type_of(first) {
             Some(HirType::Int { .. } | HirType::Float { .. }) => {
-                !self.is_a_valid_length(first, f64::from(element_width(element).unwrap_or(8)))
+                !self.is_a_valid_length(first, f64::from(element.width()))
             }
             // A fresh buffer's own length has to be a multiple of the element.
             Some(HirType::Managed(ManagedType::Buffer)) => {
-                arguments.len() != 1
-                    || element_width(element) != Some(1)
-                    || !self.is_a_fresh_buffer(first)
+                arguments.len() != 1 || element.width() != 1 || !self.is_a_fresh_buffer(first)
             }
             Some(HirType::Erased) | None => true,
             // Copying a view checks that its buffer is still there. An array

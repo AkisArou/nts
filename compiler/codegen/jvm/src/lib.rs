@@ -879,10 +879,8 @@ fn view_subclass(
             origin.location,
         )
     };
-    let element =
-        types::view_class(&view.element).ok_or_else(|| failed("its element has no view class"))?;
-    let base = types::view_parent_class(package, program, view)
-        .ok_or_else(|| failed("its element has no view class"))?;
+    let element = types::view_class(view.element);
+    let base = types::view_parent_class(package, program, view);
     let name = types::view_class_name(package, view);
     let mut pool = Pool::new();
     let mut builder = ClassBuilder::new(&name, base.clone());

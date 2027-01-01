@@ -587,7 +587,7 @@ pub(super) fn provides_binding(library: &nts_semantic_schema::Library, name: &st
         return ROOTS[index].library == namespace;
     }
     matches!(library, Library::Es)
-        && (builtin::is_error(name) || builtin::typed_array_element(name).is_some())
+        && (builtin::is_error(name) || builtin::typed_array_kind(name).is_some())
 }
 
 /// A listed ECMAScript static is an own data property of its intrinsic.
@@ -662,7 +662,7 @@ pub fn compiler_providers() -> Vec<CompilerProvider> {
             feature: format!("es:{name}"), global: name, kind: ProviderKind::Compiler,
             uses: vec![Construct],
             members: TYPED_ARRAY_MEMBERS.iter().map(|member| format!("prototype.{member}")).collect(),
-            limits: "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No clamped or bigint element arrays, or static from/of.",
+            limits: "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
         });
     }
     providers.sort_by(|left, right| left.feature.cmp(&right.feature));
@@ -765,9 +765,12 @@ mod tests {
             .expect("JSON entry");
         assert_eq!(json.members, ["parse", "stringify"]);
         for &name in builtin::TYPED_ARRAYS {
-            assert!(builtin::typed_array_element(name).is_some());
+            assert!(builtin::typed_array_kind(name).is_some());
             assert!(providers.iter().any(|row| row.global == name));
         }
-        assert!(builtin::typed_array_element("Uint8ClampedArray").is_none());
+        assert_eq!(
+            builtin::typed_array_kind("Uint8ClampedArray"),
+            Some(builtin::ElementKind::Uint8Clamped)
+        );
     }
 }

@@ -1215,8 +1215,7 @@ impl FuncBuilder<'_> {
                 self.call_bound_method(id, receiver, ty, "_named_get", vec![key])?
             }
             Place::Element { array, index } => {
-                let HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) =
-                    self.values[array.0 as usize].ty.clone()
+                let Some(element) = self.values[array.0 as usize].ty.indexed_element().cloned()
                 else {
                     return Err(self.not_an_array(id));
                 };
@@ -1226,7 +1225,7 @@ impl FuncBuilder<'_> {
                         index,
                         checked: true,
                     },
-                    *element,
+                    element,
                     origin,
                 )
             }

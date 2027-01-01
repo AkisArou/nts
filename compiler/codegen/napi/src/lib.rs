@@ -4679,10 +4679,7 @@ mod tests {
         // marshalled one at a time still refuses, so the refusal is the
         // element's and moves when the element does.
         let views = HirType::Managed(ManagedType::Array(Box::new(HirType::Managed(
-            ManagedType::View(Box::new(HirType::Int {
-                bits: 8,
-                signed: false,
-            })),
+            ManagedType::View(nts_core::hir::builtin::ElementKind::Uint8),
         ))));
         assert!(cross(&views, &[], &FxHashSet::default()).is_none());
     }

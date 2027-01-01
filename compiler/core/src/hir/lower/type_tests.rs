@@ -418,6 +418,17 @@ impl FuncBuilder<'_> {
         key: &str,
         ty: TypeId,
     ) -> Result<Option<ValueId>, Diagnostic> {
+        if super::key_membership::byte_view_member(key)
+            && let Some(HirType::Managed(ManagedType::View(kind))) = self.represent(ty)
+        {
+            let view = self.lower_expression(rhs)?;
+            let has = self.view_has_byte_member(id, view, kind, key)?;
+            return Ok(Some(self.push(
+                OpKind::ConstBool(has),
+                HirType::Bool,
+                self.origin(id),
+            )));
+        }
         let Some(native) = self.native_receiver(ty) else {
             return Ok(None);
         };
@@ -605,9 +616,7 @@ impl FuncBuilder<'_> {
                 origin,
             )));
         }
-        let kind = crate::hir::builtin::typed_array_element(&name)
-            .as_ref()
-            .and_then(crate::hir::builtin::element_kind);
+        let kind = crate::hir::builtin::typed_array_kind(&name);
         let helper = match (name.as_str(), kind) {
             (_, Some(_)) => "nts_is_view_kind",
             ("ArrayBuffer", _) => "nts_is_buffer",

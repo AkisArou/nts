@@ -3728,9 +3728,12 @@ fn render(ty: &HirType) -> String {
         HirType::Managed(ManagedType::Region) => "managed<region>".to_owned(),
         HirType::Managed(ManagedType::Identity) => "managed<identity>".to_owned(),
         HirType::Managed(ManagedType::Buffer) => "managed<buffer>".to_owned(),
-        HirType::Managed(ManagedType::View(element)) => {
-            format!("managed<view<{}>>", render(element))
-        }
+        HirType::Managed(ManagedType::View(element)) => match element {
+            nts_core::hir::builtin::ElementKind::Uint8Clamped => {
+                "managed<view<Uint8ClampedArray>>".to_owned()
+            }
+            _ => format!("managed<view<{}>>", render(element.value_type())),
+        },
         HirType::Managed(ManagedType::DataView) => "managed<dataview>".to_owned(),
         HirType::Managed(ManagedType::AnyView) => "managed<anyview>".to_owned(),
         // Provided error instances have synthetic ids, but are ordinary

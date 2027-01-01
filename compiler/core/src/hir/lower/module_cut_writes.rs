@@ -1342,7 +1342,7 @@ impl FuncBuilder<'_> {
         let new = self.invocation(allocation).filter(|site| site.construct)?;
         let global = self.checked_global_reference(new.callee)?;
         if global.library != Library::Es
-            || crate::hir::builtin::typed_array_element(&global.name).is_none()
+            || crate::hir::builtin::typed_array_kind(&global.name).is_none()
         {
             return None;
         }

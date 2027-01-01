@@ -1123,7 +1123,7 @@ fn representation_of(
         }
         TypeKind::Object { properties } => match inherited_typed_array(snapshot, ty) {
             Some(element) if !declares_storage(properties) => {
-                HirType::Managed(ManagedType::View(Box::new(element)))
+                HirType::Managed(ManagedType::View(element))
             }
             _ => HirType::Managed(ManagedType::Object(ty)),
         },
@@ -1174,14 +1174,14 @@ fn representation_of(
         // otherwise have no representation at all.
         TypeKind::Structured => {
             let name = provided(snapshot, ty)?;
-            if let Some(element) = crate::hir::builtin::typed_array_element(name) {
+            if let Some(element) = crate::hir::builtin::typed_array_kind(name) {
                 // A view rather than an array. The specification says so --
                 // `new Uint8Array(8)` allocates a buffer and returns a window
                 // onto it -- and until now this compiler said otherwise, which
                 // is the precision loss §16 records: `number[]` and
                 // `Float64Array` were one representation, so nothing could
                 // tell them apart at runtime.
-                HirType::Managed(ManagedType::View(Box::new(element)))
+                HirType::Managed(ManagedType::View(element))
             } else if crate::hir::builtin::is_error(name) {
                 HirType::Managed(ManagedType::Object(ty))
             } else {

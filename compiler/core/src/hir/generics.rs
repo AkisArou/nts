@@ -1827,7 +1827,10 @@ pub(crate) fn spell(ty: &super::HirType) -> String {
         HirType::Managed(ManagedType::Region) => "region".to_owned(),
         HirType::Managed(ManagedType::Identity) => "identity".to_owned(),
         HirType::Managed(ManagedType::Buffer) => "buffer".to_owned(),
-        HirType::Managed(ManagedType::View(element)) => format!("view{}", spell(element)),
+        HirType::Managed(ManagedType::View(kind)) => match kind {
+            super::builtin::ElementKind::Uint8Clamped => "viewu8clamped".to_owned(),
+            _ => format!("view{}", spell(kind.value_type())),
+        },
         HirType::Managed(ManagedType::DataView) => "dataview".to_owned(),
         HirType::Managed(ManagedType::AnyView) => "anyview".to_owned(),
         HirType::Managed(ManagedType::Array(element)) => format!("[{}]", spell(element)),

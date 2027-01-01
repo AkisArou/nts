@@ -464,7 +464,8 @@ impl FuncBuilder<'_> {
             return Ok(read);
         }
         let ty = match self.values[array.0 as usize].ty.clone() {
-            HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) => *element,
+            HirType::Managed(ManagedType::Array(element)) => *element,
+            HirType::Managed(ManagedType::View(kind)) => kind.value_type().clone(),
             HirType::Managed(ManagedType::Template) => HirType::Managed(ManagedType::String),
             _ => return Err(self.not_an_array(id)),
         };

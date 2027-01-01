@@ -407,7 +407,7 @@ pub enum ManagedType {
     /// An `ArrayGet` or `ArraySet` whose receiver is one of these is the same
     /// *operation* over different storage, which is what lets the bounds
     /// checks, their elimination and the verifier go on working unchanged.
-    View(Box<HirType>),
+    View(builtin::ElementKind),
     /// An `ArrayBufferView` -- a view whose element type the declaration does
     /// not say.
     ///
@@ -468,6 +468,16 @@ pub enum ManagedType {
 }
 
 impl HirType {
+    /// The value representation read from an indexed array or typed-array slot.
+    #[must_use]
+    pub fn indexed_element(&self) -> Option<&Self> {
+        match self {
+            Self::Managed(ManagedType::Array(element)) => Some(element),
+            Self::Managed(ManagedType::View(kind)) => Some(kind.value_type()),
+            _ => None,
+        }
+    }
+
     /// The conservative representation for TypeScript's `number`.
     ///
     /// Named rather than written inline so the places that have *not* yet been
@@ -2795,7 +2805,7 @@ pub struct ViewClass {
     pub name: String,
     pub source: Option<NamedClassSource>,
     /// The view's element type, which says which of the nine it is.
-    pub element: HirType,
+    pub element: builtin::ElementKind,
     /// The view class it extends, or `None` where it extends the builtin.
     pub base: Option<TypeId>,
     /// What its species makes, where that runs code of the program's -- a
@@ -4809,11 +4819,9 @@ impl Program {
             // were the `_` arm below, so `class Node { children: Map<string,
             // Node> }` was acyclic and found only while the map was a
             // candidate on its own account.
-            HirType::Managed(
-                ManagedType::Array(element)
-                | ManagedType::View(element)
-                | ManagedType::Set(element),
-            ) => self.reaches(element, reactions, erased, into),
+            HirType::Managed(ManagedType::Array(element) | ManagedType::Set(element)) => {
+                self.reaches(element, reactions, erased, into);
+            }
             // A pending promise holds its reactions, and each its state.
             HirType::Managed(ManagedType::Promise(payload)) => {
                 self.reaches(payload, reactions, erased, into);
@@ -4854,6 +4862,7 @@ impl Program {
                 | ManagedType::RegExp
                 | ManagedType::Region
                 | ManagedType::Buffer
+                | ManagedType::View(_)
                 | ManagedType::AnyView
                 | ManagedType::DataView
                 | ManagedType::Symbol,
@@ -4965,7 +4974,6 @@ impl Program {
             }
             HirType::Managed(
                 ManagedType::Array(element)
-                | ManagedType::View(element)
                 | ManagedType::Set(element)
                 | ManagedType::Promise(element),
             ) => self.cast_objects(element, into),
@@ -4999,13 +5007,11 @@ impl Program {
             (
                 HirType::Managed(
                     ManagedType::Array(source)
-                    | ManagedType::View(source)
                     | ManagedType::Set(source)
                     | ManagedType::Promise(source),
                 ),
                 HirType::Managed(
                     ManagedType::Array(target)
-                    | ManagedType::View(target)
                     | ManagedType::Set(target)
                     | ManagedType::Promise(target),
                 ),

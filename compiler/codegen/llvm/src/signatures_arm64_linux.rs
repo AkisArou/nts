@@ -3665,6 +3665,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_to_uint8_clamped",
+        returns: "i8",
+        params: &["double"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_to_uint8_fn",
         returns: "i8",
         params: &["double"],

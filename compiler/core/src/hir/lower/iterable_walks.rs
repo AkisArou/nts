@@ -811,14 +811,10 @@ impl FuncBuilder<'_> {
                     value_read: "nts_map_key_at",
                 })
             }
-            HirType::Managed(ManagedType::Array(element) | ManagedType::View(element))
-                if forced == Some("entries") =>
-            {
-                Some(Walk::Counted {
-                    element: (**element).clone(),
-                    binds: Binds::PositionAndElement,
-                })
-            }
+            _ if forced == Some("entries") => Some(Walk::Counted {
+                element: ty.indexed_element()?.clone(),
+                binds: Binds::PositionAndElement,
+            }),
             _ => None,
         }
     }
@@ -873,10 +869,10 @@ impl FuncBuilder<'_> {
             // (`pair_walk`), and a caller that asked for one is refused below
             // rather than walked over elements quietly.
             (
-                HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)),
+                HirType::Managed(ManagedType::Array(_) | ManagedType::View(_)),
                 None | Some("values"),
             ) => Ok(Walk::Counted {
-                element: (**element).clone(),
+                element: ty.indexed_element().expect("array or view").clone(),
                 binds: Binds::Element,
             }),
             // `keys()` yields the positions, so the walk's element *is* the

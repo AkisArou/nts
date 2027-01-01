@@ -112,8 +112,9 @@ impl FuncBuilder<'_> {
         }
         let string = match self.type_of(receiver)? {
             HirType::Managed(ManagedType::String) => true,
-            HirType::Managed(ManagedType::Array(element) | ManagedType::View(element))
-                if *element != HirType::Erased =>
+            ty if ty
+                .indexed_element()
+                .is_some_and(|element| *element != HirType::Erased) =>
             {
                 false
             }
@@ -510,13 +511,10 @@ impl FuncBuilder<'_> {
             return (!self.pending_chain(*receiver))
                 .then(|| self.lower_closed_read(&access, Some(HirType::Erased)));
         }
-        let HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) =
-            self.type_of(*receiver)?
-        else {
-            return None;
-        };
+        let ty = self.type_of(*receiver)?;
+        let element = ty.indexed_element()?;
         if *element == HirType::Erased
-            || !erasable(&element)
+            || !erasable(element)
             || self.pending_chain(*receiver)
             || self.names_a_property(at)
             || !matches!(

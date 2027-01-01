@@ -270,9 +270,9 @@ pub(super) fn made_length(func: &Func, view: ValueId) -> Option<ValueId> {
 /// The element kinds whose every view owns its buffer: no other kind, no
 /// `.buffer`, no erasure and no host can reach its bytes.
 #[must_use]
-pub fn owned_view_kinds(program: &Program) -> FxHashSet<HirType> {
-    let mut seen: FxHashSet<HirType> = FxHashSet::default();
-    let mut exposed: FxHashSet<HirType> = FxHashSet::default();
+pub fn owned_view_kinds(program: &Program) -> FxHashSet<super::builtin::ElementKind> {
+    let mut seen: FxHashSet<super::builtin::ElementKind> = FxHashSet::default();
+    let mut exposed: FxHashSet<super::builtin::ElementKind> = FxHashSet::default();
     let funcs: FxHashMap<&str, &Func> = program
         .funcs
         .iter()
@@ -295,9 +295,9 @@ pub fn owned_view_kinds(program: &Program) -> FxHashSet<HirType> {
 }
 
 /// The element type of a view, or `None` for anything else.
-fn kind(ty: &HirType) -> Option<&HirType> {
+fn kind(ty: &HirType) -> Option<super::builtin::ElementKind> {
     match ty {
-        HirType::Managed(ManagedType::View(element)) => Some(element),
+        HirType::Managed(ManagedType::View(element)) => Some(*element),
         _ => None,
     }
 }
@@ -307,22 +307,22 @@ fn exposes(
     funcs: &FxHashMap<&str, &Func>,
     func: &Func,
     called_from_outside: bool,
-    seen: &mut FxHashSet<HirType>,
-    exposed: &mut FxHashSet<HirType>,
+    seen: &mut FxHashSet<super::builtin::ElementKind>,
+    exposed: &mut FxHashSet<super::builtin::ElementKind>,
 ) {
-    let kind_of = |value: ValueId| kind(&func.values[value.0 as usize].ty).cloned();
+    let kind_of = |value: ValueId| kind(&func.values[value.0 as usize].ty);
     if called_from_outside {
         for param in &func.params {
-            exposed.extend(kind(&param.ty).cloned());
+            exposed.extend(kind(&param.ty));
         }
-        exposed.extend(kind(&func.return_type).cloned());
+        exposed.extend(kind(&func.return_type));
     }
     let readers = uses_of(func);
     for op in &func.values {
-        let produced = kind(&op.ty).cloned();
-        seen.extend(produced.clone());
+        let produced = kind(&op.ty);
+        seen.extend(produced);
         // Where a view comes from: its buffer must be its own.
-        if let Some(k) = &produced
+        if let Some(k) = produced
             && let OpKind::Call {
                 callee: Callee::External(name),
                 args,
@@ -336,7 +336,7 @@ fn exposes(
                 PRIVATE_VIEWS.contains(&name.as_str())
             };
             if !private {
-                exposed.insert(k.clone());
+                exposed.insert(k);
             }
         }
     }
@@ -346,7 +346,7 @@ fn exposes(
             let user = &func.values[at.0 as usize].kind;
             for operand in operands_of(user) {
                 if let Some(k) = kind_of(operand)
-                    && !keeps(program, funcs, func, user, operand, &k)
+                    && !keeps(program, funcs, func, user, operand, k)
                 {
                     exposed.insert(k);
                 }
@@ -363,7 +363,7 @@ fn exposes(
                             func.values[param.0 as usize].ty.clone()
                         }),
                 };
-                if kind(&expected) != Some(&k) {
+                if kind(&expected) != Some(k) {
                     exposed.insert(k);
                 }
             }
@@ -382,7 +382,7 @@ fn keeps(
     func: &Func,
     user: &OpKind,
     view: ValueId,
-    k: &HirType,
+    k: super::builtin::ElementKind,
 ) -> bool {
     let typed = |ty: &HirType| kind(ty) == Some(k);
     match user {
@@ -495,7 +495,7 @@ fn private_buffer(
     func: &Func,
     readers: &FxHashMap<ValueId, Vec<Use>>,
     buffer: ValueId,
-    k: &HirType,
+    k: super::builtin::ElementKind,
 ) -> bool {
     let allocated = matches!(
         &func.values[buffer.0 as usize].kind,

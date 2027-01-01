@@ -3577,7 +3577,7 @@ fn native_array(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<NativeArray> 
             let HirType::Managed(ManagedType::View(element)) = &managed else {
                 return None;
             };
-            if **element
+            if *element.value_type()
                 != (HirType::Int {
                     bits: 8,
                     signed: false,
@@ -3594,7 +3594,7 @@ fn native_array(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<NativeArray> 
                 _ => return None,
             };
             (
-                Role::Bytes((**element).clone()),
+                Role::Bytes(element.value_type().clone()),
                 managed,
                 Type::Pointer(pointee),
             )
@@ -3668,7 +3668,7 @@ fn borrowed_elements(
         "double" => (Scalar::Double, HirType::Float { bits: 64 }),
         _ => return None,
     };
-    if **element != wants {
+    if *element.value_type() != wants {
         return None;
     }
     let pointee = if constant {
@@ -4228,14 +4228,14 @@ fn written_slot(
 /// `None` for any other type: what a received array is copied as.
 fn received_array(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<(Scalar, u32)> {
     let symbol = snapshot.types.get(ty.0 as usize)?.symbol?;
-    let element = super::builtin::typed_array_element(
+    let kind = super::builtin::typed_array_kind(
         snapshot
             .symbols
             .get(symbol.0 as usize)?
             .name
             .public_name()?,
     )?;
-    let scalar = match element {
+    let scalar = match kind.value_type() {
         HirType::Int {
             bits: 8,
             signed: true,
@@ -4264,7 +4264,7 @@ fn received_array(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<(Scalar, u3
         HirType::Float { bits: 64 } => Scalar::Double,
         _ => return None,
     };
-    Some((scalar, u32::from(super::builtin::element_kind(&element)?)))
+    Some((scalar, u32::from(kind)))
 }
 
 /// Whether `ty` is an array of Windows Runtime objects, each perhaps `null`:

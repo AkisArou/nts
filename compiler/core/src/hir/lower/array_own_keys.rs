@@ -23,12 +23,7 @@ impl FuncBuilder<'_> {
     /// The elements of an array or typed array `Object`'s statics can ask:
     /// `None` where `value` is neither.
     pub(super) fn indexed_elements(&self, value: ValueId) -> Option<HirType> {
-        match &self.values[value.0 as usize].ty {
-            HirType::Managed(ManagedType::Array(element) | ManagedType::View(element)) => {
-                Some((**element).clone())
-            }
-            _ => None,
-        }
+        self.values[value.0 as usize].ty.indexed_element().cloned()
     }
 
     /// `column` of `sequence`, an array of `ty`.

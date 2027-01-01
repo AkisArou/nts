@@ -1323,9 +1323,9 @@ impl FuncBuilder<'_> {
             let ty = self.allocated_array_type(id)?;
             return self.lower_array_construction(id, &ty);
         }
-        if let Some(element) = super::super::builtin::typed_array_element(&global.name) {
+        if let Some(element) = super::super::builtin::typed_array_kind(&global.name) {
             if self.kind_of(id) == Some(syntax::NEW_EXPRESSION) {
-                let built = HirType::Managed(ManagedType::View(Box::new(element.clone())));
+                let built = HirType::Managed(ManagedType::View(element));
                 self.refuse_a_site_holding_otherwise(id, &built)?;
             }
             return self.lower_new_typed_array(id, &global.name, element);

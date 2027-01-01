@@ -1118,8 +1118,7 @@ fn may_hold_erased(ty: &HirType) -> bool {
             ManagedType::Object(_) => true,
             ManagedType::Array(element)
             | ManagedType::Promise(element)
-            | ManagedType::Set(element)
-            | ManagedType::View(element) => may_hold_erased(element),
+            | ManagedType::Set(element) => may_hold_erased(element),
             ManagedType::Map(key, value) | ManagedType::Table(key, value) => {
                 may_hold_erased(key) || may_hold_erased(value)
             }

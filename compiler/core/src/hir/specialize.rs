@@ -312,6 +312,18 @@ pub fn specialize(
     // The range is what has to be proven, not integrality: `(int32_t)3.7` is
     // `3`, which is exactly what `ToInt32(3.7)` is.
     for index in 0..count {
+        if let OpKind::Call {
+            callee: Callee::External(name),
+            args,
+            frame: None,
+        } = &func.values[index].kind
+            && name == "nts_to_uint8_clamped"
+            && let [operand] = args.as_slice()
+            && fits_integer(analysis, *operand, 8, false)
+        {
+            func.values[index].kind = OpKind::Convert(*operand);
+            continue;
+        }
         let OpKind::Unary {
             op: op @ (UnOp::ToInt32 | UnOp::ToUint32),
             operand,
@@ -995,17 +1007,15 @@ fn memory_operands(
             index,
             value: stored,
             checked,
-        } => match &func.values[array.0 as usize].ty {
+        } => match func.values[array.0 as usize].ty.indexed_element() {
             // A view's slot has to agree with what is stored into it
             // for the same reason an array's does, and specialization
             // narrows a parameter without knowing where it will be
             // stored. Missing this put an `i32` into a `Float64Array`
             // -- which C converts silently at the assignment and LLVM
             // refuses outright, so only the second backend said so.
-            HirType::Managed(
-                super::ManagedType::Array(element) | super::ManagedType::View(element),
-            ) => {
-                let want = (**element).clone();
+            Some(element) => {
+                let want = element.clone();
                 let stored = convert(func, rewritten, count, stored, &want);
                 Some(OpKind::ArraySet {
                     array,

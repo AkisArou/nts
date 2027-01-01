@@ -365,10 +365,7 @@ impl Program {
         match ty {
             HirType::PossiblyUndefined(inner)
             | HirType::Managed(
-                ManagedType::Array(inner)
-                | ManagedType::View(inner)
-                | ManagedType::Set(inner)
-                | ManagedType::Promise(inner),
+                ManagedType::Array(inner) | ManagedType::Set(inner) | ManagedType::Promise(inner),
             ) => self.objects_by_scan(inner, into),
             HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)) => {
                 self.objects_by_scan(key, into);

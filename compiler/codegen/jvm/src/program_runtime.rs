@@ -33,6 +33,7 @@ pub const NORMALIZE: &str = "nts/rt/NtsNormalize";
 pub const NORMALIZE_COMPAT: &str = "nts/rt/NtsNormalizeCompat";
 /// Exact string assembly and the text builders that use it.
 const TEXT: &str = "nts/rt/NtsText";
+pub(crate) const CLAMPED_STORE: &str = "nts/rt/NtsClampedStore";
 pub(crate) const JSON_QUOTE: &str = "nts/rt/NtsJsonQuote";
 
 /// The classes of each group, by binary name; a nested class (`Outer$Inner`)
@@ -108,6 +109,7 @@ enum JsonRuntime {
 
 struct RuntimeFeatures {
     normalization: Normalization,
+    clamped_store: bool,
     regexp_set: bool,
     regexp_scratch: bool,
     json: JsonRuntime,
@@ -117,6 +119,7 @@ impl RuntimeFeatures {
     fn of(emitted: &Emitted) -> Self {
         let mut features = Self {
             normalization: Normalization::None,
+            clamped_store: false,
             regexp_set: false,
             regexp_scratch: false,
             json: JsonRuntime::None,
@@ -137,6 +140,7 @@ impl RuntimeFeatures {
             NORMALIZE => self.normalization = self.normalization.max(Normalization::Canonical),
             crate::regexp::SET => self.regexp_set = true,
             crate::regexp::SCRATCH => self.regexp_scratch = true,
+            CLAMPED_STORE => self.clamped_store = true,
             JSON_QUOTE => self.json = JsonRuntime::Quote,
             crate::builder::TEXT_BUILDER => self.json = self.json.max(JsonRuntime::Builder),
             _ => {}
@@ -151,6 +155,7 @@ impl RuntimeFeatures {
             Some(crate::regexp::SET) => self.regexp_set,
             Some(crate::regexp::SCRATCH) => self.regexp_scratch,
             Some(TEXT | crate::builder::TEXT_BUILDER) => self.json != JsonRuntime::None,
+            Some(CLAMPED_STORE) => self.clamped_store,
             Some(JSON_QUOTE) => self.json == JsonRuntime::Quote,
             _ => entry_group(entry) <= self.normalization,
         }

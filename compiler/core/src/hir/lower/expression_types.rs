@@ -56,7 +56,7 @@ pub(super) fn collect_view_classes(
                 .get(class.0 as usize)
                 .and_then(|ty| ty.symbol)
                 .and_then(|symbol| named_class_source(probe.snapshot, declaration, symbol.0)),
-            element: *element,
+            element,
             base,
             species: None,
         });

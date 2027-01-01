@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use camino::Utf8Path;
-use nts_core::hir::{self, HirType};
+use nts_core::hir::{self, builtin::ElementKind};
 use nts_frontend_ts::Frontend;
 
 #[test]
@@ -24,21 +24,18 @@ fn a_kind_is_owned_until_something_reaches_its_bytes() {
     .expect("valid HIR")
     .program;
     let owned = hir::views::owned_view_kinds(&program);
-    let int = |bits, signed| HirType::Int { bits, signed };
-    let f64 = HirType::Float { bits: 64 };
-    let f32 = HirType::Float { bits: 32 };
     // Allocated by its constructor, read through a `subarray` window, and
     // handed to a parameter of its own type.
-    assert!(owned.contains(&f64), "{owned:?}");
+    assert!(owned.contains(&ElementKind::Float64), "{owned:?}");
     // Over an ArrayBuffer nothing else touches.
-    assert!(owned.contains(&int(32, true)), "{owned:?}");
+    assert!(owned.contains(&ElementKind::Int32), "{owned:?}");
     // `.buffer` read.
-    assert!(!owned.contains(&int(16, false)), "{owned:?}");
+    assert!(!owned.contains(&ElementKind::Uint16), "{owned:?}");
     // Two kinds over one buffer.
-    assert!(!owned.contains(&f32), "{owned:?}");
-    assert!(!owned.contains(&int(8, false)), "{owned:?}");
+    assert!(!owned.contains(&ElementKind::Float32), "{owned:?}");
+    assert!(!owned.contains(&ElementKind::Uint8), "{owned:?}");
     // Erased.
-    assert!(!owned.contains(&int(32, false)), "{owned:?}");
+    assert!(!owned.contains(&ElementKind::Uint32), "{owned:?}");
     // Passed where an ArrayBufferView is wanted.
-    assert!(!owned.contains(&int(8, true)), "{owned:?}");
+    assert!(!owned.contains(&ElementKind::Int8), "{owned:?}");
 }

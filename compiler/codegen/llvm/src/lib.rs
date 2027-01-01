@@ -960,13 +960,9 @@ fn array_element(func: &Func, array: ValueId) -> Result<&HirType, Diagnostic> {
         HirType::Managed(nts_core::hir::ManagedType::Template) => {
             Ok(&HirType::Managed(nts_core::hir::ManagedType::String))
         }
-        HirType::Managed(
-            nts_core::hir::ManagedType::Array(element) | nts_core::hir::ManagedType::View(element),
-        ) => Ok(element),
-        _ => Err(refuse(
-            func,
-            "an element access on something that is not an array",
-        )),
+        ty => ty
+            .indexed_element()
+            .ok_or_else(|| refuse(func, "an element access on something that is not an array")),
     }
 }
 

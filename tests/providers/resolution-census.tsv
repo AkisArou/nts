@@ -36,6 +36,7 @@ android	android	jvm	es:URIError	@nts/compiler	compiler	preference 0	-	experiment
 android	android	jvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+android	android	jvm	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -90,6 +91,7 @@ chromium	linux	c	es:URIError	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Uint16Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Uint32Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Uint8Array	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	c	es:Uint8ClampedArray	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:decodeURI	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:decodeURIComponent	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:encodeURI	@nts/compiler	compiler	preference 1	-	experimental
@@ -143,6 +145,7 @@ chromium	linux	llvm	es:URIError	@nts/compiler	compiler	preference 1	-	experiment
 chromium	linux	llvm	es:Uint16Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Uint32Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Uint8Array	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	llvm	es:Uint8ClampedArray	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:decodeURI	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:decodeURIComponent	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:encodeURI	@nts/compiler	compiler	preference 1	-	experimental
@@ -197,6 +200,7 @@ gtk	linux	c	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	c	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -250,6 +254,7 @@ gtk	linux	llvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	llvm	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -303,6 +308,7 @@ jvm	jvm	jvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+jvm	jvm	jvm	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -357,6 +363,7 @@ macos	macos	c	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	c	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -410,6 +417,7 @@ macos	macos	llvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	llvm	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -463,6 +471,7 @@ native	linux	c	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	c	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -516,6 +525,7 @@ native	linux	llvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	llvm	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -569,6 +579,7 @@ node-addon	linux	c	es:URIError	@nts/compiler	compiler	preference 0	-	experimenta
 node-addon	linux	c	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	c	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -622,6 +633,7 @@ node-addon	linux	llvm	es:URIError	@nts/compiler	compiler	preference 0	-	experime
 node-addon	linux	llvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	llvm	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -679,6 +691,7 @@ windows	windows	c	es:URIError	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	c	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental
@@ -732,6 +745,7 @@ windows	windows	llvm	es:URIError	@nts/compiler	compiler	preference 0	-	experimen
 windows	windows	llvm	es:Uint16Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Uint32Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Uint8Array	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	llvm	es:Uint8ClampedArray	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:decodeURI	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:decodeURIComponent	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:encodeURI	@nts/compiler	compiler	preference 0	-	experimental

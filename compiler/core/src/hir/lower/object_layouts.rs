@@ -718,10 +718,7 @@ pub(super) fn objects_in(ty: &HirType, into: &mut Vec<TypeId>) {
     };
     match managed {
         ManagedType::Object(id) => into.push(*id),
-        ManagedType::Array(inner)
-        | ManagedType::Promise(inner)
-        | ManagedType::Set(inner)
-        | ManagedType::View(inner) => {
+        ManagedType::Array(inner) | ManagedType::Promise(inner) | ManagedType::Set(inner) => {
             objects_in(inner, into);
         }
         ManagedType::Map(key, value) | ManagedType::Table(key, value) => {
@@ -736,6 +733,7 @@ pub(super) fn objects_in(ty: &HirType, into: &mut Vec<TypeId>) {
         | ManagedType::RegExp
         | ManagedType::Region
         | ManagedType::Buffer
+        | ManagedType::View(_)
         | ManagedType::AnyView
         | ManagedType::DataView
         | ManagedType::Symbol => {}

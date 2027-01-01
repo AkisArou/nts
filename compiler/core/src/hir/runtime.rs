@@ -3526,6 +3526,15 @@ static SIGNATURES: &[Declared] = &[
         }),
         Raising::NoRaise,
     ),
+    (
+        "nts_to_uint8_clamped",
+        Some(&[Some(HirType::NUMBER)]),
+        Some(HirType::Int {
+            bits: 8,
+            signed: false,
+        }),
+        Raising::NoRaise,
+    ),
     ("nts_to_uint8_fn", None, None, Raising::NoRaise),
     ("nts_uncaught", None, None, Raising::Transfers),
     (
@@ -4870,6 +4879,7 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
         | "nts_to_int32_fn"
         | "nts_to_uint8"
         | "nts_to_uint8_fn"
+        | "nts_to_uint8_clamped"
         | "nts_to_uint16"
         | "nts_to_uint16_fn"
         | "nts_to_uint32"
