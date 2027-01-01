@@ -1,9 +1,9 @@
 //! Call a closure at its selected entry and implement Function.call/apply argument and receiver semantics.
 
 use super::{
-    Callee, ClosureEntry, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, TypeId,
-    UniformArguments, UniformSite, ValueId, closure_names, receiving_call_name, signature_key,
-    syntax,
+    Absent, Callee, ClosureEntry, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
+    TypeId, UniformArguments, UniformSite, ValueId, closure_names, receiving_call_name,
+    signature_key, syntax,
 };
 
 impl FuncBuilder<'_> {
@@ -968,10 +968,18 @@ impl FuncBuilder<'_> {
                 let source_node = source.map_or(id, |(node, _)| node);
                 let erased = self.coerce_from(value, &HirType::Erased, id, source_node)?;
                 if crate::hir::tags::payload_is_a_reference(&self.values[value.0 as usize].ty)
-                    && let Some((_, Some(ty))) = source
+                    && let Some((node, Some(ty))) = source
                 {
                     let stated = self.parts_of(ty).absent();
-                    if let OpKind::Erase { absent, .. } = &mut self.values[erased.0 as usize].kind {
+                    // A plain argument can have an absence its checker type
+                    // leaves out. A spread position has its own source type.
+                    let keeps_missing = self.read_type(node) == Some(ty)
+                        && stated == Absent::Impossible
+                        && self.may_be_a_missing_record_entry(node);
+                    if !keeps_missing
+                        && let OpKind::Erase { absent, .. } =
+                            &mut self.values[erased.0 as usize].kind
+                    {
                         *absent = stated;
                     }
                 }

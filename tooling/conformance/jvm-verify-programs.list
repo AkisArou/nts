@@ -104,3 +104,4 @@
 ../../tests/programs/a-field-read-by-an-open-string-key-control/tsconfig.json
 ../../tests/programs/an-extracted-string-method-reaches-its-handler/tsconfig.json
 ../../tests/programs/an-extracted-string-method-reaches-its-handler-control/tsconfig.json
+../../tests/programs/a-missing-record-entry-passed-to-a-callback/tsconfig.json

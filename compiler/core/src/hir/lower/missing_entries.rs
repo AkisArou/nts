@@ -15,6 +15,9 @@
 //! call passes `rec[k]`, or what a function returning `rec[k]` answers. They
 //! are read off the program's syntax once ([`sources`]). Whether a read is of a
 //! record is asked of its base's type, which a generic copy decides.
+//! A call through a function value gives its arguments to every body that can
+//! supply that value. Each body can then interpret a missing reference as
+//! undefined, including when it erases the reference again.
 //!
 //! A field the program can read before it writes it is the same null pointer
 //! ([`unset_fields`](super::unset_fields)), and its reads are claims like an
@@ -32,13 +35,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use nts_semantic_schema::{NodeData, SemanticSnapshot, SymbolId, TypeKind, walk};
 
-use super::{FuncBuilder, HirType, NodeId, property_keys, syntax};
+use super::{FuncBuilder, HirType, LoweringSnapshot, NodeId, property_keys, syntax};
 
-/// What can hold an entry: a name, or the answer of a function's declaration.
+/// A name, a function's result, or the result of a call through a value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Holder {
     Name(SymbolId),
     Answer(NodeId),
+    Call(NodeId),
 }
 
 /// Per holder, the reads of a member its value can come from.
@@ -48,10 +52,11 @@ pub(super) type Sources = FxHashMap<Holder, Vec<NodeId>>;
 enum Leaf {
     Read(NodeId),
     Held(Holder),
+    Value(NodeId),
 }
 
 /// The reads and holders whose value the expression at `node` may answer.
-fn leaves(snapshot: &SemanticSnapshot, node: NodeId) -> Vec<Leaf> {
+fn leaves(snapshot: &SemanticSnapshot, node: NodeId, present_alternatives: bool) -> Vec<Leaf> {
     let mut found = Vec::new();
     let mut pending = vec![node];
     let child = |at, name| walk::child(snapshot, at, name);
@@ -78,13 +83,19 @@ fn leaves(snapshot: &SemanticSnapshot, node: NodeId) -> Vec<Leaf> {
                         pending.extend(child(at, "right"));
                     }
                     Some(
-                        syntax::COMMA_TOKEN
-                        | syntax::EQUALS_TOKEN
-                        | syntax::BAR_BAR_TOKEN
+                        syntax::BAR_BAR_TOKEN
                         | syntax::BAR_BAR_EQUALS_TOKEN
                         | syntax::QUESTION_QUESTION_TOKEN
                         | syntax::QUESTION_QUESTION_EQUALS_TOKEN,
-                    ) => pending.extend(child(at, "right")),
+                    ) => {
+                        if present_alternatives {
+                            pending.extend(child(at, "left"));
+                        }
+                        pending.extend(child(at, "right"));
+                    }
+                    Some(syntax::COMMA_TOKEN | syntax::EQUALS_TOKEN) => {
+                        pending.extend(child(at, "right"));
+                    }
                     _ => {}
                 }
             }
@@ -96,13 +107,28 @@ fn leaves(snapshot: &SemanticSnapshot, node: NodeId) -> Vec<Leaf> {
                 found.push(Leaf::Read(at));
             }
             Some(syntax::CALL_EXPRESSION) => {
-                found.extend(callee(snapshot, at).map(|callee| Leaf::Held(Holder::Answer(callee))));
+                if let Some(declaration) = declaration_at(snapshot, at)
+                    .filter(|&declaration| is_a_function(walk::kind_of(snapshot, declaration)))
+                {
+                    if answers_synchronously(snapshot, declaration) {
+                        found.push(Leaf::Held(Holder::Answer(declaration)));
+                    }
+                } else {
+                    found.push(Leaf::Held(Holder::Call(at)));
+                }
             }
             Some(syntax::IDENTIFIER) => {
                 if let Some(symbol) = snapshot.nodes[at.0 as usize].symbol {
                     let symbol = walk::denoted(snapshot, symbol);
                     found.push(Leaf::Held(Holder::Name(symbol)));
                 }
+            }
+            Some(write)
+                if present_alternatives
+                    && (is_a_function(Some(write))
+                        || write == syntax::ARRAY_LITERAL_EXPRESSION) =>
+            {
+                found.push(Leaf::Value(at));
             }
             _ => {}
         }
@@ -177,9 +203,11 @@ fn reads_a_record(snapshot: &SemanticSnapshot, node: NodeId) -> bool {
     false
 }
 
-/// The one declaration a call enters, where its body answers the call.
-fn callee(snapshot: &SemanticSnapshot, call: NodeId) -> Option<NodeId> {
-    let declaration = snapshot.call_targets.get(&call)?.callee?;
+fn declaration_at(snapshot: &SemanticSnapshot, call: NodeId) -> Option<NodeId> {
+    snapshot.call_targets.get(&call)?.callee
+}
+
+fn answers_synchronously(snapshot: &SemanticSnapshot, declaration: NodeId) -> bool {
     let modifiers = walk::child(snapshot, declaration, "modifiers");
     let awaited = modifiers.is_some_and(|list| {
         walk::children(snapshot, list)
@@ -187,7 +215,7 @@ fn callee(snapshot: &SemanticSnapshot, call: NodeId) -> Option<NodeId> {
             .any(|at| walk::kind_of(snapshot, at) == Some(syntax::ASYNC_KEYWORD))
     });
     let generator = walk::child(snapshot, declaration, "asteriskToken").is_some();
-    (!awaited && !generator).then_some(declaration)
+    !awaited && !generator
 }
 
 fn is_a_function(kind: Option<u16>) -> bool {
@@ -205,17 +233,45 @@ fn is_a_function(kind: Option<u16>) -> bool {
     )
 }
 
-/// The holder and the value of each store the node at `node` makes: a
-/// declaration, a name a pattern gives a member, an assignment of a plain name, a `return`, or a call's
-/// arguments.
+fn named(snapshot: &SemanticSnapshot, at: NodeId) -> Option<Holder> {
+    snapshot.nodes[at.0 as usize]
+        .symbol
+        .map(|symbol| Holder::Name(walk::denoted(snapshot, symbol)))
+}
+
+fn plain_name(snapshot: &SemanticSnapshot, at: NodeId) -> Option<Holder> {
+    (walk::kind_of(snapshot, at) == Some(syntax::IDENTIFIER))
+        .then(|| named(snapshot, at))
+        .flatten()
+}
+
+fn list(snapshot: &SemanticSnapshot, at: NodeId, name: &str) -> Vec<NodeId> {
+    walk::child(snapshot, at, name).map_or_else(Vec::new, |list| walk::children(snapshot, list))
+}
+
+fn parameter_name(snapshot: &SemanticSnapshot, parameter: NodeId) -> Option<Holder> {
+    walk::child(snapshot, parameter, "name").and_then(|at| plain_name(snapshot, at))
+}
+
+fn arguments_to(
+    snapshot: &SemanticSnapshot,
+    parameters: impl Iterator<Item = NodeId>,
+    arguments: &[NodeId],
+) -> Vec<(Holder, NodeId)> {
+    parameters
+        .zip(arguments.iter().copied())
+        .take_while(|&(parameter, argument)| {
+            walk::kind_of(snapshot, argument) != Some(syntax::SPREAD_ELEMENT)
+                && walk::child(snapshot, parameter, "dotDotDotToken").is_none()
+        })
+        .filter_map(|(parameter, argument)| Some((parameter_name(snapshot, parameter)?, argument)))
+        .collect()
+}
+
+/// The names, parameters and function results written by this node.
 fn stores(snapshot: &SemanticSnapshot, node: NodeId) -> Vec<(Holder, NodeId)> {
     let child = |at, name| walk::child(snapshot, at, name);
-    let named = |at: NodeId| {
-        (walk::kind_of(snapshot, at) == Some(syntax::IDENTIFIER))
-            .then(|| snapshot.nodes[at.0 as usize].symbol)
-            .flatten()
-            .map(|symbol| Holder::Name(walk::denoted(snapshot, symbol)))
-    };
+    let named = |at| plain_name(snapshot, at);
     let one = |holder: Option<Holder>, value: Option<NodeId>| -> Vec<(Holder, NodeId)> {
         holder.zip(value).into_iter().collect()
     };
@@ -258,37 +314,251 @@ fn stores(snapshot: &SemanticSnapshot, node: NodeId) -> Vec<(Holder, NodeId)> {
                 .filter(|&body| walk::kind_of(snapshot, body) != Some(syntax::BLOCK));
             one(Some(Holder::Answer(node)), body)
         }
-        Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION) => {
-            let Some(declaration) = snapshot
-                .call_targets
-                .get(&node)
-                .and_then(|target| target.callee)
-            else {
-                return Vec::new();
-            };
-            let list = |at, name| {
-                child(at, name).map_or_else(Vec::new, |list| walk::children(snapshot, list))
-            };
-            let kind = |at| walk::kind_of(snapshot, at);
-            list(declaration, "parameters")
-                .into_iter()
-                .zip(list(node, "arguments"))
-                .take_while(|&(parameter, argument)| {
-                    kind(argument) != Some(syntax::SPREAD_ELEMENT)
-                        && child(parameter, "dotDotDotToken").is_none()
-                })
-                .filter_map(|(parameter, argument)| {
-                    Some((child(parameter, "name").and_then(named)?, argument))
-                })
-                .collect()
-        }
+        Some(syntax::CALL_EXPRESSION | syntax::NEW_EXPRESSION) => declaration_at(snapshot, node)
+            .map_or_else(Vec::new, |declaration| {
+                let parameters = list(snapshot, declaration, "parameters").into_iter();
+                arguments_to(snapshot, parameters, &list(snapshot, node, "arguments"))
+            }),
         _ => Vec::new(),
     }
 }
 
+#[derive(Default)]
+struct Inputs {
+    values: FxHashMap<Holder, Vec<NodeId>>,
+    callback_values: FxHashMap<Holder, Vec<NodeId>>,
+    // Field and default stores identify suppliers of function values.
+    suppliers: FxHashMap<Holder, Vec<NodeId>>,
+    answers: FxHashMap<Holder, Vec<Holder>>,
+}
+
+fn member_name(snapshot: &SemanticSnapshot, read: NodeId) -> Option<Holder> {
+    walk::child(snapshot, read, "name")
+        .or_else(|| walk::child(snapshot, read, "argumentExpression"))
+        .and_then(|at| named(snapshot, at))
+        .or_else(|| named(snapshot, read))
+}
+
+fn supplier(snapshot: &SemanticSnapshot, node: NodeId) -> Option<(Holder, NodeId)> {
+    let child = |name| walk::child(snapshot, node, name);
+    match walk::kind_of(snapshot, node)? {
+        syntax::PARAMETER | syntax::PROPERTY_DECLARATION | syntax::PROPERTY_ASSIGNMENT => {
+            Some((named(snapshot, child("name")?)?, child("initializer")?))
+        }
+        syntax::SHORTHAND_PROPERTY_ASSIGNMENT => Some((named(snapshot, node)?, child("name")?)),
+        syntax::BINARY_EXPRESSION
+            if walk::kind_of(snapshot, child("operatorToken")?) == Some(syntax::EQUALS_TOKEN) =>
+        {
+            let left = child("left")?;
+            matches!(
+                walk::kind_of(snapshot, left),
+                Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
+            )
+            .then(|| Some((member_name(snapshot, left)?, child("right")?)))
+            .flatten()
+        }
+        _ => None,
+    }
+}
+
+impl Inputs {
+    fn origins(&self, snapshot: &LoweringSnapshot<'_>, value: NodeId) -> Vec<NodeId> {
+        let mut values = vec![value];
+        let mut seen_values = FxHashSet::default();
+        let mut seen_holders = FxHashSet::default();
+        let mut found = Vec::new();
+        while let Some(value) = values.pop() {
+            if !seen_values.insert(value) {
+                continue;
+            }
+            let mut holders = Vec::new();
+            for leaf in leaves(snapshot, value, true) {
+                match leaf {
+                    Leaf::Held(holder) => holders.push(holder),
+                    Leaf::Read(read) => holders.extend(member_name(snapshot, read)),
+                    Leaf::Value(at) => found.push(at),
+                }
+            }
+            while let Some(holder) = holders.pop() {
+                if !seen_holders.insert(holder) {
+                    continue;
+                }
+                values.extend(self.values.get(&holder).into_iter().flatten());
+                values.extend(self.callback_values.get(&holder).into_iter().flatten());
+                values.extend(self.suppliers.get(&holder).into_iter().flatten());
+                holders.extend(self.answers.get(&holder).into_iter().flatten());
+                if let Holder::Name(symbol) = holder {
+                    found.extend(
+                        snapshot.symbols[symbol.0 as usize]
+                            .declarations
+                            .iter()
+                            .filter(|&&at| is_a_function(walk::kind_of(snapshot, at))),
+                    );
+                }
+            }
+        }
+        found
+    }
+
+    fn callback_edges(&mut self, snapshot: &LoweringSnapshot<'_>, calls: &[NodeId]) {
+        // A newly connected parameter or result can supply another call.
+        let mut connected = FxHashSet::default();
+        loop {
+            let before = connected.len();
+            for &call in calls {
+                let Some(value) = walk::child(snapshot, call, "expression") else {
+                    continue;
+                };
+                for body in self.origins(snapshot, value) {
+                    let body = snapshot.implementation_of(body);
+                    if !matches!(
+                        walk::kind_of(snapshot, body),
+                        Some(
+                            syntax::FUNCTION_DECLARATION
+                                | syntax::FUNCTION_EXPRESSION
+                                | syntax::ARROW_FUNCTION
+                                | syntax::METHOD_DECLARATION
+                        )
+                    ) || walk::child(snapshot, body, "body").is_none()
+                        || !connected.insert((call, body))
+                    {
+                        continue;
+                    }
+                    let parameters =
+                        list(snapshot, body, "parameters")
+                            .into_iter()
+                            .filter(|&parameter| {
+                                walk::child(snapshot, parameter, "name")
+                                    .and_then(|name| walk::text_of(snapshot, name))
+                                    != Some("this")
+                            });
+                    for (to, value) in
+                        arguments_to(snapshot, parameters, &list(snapshot, call, "arguments"))
+                    {
+                        self.callback_values.entry(to).or_default().push(value);
+                    }
+                    if answers_synchronously(snapshot, body) {
+                        self.answers
+                            .entry(Holder::Call(call))
+                            .or_default()
+                            .push(Holder::Answer(body));
+                    }
+                }
+            }
+            if connected.len() == before {
+                break;
+            }
+        }
+    }
+
+    fn iteration_edges(&mut self, snapshot: &LoweringSnapshot<'_>, call: NodeId) {
+        let Some((receiver, element_at)) = array_iteration(snapshot, call) else {
+            return;
+        };
+        let arguments = list(snapshot, call, "arguments");
+        let Some(callback) = arguments
+            .first()
+            .and_then(|&node| walk::through_value_wrappers(snapshot, node))
+        else {
+            return;
+        };
+        let parameters = list(snapshot, callback, "parameters");
+        if parameters.is_empty() {
+            return;
+        }
+        let elements: Vec<_> = self
+            .origins(snapshot, receiver)
+            .into_iter()
+            .filter(|&at| walk::kind_of(snapshot, at) == Some(syntax::ARRAY_LITERAL_EXPRESSION))
+            .flat_map(|at| list(snapshot, at, "elements"))
+            .collect();
+        if let Some(element) = parameters
+            .get(element_at)
+            .and_then(|&parameter| parameter_name(snapshot, parameter))
+        {
+            self.callback_values
+                .entry(element)
+                .or_default()
+                .extend(&elements);
+        }
+        if element_at == 1
+            && let Some(accumulator) = parameter_name(snapshot, parameters[0])
+        {
+            let incoming = self.callback_values.entry(accumulator).or_default();
+            if let Some(&seed) = arguments.get(1) {
+                incoming.push(seed);
+            } else {
+                incoming.extend(elements);
+            }
+            self.answers
+                .entry(accumulator)
+                .or_default()
+                .push(Holder::Answer(callback));
+        }
+    }
+}
+
+fn array_iteration(snapshot: &SemanticSnapshot, call: NodeId) -> Option<(NodeId, usize)> {
+    let access = walk::child(snapshot, call, "expression")?;
+    if walk::kind_of(snapshot, access) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
+        return None;
+    }
+    let receiver = walk::child(snapshot, access, "expression")?;
+    let ty = snapshot.node_types.get(&receiver)?;
+    if !matches!(
+        snapshot.types.get(ty.0 as usize)?.kind,
+        TypeKind::Array(_) | TypeKind::Tuple(_)
+    ) {
+        return None;
+    }
+    let member = walk::child(snapshot, access, "name")?;
+    let name = walk::text_of(snapshot, member)?;
+    let walk = super::iteration_callbacks::iteration_method(name)?;
+    Some((receiver, walk.element_parameter()))
+}
+
+fn inputs(snapshot: &LoweringSnapshot<'_>, claims: impl Fn(NodeId) -> bool) -> Inputs {
+    let mut inputs = Inputs::default();
+    let mut calls = Vec::new();
+    let mut has_claims = false;
+    for at in (0..=u32::MAX)
+        .zip(&snapshot.nodes)
+        .map(|(at, _)| NodeId(at))
+    {
+        let kind = walk::kind_of(snapshot, at);
+        has_claims |= matches!(
+            kind,
+            Some(
+                syntax::PROPERTY_ACCESS_EXPRESSION
+                    | syntax::ELEMENT_ACCESS_EXPRESSION
+                    | syntax::BINDING_ELEMENT
+            )
+        ) && claims(at);
+        for (holder, value) in stores(snapshot, at) {
+            inputs.values.entry(holder).or_default().push(value);
+        }
+        if let Some((holder, value)) = supplier(snapshot, at) {
+            inputs.suppliers.entry(holder).or_default().push(value);
+        }
+        if kind == Some(syntax::CALL_EXPRESSION)
+            && declaration_at(snapshot, at)
+                .is_none_or(|declaration| !is_a_function(walk::kind_of(snapshot, declaration)))
+        {
+            calls.push(at);
+        }
+    }
+    if has_claims {
+        for &call in &calls {
+            inputs.iteration_edges(snapshot, call);
+        }
+        inputs.callback_edges(snapshot, &calls);
+    }
+    inputs
+}
+
 /// Read every holder's sources, through the holders it is given: the reads of
 /// a member no declaration names, and those of a member called one of `unset`.
-fn sources(snapshot: &SemanticSnapshot, unset: &FxHashSet<&str>) -> Sources {
+fn sources(snapshot: &LoweringSnapshot<'_>, unset: &FxHashSet<&str>) -> Sources {
     let claims = |read| {
         reads_an_undeclared_member(snapshot, read)
             || !unset.is_empty()
@@ -299,21 +569,38 @@ fn sources(snapshot: &SemanticSnapshot, unset: &FxHashSet<&str>) -> Sources {
                     .is_some_and(|name| unset.contains(name))
     };
     let mut reads: FxHashMap<Holder, FxHashSet<NodeId>> = FxHashMap::default();
-    let mut copies: FxHashMap<Holder, Vec<Holder>> = FxHashMap::default();
-    for at in (0..=u32::MAX)
-        .zip(&snapshot.nodes)
-        .map(|(at, _)| NodeId(at))
-    {
-        for (holder, value) in stores(snapshot, at) {
-            for leaf in leaves(snapshot, value) {
-                match leaf {
-                    Leaf::Read(read) if !claims(read) => {}
-                    Leaf::Read(read) => {
-                        reads.entry(holder).or_default().insert(read);
+    let mut copies: FxHashMap<Holder, Vec<(Holder, bool)>> = FxHashMap::default();
+    let inputs = inputs(snapshot, claims);
+    let has_callback_inputs = !inputs.callback_values.is_empty() || !inputs.answers.is_empty();
+    let mut record_reads = FxHashSet::default();
+    for (record_only, stores) in [(false, inputs.values), (true, inputs.callback_values)] {
+        for (holder, values) in stores {
+            for value in values {
+                for leaf in leaves(snapshot, value, false) {
+                    match leaf {
+                        Leaf::Read(read) if claims(read) => {
+                            let record = has_callback_inputs
+                                && reads_an_undeclared_member(snapshot, read)
+                                && reads_a_record(snapshot, read);
+                            if record {
+                                record_reads.insert(read);
+                            }
+                            if record || !record_only {
+                                reads.entry(holder).or_default().insert(read);
+                            }
+                        }
+                        Leaf::Held(from) => {
+                            copies.entry(from).or_default().push((holder, record_only));
+                        }
+                        Leaf::Read(_) | Leaf::Value(_) => {}
                     }
-                    Leaf::Held(from) => copies.entry(from).or_default().push(holder),
                 }
             }
+        }
+    }
+    for (holder, from) in inputs.answers {
+        for origin in from {
+            copies.entry(origin).or_default().push((holder, true));
         }
     }
     let mut pending: Vec<Holder> = reads.keys().copied().collect();
@@ -322,10 +609,14 @@ fn sources(snapshot: &SemanticSnapshot, unset: &FxHashSet<&str>) -> Sources {
             continue;
         };
         let given = reads[&from].clone();
-        for &holder in holders {
+        for &(holder, record_only) in holders {
             let held = reads.entry(holder).or_default();
             let before = held.len();
-            held.extend(&given);
+            held.extend(
+                given
+                    .iter()
+                    .filter(|&&read| !record_only || record_reads.contains(&read)),
+            );
             if held.len() > before {
                 pending.push(holder);
             }
@@ -355,7 +646,7 @@ pub(super) fn denies_a_missing_entry(snapshot: &SemanticSnapshot, condition: Nod
     }
     let mut seen = FxHashSet::default();
     while let Some(at) = negated.pop() {
-        for leaf in leaves(snapshot, at) {
+        for leaf in leaves(snapshot, at, false) {
             match leaf {
                 Leaf::Read(read)
                     if reads_an_undeclared_member(snapshot, read)
@@ -367,7 +658,7 @@ pub(super) fn denies_a_missing_entry(snapshot: &SemanticSnapshot, condition: Nod
                 Leaf::Held(holder) if seen.insert(holder) => {
                     negated.extend(given(snapshot, holder));
                 }
-                Leaf::Read(_) | Leaf::Held(_) => {}
+                Leaf::Read(_) | Leaf::Held(_) | Leaf::Value(_) => {}
             }
         }
     }
@@ -402,6 +693,7 @@ fn given(snapshot: &SemanticSnapshot, holder: Holder) -> Vec<NodeId> {
             }
             found
         }
+        Holder::Call(_) => Vec::new(),
     }
 }
 
@@ -426,23 +718,27 @@ impl FuncBuilder<'_> {
     /// `undefined`, an entry of a string record -- `rec[k]`, or `rec.k` where
     /// the type declares no `k` -- or a field that can be unset.
     pub(super) fn reads_a_claimed_entry(&self, node: NodeId) -> bool {
+        (self.reads_an_entry(node) || self.reads_an_unset_member(node))
+            && self.claims_a_present_reference(node)
+    }
+
+    fn claims_a_present_reference(&self, node: NodeId) -> bool {
         let Some(&ty) = self.snapshot.node_types.get(&node) else {
             return false;
         };
-        (self.reads_an_entry(node) || self.reads_an_unset_member(node))
-            && match self.type_of(node) {
-                Some(HirType::Managed(_)) => true,
-                // A union of references. What admits anything admits absence.
-                Some(HirType::Erased) => matches!(
-                    self.snapshot
-                        .types
-                        .get(ty.0 as usize)
-                        .map(|record| &record.kind),
-                    Some(TypeKind::Union(_))
-                ),
-                _ => false,
-            }
-            && !self.parts_of(ty).undefined
+        let reference = match self.type_of(node) {
+            Some(HirType::Managed(_)) => true,
+            // A union of references. What admits anything admits absence.
+            Some(HirType::Erased) => matches!(
+                self.snapshot
+                    .types
+                    .get(ty.0 as usize)
+                    .map(|record| &record.kind),
+                Some(TypeKind::Union(_))
+            ),
+            _ => false,
+        };
+        reference && !self.parts_of(ty).undefined
     }
 
     fn reads_an_entry(&self, node: NodeId) -> bool {
@@ -455,17 +751,27 @@ impl FuncBuilder<'_> {
     /// Whether the value of `node`, whose type admits no absence, can be the
     /// `undefined` a missing key reads as.
     pub(super) fn may_be_a_missing_entry(&self, node: NodeId) -> bool {
-        leaves(self.snapshot, node)
+        self.has_entry_source(node, |read| self.reads_a_claimed_entry(read))
+    }
+
+    /// Whether this value can carry the absence of an unwritten record key.
+    pub(super) fn may_be_a_missing_record_entry(&self, node: NodeId) -> bool {
+        self.has_entry_source(node, |read| {
+            self.reads_an_entry(read) && self.claims_a_present_reference(read)
+        })
+    }
+
+    fn has_entry_source(&self, node: NodeId, claims: impl Fn(NodeId) -> bool) -> bool {
+        leaves(self.snapshot, node, false)
             .into_iter()
             .any(|leaf| match leaf {
-                Leaf::Read(read) => self.reads_a_claimed_entry(read),
+                Leaf::Read(read) => claims(read),
                 Leaf::Held(holder) => self
                     .snapshot
                     .missing_entries(|| sources(self.snapshot, &self.unset_names()))
                     .get(&holder)
-                    .is_some_and(|reads| {
-                        reads.iter().any(|&read| self.reads_a_claimed_entry(read))
-                    }),
+                    .is_some_and(|reads| reads.iter().copied().any(&claims)),
+                Leaf::Value(_) => false,
             })
     }
 
