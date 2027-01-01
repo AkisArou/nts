@@ -44,6 +44,17 @@ assert.strictEqual(
 
 assert.strictEqual(inspect(new Set([2, 1])), 'Set(2) { 2, 1 }');
 assert.strictEqual(inspect(new Map([['key', 3]])), "Map(1) { 'key' => 3 }");
+
+class Empty {}
+assert.strictEqual(inspect([[[new Empty()]]]), '[ [ [ Empty {} ] ] ]');
+assert.strictEqual(inspect([[[new Map()]]]), '[ [ [ Map(0) {} ] ] ]');
+assert.strictEqual(inspect([[[new Set([1])]]]), '[ [ [ [Set] ] ] ]');
+assert.strictEqual(inspect(new Set([1, 2, 3]), { maxArrayLength: 2 }), 'Set(3) { 1, 2, ... 1 more item }');
+class Problem extends Error {}
+const problem = new Problem('missing');
+problem.stack = 'Error: missing\n    at test (leaf.js:1:1)';
+assert.strictEqual(inspect([problem]), '[\n  Problem [Error]: missing\n      at test (leaf.js:1:1)\n]');
+
 assert.strictEqual(inspect(new Date(0)), '1970-01-01T00:00:00.000Z');
 assert.strictEqual(inspect(/native/gi), '/native/gi');
 assert.strictEqual(inspect(new Uint8Array([1, 2, 3])), 'Uint8Array(3) [ 1, 2, 3 ]');

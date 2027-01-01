@@ -511,7 +511,7 @@ function formatObject(ctx: Context, value: InspectableObject, recurseTimes: numb
     if (Object.keys(value).length === 0) return base;
   }
   if (value instanceof Error) {
-    const base = formatError(value);
+    const base = formatError(value, ctx.indentationLvl);
     // `hiddenErrorKeys` and not just `Object.keys`: an error whose only extra
     // is a non-enumerable `cause` has no enumerable keys at all, and returning
     // early here would drop the cause before anything could print it.
@@ -537,14 +537,20 @@ function formatObject(ctx: Context, value: InspectableObject, recurseTimes: numb
     return value.href;
   }
 
-  const collection = isMap(value) ? "Map" : isSet(value) ? "Set" : "";
-  if ((isMap(value) || isSet(value)) && value.size === 0 && Object.keys(value).length === 0) {
-    return `${inspectCollectionLabel(collection, 0)} {}`;
-  }
   const depthReached = ctx.depth !== null && recurseTimes > ctx.depth;
   if (depthReached) {
-    const name = Array.isArray(value) ? "Array" : collection || inspectConstructorName(value) || "Object";
-    return ctx.stylize(`[${name}]`, "special");
+    if (Array.isArray(value)) {
+      return value.length === 0 && Object.keys(value).length === 0 ? "[]" : ctx.stylize("[Array]", "special");
+    }
+    const collection = isMap(value) ? "Map" : isSet(value) ? "Set" : "";
+    if ((isMap(value) || isSet(value)) && value.size === 0 && Object.keys(value).length === 0) {
+      return `${inspectCollectionLabel(collection, 0)} {}`;
+    }
+    const name = collection || inspectConstructorName(value);
+    if (collection === "" && name !== "" && Object.keys(value).length === 0) {
+      return `${name} {}`;
+    }
+    return ctx.stylize(`[${name || "Object"}]`, "special");
   }
 
   ctx.seen.push(value);
@@ -666,7 +672,7 @@ function formatByShape(ctx: Context, value: InspectableObject, recurseTimes: num
       ctx,
       value,
       recurseTimes,
-      formatError(value),
+      formatError(value, ctx.indentationLvl),
       ["{", "}"],
       [],
       hiddenErrorKeys(value),
@@ -884,17 +890,17 @@ function formatArrayEntries(ctx: Context, value: unknown[], recurseTimes: number
 }
 
 /** An error prints as its stack, with any own properties appended. */
-function formatError(err: Error): string {
+function formatError(err: Error, indentation: number): string {
   const stack = err.stack;
+  if (typeof err.name !== "string" || typeof err.message !== "string") {
+    return typeof stack === "string" && stack.length > 0 ? stack : `[${err.name}: ${err.message}]`;
+  }
   const constructor = inspectConstructorName(err) || "Error";
   const header = inspectErrorHeader(constructor, err.name, err.message);
-  if (typeof stack !== "string" || stack.length === 0) return `[${header}]`;
   const original = inspectErrorHeader(err.name, err.name, err.message);
-  if (stack === original) return `[${header}]`;
-  if (original !== "" && stack.startsWith(`${original}\n`)) {
-    return header + stack.slice(original.length);
-  }
-  return stack;
+  if (typeof stack !== "string" || stack.length === 0 || stack === original) return `[${header}]`;
+  const rendered = original !== "" && stack.startsWith(`${original}\n`) ? header + stack.slice(original.length) : stack;
+  return indentation === 0 ? rendered : rendered.replaceAll("\n", `\n${" ".repeat(indentation)}`);
 }
 
 /**
