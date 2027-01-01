@@ -363,12 +363,7 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> Result<Vec<ValueId>, Diagnostic> {
         let values = if let [value] = values.as_slice() {
-            let bound = match head {
-                Head::InOrder(names) => names.first().copied().flatten(),
-                Head::Halves(_) => None,
-                Head::Pattern(node) | Head::Assign(node) => Some(*node),
-            };
-            let bound = bound.and_then(|name| self.type_of(name));
+            let bound = head.bound().and_then(|name| self.type_of(name));
             vec![self.await_an_element(from, *value, bound.as_ref(), origin)?]
         } else {
             self.await_nothing(origin);
@@ -433,7 +428,8 @@ impl FuncBuilder<'_> {
         let completion = stepped.zip(walk.answer());
         self.test_from_sync(&from, cond, completion, &record, &origin)?;
         self.switch_to(record.body);
-        let element = self.walk_element(&walk, sequence, at, stepped, &origin)?;
+        let turn = (sequence, at, stepped);
+        let element = self.walk_element_into(&walk, turn, Some(yields), &origin)?;
         let element = self.await_an_element(&from, element, Some(yields), &origin)?;
         self.await_nothing(&origin);
         let element = self.coerce(element, yields, id)?;

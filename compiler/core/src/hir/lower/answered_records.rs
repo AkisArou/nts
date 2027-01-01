@@ -188,7 +188,9 @@ fn settle_the_values(records: &mut [Record], declared: Option<HirType>) -> Optio
                 && (declared.is_some() || !holds_nothing)
                 && !(any && first.leaves_an_absence_out()) =>
         {
-            first.absences.pointer()?;
+            if first.leaves_an_absence_out() {
+                first.absences.pointer()?;
+            }
             first.ty.clone()
         }
         _ => {

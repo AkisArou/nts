@@ -866,6 +866,16 @@ fn nested_closures(
 /// reconciler is ~24 functions wide and one deep.
 const NESTED_CLOSURE_ROUNDS: usize = 8;
 
+/// Whether `id` is a closure by how it is written: an arrow, a `function`
+/// expression, or an object literal's method that reads no `this` of its own.
+pub(super) fn is_written_as_a_closure(probe: &FuncBuilder<'_>, id: NodeId) -> bool {
+    match probe.kind_of(id) {
+        Some(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION) => true,
+        Some(syntax::METHOD_DECLARATION) => probe.is_a_literal_method(id) && !probe.binds_this(id),
+        _ => false,
+    }
+}
+
 pub(super) fn collect_closures(
     snapshot: &LoweringSnapshot<'_>,
     readers: &initialization::PrivateReaders,
@@ -903,15 +913,8 @@ pub(super) fn collect_closures(
         // Literal methods can supply a callable field. A member that keeps
         // its table entry binds captures from the object receiving the call.
         let source = match node.kind {
-            NodeKind::Syntax(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION) => {
-                ClosureSource::Authored
-            }
+            _ if is_written_as_a_closure(&probe, id) => ClosureSource::Authored,
             NodeKind::Syntax(syntax::FUNCTION_DECLARATION) if probe.is_nested_closure(id) => {
-                ClosureSource::Authored
-            }
-            NodeKind::Syntax(syntax::METHOD_DECLARATION)
-                if probe.is_a_literal_method(id) && !probe.binds_this(id) =>
-            {
                 ClosureSource::Authored
             }
             NodeKind::Syntax(

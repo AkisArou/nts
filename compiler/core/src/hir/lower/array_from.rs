@@ -1,7 +1,7 @@
 //! Collect an iterator into an array, with the length, fill, and mapping operations Array.from needs.
 
 use super::{
-    ArrayFill, BinOp, CallbackResult, Diagnostic, FuncBuilder, HirType, Iteration, Loop,
+    Absent, ArrayFill, BinOp, CallbackResult, Diagnostic, FuncBuilder, HirType, Iteration, Loop,
     ManagedType, NodeId, OpKind, Origin, Step, Terminator, ValueId, Walk, table_fill, walks_pairs,
 };
 use crate::hir::array_helpers::ArrayOp;
@@ -75,7 +75,10 @@ impl FuncBuilder<'_> {
             ));
         }
         let (names, body) = self.callback_shape(callback, Iteration::Map, "map")?;
-        self.map_a_walk(id, sequence_value, walk, &names, body)
+        let element = super::parameters_of(self, callback)
+            .first()
+            .and_then(|parameter| self.type_of(*parameter));
+        self.map_a_walk(id, (sequence_value, walk), (&names, element.as_ref()), body)
     }
 
     /// Map one element before asking the source for its next one. A mapper
@@ -84,9 +87,8 @@ impl FuncBuilder<'_> {
     fn map_a_walk(
         &mut self,
         id: NodeId,
-        sequence: ValueId,
-        walk: Walk,
-        names: &[u32],
+        (sequence, walk): (ValueId, Walk),
+        (names, element): (&[u32], Option<&HirType>),
         body: NodeId,
     ) -> Result<ValueId, Diagnostic> {
         let element_symbol = names.first().copied().ok_or_else(|| {
@@ -123,7 +125,7 @@ impl FuncBuilder<'_> {
         let cond = self.walk_condition(&walk, at, sequence, &origin)?;
         self.test_loop(cond, &record);
         self.switch_to(record.body);
-        let value = self.walk_element(&walk, sequence, at, stepped, &origin)?;
+        let value = self.walk_element_into(&walk, (sequence, at, stepped), element, &origin)?;
         self.bindings.insert(element_symbol, value);
         let position = self.push(OpKind::Length(out), HirType::NUMBER, origin.clone());
         if let Some(symbol) = names.get(1) {
@@ -555,7 +557,8 @@ impl FuncBuilder<'_> {
                 .map_err(|_| self.unsupported(sequence, "a pair walk that read other than two"))?;
             return self.pair_of(sequence, element_ty, pair, Some(sequence));
         }
-        let element = self.walk_element(walk, sequence_value, at, stepped, origin)?;
+        let turn = (sequence_value, at, stepped);
+        let element = self.walk_element_into(walk, turn, Some(element_ty), origin)?;
         let [key, value] = self.table_payloads(sequence);
         let payload = match walk {
             Walk::Table { read, .. } if *read == "nts_map_value_at" => value,
@@ -600,6 +603,30 @@ impl FuncBuilder<'_> {
                 let mut values = self.read_element(walk, sequence, at, origin)?;
                 values.remove(0)
             }
+        })
+    }
+
+    /// [`Self::walk_element`] for a place that holds `want`. Erased storage
+    /// keeps a tag and no type, so it is told here which absence a null pointer
+    /// is: the element has no node of its own to ask, and the place's type
+    /// (`unknown`) does not say.
+    pub(super) fn walk_element_into(
+        &mut self,
+        walk: &Walk,
+        (sequence, at, stepped): (ValueId, ValueId, Option<ValueId>),
+        want: Option<&HirType>,
+        origin: &Origin,
+    ) -> Result<ValueId, Diagnostic> {
+        let element = self.walk_element(walk, sequence, at, stepped, origin)?;
+        if want != Some(&HirType::Erased) {
+            return Ok(element);
+        }
+        let have = self.values[element.0 as usize].ty.clone();
+        Ok(match self.absence_in_a_walk(walk, &have) {
+            Some(absent @ (Absent::Null | Absent::Undefined)) => {
+                self.erased(element, absent, origin)
+            }
+            _ => element,
         })
     }
 }

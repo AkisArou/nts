@@ -636,7 +636,8 @@ impl FuncBuilder<'_> {
         self.test_loop(cond, &record);
         self.switch_to(record.body);
 
-        let element = self.walk_element(&walk, sequence_value, at, stepped, &origin)?;
+        let turn = (sequence_value, at, stepped);
+        let element = self.walk_element_into(&walk, turn, Some(&yields), &origin)?;
         // At the outer frame's element representation, exactly as a plain
         // `yield` is: the store and the outer walk's load are the same field,
         // and coercing at one end only is how they come to disagree.

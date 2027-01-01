@@ -494,12 +494,17 @@ impl FuncBuilder<'_> {
         // is what the table's own type arguments say.
         let written = self.table_arguments(filling);
         if !walks_pairs(walk) {
+            let turn = (source, at, stepped);
+            if !filling.takes_pairs() {
+                // A member the source says nothing of is what the table's own
+                // type says it may be.
+                let held = Some(&HirType::Erased);
+                let member = self.walk_element_into(walk, turn, held, origin)?;
+                return Ok(self.insertion_arguments(member, None, written, origin));
+            }
             let element = self.walk_element(walk, source, at, stepped, origin)?;
             let ty = self.values[element.0 as usize].ty.clone();
-            let pair = filling
-                .takes_pairs()
-                .then(|| self.pair_shape(sequence, &ty))
-                .transpose()?;
+            let pair = Some(self.pair_shape(sequence, &ty)?);
             return Ok(self.insertion_arguments(element, pair.as_ref(), written, origin));
         }
         let read = self.read_element(walk, source, at, origin)?;

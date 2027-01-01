@@ -43,6 +43,17 @@ pub(super) enum Head {
     Assign(NodeId),
 }
 
+impl Head {
+    /// The one node that takes the walk's one value.
+    pub(super) fn bound(&self) -> Option<NodeId> {
+        match self {
+            Self::InOrder(names) => names.first().copied().flatten(),
+            Self::Halves(_) => None,
+            Self::Pattern(node) | Self::Assign(node) => Some(*node),
+        }
+    }
+}
+
 /// `for await` adds a keyword before the same head/source/body schedule.
 pub(super) fn for_each_parts(probe: &FuncBuilder, id: NodeId) -> Option<(bool, [NodeId; 3])> {
     let mut awaiting = false;
@@ -2185,7 +2196,9 @@ impl FuncBuilder<'_> {
         self.switch_to(record.body);
 
         let values = if stepped.is_some() {
-            vec![self.walk_element(&walk, sequence_value, at, stepped, &origin)?]
+            let turn = (sequence_value, at, stepped);
+            let bound = head.bound().and_then(|name| self.type_of(name));
+            vec![self.walk_element_into(&walk, turn, bound.as_ref(), &origin)?]
         } else {
             let read = self.read_element(&walk, sequence_value, at, &origin)?;
             match (&pair, <[ValueId; 2]>::try_from(read)) {

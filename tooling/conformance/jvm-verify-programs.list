@@ -114,3 +114,5 @@
 ../../tests/programs/a-walk-reads-the-record-each-body-returns/tsconfig.json
 ../../tests/programs/a-walk-calls-a-next-of-two-classes/tsconfig.json
 ../../tests/programs/a-walk-reads-which-absence-a-record-holds/tsconfig.json
+../../tests/programs/a-stored-element-keeps-the-absence-its-walk-says/tsconfig.json
+../../tests/programs/a-method-held-by-an-object-throws-inside-a-try/tsconfig.json

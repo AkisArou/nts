@@ -963,7 +963,7 @@ pub(super) fn raising_copies(
         // held arrow -- were fine, because those bodies *are* nodes.
         copies.extend(functions_used_as_values(snapshot, probe, &eligible));
     }
-    let closures = closure_bodies(snapshot);
+    let closures = closure_bodies(snapshot, probe);
     let mut pending: Vec<NodeId> = Vec::new();
     if guarded_a_call {
         // **And every closure body that can raise.** A closure's raising variant names

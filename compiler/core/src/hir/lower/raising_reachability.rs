@@ -1447,18 +1447,10 @@ pub(super) fn a_value_held_callee(
 }
 
 /// Written closure bodies offered to the closure lowering, in snapshot order.
-pub(super) fn closure_bodies(snapshot: &SemanticSnapshot) -> Vec<NodeId> {
-    snapshot
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, node)| {
-            matches!(
-                node.kind,
-                NodeKind::Syntax(syntax::ARROW_FUNCTION | syntax::FUNCTION_EXPRESSION)
-            )
-        })
-        .map(|(index, _)| NodeId(u32::try_from(index).unwrap_or(u32::MAX)))
+pub(super) fn closure_bodies(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Vec<NodeId> {
+    (0..snapshot.nodes.len())
+        .map(|index| NodeId(u32::try_from(index).unwrap_or(u32::MAX)))
+        .filter(|node| super::capture_discovery::is_written_as_a_closure(probe, *node))
         .collect()
 }
 

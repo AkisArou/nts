@@ -1203,27 +1203,20 @@ impl FuncBuilder<'_> {
             arrived,
             origin,
             |_, _| true,
-            |this, walk, source| {
+            |this, walk, _| {
                 let (step, done) = this.protocol_step(arrived.at, walk, origin)?;
                 let (over, going) = this.split_on(done);
                 this.switch_to(over);
                 this.no_more(stepped, origin);
                 this.switch_to(going);
                 let element = this.walk_element(walk, step, done, Some(step), origin)?;
-                let declared = this
-                    .element_of_a_source(source)
-                    .map(|ty| absent_of_result(this.snapshot, ty));
-                let absent = match walk.answer().and_then(Answer::absent) {
-                    Some(answered) => declared
-                        .filter(|declared| *declared != Absent::Impossible)
-                        .unwrap_or(answered),
-                    None => declared.unwrap_or(Absent::Undefined),
-                };
-                let element = if tags::payload_is_a_reference(&this.values[element.0 as usize].ty) {
-                    this.erased(element, absent, origin)
-                } else {
-                    this.erased(element, Absent::Impossible, origin)
-                };
+                let have = this.values[element.0 as usize].ty.clone();
+                // A source whose type and records both say nothing answers what
+                // running out of it does.
+                let absent = this
+                    .absence_in_a_walk(walk, &have)
+                    .unwrap_or(Absent::Undefined);
+                let element = this.erased(element, absent, origin);
                 this.terminate(Terminator::Jump {
                     target: stepped,
                     args: vec![element, done],
@@ -1287,6 +1280,33 @@ impl FuncBuilder<'_> {
     fn kind_is(&mut self, held: ValueId, kind: i32, origin: &Origin) -> ValueId {
         let kind = self.push(OpKind::ConstInt(i128::from(kind)), KIND, origin.clone());
         self.compare(BinOp::Eq, held, kind, origin)
+    }
+
+    /// The absence a null pointer among a walk's elements stands for: what the
+    /// source's type says of them, or else what its `next()` laid out. `None`
+    /// where neither says anything, and for a walk that steps nothing. Only a
+    /// reference can be one.
+    pub(super) fn absence_in_a_walk(&self, walk: &Walk, element: &HirType) -> Option<Absent> {
+        if !tags::payload_is_a_reference(element) {
+            return Some(Absent::Impossible);
+        }
+        let object = |value: ValueId| match self.values[value.0 as usize].ty {
+            HirType::Managed(ManagedType::Object(ty)) => Some(ty),
+            _ => None,
+        };
+        let source = match walk {
+            Walk::Protocol { iterator, .. } => Source::Iterator(object(*iterator)?),
+            Walk::Generator { frame, .. } => Source::Generator(object(*frame)?),
+            _ => return None,
+        };
+        let declared = self
+            .element_of_a_source(source)
+            .map(|ty| self.absence_of_type(ty, element, false));
+        let answered = walk.answer().and_then(Answer::absent);
+        declared
+            .filter(|declared| *declared != Absent::Impossible)
+            .or(answered)
+            .or(declared)
     }
 
     /// The checker's type of what a source yields.

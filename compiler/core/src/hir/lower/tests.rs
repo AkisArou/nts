@@ -813,7 +813,11 @@ fn the_strict_gate_publishes_only_the_named_raising_body_calls() {
         raising.body_calls,
         super::raising_body_calls(&probe, &raising.copies, &[])
     );
-    let all = super::raising_body_calls(&probe, &raising.copies, &super::closure_bodies(&snapshot));
+    let all = super::raising_body_calls(
+        &probe,
+        &raising.copies,
+        &super::closure_bodies(&snapshot, &probe),
+    );
     assert_ne!(
         raising.body_calls, all,
         "the control contains extra closure calls"
