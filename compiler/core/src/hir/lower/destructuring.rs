@@ -339,6 +339,9 @@ impl FuncBuilder<'_> {
         value: ValueId,
     ) -> Result<(), Diagnostic> {
         let object = self.kind_of(target) == Some(syntax::OBJECT_LITERAL_EXPRESSION);
+        if object && let Some(rest) = self.object_rest_element(target) {
+            return self.assign_object_rest_pattern(target, rest, value);
+        }
         if self.guard_an_assignment_pattern(target, value, object)? {
             return Ok(());
         }
@@ -395,9 +398,6 @@ impl FuncBuilder<'_> {
             // `rest_tail`, the same helper `bind_rest` uses, so a fresh array
             // is built here for the same reason it is there.
             //
-            // Array form only. `({ a, ...rest } = o)` is a different operation
-            // -- an object copy minus the named keys -- and stays refused
-            // above, where the object arm says so.
             if !object && self.kind_of(element) == Some(syntax::SPREAD_ELEMENT) {
                 let tail = self.rest_tail(element, value, position)?;
                 let Some(target) = self.children(element).into_iter().next() else {
@@ -476,6 +476,88 @@ impl FuncBuilder<'_> {
             let place = self.place_of(destination)?;
             self.write_place(destination, &place, read)?;
         }
+        Ok(())
+    }
+
+    fn assign_object_rest_pattern(
+        &mut self,
+        pattern: NodeId,
+        rest: NodeId,
+        source: ValueId,
+    ) -> Result<(), Diagnostic> {
+        if in_javascript(self, pattern) {
+            self.throw_where_absent(pattern, source)?;
+        }
+        let mut excluded = Vec::new();
+        for element in self
+            .children(pattern)
+            .into_iter()
+            .take_while(|&element| element != rest)
+        {
+            self.assign_object_rest_member(element, source, &mut excluded)?;
+        }
+        let [destination] = self
+            .children(rest)
+            .try_into()
+            .map_err(|_| self.unsupported(rest, "an object rest with no assignment target"))?;
+        // RestDestructuringAssignmentEvaluation resolves the reference first.
+        // Its receiver or subscript can change what getters in the copy read.
+        let place = self.place_of(destination)?;
+        let argument = self.object_assignment_source(pattern);
+        let copied = self.copy_object_rest(rest, destination, argument, source, &excluded)?;
+        self.write_place(destination, &place, copied)
+    }
+
+    fn assign_object_rest_member(
+        &mut self,
+        element: NodeId,
+        source: ValueId,
+        excluded: &mut Vec<super::PropertyKey>,
+    ) -> Result<(), Diagnostic> {
+        let AssignedElement {
+            property,
+            destination,
+            shorthand_default,
+        } = self.object_assignment_element(element)?;
+        let key = self.lower_pattern_key(property)?;
+        let (destination, default) = match self.assignment_default(destination) {
+            Some((target, default)) => (target, Some(default)),
+            None => (destination, shorthand_default),
+        };
+        let nested = matches!(
+            self.kind_of(destination),
+            Some(syntax::ARRAY_LITERAL_EXPRESSION | syntax::OBJECT_LITERAL_EXPRESSION)
+        );
+        let place = if nested {
+            None
+        } else {
+            Some(self.place_of(destination)?)
+        };
+        let origin = self.origin(element);
+        let mut read = self.read_object_pattern_key(element, source, &key, origin)?;
+        if let Some(default) = default
+            && let Some(absent) = self.defaulted_when(element, property, read)?
+        {
+            read = self.lower_branching_value(
+                destination,
+                absent,
+                Branch::Expression(default),
+                Branch::Present(read),
+            )?;
+        }
+        if let Some(place) = place {
+            let read = if index_of_key(&key).is_some()
+                && self.values[read.0 as usize].ty == HirType::Erased
+            {
+                claimed_reads::element(self, destination, read)?
+            } else {
+                read
+            };
+            self.write_place(destination, &place, read)?;
+        } else {
+            self.assign_pattern(destination, read)?;
+        }
+        excluded.push(key);
         Ok(())
     }
 
@@ -895,6 +977,81 @@ impl FuncBuilder<'_> {
         )))
     }
 
+    fn read_object_pattern_key(
+        &mut self,
+        element: NodeId,
+        value: ValueId,
+        key: &super::PropertyKey,
+        origin: super::Origin,
+    ) -> Result<ValueId, Diagnostic> {
+        if let Some(read) = self.erased_cast_field_read(element, value, key)? {
+            return Ok(read);
+        }
+        if let Some(read) = self.array_member_read(element, value, key) {
+            return Ok(read);
+        }
+        let HirType::Managed(ManagedType::Object(type_id)) =
+            self.values[value.0 as usize].ty.clone()
+        else {
+            if let Some(absent) = self.absent_from_a_fresh_object(element, value, key)? {
+                return Ok(absent);
+            }
+            return Err(self.unsupported(element, "destructuring something with no fields"));
+        };
+        let layout = self.layout_of(element, type_id)?;
+        let name = key.to_string();
+        if let Some(read) = self.interface_field_read(element, value, type_id, key)? {
+            return Ok(read);
+        }
+        let field = layout.index_of_key(key);
+        let Some(field) = field else {
+            // **A getter has no slot, and destructuring is a read.**
+            // `const { a } = o` where `a` is an accessor landed on
+            // `absent_member`, which said the member had "a type that has
+            // no representation (number)" --- false twice over: `number`
+            // represents fine, and the member is not absent. The seventh
+            // consumer of the same seam as `{ ...src }` and `Object.keys`,
+            // and the same answer: call it.
+            //
+            // Only after the layout has been asked, so a plain field keeps
+            // its `FieldGet` and nothing about the ordinary path changes.
+            if let Some(callee) =
+                self.accessor_callee(element, type_id, key, MethodAccessor::Get)?
+            {
+                self.refuse_unguarded_iterator_value(element, value, &name)?;
+                let returns = self
+                    .declared_type_of(type_id, key)
+                    .and_then(|declared| self.represent(declared))
+                    .ok_or_else(|| self.absent_member(element, type_id, &name))?;
+                return Ok(self.push_an_accessor_call(
+                    element,
+                    callee,
+                    vec![value],
+                    returns,
+                    origin,
+                ));
+            }
+            return Err(self.absent_member(element, type_id, &name));
+        };
+        // A binding element is not an access, so the proof below answers
+        // `false` for it by construction rather than by assertion: a
+        // destructuring has no receiver *expression* here -- the narrowed
+        // type sits on the initialiser node and what arrives is the value
+        // it produced. `if (!r.done) { const { value } = r; }` is therefore
+        // refused along with the unprovable shapes: honest rather than
+        // precise, and liftable the day a pattern carries that node.
+        self.refuse_unguarded_iterator_value(element, value, &name)?;
+        let ty = layout.fields[field as usize].ty.clone();
+        Ok(self.push(
+            OpKind::FieldGet {
+                object: value,
+                field,
+            },
+            ty,
+            origin,
+        ))
+    }
+
     fn read_for_pattern(
         &mut self,
         element: NodeId,
@@ -906,72 +1063,7 @@ impl FuncBuilder<'_> {
         let origin = self.origin(element);
         let read = if object {
             let key = self.lower_pattern_key(property)?;
-            if let Some(read) = self.erased_cast_field_read(element, value, &key)? {
-                return Ok(read);
-            }
-            if let Some(read) = self.array_member_read(element, value, &key) {
-                return Ok(read);
-            }
-            let HirType::Managed(ManagedType::Object(type_id)) =
-                self.values[value.0 as usize].ty.clone()
-            else {
-                if let Some(absent) = self.absent_from_a_fresh_object(element, value, &key)? {
-                    return Ok(absent);
-                }
-                return Err(self.unsupported(element, "destructuring something with no fields"));
-            };
-            let layout = self.layout_of(element, type_id)?;
-            let name = key.to_string();
-            if let Some(read) = self.interface_field_read(element, value, type_id, &key)? {
-                return Ok(read);
-            }
-            let field = layout.index_of_key(&key);
-            let Some(field) = field else {
-                // **A getter has no slot, and destructuring is a read.**
-                // `const { a } = o` where `a` is an accessor landed on
-                // `absent_member`, which said the member had "a type that has
-                // no representation (number)" --- false twice over: `number`
-                // represents fine, and the member is not absent. The seventh
-                // consumer of the same seam as `{ ...src }` and `Object.keys`,
-                // and the same answer: call it.
-                //
-                // Only after the layout has been asked, so a plain field keeps
-                // its `FieldGet` and nothing about the ordinary path changes.
-                if let Some(callee) =
-                    self.accessor_callee(element, type_id, &key, MethodAccessor::Get)?
-                {
-                    self.refuse_unguarded_iterator_value(element, value, &name)?;
-                    let returns = self
-                        .declared_type_of(type_id, &key)
-                        .and_then(|declared| self.represent(declared))
-                        .ok_or_else(|| self.absent_member(element, type_id, &name))?;
-                    return Ok(self.push_an_accessor_call(
-                        element,
-                        callee,
-                        vec![value],
-                        returns,
-                        origin,
-                    ));
-                }
-                return Err(self.absent_member(element, type_id, &name));
-            };
-            // A binding element is not an access, so the proof below answers
-            // `false` for it by construction rather than by assertion: a
-            // destructuring has no receiver *expression* here -- the narrowed
-            // type sits on the initialiser node and what arrives is the value
-            // it produced. `if (!r.done) { const { value } = r; }` is therefore
-            // refused along with the unprovable shapes: honest rather than
-            // precise, and liftable the day a pattern carries that node.
-            self.refuse_unguarded_iterator_value(element, value, &name)?;
-            let ty = layout.fields[field as usize].ty.clone();
-            self.push(
-                OpKind::FieldGet {
-                    object: value,
-                    field,
-                },
-                ty,
-                origin,
-            )
+            self.read_object_pattern_key(element, value, &key, origin)?
         } else if let HirType::Managed(ManagedType::Object(type_id)) =
             self.values[value.0 as usize].ty.clone()
         {
@@ -1322,12 +1414,18 @@ impl FuncBuilder<'_> {
         if !object && self.bind_by_stepping(pattern, value, scope, steps)? {
             return Ok(());
         }
+        self.bind_pattern_members(pattern, value, scope, object)
+    }
+
+    fn bind_pattern_members(
+        &mut self,
+        pattern: NodeId,
+        value: ValueId,
+        scope: PatternScope,
+        object: bool,
+    ) -> Result<(), Diagnostic> {
         let mut excluded = Vec::new();
-        let has_object_rest = object
-            && self.children(pattern).last().is_some_and(|&last| {
-                self.child_slots::<4>(last)
-                    .is_some_and(|parts| parts[0].is_some())
-            });
+        let has_object_rest = object && self.object_rest_element(pattern).is_some();
         for (position, element) in self.children(pattern).into_iter().enumerate() {
             if self.kind_of(element) != Some(syntax::BINDING_ELEMENT) {
                 return Err(self.unsupported(element, "a binding of unexpected shape"));
@@ -1339,21 +1437,7 @@ impl FuncBuilder<'_> {
                 .any(|part| self.kind_of(*part) == Some(syntax::DOT_DOT_DOT_TOKEN))
             {
                 if object {
-                    let binding = self.rest_target(element).ok_or_else(|| {
-                        self.unsupported(element, "an object rest with no binding")
-                    })?;
-                    let symbol = self.node(binding).symbol.ok_or_else(|| {
-                        self.unsupported(binding, "an unresolved object rest binding")
-                    })?;
-                    let rest = self.copy_object_rest(
-                        element,
-                        binding,
-                        self.object_binding_source(pattern),
-                        value,
-                        &excluded,
-                    )?;
-                    self.bind_pattern_value(binding, symbol.0, rest, scope)?;
-                    continue;
+                    return self.bind_object_rest(pattern, element, value, &excluded, scope);
                 }
                 self.bind_rest(element, value, position, scope)?;
                 continue;
@@ -1487,6 +1571,31 @@ impl FuncBuilder<'_> {
             }
         }
         Ok(())
+    }
+
+    fn bind_object_rest(
+        &mut self,
+        pattern: NodeId,
+        element: NodeId,
+        value: ValueId,
+        excluded: &[super::PropertyKey],
+        scope: PatternScope,
+    ) -> Result<(), Diagnostic> {
+        let binding = self
+            .rest_target(element)
+            .ok_or_else(|| self.unsupported(element, "an object rest with no binding"))?;
+        let symbol = self
+            .node(binding)
+            .symbol
+            .ok_or_else(|| self.unsupported(binding, "an unresolved object rest binding"))?;
+        let rest = self.copy_object_rest(
+            element,
+            binding,
+            self.object_binding_source(pattern),
+            value,
+            excluded,
+        )?;
+        self.bind_pattern_value(binding, symbol.0, rest, scope)
     }
 
     /// The symbol a binding element's `binding` declares: its identifier's, or

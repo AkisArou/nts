@@ -30,15 +30,8 @@ use super::{
 pub(super) fn corrected(
     snapshot: &SemanticSnapshot,
 ) -> Option<(SemanticSnapshot, FxHashSet<TypeId>)> {
-    let copies: Vec<NodeId> = (0..snapshot.nodes.len())
-        .filter_map(|at| u32::try_from(at).ok().map(NodeId))
-        .filter(|&literal| {
-            super::snapshot_queries::kind_at(snapshot, literal)
-                == Some(syntax::OBJECT_LITERAL_EXPRESSION)
-                && errors_spread_in(snapshot, literal).next().is_some()
-        })
-        .collect();
-    if copies.is_empty() {
+    let (copies, bindings) = possible_copies(snapshot);
+    if copies.is_empty() && bindings.is_empty() {
         return None;
     }
     let indexed = LoweringSnapshot::new(snapshot);
@@ -47,16 +40,33 @@ pub(super) fn corrected(
     probe.added_keys = std::rc::Rc::new(added);
     let records = Records::new(snapshot);
     let mut written: BTreeMap<TypeId, Vec<String>> = BTreeMap::new();
-    for literal in copies {
-        let Some(made) = records.made_by(literal) else {
-            continue;
+    let mut remember = |target, keys: Vec<String>| {
+        let Some(made) = records.made_by(target) else {
+            return;
         };
-        let keys = probe.written_by_a_copy(literal);
-        // Two literals may be typed alike and copy errors of two classes.
+        // Two copies may be typed alike and copy errors of two classes.
         written
             .entry(made)
             .and_modify(|all| all.retain(|key| keys.contains(key)))
             .or_insert(keys);
+    };
+    for literal in copies {
+        remember(literal, probe.written_by_a_copy(literal));
+    }
+    for binding in bindings {
+        if let Some(rest) = probe.object_rest_site(binding)
+            && let Some(source) = rest
+                .source_type
+                .filter(|&ty| is_an_error_type(snapshot, ty))
+            && let Some(excluded) = rest.excluded
+        {
+            let mut keys = probe.the_error_gives(rest.source.unwrap_or(rest.target), source);
+            keys.retain(|key| !excluded.iter().any(|excluded| excluded.is_name(key)));
+            remember(rest.target, keys);
+        }
+    }
+    if written.is_empty() {
+        return None;
     }
     let types: Vec<(TypeId, &Vec<String>)> = written
         .iter()
@@ -69,6 +79,32 @@ pub(super) fn corrected(
         }
     }
     Some((corrected, types.into_iter().map(|(ty, _)| ty).collect()))
+}
+
+fn possible_copies(snapshot: &SemanticSnapshot) -> (Vec<NodeId>, Vec<NodeId>) {
+    use super::snapshot_queries::{direct_children, kind_at};
+    let mut literals = Vec::new();
+    let mut bindings = Vec::new();
+    for id in (0..snapshot.nodes.len()).filter_map(|at| u32::try_from(at).ok().map(NodeId)) {
+        match kind_at(snapshot, id) {
+            Some(syntax::OBJECT_LITERAL_EXPRESSION)
+                if errors_spread_in(snapshot, id).next().is_some() =>
+            {
+                literals.push(id);
+            }
+            Some(syntax::BINDING_ELEMENT)
+                if nts_semantic_schema::walk::parent(snapshot, id).is_some_and(|parent| {
+                    kind_at(snapshot, parent) == Some(syntax::OBJECT_BINDING_PATTERN)
+                }) && direct_children(snapshot, id)
+                    .iter()
+                    .any(|&child| kind_at(snapshot, child) == Some(syntax::DOT_DOT_DOT_TOKEN)) =>
+            {
+                bindings.push(id);
+            }
+            _ => {}
+        }
+    }
+    (literals, bindings)
 }
 
 /// The types of the errors `literal` spreads.
@@ -217,7 +253,7 @@ impl FuncBuilder<'_> {
     /// The keys the error `source`, held as `ty`, is known to have: those of its
     /// class where the source makes it, and otherwise those every error of `ty`
     /// has.
-    fn the_error_gives(&self, source: NodeId, ty: TypeId) -> Vec<String> {
+    pub(super) fn the_error_gives(&self, source: NodeId, ty: TypeId) -> Vec<String> {
         if made_by_new(self, source) == Some(ty) {
             self.keys_an_error_class_gives(ty).unwrap_or_default()
         } else {

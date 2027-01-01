@@ -33,6 +33,10 @@ impl FuncBuilder<'_> {
         if !self.children(id).is_empty() {
             return None;
         }
+        self.empty_record_type(id)
+    }
+
+    pub(super) fn empty_record_type(&self, id: NodeId) -> Option<TypeId> {
         let ty = *self.snapshot.node_types.get(&id)?;
         let record = self.snapshot.types.get(ty.0 as usize)?;
         matches!(&record.kind, TypeKind::Object { properties } if properties.is_empty())

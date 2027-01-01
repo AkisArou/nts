@@ -39,6 +39,8 @@ pub(super) struct Keys {
     pub(super) special: Vec<(String, Has)>,
     /// Any other name may be one more of `unsure`.
     pub(super) open: bool,
+    /// Symbols a rest copy may have left outside this layout.
+    rest_symbols: BTreeSet<TypeId>,
 }
 
 /// Whether an object has a key.
@@ -110,6 +112,7 @@ struct Written {
     always: BTreeSet<String>,
     unsure: BTreeSet<String>,
     open: bool,
+    rest_symbols: BTreeSet<TypeId>,
 }
 
 impl FuncBuilder<'_> {
@@ -314,7 +317,8 @@ impl FuncBuilder<'_> {
         };
         let is_face = matches!(reach, Reach::Held(faces)
             if faces.iter().any(|face| self.hierarchy.made_at(*face).any(|at| at == owner)));
-        let built = added.literals.built_as(self, owner);
+        let mut built = added.literals.built_as(self, owner);
+        built.extend(added.rests.built_as(self, owner));
         if (class || !is_face) && built.is_empty() {
             return;
         }
@@ -324,7 +328,8 @@ impl FuncBuilder<'_> {
         let Ok(layout) = self.layout_of(id, owner) else {
             return;
         };
-        let literals = added.literals.laid_out_as(self, owner, &layout);
+        let mut literals = added.literals.laid_out_as(self, owner, &layout);
+        literals.extend(added.rests.laid_out_as(self, owner, &layout));
         if let Some(alike) = plains.iter_mut().find(|plain| {
             plain
                 .layout
@@ -417,19 +422,20 @@ impl FuncBuilder<'_> {
                 .any(|ty| self.declares(*ty, key) == Declares::Optionally)
         };
         let named = |name: &str| own.iter().any(|(_, own)| own == name);
-        let mut recorded: Vec<String> = layout
+        let mut recorded: Vec<Option<&str>> = layout
             .fields
             .iter()
             .filter(|field| self.keeps_presence(&field.name))
-            .filter_map(|field| field.name.public_name().map(str::to_owned))
+            .map(|field| field.name.public_name())
             .collect();
         // The position of a name is that of its bit, so the names are a run of
         // fields that each have a bit saying the truth: an error's `name`, which
         // its base lays out first and which is no key, is not one.
-        let readable = |(at, name): (usize, &String)| {
-            let key = PropertyKey::Name(name.clone());
+        let readable = |(at, name): (usize, Option<&str>)| {
+            let Some(name) = name else { return false };
+            let key = PropertyKey::Name(name.to_owned());
             named(name)
-                && (optional(&key) || !self.defined_by_a_write(types, name))
+                && (optional(&key) || !self.defined_by_a_write(types, &key))
                 && matches!(
                     presence::of(layout, |field| self.keeps_presence(field), &key),
                     Presence::Bit(bit) if usize::try_from(bit).is_ok_and(|bit| bit == at)
@@ -437,21 +443,23 @@ impl FuncBuilder<'_> {
         };
         let first = (0..recorded.len())
             .rev()
-            .find(|at| !readable((*at, &recorded[*at])))
+            .find(|at| !readable((*at, recorded[*at])))
             .map_or(0, |at| at + 1);
         recorded.drain(..first);
         let mut keys = Keys::default();
         let asks = recorded
             .iter()
-            .any(|name| optional(&PropertyKey::Name(name.clone())));
+            .flatten()
+            .any(|name| optional(&PropertyKey::Name((*name).to_owned())));
         if asks && let Ok(first) = u32::try_from(first) {
-            keys.recorded = recorded;
+            keys.recorded = recorded.into_iter().flatten().map(str::to_owned).collect();
             keys.first_bit = first;
         }
         let mut always = BTreeSet::new();
         let mut unsure = BTreeSet::new();
         for (_, name) in own {
-            if optional(&PropertyKey::Name(name.clone())) || self.defined_by_a_write(types, name) {
+            let key = PropertyKey::Name(name.clone());
+            if optional(&key) || self.defined_by_a_write(types, &key) {
                 unsure.insert(name.clone());
             } else {
                 always.insert(name.clone());
@@ -464,11 +472,11 @@ impl FuncBuilder<'_> {
     /// Whether one of `types` has the field `name` only once some statement
     /// writes it: `declare name: T`, and a property a program adds to an object
     /// after it made it.
-    fn defined_by_a_write(&self, types: &[TypeId], name: &str) -> bool {
+    pub(super) fn defined_by_a_write(&self, types: &[TypeId], key: &PropertyKey) -> bool {
         types.iter().any(|ty| {
             self.properties_of(*ty)
                 .iter()
-                .filter(|property| property.name.is_name(name) && !property.optional)
+                .filter(|property| property.name == *key && !property.optional)
                 .filter_map(|property| property.declaration)
                 .any(|declaration| {
                     self.node(declaration)
@@ -524,6 +532,7 @@ impl FuncBuilder<'_> {
         let mut unsure: BTreeSet<String> = some.into_iter().map(|(name, _)| name.clone()).collect();
         for made in &makers {
             keys.open |= made.open;
+            keys.rest_symbols.extend(made.rest_symbols.iter().copied());
             unsure.extend(
                 made.unsure
                     .iter()
@@ -571,6 +580,9 @@ impl FuncBuilder<'_> {
 
     /// The names the object `literal` makes has in JavaScript.
     fn written_by_a_literal(&self, literal: NodeId) -> Written {
+        if let Some(rest) = self.object_rest_site(literal) {
+            return self.written_by_rest(rest);
+        }
         let mut written = Written::default();
         for member in self.children(literal) {
             if self.kind_of(member) != Some(syntax::SPREAD_ASSIGNMENT) {
@@ -602,6 +614,43 @@ impl FuncBuilder<'_> {
         written
     }
 
+    fn written_by_rest(&self, rest: super::object_rest::RestSite) -> Written {
+        let mut written = Written::default();
+        let Some(faces) = rest
+            .source_type
+            .and_then(|ty| settled_objects(self.snapshot, ty))
+        else {
+            written.open = true;
+            return written;
+        };
+        let Some(excluded) = rest.excluded else {
+            written.open = true;
+            return written;
+        };
+        for face in faces {
+            // A rest operation may see a wider object than its source's type.
+            // Keys without a result slot must remain uncertain, even when
+            // every known object can supply one.
+            if super::error_copies::is_an_error_type(self.snapshot, face) {
+                written
+                    .unsure
+                    .extend(self.the_error_gives(rest.source.unwrap_or(rest.target), face));
+            } else {
+                self.copied_from(face, false, &mut written);
+            }
+            written
+                .rest_symbols
+                .extend(self.keys_held_as(face).filter_map(|key| match key {
+                    PropertyKey::Symbol(symbol) if !excluded.contains(key) => Some(*symbol),
+                    _ => None,
+                }));
+        }
+        written
+            .unsure
+            .retain(|name| !excluded.iter().any(|key| key.is_name(name)));
+        written
+    }
+
     /// Add what a copy of an object held as `face` takes from it, where `sole`
     /// says that nothing else is copied there.
     fn copied_from(&self, face: TypeId, sole: bool, written: &mut Written) {
@@ -619,7 +668,11 @@ impl FuncBuilder<'_> {
                 }
             }
         }
-        written.unsure.extend(self.names_held_as(face));
+        written.unsure.extend(
+            self.keys_held_as(face)
+                .filter_map(PropertyKey::public_name)
+                .map(str::to_owned),
+        );
     }
 
     /// Whether an object may have `property` itself: every member but the
@@ -630,15 +683,14 @@ impl FuncBuilder<'_> {
     }
 
     /// The names an object held as `face` may have of its own.
-    fn names_held_as(&self, face: TypeId) -> BTreeSet<String> {
+    fn keys_held_as(&self, face: TypeId) -> impl Iterator<Item = &PropertyKey> {
         let held = self.held_members();
         let held = held.get().expect("made by `held_members`");
         held.held_as(self.snapshot, face)
             .into_iter()
-            .flat_map(|ty| self.properties_of(ty))
-            .filter(|property| self.may_be_own(property))
-            .filter_map(|property| property.name.public_name().map(str::to_owned))
-            .collect()
+            .flat_map(move |ty| self.properties_of(ty))
+            .filter(move |property| self.may_be_own(property))
+            .map(|property| &property.name)
     }
 
     /// Whether `value`'s objects have the symbol `key`, by kind.
@@ -656,7 +708,15 @@ impl FuncBuilder<'_> {
             // one kind still.
             let mut alike: Vec<(Vec<TypeId>, Has)> = Vec::new();
             for ty in kind.classes {
-                let has = self.has_a_symbol(ty, &kind.test, question, key);
+                let mut has = self.has_a_symbol(ty, &kind.test, question, key);
+                if has == Has::Constant(false)
+                    && key.map_or_else(
+                        || !kind.keys.rest_symbols.is_empty(),
+                        |key| kind.keys.rest_symbols.contains(&key),
+                    )
+                {
+                    has = Has::Unsure;
+                }
                 let with = alike
                     .iter_mut()
                     .find(|(types, _)| self.laid_out_alike(types[0], ty));
@@ -725,6 +785,12 @@ impl FuncBuilder<'_> {
                     || self.declared_in_an_object_literal(property));
             answer = match key {
                 Some(_) if said => Has::Constant(has),
+                Some(_) if property.optional && has => {
+                    match self.presence_of_key(ty, &property.name) {
+                        Some(Presence::Bit(bit)) => Has::Bit(bit),
+                        _ => Has::Unsure,
+                    }
+                }
                 None if said && !has => answer,
                 _ => Has::Unsure,
             };

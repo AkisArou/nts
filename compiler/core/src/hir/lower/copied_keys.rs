@@ -28,16 +28,21 @@ pub(super) enum Lister {
     Json,
 }
 
-/// Every object literal of the program that spreads something.
+/// Every allocation that takes another object's own keys.
 pub(super) fn copies(probe: &FuncBuilder) -> Vec<NodeId> {
     (0..probe.snapshot.nodes.len())
         .filter_map(|at| u32::try_from(at).ok().map(NodeId))
-        .filter(|&id| {
-            probe.kind_of(id) == Some(syntax::OBJECT_LITERAL_EXPRESSION)
-                && probe
-                    .children(id)
-                    .into_iter()
-                    .any(|member| probe.kind_of(member) == Some(syntax::SPREAD_ASSIGNMENT))
+        .filter(|&id| match probe.kind_of(id) {
+            Some(syntax::OBJECT_LITERAL_EXPRESSION) => {
+                probe.children(id).into_iter().any(|member| {
+                    probe.kind_of(member) == Some(syntax::SPREAD_ASSIGNMENT)
+                        && probe.object_rest_target(member).is_none()
+                })
+            }
+            Some(syntax::BINDING_ELEMENT | syntax::SPREAD_ASSIGNMENT) => {
+                probe.object_rest_target(id).is_some()
+            }
+            _ => false,
         })
         .collect()
 }
@@ -100,15 +105,73 @@ impl FuncBuilder<'_> {
             copies.dedup();
         }
         for literal in copies {
-            if self.json_spread_members(literal, layout).is_none() {
+            if let Some(rest) = self.object_rest_site(literal) {
+                self.keys_of_rest(id, rest, &layout_keys, lister, seen)?;
+            } else if self.json_spread_members(literal, layout).is_none() {
                 self.copy_of(id, literal, &layout_keys, (lister, optional), seen)?;
             }
         }
         Ok(())
     }
 
+    fn keys_of_rest(
+        &mut self,
+        id: NodeId,
+        rest: super::object_rest::RestSite,
+        layout_keys: &[String],
+        lister: Lister,
+        seen: &mut Vec<TypeId>,
+    ) -> Result<(), String> {
+        let Some(excluded) = rest.excluded else {
+            return Err("an object rest with a computed exclusion".to_owned());
+        };
+        let Some(HirType::Managed(ManagedType::Object(from))) = rest
+            .source_type
+            .and_then(|ty| self.represent(self.class_behind(ty)))
+        else {
+            return Err("an object rest whose source has no known layout".to_owned());
+        };
+        let exclude = |name: &str| excluded.iter().any(|key| key.is_name(name));
+        let from_layout = self.layout_of(id, from).map_err(|why| why.message)?;
+        self.copied_keys(id, from, &from_layout, lister, seen)?;
+        let keys = if self.hierarchy.names_an_error(from) {
+            self.keys_an_errors_copy_takes(id, rest.source, from)?
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect()
+        } else {
+            self.keys_at(from, &from_layout, rest.source)
+        };
+        self.no_other_keys_except(id, from, &keys, exclude, lister != Lister::Count)?;
+        let taken: Vec<_> = keys.into_iter().filter(|key| !exclude(key)).collect();
+        if taken.iter().any(|key| !layout_keys.contains(key)) {
+            return Err(
+                "an object rest whose source has more own keys than its result layout".to_owned(),
+            );
+        }
+        if lister != Lister::Count
+            && !layout_keys
+                .iter()
+                .filter(|key| taken.contains(key))
+                .eq(&taken)
+        {
+            return Err(
+                "an object rest whose source writes its own keys in a different order".to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     fn keys_of_the_layout(&self, owner: TypeId, layout: &Layout) -> Vec<String> {
+        self.keys_at(owner, layout, None)
+    }
+
+    fn keys_at(&self, owner: TypeId, layout: &Layout, source: Option<NodeId>) -> Vec<String> {
         let fields = self.enumerable_fields(owner, layout);
+        let fields = match source {
+            Some(source) => self.as_that_literal_writes_them(source, fields),
+            None => fields,
+        };
         property_order(fields.iter().map(|(_, name)| name.as_str()))
             .into_iter()
             .map(|(_, name)| name)
@@ -284,6 +347,17 @@ impl FuncBuilder<'_> {
     /// more keys may reach any type; for the others the copy is listed, and is
     /// wrong for such an object.
     fn no_other_keys(&mut self, id: NodeId, from: TypeId, keys: &[String]) -> Result<(), String> {
+        self.no_other_keys_except(id, from, keys, |_| false, false)
+    }
+
+    fn no_other_keys_except(
+        &mut self,
+        id: NodeId,
+        from: TypeId,
+        keys: &[String],
+        excluded: impl Fn(&str) -> bool,
+        check_order: bool,
+    ) -> Result<(), String> {
         for held in self.hierarchy.access_families.structural_owners(self, from) {
             if held == from {
                 continue;
@@ -305,11 +379,18 @@ impl FuncBuilder<'_> {
                     continue;
                 }
             }
-            if let Some(other) = its.into_iter().find(|key| !keys.contains(key)) {
+            if let Some(other) = its.iter().find(|key| !keys.contains(key) && !excluded(key)) {
                 return Err(format!(
                     "a copy of an object that may have the key `{other}`, which its type does not \
                      name"
                 ));
+            }
+            if check_order
+                && !its.iter().filter(|key| !excluded(key)).eq(keys
+                    .iter()
+                    .filter(|key| !excluded(key) && its.contains(key)))
+            {
+                return Err("a copy whose source may have its keys in a different order".to_owned());
             }
         }
         Ok(())

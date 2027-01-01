@@ -56,7 +56,7 @@ pub(super) fn names_nothing(probe: &FuncBuilder<'_>, pattern: NodeId) -> bool {
 /// Whether `at` is a pattern [`FuncBuilder::get_iterator_of_a_nameless_pattern`]
 /// or [`FuncBuilder::assign_pattern`]'s `RequireObjectCoercible` may guard with a
 /// `TypeError` the source never wrote: in JavaScript, an array pattern that names
-/// nothing, or an empty object pattern written as an assignment target. Asked by
+/// nothing, or an object assignment pattern that is empty or copies a rest. Asked by
 /// the throwing analysis, before anything is lowered, so a `try` around a call
 /// to the function catches it. A superset of where the guard throws: which
 /// representation arrives is decided at lowering.
@@ -68,7 +68,8 @@ pub(super) fn a_nameless_pattern_can_throw(probe: &FuncBuilder<'_>, at: NodeId) 
             names_nothing(probe, at) && an_assignment_pattern(probe, at)
         }
         Some(syntax::OBJECT_LITERAL_EXPRESSION) => {
-            probe.children(at).is_empty() && an_assignment_pattern(probe, at)
+            (probe.children(at).is_empty() || probe.object_rest_element(at).is_some())
+                && an_assignment_pattern(probe, at)
         }
         _ => false,
     };
@@ -78,7 +79,7 @@ pub(super) fn a_nameless_pattern_can_throw(probe: &FuncBuilder<'_>, at: NodeId) 
 /// Whether an array or object literal is written where it is assigned to: the
 /// left of `=`, the head of a `for…of` or `for…in`, or an element of a pattern
 /// that is.
-fn an_assignment_pattern(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+pub(super) fn an_assignment_pattern(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
     let mut node = at;
     loop {
         let Some(parent) = probe.syntactic_parent(node) else {

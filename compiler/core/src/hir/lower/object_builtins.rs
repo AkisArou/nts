@@ -506,6 +506,7 @@ impl FuncBuilder<'_> {
         id: NodeId,
         argument: NodeId,
         object: ValueId,
+        copying: bool,
     ) -> Result<(TypeId, Layout), Diagnostic> {
         let own = self.known_allocation(object);
         let type_id = if let Some(owner) = own {
@@ -527,7 +528,8 @@ impl FuncBuilder<'_> {
             }
         };
         self.require_layout_property_names(id, type_id)?;
-        if own.is_none()
+        if !copying
+            && own.is_none()
             && self.hierarchy.access_families.changes_transport(type_id)
             && !self.hierarchy.access_families.permits_spread(type_id)
         {
@@ -682,15 +684,15 @@ impl FuncBuilder<'_> {
             .collect()
     }
 
-    pub(super) fn enumerable_members(
-        &self,
+    pub(super) fn enumerable_members<'a>(
+        &'a self,
         ty: TypeId,
-        layout: &Layout,
+        layout: &'a Layout,
         includes: impl Fn(&PropertyKey) -> bool,
-    ) -> Vec<(Enumerated, PropertyKey)> {
+    ) -> Vec<(Enumerated, &'a PropertyKey)> {
         let properties = match self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind) {
-            Some(TypeKind::Object { properties }) => properties.clone(),
-            _ => Vec::new(),
+            Some(TypeKind::Object { properties }) => properties.as_slice(),
+            _ => &[],
         };
         let keeps = |key: &PropertyKey| {
             if !includes(key) {
@@ -747,7 +749,7 @@ impl FuncBuilder<'_> {
                 .iter()
                 .enumerate()
                 .filter(|(_, field)| keeps(&field.name))
-                .map(|(at, field)| (Enumerated::Slot(at), field.name.clone()))
+                .map(|(at, field)| (Enumerated::Slot(at), &field.name))
                 .collect();
         }
 
@@ -762,14 +764,14 @@ impl FuncBuilder<'_> {
         // In the type's order rather than appended, because appending gives
         // `["b", "a"]` for `{ get a() {}, b: 2 }` and node says `["a", "b"]`.
         // `property_order` reorders array indices afterwards either way.
-        for property in &properties {
+        for property in properties {
             if !keeps(&property.name) {
                 continue;
             }
             if let Some(at) = layout.index_of_key(&property.name) {
-                out.push((Enumerated::Slot(at as usize), property.name.clone()));
+                out.push((Enumerated::Slot(at as usize), &property.name));
             } else if let Some(kind) = without_storage(property) {
-                out.push((kind, property.name.clone()));
+                out.push((kind, &property.name));
             }
         }
         // **A field the type has no property for is kept**, which is the case
@@ -778,11 +780,11 @@ impl FuncBuilder<'_> {
         // paths that have already decided they are enumerable, and a type with
         // no properties at all leaves the walk above empty.
         for (at, field) in layout.fields.iter().enumerate() {
-            if out.iter().any(|(_, key)| field.name == *key) {
+            if out.iter().any(|(_, key)| &field.name == *key) {
                 continue;
             }
             if keeps(&field.name) {
-                out.push((Enumerated::Slot(at), field.name.clone()));
+                out.push((Enumerated::Slot(at), &field.name));
             }
         }
         out

@@ -38,6 +38,8 @@ pub(super) struct AddedKeys {
     pub(super) literals: Literals,
     /// Those that take another object's keys.
     pub(super) copies: Literals,
+    /// The rest elements among the copies, which also make plain objects.
+    pub(super) rests: Literals,
     /// What the writes say of the keys of an error.
     pub(super) errors: ErrorWrites,
 }
@@ -132,8 +134,15 @@ impl AddedKeys {
     reason = "keep semantic text and key projection beside its existing dispatch"
 )]
 pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> AddedKeys {
+    let copies = copied_keys::copies(probe);
+    let rests: Vec<_> = copies
+        .iter()
+        .copied()
+        .filter(|&copy| probe.object_rest_target(copy).is_some())
+        .collect();
     let mut added = AddedKeys {
-        copies: copied_keys::copies(probe).into(),
+        copies: copies.into(),
+        rests: rests.into(),
         ..AddedKeys::default()
     };
     for index in 0..snapshot.nodes.len() {
@@ -264,7 +273,7 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
 pub(super) fn presence_keys(
     snapshot: &SemanticSnapshot,
     probe: &FuncBuilder,
-) -> rustc_hash::FxHashSet<String> {
+) -> (rustc_hash::FxHashSet<String>, rustc_hash::FxHashSet<TypeId>) {
     let mut keys = rustc_hash::FxHashSet::default();
     for index in 0..snapshot.nodes.len() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
@@ -294,7 +303,7 @@ pub(super) fn presence_keys(
     // written, which answers false for a property that is there and says
     // nothing while doing it.
     enumerated_optional_keys(probe, &mut keys);
-    super::object_rest::optional_rest_keys(probe, &mut keys);
+    let symbols = super::object_rest::optional_rest_keys(probe, &mut keys);
     keys_a_spread_may_leave(probe, &mut keys);
     for index in 0..snapshot.nodes.len() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
@@ -319,7 +328,7 @@ pub(super) fn presence_keys(
         }
     }
     questioned_keys(probe, &mut keys);
-    keys
+    (keys, symbols)
 }
 
 /// Every optional property a spread copies over one its literal already wrote,
@@ -368,8 +377,9 @@ fn keys_a_spread_may_leave(probe: &FuncBuilder, keys: &mut rustc_hash::FxHashSet
 pub(super) fn omitted_keys(
     snapshot: &SemanticSnapshot,
     presence_keys: &rustc_hash::FxHashSet<String>,
+    presence_symbols: &rustc_hash::FxHashSet<TypeId>,
     probe: &FuncBuilder<'_>,
-) -> rustc_hash::FxHashSet<String> {
+) -> rustc_hash::FxHashSet<PropertyKey> {
     let mut omitted = rustc_hash::FxHashSet::default();
     for record in &snapshot.types {
         let TypeKind::Object { properties } = &record.kind else {
@@ -379,9 +389,14 @@ pub(super) fn omitted_keys(
             properties
                 .iter()
                 .filter(|property| property.optional)
-                .filter_map(|property| property.name.public_name())
-                .filter(|name| presence_keys.contains(*name))
-                .map(str::to_owned),
+                .map(|property| &property.name)
+                .filter(|key| match key {
+                    PropertyKey::Symbol(symbol) => presence_symbols.contains(symbol),
+                    _ => key
+                        .public_name()
+                        .is_some_and(|name| presence_keys.contains(name)),
+                })
+                .cloned(),
         );
     }
     // The native checker can describe a provided Error by its storage fields.
@@ -389,7 +404,9 @@ pub(super) fn omitted_keys(
     if presence_keys.contains(crate::hir::builtin::CAUSE_FIELD)
         && probe.an_error_is_asked_for(crate::hir::builtin::CAUSE_FIELD)
     {
-        omitted.insert(crate::hir::builtin::CAUSE_FIELD.to_owned());
+        omitted.insert(PropertyKey::Name(
+            crate::hir::builtin::CAUSE_FIELD.to_owned(),
+        ));
     }
     omitted
 }
@@ -968,8 +985,7 @@ impl FuncBuilder<'_> {
 
     /// Whether an object header keeps a bit for a field of this name.
     pub(super) fn keeps_presence(&self, key: &PropertyKey) -> bool {
-        key.public_name()
-            .is_some_and(|name| self.omitted_keys.contains(name))
+        self.omitted_keys.contains(key)
     }
 
     /// Add the presence-bit test for each optional structural member.
@@ -1331,7 +1347,8 @@ impl FuncBuilder<'_> {
         }
         if !brand
             && (key == "message" && self.hierarchy.names_an_error(ty)
-                || !self.json_record_owners(ty).is_empty())
+                || !self.json_record_owners(ty).is_empty()
+                || self.can_hold_a_rest(ty))
         {
             return self.in_by_name(id, (lhs, rhs), &key);
         }

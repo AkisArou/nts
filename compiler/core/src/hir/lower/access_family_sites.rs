@@ -70,6 +70,11 @@ pub(super) fn reads(probe: &FuncBuilder<'_>, at: NodeId) -> Vec<(TypeId, super::
     }
     let (face, member) = match probe.kind_of(at) {
         Some(syntax::SPREAD_ASSIGNMENT) => {
+            if let Some(pattern) = walk::parent(probe.snapshot, at)
+                && let Some(face) = assignment_source(probe, pattern)
+            {
+                return bulk_read(probe, face);
+            }
             let Some(source) = probe.children(at).first().copied() else {
                 return Vec::new();
             };
@@ -119,6 +124,10 @@ pub(super) fn reads(probe: &FuncBuilder<'_>, at: NodeId) -> Vec<(TypeId, super::
     if let Some(member) = member {
         return vec![(face, member)];
     }
+    bulk_read(probe, face)
+}
+
+fn bulk_read(probe: &FuncBuilder<'_>, face: TypeId) -> Vec<(TypeId, super::PropertyKey)> {
     let Some(record) = probe.snapshot.types.get(face.0 as usize) else {
         return Vec::new();
     };
@@ -133,7 +142,7 @@ pub(super) fn reads(probe: &FuncBuilder<'_>, at: NodeId) -> Vec<(TypeId, super::
 
 /// Assignment patterns are expressions rather than binding elements. Resolve
 /// their source, including nested named patterns, before recording effects.
-fn assignment_source(probe: &FuncBuilder<'_>, mut pattern: NodeId) -> Option<TypeId> {
+pub(super) fn assignment_source(probe: &FuncBuilder<'_>, mut pattern: NodeId) -> Option<TypeId> {
     // Each iteration follows an enclosing AST construct. The snapshot's
     // parent relation is a finite tree, independent of pattern nesting depth.
     let mut keys = Vec::new();
@@ -160,6 +169,21 @@ fn assignment_source(probe: &FuncBuilder<'_>, mut pattern: NodeId) -> Option<Typ
                 }
                 keys.push(probe.property_key(*name)?);
                 pattern = walk::parent(probe.snapshot, parent)?;
+            }
+            syntax::FOR_OF_STATEMENT => {
+                let parts = probe.children(parent);
+                let [left, iterable, _] = parts.as_slice() else {
+                    return None;
+                };
+                if *left != pattern {
+                    return None;
+                }
+                let ty = probe.snapshot.node_types.get(iterable)?;
+                let super::TypeKind::Array(element) = probe.snapshot.types.get(ty.0 as usize)?.kind
+                else {
+                    return None;
+                };
+                break element;
             }
             _ => return None,
         }

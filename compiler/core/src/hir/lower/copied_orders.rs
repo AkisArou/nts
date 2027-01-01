@@ -84,6 +84,22 @@ fn names_a_copy_gives(
     written: &WrittenOrders,
     orders: &FxHashMap<Vec<String>, Vec<String>>,
 ) -> Option<Vec<String>> {
+    if let Some(rest) = probe.object_rest_site(literal) {
+        let from = probe.class_behind(rest.source_type?);
+        let mut names = required_fields(probe.snapshot, from)?;
+        let signature = sorted(&names);
+        if let Some(order) = written
+            .agreed
+            .get(&signature)
+            .or_else(|| orders.get(&signature))
+        {
+            names.clone_from(order);
+        }
+        let excluded = rest.excluded?;
+        names.retain(|name| !excluded.iter().any(|key| key.is_name(name)));
+        let actual = probe.own_names(rest.target)?;
+        return (sorted(&names) == actual && names.len() < signature.len()).then_some(names);
+    }
     let mut names: Vec<String> = Vec::new();
     let mut first: Option<Vec<String>> = None;
     for member in probe.children(literal) {

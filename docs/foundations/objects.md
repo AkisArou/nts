@@ -104,6 +104,12 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   that has not the keys, in the order, that JavaScript's has: of an object with
   more keys than its type names, or written in another order
   (`hir/lower/copied_keys.rs`).
+- **Object rest** (`const { taken, ...rest } = source`) makes a fresh record
+  from the remaining own enumerable keys. It reads a known layout's slots and
+  getters in own-key order, including symbol keys after strings. It tests the
+  source's presence bit before copying an optional field. Where several
+  layouts can reach the source, a descriptor test selects the field copy.
+  Rest shares spread's rules for listing the result's keys.
 - A direct loop over a bounded own-key list uses that same order and presence
   information. With a proved layout it passes constant keys and data-slot
   values into the body without building the result array or entry pairs.

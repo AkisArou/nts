@@ -115,7 +115,11 @@ impl FuncBuilder<'_> {
         {
             return None;
         }
-        if !self.held_with_other_keys(id, object, &own).ok()?.is_empty() {
+        if !self
+            .held_with_other_keys(id, object, &own, false)
+            .ok()?
+            .is_empty()
+        {
             return None;
         }
         if reads_values && self.known_allocation(object).is_none() {
@@ -148,10 +152,22 @@ impl FuncBuilder<'_> {
         object: ValueId,
         what: &str,
         ty: &HirType,
+        read: impl FnMut(&mut Self, ValueId, OwnKeys) -> Result<ValueId, Diagnostic>,
+    ) -> Result<ValueId, Diagnostic> {
+        self.over_key_layouts((id, argument), object, what, ty, false, read)
+    }
+
+    pub(super) fn over_key_layouts(
+        &mut self,
+        (id, argument): (NodeId, NodeId),
+        object: ValueId,
+        what: &str,
+        ty: &HirType,
+        copying: bool,
         mut read: impl FnMut(&mut Self, ValueId, OwnKeys) -> Result<ValueId, Diagnostic>,
     ) -> Result<ValueId, Diagnostic> {
-        let own = self.own_keys(id, argument, object)?;
-        let others = self.held_with_other_keys(id, object, &own)?;
+        let own = self.own_keys_for(id, argument, object, copying)?;
+        let others = self.held_with_other_keys(id, object, &own, copying)?;
         if others.is_empty() {
             return read(self, object, own);
         }
@@ -220,6 +236,7 @@ impl FuncBuilder<'_> {
         id: NodeId,
         object: ValueId,
         own: &OwnKeys,
+        copying: bool,
     ) -> Result<Vec<HeldAs>, Diagnostic> {
         if self.known_allocation(object).is_some() {
             return Ok(Vec::new());
@@ -241,15 +258,20 @@ impl FuncBuilder<'_> {
                             .collect()
                     },
                 );
-            if names.iter().eq(own.keys.iter().map(|key| &key.name)) {
+            let same_shape = own
+                .layout
+                .same_shape(&layout.fields, &layout.methods, layout.base);
+            let symbols = |key: &PropertyKey| matches!(key, PropertyKey::Symbol(_));
+            if names.iter().eq(own.keys.iter().map(|key| &key.name))
+                && (!copying
+                    || (same_shape
+                        && self.enumerable_members(owner, &layout, symbols)
+                            == self.enumerable_members(own.owner, &own.layout, symbols)))
+            {
                 continue;
             }
             // One layout is one descriptor, but for a class of errors.
-            if !self.hierarchy.is_an_error(owner)
-                && own
-                    .layout
-                    .same_shape(&layout.fields, &layout.methods, layout.base)
-            {
+            if !self.hierarchy.is_an_error(owner) && same_shape {
                 return Err(self.unsupported(
                     id,
                     &format!(
@@ -260,7 +282,7 @@ impl FuncBuilder<'_> {
                     ),
                 ));
             }
-            let keys = self.keys_laid_out(id, None, owner, layout);
+            let keys = self.keys_laid_out(id, None, owner, layout, copying);
             // An error is what a type that names errors holds, and no accident
             // of its structure: one whose keys cannot be listed is refused here.
             let keys = if self.hierarchy.names_an_error(own.owner) {
@@ -286,8 +308,44 @@ impl FuncBuilder<'_> {
         argument: NodeId,
         object: ValueId,
     ) -> Result<OwnKeys, Diagnostic> {
-        let (owner, layout) = self.own_layout(id, argument, object)?;
-        self.keys_laid_out(id, Some(argument), owner, layout)
+        self.own_keys_for(id, argument, object, false)
+    }
+
+    fn own_keys_for(
+        &mut self,
+        id: NodeId,
+        argument: NodeId,
+        object: ValueId,
+        copying: bool,
+    ) -> Result<OwnKeys, Diagnostic> {
+        let (owner, layout) = self.own_layout(id, argument, object, copying)?;
+        if copying
+            && self
+                .snapshot
+                .types
+                .get(owner.0 as usize)
+                .is_some_and(|record| {
+                    matches!(record.kind, TypeKind::Tuple(_) | TypeKind::Function(_))
+                })
+        {
+            return Err(self.unsupported(
+                id,
+                "object rest from a tuple or function layout without an own-key plan",
+            ));
+        }
+        if copying
+            && (self
+                .known_allocation(object)
+                .is_some_and(crate::hir::is_json_record)
+                || (self.known_allocation(object).is_none()
+                    && !self.json_record_owners(owner).is_empty()))
+        {
+            return Err(self.unsupported(
+                id,
+                "object rest from a parsed object with a run-time own-key order",
+            ));
+        }
+        self.keys_laid_out(id, Some(argument), owner, layout, copying)
     }
 
     /// The own enumerable keys of an object laid out as `owner`, in the order
@@ -298,11 +356,14 @@ impl FuncBuilder<'_> {
         argument: Option<NodeId>,
         owner: TypeId,
         layout: Layout,
+        copying: bool,
     ) -> Result<OwnKeys, Diagnostic> {
-        self.copies_list_their_keys(id, owner, &layout, self.lister_at(id))
-            .map_err(|why| {
-                self.unsupported(id, &format!("an `Object` static or `for...in` over {why}"))
-            })?;
+        if !copying {
+            self.copies_list_their_keys(id, owner, &layout, self.lister_at(id))
+                .map_err(|why| {
+                    self.unsupported(id, &format!("an `Object` static or `for...in` over {why}"))
+                })?;
+        }
         let enumerable = self.enumerable_fields(owner, &layout);
         let enumerable = self
             .keys_of_an_error(owner, &layout, enumerable)
@@ -326,7 +387,7 @@ impl FuncBuilder<'_> {
         for (at, name) in property_order(enumerable.iter().map(|(_, name)| name.as_str())) {
             let bit =
                 if self.declares(owner, &PropertyKey::Name(name.clone())) == Declares::Optionally {
-                    Some(self.enumerated_bit(id, owner, &name)?)
+                    Some(self.enumerated_bit(id, owner, &PropertyKey::Name(name.clone()))?)
                 } else {
                     None
                 };
@@ -345,9 +406,18 @@ impl FuncBuilder<'_> {
 
     /// The presence bit of the optional property `name`, which every write of
     /// it keeps.
-    fn enumerated_bit(&self, id: NodeId, owner: TypeId, name: &str) -> Result<u32, Diagnostic> {
+    pub(super) fn enumerated_bit(
+        &self,
+        id: NodeId,
+        owner: TypeId,
+        name: &PropertyKey,
+    ) -> Result<u32, Diagnostic> {
         use crate::hir::presence::{BITS, Presence};
-        if !self.presence_keys.contains(name) {
+        let asked = match name.public_name() {
+            Some(name) => self.presence_keys.contains(name),
+            None => self.keeps_presence(name),
+        };
+        if !asked {
             return Err(self.unsupported(
                 id,
                 &format!(
@@ -356,7 +426,7 @@ impl FuncBuilder<'_> {
                 ),
             ));
         }
-        match self.presence_of_key(owner, &PropertyKey::Name(name.to_owned())) {
+        match self.presence_of_key(owner, name) {
             Some(Presence::Bit(bit)) => Ok(bit),
             Some(Presence::TooMany { optional }) => Err(self.unsupported(
                 id,

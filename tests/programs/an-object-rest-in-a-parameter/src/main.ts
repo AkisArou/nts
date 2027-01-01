@@ -10,10 +10,13 @@ function read({ omitted, ...rest }: Options): void {
 
 function control(source: Options): void {
     const omitted = source.omitted;
-    const rest = "additional" in source
-        ? { kept: source.kept, additional: source.additional }
-        : { kept: source.kept };
-    console.log(omitted, Object.keys(rest).join(","), rest.kept, rest.additional);
+    if ("additional" in source) {
+        const rest = { kept: source.kept, additional: source.additional };
+        console.log(omitted, Object.keys(rest).join(","), rest.kept, rest.additional);
+    } else {
+        const rest = { kept: source.kept };
+        console.log(omitted, Object.keys(rest).join(","), rest.kept, undefined);
+    }
 }
 
 const absent: Options = { omitted: 1, kept: "a" };

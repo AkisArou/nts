@@ -182,15 +182,20 @@ impl<'a> FuncBuilder<'a> {
             Some(HirType::Managed(ManagedType::Object(ty))) => Some(ty),
             _ => None,
         };
-        let context = self
-            .contextual_union_member(literal)
-            .or_else(|| object(self.contextual_type(literal, 0)))
-            .or_else(|| match self.destinations(literal, 0).as_slice() {
-                &[ty] => object(self.represent(ty)),
-                _ => None,
-            });
-        let own = object(self.type_of(literal))
-            .or_else(|| self.snapshot.node_types.get(&literal).copied());
+        let rest = self.object_rest_target(literal);
+        let context = if rest.is_some() {
+            None
+        } else {
+            self.contextual_union_member(literal)
+                .or_else(|| object(self.contextual_type(literal, 0)))
+                .or_else(|| match self.destinations(literal, 0).as_slice() {
+                    &[ty] => object(self.represent(ty)),
+                    _ => None,
+                })
+        };
+        let expression = rest.unwrap_or(literal);
+        let own = object(self.type_of(expression))
+            .or_else(|| self.snapshot.node_types.get(&expression).copied());
         context
             .into_iter()
             .chain(own.filter(|own| context != Some(*own)))
@@ -204,7 +209,8 @@ impl<'a> FuncBuilder<'a> {
 
     /// The names of the properties of `literal`'s own type, sorted, where all
     /// of them are public.
-    fn own_names(&self, literal: NodeId) -> Option<Vec<String>> {
+    pub(super) fn own_names(&self, literal: NodeId) -> Option<Vec<String>> {
+        let literal = self.object_rest_target(literal).unwrap_or(literal);
         let ty = self.snapshot.node_types.get(&literal)?;
         let TypeKind::Object { properties } = &self.snapshot.types.get(ty.0 as usize)?.kind else {
             return None;

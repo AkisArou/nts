@@ -752,7 +752,7 @@ struct Naming {
     /// whichever type asks. Types of one shape share a layout, and `{ a?, b? }`
     /// and `{ a, b? }` are of one shape: numbered by what each type calls
     /// optional, they would keep `b` in two places.
-    omitted_keys: rustc_hash::FxHashSet<String>,
+    omitted_keys: rustc_hash::FxHashSet<PropertyKey>,
 
     /// The token index of each class this program declares.
     ///
@@ -847,8 +847,9 @@ fn naming(
     naming.closures_carry = raising.closures_carry;
     naming.gate_holder = raising.gate_holder;
     naming.raising_then = throwing.bodily;
-    naming.presence_keys = presence_keys(snapshot, &probe);
-    naming.omitted_keys = omitted_keys(snapshot, &naming.presence_keys, &probe);
+    let (names, symbols) = presence_keys(snapshot, &probe);
+    naming.omitted_keys = omitted_keys(snapshot, &names, &symbols, &probe);
+    naming.presence_keys = names;
     naming.added_keys = std::rc::Rc::new(added_keys(snapshot, &probe));
     naming.throwing = throwing.any;
     naming.generators = generators;
@@ -2225,7 +2226,7 @@ struct FuncBuilder<'a> {
     /// Which property names an `in` asks about. See [`Naming::presence_keys`].
     presence_keys: &'a rustc_hash::FxHashSet<String>,
     /// Which of them a header keeps a bit for. See [`Naming::omitted_keys`].
-    omitted_keys: &'a rustc_hash::FxHashSet<String>,
+    omitted_keys: &'a rustc_hash::FxHashSet<PropertyKey>,
     /// The order the program writes each field-name set; see
     /// [`Naming::written_order`], which computes it once for the whole program.
     written_order: &'a WrittenOrders,

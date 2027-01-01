@@ -1329,11 +1329,17 @@ impl FuncBuilder<'_> {
                 }
             }
         };
-        if let Some((argument, true)) = self.own_enumeration(node) {
-            let Some(ty) = self.snapshot.node_types.get(&argument) else {
-                return symbols;
-            };
-            for object in self.object_types_a_value_may_be(*ty) {
+        let rest = self.object_rest_site(node);
+        let enumerated = self
+            .own_enumeration(node)
+            .and_then(|(argument, reads_values)| {
+                reads_values
+                    .then(|| self.snapshot.node_types.get(&argument).copied())
+                    .flatten()
+            });
+        if let Some(ty) = enumerated.or_else(|| rest.as_ref()?.source_type) {
+            let excluded = rest.as_ref().and_then(|rest| rest.excluded.as_ref());
+            for object in self.object_types_a_value_may_be(ty) {
                 let owners = std::iter::once(object).chain(self.held_as(object));
                 for owner in owners {
                     let Some(TypeKind::Object { properties }) = self
@@ -1345,7 +1351,9 @@ impl FuncBuilder<'_> {
                         continue;
                     };
                     for property in properties {
-                        if self.declared_in_an_object_literal(property) {
+                        if self.declared_in_an_object_literal(property)
+                            && !excluded.is_some_and(|keys| keys.contains(&property.name))
+                        {
                             read(owner, &property.name);
                         }
                     }

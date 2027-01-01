@@ -151,3 +151,5 @@
 ../../tests/programs/an-object-rest-in-a-declaration/tsconfig.json
 ../../tests/programs/an-object-rest-in-a-parameter/tsconfig.json
 ../../tests/programs/an-object-rest-in-a-nested-pattern/tsconfig.json
+../../tests/programs/an-object-rest-in-an-assignment/tsconfig.json
+../../tests/programs/an-object-rest-in-a-loop/tsconfig.json
