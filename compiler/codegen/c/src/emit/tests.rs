@@ -86,7 +86,7 @@ fn runtime_casts_require_external_callee_identity() {
 /// match arm is not evidence that anything was tested.
 fn every_managed_variant() -> Vec<ManagedType> {
     use nts_semantic_schema::schema::TypeId;
-    const COUNT: usize = 17;
+    const COUNT: usize = 18;
     fn position(kind: &ManagedType) -> usize {
         match kind {
             ManagedType::String => 0,
@@ -106,6 +106,7 @@ fn every_managed_variant() -> Vec<ManagedType> {
             ManagedType::BoxedBigInt => 14,
             ManagedType::Region => 15,
             ManagedType::RegExp => 16,
+            ManagedType::Identity => 17,
         }
     }
     let number = || Box::new(HirType::NUMBER);
@@ -130,6 +131,7 @@ fn every_managed_variant() -> Vec<ManagedType> {
         ManagedType::Template,
         ManagedType::BoxedBigInt,
         ManagedType::Region,
+        ManagedType::Identity,
     ];
     let mut covered: Vec<usize> = samples.iter().map(position).collect();
     covered.sort_unstable();

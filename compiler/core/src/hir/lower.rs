@@ -901,6 +901,7 @@ struct Shared {
     sort_helpers: array_sort::Registry,
     /// Whether an object of several kinds has a key: one function per question.
     key_answers: key_answers::Registry,
+    inspections: inspection::Registry,
     /// Every copy of every generic, class and function alike: what an object
     /// literal written inside one lowers its members per (`per_copy_literals`).
     class_copies: Vec<ClassCopy>,
@@ -1005,6 +1006,7 @@ impl Shared {
             target_copies: constructor_targets(&probe),
             sort_helpers: array_sort::Registry::default(),
             key_answers: key_answers::Registry::default(),
+            inspections: inspection::Registry::default(),
             class_copies,
             kept: std::rc::Rc::default(),
         };
@@ -1035,6 +1037,7 @@ impl Shared {
         );
         builder.sort_helpers = self.sort_helpers.clone();
         builder.key_answers = self.key_answers.clone();
+        builder.inspections = self.inspections.clone();
         builder.sources = copy.sources;
         if let Some((body, contract)) = selected_result {
             debug_assert_eq!(snapshot.implementation_of(contract.selected), body);
@@ -1533,6 +1536,13 @@ fn lower_indexed(
         &mut wanted,
     );
 
+    inspection::lower_walks(
+        &mut layout_collector,
+        snapshot,
+        &shared,
+        &mut lowered,
+        &mut wanted,
+    );
     literal_methods::declare(
         snapshot,
         foreign,
@@ -2245,6 +2255,7 @@ struct FuncBuilder<'a> {
     sort_helpers: array_sort::Registry,
     /// [`Shared::key_answers`].
     key_answers: key_answers::Registry,
+    inspections: inspection::Registry,
     /// See [`Arrivals`]; drained by [`FuncBuilder::harvest`].
     arrivals: Arrivals,
     /// Each evolving local's storage, settled once per builder: see
@@ -2377,6 +2388,7 @@ impl<'a> FuncBuilder<'a> {
             written_tuples: std::rc::Rc::default(),
             sort_helpers: array_sort::Registry::default(),
             key_answers: key_answers::Registry::default(),
+            inspections: inspection::Registry::default(),
             arrivals: Arrivals::default(),
             evolving_storages: std::cell::RefCell::default(),
             substitution: Substitution::default(),
@@ -2981,6 +2993,7 @@ mod host_builtins;
 mod implementations;
 mod indexed_reads;
 mod initialization;
+mod inspection;
 mod interfaces;
 mod iterable_walks;
 mod iteration_callbacks;

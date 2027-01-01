@@ -435,8 +435,8 @@ impl FuncBuilder<'_> {
                 }
             }
         }
-        if let Some(to_stderr) = self.console_method(callee) {
-            return Some(self.lower_console(id, arguments, to_stderr));
+        if let Some(method) = self.console_method(callee) {
+            return Some(self.lower_console(id, arguments, method));
         }
         if let Some(answer) = self.lower_json_call(id, callee, arguments) {
             return Some(answer);

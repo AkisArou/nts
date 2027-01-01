@@ -1040,6 +1040,7 @@ fn retype_inside(managed: &mut ManagedType, held: &FxHashSet<HirType>) {
         ManagedType::String
         | ManagedType::BoxedBigInt
         | ManagedType::Object(_)
+        | ManagedType::Identity
         | ManagedType::Template
         | ManagedType::Date
         | ManagedType::RegExp

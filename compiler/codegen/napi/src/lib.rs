@@ -284,7 +284,7 @@ fn cross(ty: &HirType, layouts: &[hir::Layout], classes: &FxHashSet<String>) -> 
         HirType::Managed(ManagedType::Date) => None,
         HirType::Managed(ManagedType::RegExp) => None,
         // Never in a signature: made and held inside one function.
-        HirType::Managed(ManagedType::Region) => None,
+        HirType::Managed(ManagedType::Identity | ManagedType::Region) => None,
         // An `ArrayBuffer`'s bytes could cross -- N-API has
         // `napi_create_external_arraybuffer` for exactly this shape -- but
         // handing them over means deciding who owns them afterwards, and a
@@ -415,6 +415,7 @@ fn spell(ty: &HirType) -> String {
         HirType::Managed(ManagedType::Date) => "Date".to_owned(),
         HirType::Managed(ManagedType::RegExp) => "RegExp".to_owned(),
         HirType::Managed(ManagedType::Region) => "a region's handle".to_owned(),
+        HirType::Managed(ManagedType::Identity) => "an object identity".to_owned(),
         HirType::Managed(ManagedType::Buffer) => "ArrayBuffer".to_owned(),
         HirType::Managed(ManagedType::View(_)) => "TypedArray".to_owned(),
         HirType::Managed(ManagedType::AnyView) => "ArrayBufferView".to_owned(),
@@ -474,7 +475,7 @@ fn c_type(ty: &HirType, layouts: &[hir::Layout]) -> String {
         HirType::Managed(ManagedType::Symbol) => "NtsSymbol *".to_owned(),
         HirType::Managed(ManagedType::Date) => "NtsDate *".to_owned(),
         HirType::Managed(ManagedType::RegExp) => "NtsRegExp *".to_owned(),
-        HirType::Managed(ManagedType::Region) => "NtsHeader *".to_owned(),
+        HirType::Managed(ManagedType::Identity | ManagedType::Region) => "NtsHeader *".to_owned(),
         HirType::Managed(ManagedType::Buffer) => "NtsBuffer *".to_owned(),
         HirType::Managed(ManagedType::View(_) | ManagedType::AnyView) => "NtsView *".to_owned(),
         HirType::Managed(ManagedType::DataView) => "NtsDataView *".to_owned(),

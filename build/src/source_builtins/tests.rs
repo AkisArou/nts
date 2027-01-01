@@ -15,6 +15,56 @@ fn application(folder: &ScratchDir, text: &str) -> Utf8PathBuf {
     path
 }
 
+#[test]
+fn console_imports_its_formatter_only_for_aggregate_arguments() {
+    for (argument, bundled) in [("n", false), ("{ n }", true)] {
+        let folder = ScratchDir::in_target("console-inspection-provider");
+        let config = application(
+            &folder,
+            &format!("export function print(n: number): void {{ console.log({argument}); }}"),
+        );
+        let mut frontend = Frontend::new(config.parent().expect("fixture has a directory"));
+        let snapshot = capture(
+            &mut frontend,
+            &config,
+            SourceTarget::host("c"),
+            |_| Vec::new(),
+            None,
+        )
+        .expect("capture the console call");
+        assert_eq!(has_inspect(&snapshot), bundled);
+        let lowered = lower::lower(&snapshot);
+        assert!(lowered.diagnostics.is_empty(), "{:?}", lowered.diagnostics);
+        assert_eq!(
+            lowered.program.public_api,
+            [("print".to_owned(), "print".to_owned())]
+        );
+    }
+}
+
+#[test]
+fn calls_outside_plain_log_inspection_do_not_import_the_formatter() {
+    let folder = ScratchDir::in_target("console-inspection-unselected");
+    let config = application(
+        &folder,
+        "class Point { constructor(public x: number) {} }
+         export function print(n: number): void {
+             console.warn({ n });
+             console.log(new Point(n));
+         }",
+    );
+    let mut frontend = Frontend::new(config.parent().expect("fixture has a directory"));
+    let snapshot = capture(
+        &mut frontend,
+        &config,
+        SourceTarget::host("c"),
+        |_| Vec::new(),
+        None,
+    )
+    .expect("capture the console calls");
+    assert!(!has_inspect(&snapshot));
+}
+
 fn catalogue(claims: &[(&str, &str, &[&str])]) -> Builtins {
     let mut builtins = Builtins::load().expect("load the builtin catalogue");
     let date = FeatureId::parse("es:Date").expect("Date is a feature name");

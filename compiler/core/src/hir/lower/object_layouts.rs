@@ -729,6 +729,7 @@ pub(super) fn objects_in(ty: &HirType, into: &mut Vec<TypeId>) {
             objects_in(value, into);
         }
         ManagedType::String
+        | ManagedType::Identity
         | ManagedType::BoxedBigInt
         | ManagedType::Template
         | ManagedType::Date

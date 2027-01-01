@@ -17,7 +17,7 @@ use nts_frontend_ts::{
     planning::{BundledProject, BundledSource},
 };
 use nts_semantic_schema::{
-    ModuleId, NodeId, SemanticSnapshot, SymbolFlags, SymbolId,
+    ModuleId, NodeId, SemanticSnapshot, SymbolFlags, SymbolId, TypeId, TypeKind,
     schema::{SourceBuiltinCall, SourceBuiltinModule},
     syntax, walk,
 };
@@ -35,6 +35,23 @@ const ECMASCRIPT_DATE: &[(&str, &str)] = &[
     ecmascript_source!("src/date/provider.ts"),
     ecmascript_source!("src/date/calendar.ts"),
     ecmascript_source!("src/date/format.ts"),
+];
+
+const INSPECT_PACKAGE: &str = "@nts/node-inspect";
+const INSPECT_ENTRY: &str = "inspect-compiled.ts";
+const INSPECT_SOURCES: SourceClosure = &[
+    (
+        INSPECT_ENTRY,
+        include_str!("../../runtime/node/util/src/inspect-compiled.ts"),
+    ),
+    (
+        "inspect-layout.ts",
+        include_str!("../../runtime/node/util/src/inspect-layout.ts"),
+    ),
+    (
+        "inspect-text.ts",
+        include_str!("../../runtime/node/util/src/inspect-text.ts"),
+    ),
 ];
 
 /// The entry module of the `Temporal` namespace and its import closure, which
@@ -119,11 +136,12 @@ struct Namespace {
 struct Chosen {
     calls: Calls,
     namespaces: BTreeMap<SymbolId, Namespace>,
+    inspections: BTreeSet<NodeId>,
 }
 
 impl Chosen {
     fn is_empty(&self) -> bool {
-        self.calls.is_empty() && self.namespaces.is_empty()
+        self.calls.is_empty() && self.namespaces.is_empty() && self.inspections.is_empty()
     }
 
     /// The entry modules this round needs captured.
@@ -356,7 +374,7 @@ impl Selection<'_> {
                 && symbol
                     .name
                     .public_name()
-                    .is_some_and(|name| self.features.contains_key(name))
+                    .is_some_and(|name| self.features.contains_key(name) || name == "console")
         })
     }
 
@@ -382,6 +400,15 @@ impl Selection<'_> {
         let mut chosen = Chosen::default();
         for reached in &reached {
             let name = &reached.feature.name;
+            if name == "console" && !has_inspect(snapshot) {
+                chosen
+                    .inspections
+                    .extend(reached.direct_calls(snapshot).into_iter().filter_map(
+                        |(site, member)| {
+                            (member == "log" && inspects_aggregate(snapshot, site)).then_some(site)
+                        },
+                    ));
+            }
             let key = feature_name(&reached.feature);
             let Some(feature) = self
                 .features
@@ -423,6 +450,17 @@ impl Selection<'_> {
         snapshot: &SemanticSnapshot,
     ) -> Result<BundledProject> {
         let mut sources = BTreeMap::new();
+        if !chosen.inspections.is_empty() {
+            for &(path, text) in INSPECT_SOURCES {
+                sources.insert(
+                    source_path(root, INSPECT_PACKAGE, path),
+                    BundledSource {
+                        provider: INSPECT_PACKAGE.to_owned(),
+                        text: text.to_owned(),
+                    },
+                );
+            }
+        }
         for (package, path) in chosen.entries() {
             let closure = (self.sources)(package, path).with_context(|| {
                 format!("source provider {package} has no bundled closure for {path}")
@@ -449,6 +487,54 @@ impl Selection<'_> {
             sources,
             namespaces,
         })
+    }
+}
+
+fn has_inspect(snapshot: &SemanticSnapshot) -> bool {
+    snapshot.sources.iter().any(|source| {
+        source
+            .bundled
+            .as_ref()
+            .is_some_and(|text| text.provider == INSPECT_PACKAGE)
+    })
+}
+
+fn inspects_aggregate(snapshot: &SemanticSnapshot, site: NodeId) -> bool {
+    let Some(arguments) = walk::child(snapshot, site, "arguments") else {
+        return false;
+    };
+    walk::children(snapshot, arguments)
+        .into_iter()
+        .any(|argument| {
+            let value = walk::through_value_wrappers(snapshot, argument).unwrap_or(argument);
+            if snapshot.node_types.get(&value).is_some_and(|ty| {
+                matches!(
+                    snapshot.types[ty.0 as usize].kind,
+                    TypeKind::Null | TypeKind::Undefined | TypeKind::Void
+                )
+            }) {
+                return false;
+            }
+            [argument, value].into_iter().any(|node| {
+                snapshot.node_types.get(&node).is_some_and(|ty| {
+                    inspect_shape(snapshot, *ty)
+                        || matches!(&snapshot.types[ty.0 as usize].kind, TypeKind::Union(members)
+                            if members.iter().any(|ty| inspect_shape(snapshot, *ty)))
+                })
+            })
+        })
+}
+
+fn inspect_shape(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
+    let record = &snapshot.types[ty.0 as usize];
+    match &record.kind {
+        TypeKind::Array(_) | TypeKind::Tuple(_) => true,
+        TypeKind::Object { .. } => !record.symbol.is_some_and(|symbol| {
+            snapshot.symbols[symbol.0 as usize]
+                .flags
+                .contains(SymbolFlags::CLASS)
+        }),
+        _ => false,
     }
 }
 
@@ -666,6 +752,34 @@ fn source_closure(package: &str, path: &str) -> Option<SourceClosure> {
     }
 }
 
+fn inspection_imports(
+    snapshot: &SemanticSnapshot,
+    root: &Utf8Path,
+    modules: &BTreeMap<&Utf8PathBuf, usize>,
+    sites: BTreeSet<NodeId>,
+) -> Result<BTreeSet<(usize, ModuleId)>> {
+    let mut imports = BTreeSet::new();
+    if sites.is_empty() {
+        return Ok(imports);
+    }
+    let path = source_path(root, INSPECT_PACKAGE, INSPECT_ENTRY);
+    let module = *modules
+        .get(&path)
+        .with_context(|| format!("source provider omitted {path}"))?;
+    let entry = ModuleId(u32::try_from(module)?);
+    for node in sites {
+        let source =
+            &snapshot.sources[snapshot.nodes[node.0 as usize].origin.location.file.0 as usize];
+        let caller = *modules
+            .get(&source.display_path)
+            .context("console call has no module")?;
+        if caller != module {
+            imports.insert((caller, entry));
+        }
+    }
+    Ok(imports)
+}
+
 fn install(
     snapshot: &mut SemanticSnapshot,
     root: &Utf8Path,
@@ -683,7 +797,7 @@ fn install(
         })
         .collect();
     let mut exports = BTreeMap::new();
-    let mut imports = BTreeSet::new();
+    let mut imports = inspection_imports(snapshot, root, &modules, chosen.inspections)?;
     let mut roots = BTreeSet::new();
     for (node, binding) in chosen.calls {
         let (module, function, export) = if let Some(&entry) = exports.get(&binding) {

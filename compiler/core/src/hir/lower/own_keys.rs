@@ -53,6 +53,7 @@ pub(super) fn enumerated_optional_keys(
     probe: &FuncBuilder,
     keys: &mut rustc_hash::FxHashSet<String>,
 ) {
+    super::inspection::optional_keys(probe, keys);
     for at in 0..probe.snapshot.nodes.len() {
         let id = NodeId(u32::try_from(at).unwrap_or(u32::MAX));
         let enumerated = if probe.kind_of(id) == Some(syntax::FOR_IN_STATEMENT) {

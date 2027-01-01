@@ -630,6 +630,7 @@ impl<'a> Graph<'a> {
                     at
                 }
             }
+            HirType::Managed(ManagedType::Identity) => self.any_layout(),
             HirType::NativePointer(_)
                 if ty
                     .counted_family()
@@ -1016,7 +1017,8 @@ impl InertReleases {
                 | ManagedType::Region
                 | ManagedType::Buffer
                 | ManagedType::AnyView
-                | ManagedType::DataView,
+                | ManagedType::DataView
+                | ManagedType::Identity,
             )
             | HirType::Erased
             | HirType::NativePointer(_) => false,
@@ -1160,7 +1162,9 @@ impl ForeignReleases {
             HirType::PossiblyUndefined(payload) => self.release_can_reenter(payload),
             // An uncounted pointer view can keep a foreign-counted owner
             // alive, and an erased value can be a handle itself.
-            HirType::Erased | HirType::NativePointer(_) => true,
+            HirType::Erased
+            | HirType::NativePointer(_)
+            | HirType::Managed(ManagedType::Identity) => true,
             HirType::Managed(ManagedType::Object(id)) => {
                 self.layout_of.get(id).map_or(self.any, |&at| self.slot[at])
             }
@@ -1212,7 +1216,9 @@ fn holds_foreign(ty: &HirType) -> bool {
         HirType::Managed(ManagedType::Map(key, value) | ManagedType::Table(key, value)) => {
             holds_foreign(key) || holds_foreign(value)
         }
-        HirType::Erased | HirType::NativePointer(_) => true,
+        HirType::Erased | HirType::NativePointer(_) | HirType::Managed(ManagedType::Identity) => {
+            true
+        }
         HirType::Managed(
             ManagedType::Object(_)
             | ManagedType::String

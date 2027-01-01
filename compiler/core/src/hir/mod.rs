@@ -293,6 +293,9 @@ pub enum ManagedType {
     /// answers which layout the id has, and duplicating it here would mean two
     /// answers to one question.
     Object(TypeId),
+    /// A managed reference whose only observable operation is identity.
+    /// Keeps the reference representation of every aggregate, including arrays.
+    Identity,
     Array(Box<HirType>),
     /// The immutable cooked strings of one tagged-template source site.
     /// Kept distinct from a writable array so casts cannot expose static storage
@@ -4821,6 +4824,7 @@ impl Program {
                 self.reaches(value, reactions, erased, into);
             }
             HirType::Erased => into.extend_from_slice(erased),
+            HirType::Managed(ManagedType::Identity) => into.extend(0..self.layouts.len()),
             // Through a foreign object that holds the closures lent to it: a
             // `GObject` can hold any closure the program connects to its
             // signals, and a closure can hold anything -- so, as for a type

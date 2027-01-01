@@ -331,6 +331,7 @@ fn shared(n: u32) -> super::Shared {
         target_copies: rustc_hash::FxHashMap::default(),
         sort_helpers: super::array_sort::Registry::default(),
         key_answers: super::key_answers::Registry::default(),
+        inspections: super::inspection::Registry::default(),
         class_copies: Vec::new(),
         kept: std::rc::Rc::default(),
     }

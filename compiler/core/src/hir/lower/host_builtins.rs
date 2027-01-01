@@ -5,23 +5,29 @@ use super::{
     TypeKind, ValueId, syntax,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConsoleMethod {
+    Log,
+    Stdout,
+    Stderr,
+}
+
 impl FuncBuilder<'_> {
-    /// Whether `callee` is a member of the global `console` this compiler
-    /// provides, and if so whether it writes to stderr: `log`, `info` and
-    /// `debug` write to stdout, `error` and `warn` to stderr, as node's do.
+    /// The route of a member of the global `console` this compiler provides.
     ///
     /// The library's `console`, which nothing compiled declares. A program's
     /// own binding of that name, such as an import, is the program's.
     /// `console.trace` prints a stack, and `console.table` and `console.dir`
     /// inspect structure, so they stay refused.
-    pub(super) fn console_method(&self, callee: NodeId) -> Option<bool> {
+    pub(super) fn console_method(&self, callee: NodeId) -> Option<ConsoleMethod> {
         let (global, member) = self.builtin_global_member(callee)?;
         if global.name != "console" {
             return None;
         }
         match member.as_str() {
-            "log" | "info" | "debug" => Some(false),
-            "error" | "warn" => Some(true),
+            "log" => Some(ConsoleMethod::Log),
+            "info" | "debug" => Some(ConsoleMethod::Stdout),
+            "error" | "warn" => Some(ConsoleMethod::Stderr),
             _ => None,
         }
     }
@@ -31,9 +37,8 @@ impl FuncBuilder<'_> {
     /// newline by `nts_console_write`.
     ///
     /// The spelling is `String(v)` with two corrections, `-0` and `10n`.
-    /// An object is refused: node prints its structure, with depth and
-    /// colour rules, and a placeholder would look like it works. So is a
-    /// first argument that can hold a `%` directive when others follow it,
+    /// An aggregate uses the inspection walk for its layout. A first argument
+    /// that can hold a `%` directive when others follow it is refused,
     /// which node substitutes from them (`console.log("%d items", n)`). A
     /// literal with no `%` is spelled as written.
     ///
@@ -44,38 +49,43 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         arguments: &[NodeId],
-        to_stderr: bool,
+        method: ConsoleMethod,
     ) -> Result<ValueId, Diagnostic> {
         let text = HirType::Managed(ManagedType::String);
+        let inspect = method == ConsoleMethod::Log;
+        let walk_arguments = inspect && arguments.len() > 1 && self.console_walks(arguments);
         if arguments.len() > 1
             && let Some(first) = arguments.first()
-            && self.may_format(*first)
+            && self.may_format(*first, walk_arguments)
         {
             return Err(self.unsupported(
                 *first,
                 "a first argument of `console.log` that can hold a `%` directive, which node substitutes from the arguments after it",
             ));
         }
+        // Inspect after evaluating all arguments: a later one may mutate an
+        // object supplied earlier. Keep the scalar path's ordinary lowering.
+        let evaluated = if walk_arguments {
+            Some(
+                arguments
+                    .iter()
+                    .map(|&argument| self.console_operand(argument, inspect))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        } else {
+            None
+        };
         let mut line = None;
         for (at, argument) in arguments.iter().enumerate() {
-            if self.kind_of(*argument) == Some(syntax::SPREAD_ELEMENT) {
-                return Err(self.unsupported(*argument, "a spread argument of `console.log`"));
-            }
-            // `null` and `undefined` as written, which have no value to lower.
-            let spelled = if let Some(absent) = self.absence_written_at(*argument) {
-                let origin = self.origin(*argument);
-                let word = if absent == crate::hir::tags::NULL {
-                    "null"
-                } else {
-                    "undefined"
-                };
-                self.push(
-                    OpKind::ConstString(word.to_owned().into()),
-                    text.clone(),
-                    origin,
-                )
+            let (value, spelled) = match &evaluated {
+                Some(evaluated) => evaluated[at],
+                None => self.console_operand(*argument, inspect)?,
+            };
+            let spelled = if spelled {
+                value
+            } else if inspect && let Some(formatted) = self.inspect_aggregate(*argument, value) {
+                formatted?
             } else {
-                let value = self.lower_expression(*argument)?;
                 self.inspected(*argument, value)?
             };
             if at > 0 {
@@ -90,7 +100,11 @@ impl FuncBuilder<'_> {
             Some(line) => line,
             None => self.push(OpKind::ConstString("".into()), text, origin.clone()),
         };
-        let stream = self.push(OpKind::ConstBool(to_stderr), HirType::Bool, origin.clone());
+        let stream = self.push(
+            OpKind::ConstBool(method == ConsoleMethod::Stderr),
+            HirType::Bool,
+            origin.clone(),
+        );
         Ok(self.runtime_call(
             "nts_console_write",
             vec![line, stream],
@@ -99,11 +113,43 @@ impl FuncBuilder<'_> {
         ))
     }
 
+    /// A written absence has its spelling already. Every other argument keeps
+    /// its value until inspection starts.
+    fn console_operand(
+        &mut self,
+        argument: NodeId,
+        inspect: bool,
+    ) -> Result<(ValueId, bool), Diagnostic> {
+        if self.kind_of(argument) == Some(syntax::SPREAD_ELEMENT) {
+            return Err(self.unsupported(argument, "a spread argument of `console.log`"));
+        }
+        let written = if inspect {
+            nts_semantic_schema::walk::through_value_wrappers(self.snapshot, argument)
+                .unwrap_or(argument)
+        } else {
+            argument
+        };
+        if let Some(absent) = self.absence_written_at(written) {
+            let word = if absent == crate::hir::tags::NULL {
+                "null"
+            } else {
+                "undefined"
+            };
+            let spelling = self.push(
+                OpKind::ConstString(word.into()),
+                HirType::Managed(ManagedType::String),
+                self.origin(argument),
+            );
+            return Ok((spelling, true));
+        }
+        Ok((self.lower_expression(argument)?, false))
+    }
+
     /// Whether a first argument of `console.log` could hold a `%` directive:
     /// a literal that has one, a template with one in its text or in a
     /// substitution that could hold one, or a value whose type admits a
     /// string that is not a literal without one.
-    fn may_format(&self, node: NodeId) -> bool {
+    fn may_format(&self, node: NodeId, inspect: bool) -> bool {
         match self.kind_of(node) {
             Some(
                 syntax::STRING_LITERAL
@@ -127,7 +173,7 @@ impl FuncBuilder<'_> {
                 return self
                     .children(node)
                     .into_iter()
-                    .any(|part| self.may_format(part));
+                    .any(|part| self.may_format(part, inspect));
             }
             _ => {}
         }
@@ -153,6 +199,7 @@ impl FuncBuilder<'_> {
                 Some(TypeKind::Literal(nts_semantic_schema::LiteralValue::String(value))) => {
                     value.encode_utf16().any(|unit| unit == u16::from(b'%'))
                 }
+                Some(TypeKind::Object { .. } | TypeKind::Array(_) | TypeKind::Tuple(_)) => !inspect,
                 Some(
                     TypeKind::Number
                     | TypeKind::Boolean
@@ -174,7 +221,11 @@ impl FuncBuilder<'_> {
     /// `String` spells it, except that negative zero is `-0` and a bigint
     /// ends in `n`.
     #[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
-    fn inspected(&mut self, from: NodeId, value: ValueId) -> Result<ValueId, Diagnostic> {
+    pub(super) fn inspected(
+        &mut self,
+        from: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
         let text = HirType::Managed(ManagedType::String);
         // `undefined` is spelled by what it is, not by the type it was given:
         // `void expr` takes its context's type (`lower_void`), so as the first

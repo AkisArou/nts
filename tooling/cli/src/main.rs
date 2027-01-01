@@ -3726,6 +3726,7 @@ fn render(ty: &HirType) -> String {
         HirType::Managed(ManagedType::Date) => "managed<date>".to_owned(),
         HirType::Managed(ManagedType::RegExp) => "managed<regexp>".to_owned(),
         HirType::Managed(ManagedType::Region) => "managed<region>".to_owned(),
+        HirType::Managed(ManagedType::Identity) => "managed<identity>".to_owned(),
         HirType::Managed(ManagedType::Buffer) => "managed<buffer>".to_owned(),
         HirType::Managed(ManagedType::View(element)) => {
             format!("managed<view<{}>>", render(element))

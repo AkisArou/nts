@@ -143,7 +143,7 @@ pub(super) fn c_type(ty: &HirType, origin: &Origin) -> Result<&'static str, Diag
         HirType::Managed(ManagedType::Symbol) => "NtsSymbol *",
         HirType::Managed(ManagedType::Date) => "NtsDate *",
         HirType::Managed(ManagedType::RegExp) => "NtsRegExp *",
-        HirType::Managed(ManagedType::Region) => "NtsHeader *",
+        HirType::Managed(ManagedType::Identity | ManagedType::Region) => "NtsHeader *",
         HirType::Managed(ManagedType::Buffer) => "NtsBuffer *",
         // One C type for both, because it is one runtime object: `NtsView`
         // carries its element kind in its descriptor, so a declaration that does

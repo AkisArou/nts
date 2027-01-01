@@ -569,6 +569,31 @@ From the open-questions audit, also 10-28
   each platform's log (G18). The walk over a typed value is generated per
   type by the compiler; the formatting rules are shared TypeScript.
 
+### Inspection descriptions
+
+Each concrete layout reached by inspection has a generated description. It
+supplies the value's kind and display name, its own keys in JavaScript order,
+and the ordinary typed read for each data property. A property entry includes
+its key kind, enumerability, and whether it is data or an accessor. Optional
+keys consult the object's presence bits. A parsed object that records its own
+keys supplies that order through the same walk. A sequence supplies its
+length, the presence of each index, and its typed element read.
+
+The description is executable. Its walk supplies one child at a time to the
+formatter, using a typed entry for each scalar and the child's walk for a
+known aggregate. A genuinely erased value selects its entry by tag and
+layout. The formatter can stop the walk at its depth or entry limit. It uses
+the original reference identity to track ancestors and number circular
+references. Key and value spelling, indentation, and line breaking belong to
+the shared TypeScript formatter in `runtime/node/util`.
+
+Inspection adds no per-object state. A layout's walk is emitted only where a
+reachable call needs it. The plain-object and array walks are selected by
+`console.log`. Console calls that only print primitives retain their direct
+spelling and output path.
+
+### Target decisions
+
 Each target's own choices are on its page: Chromium's overlay (G6) on
 [Chromium](../targets/chromium.md#decisions), a Node addon's builtins (G11) on
 [Node addon](../targets/node-addon.md#decisions), `SharedArrayBuffer` on
@@ -612,6 +637,6 @@ From the user ([log](../records/notebooks/decisions-log.md#builtins-and-runtimes
 
 ## Rows
 
-No group is named here. This page decides which implementation each target
-uses; the speed of each implementation is measured by the rows its own
-foundation page names.
+### console
+
+- `console-inspect` prints 10,000 small objects.

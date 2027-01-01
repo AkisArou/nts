@@ -36,6 +36,10 @@ import {
   isUint8ClampedArray,
   type TypedArray,
 } from "./types.ts";
+import { reduceToSingleString } from "./inspect-layout.ts";
+import { formatBigInt, formatInspectedString, formatNumber, isBareInspectKey, quoteString, stylizeNoColor, type StyleType, type Stylize } from "./inspect-text.ts";
+export { formatBigInt, formatNumber, quoteString, stylizeNoColor, type StyleType, type Stylize } from "./inspect-text.ts";
+
 import { isArrayIndexKey, isURLValue } from "./value-shape.ts";
 
 /**
@@ -56,20 +60,6 @@ export const customInspectSymbol = Symbol.for("nodejs.util.inspect.custom");
  * to the next `inspect` call without pretending the compiled object has an
  * arbitrary string-key property map.
  */
-export type StyleType =
-  | "special"
-  | "number"
-  | "bigint"
-  | "boolean"
-  | "undefined"
-  | "null"
-  | "string"
-  | "symbol"
-  | "date"
-  | "regexp"
-  | "module"
-  | "name";
-
 export const inspectStyles = {
   special: "cyan",
   number: "yellow",
@@ -312,13 +302,6 @@ function inspectStyleName(styleType: StyleType): string | undefined {
   }
 }
 
-/** What every piece of output goes through. The colourless one is the default. */
-export type Stylize = (str: string, styleType: StyleType) => string;
-
-export function stylizeNoColor(str: string): string {
-  return str;
-}
-
 export function stylizeWithColor(str: string, styleType: StyleType): string {
   const style = inspectStyleName(styleType);
   if (style !== undefined) {
@@ -431,124 +414,6 @@ export function inspect(value: unknown, options?: InspectOptions | boolean): str
   return formatValue(ctx, value, 0);
 }
 
-/** `'it'`, `"it's"`, `` `both ' and "` `` — node prefers the quote needing least escaping. */
-export function quoteString(str: string): string {
-  let quote = "'";
-  if (str.includes("'")) {
-    if (!str.includes('"')) {
-      quote = '"';
-    } else if (!str.includes("`") && !str.includes("${")) {
-      quote = "`";
-    }
-  }
-
-  const quoteCode = quote.charCodeAt(0);
-  let escaped = "";
-  let last = 0;
-  for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    let replacement: string | undefined;
-    if (code === quoteCode) {
-      replacement = `\\${quote}`;
-    } else if (code === 0x5c) {
-      replacement = "\\\\";
-    } else if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
-      replacement = escapeControlCharacter(code);
-    } else if (code >= 0xd800 && code <= 0xdfff) {
-      if (code <= 0xdbff && i + 1 < str.length) {
-        const trailing = str.charCodeAt(i + 1);
-        if (trailing >= 0xdc00 && trailing <= 0xdfff) {
-          i++;
-          continue;
-        }
-      }
-      replacement = `\\u${code.toString(16)}`;
-    }
-
-    if (replacement !== undefined) {
-      escaped += `${str.slice(last, i)}${replacement}`;
-      last = i + 1;
-    }
-  }
-  if (last !== str.length) {
-    escaped += str.slice(last);
-  }
-  return `${quote}${escaped}${quote}`;
-}
-
-function escapeControlCharacter(code: number): string {
-  switch (code) {
-    case 0x08:
-      return "\\b";
-    case 0x09:
-      return "\\t";
-    case 0x0a:
-      return "\\n";
-    case 0x0c:
-      return "\\f";
-    case 0x0d:
-      return "\\r";
-    default: {
-      const hex = code.toString(16).toUpperCase();
-      return `\\x${hex.length === 1 ? `0${hex}` : hex}`;
-    }
-  }
-}
-
-/**
- * Digit groups from the right: `118_059_162`. Node `lib/internal/util/inspect.js`.
- * Only under `numericSeparator`, which is off by default.
- */
-function addSeparators(digits: string): string {
-  let result = "";
-  let i = digits.length;
-  const start = digits.startsWith("-") ? 1 : 0;
-  for (; i >= start + 4; i -= 3) {
-    result = `_${digits.slice(i - 3, i)}${result}`;
-  }
-  return i === digits.length ? digits : `${digits.slice(0, i)}${result}`;
-}
-
-/** The same, from the left, for the fractional part. */
-function addSeparatorsAfterPoint(digits: string): string {
-  let result = "";
-  let i = 0;
-  for (; i < digits.length - 3; i += 3) {
-    result += `${digits.slice(i, i + 3)}_`;
-  }
-  return i === 0 ? digits : `${result}${digits.slice(i)}`;
-}
-
-/** A bigint, with digit groups under `numericSeparator`. */
-export function formatBigInt(value: bigint, numericSeparator = false): string {
-  const digits = String(value);
-  return `${numericSeparator ? addSeparators(digits) : digits}n`;
-}
-
-export function formatNumber(value: number, numericSeparator = false): string {
-  // Numeric grouping does not erase the sign bit of zero.
-  if (Object.is(value, -0)) return "-0";
-  if (!numericSeparator) {
-    return String(value);
-  }
-  const asString = String(value);
-  const integer = Math.trunc(value);
-  if (integer === value) {
-    // Exponential notation has no digit groups to insert into.
-    if (!Number.isFinite(value) || asString.includes("e")) {
-      return asString;
-    }
-    return addSeparators(asString);
-  }
-  if (Number.isNaN(value) || asString.includes("e")) {
-    return asString;
-  }
-  const decimal = asString.indexOf(".");
-  return `${addSeparators(asString.slice(0, decimal))}.${
-    addSeparatorsAfterPoint(asString.slice(decimal + 1))
-  }`;
-}
-
 /**
  * The primitive state carried by a supported boxed value.
  *
@@ -578,55 +443,9 @@ function formatBoxedPrimitive(
   return standalone ? ctx.stylize(label, style) : label;
 }
 
-const kMinLineLength = 16;
-
-/** Split after each newline, without manufacturing an empty trailing row. */
-function stringLines(value: string): string[] {
-  let lineCount = 1;
-  let newline = value.indexOf("\n");
-  while (newline !== -1 && newline + 1 < value.length) {
-    lineCount += 1;
-    newline = value.indexOf("\n", newline + 1);
-  }
-
-  const lines = new Array<string>(lineCount);
-  let start = 0;
-  for (let index = 0; index < lineCount - 1; index++) {
-    const end = value.indexOf("\n", start) + 1;
-    lines[index] = value.slice(start, end);
-    start = end;
-  }
-  lines[lineCount - 1] = value.slice(start);
-  return lines;
-}
-
-function formatString(ctx: Context, original: string): string {
-  let value = original;
-  let trailer = "";
-  if (ctx.maxStringLength !== null && value.length > ctx.maxStringLength) {
-    const remaining = value.length - ctx.maxStringLength;
-    value = value.slice(0, ctx.maxStringLength);
-    trailer = `... ${remaining} more character${remaining === 1 ? "" : "s"}`;
-  }
-
-  if (
-    ctx.compact !== true &&
-    value.length > kMinLineLength &&
-    value.length > ctx.breakLength - ctx.indentationLvl - 4
-  ) {
-    const lines = stringLines(value);
-    const formatted = new Array<string>(lines.length);
-    for (let index = 0; index < lines.length; index++) {
-      const line = lines[index];
-      if (line === undefined) {
-        throw new Error(`inspected string is missing line ${index}`);
-      }
-      formatted[index] = ctx.stylize(quoteString(line), "string");
-    }
-    return `${formatted.join(` +\n${" ".repeat(ctx.indentationLvl + 2)}`)}${trailer}`;
-  }
-
-  return `${ctx.stylize(quoteString(value), "string")}${trailer}`;
+function formatString(ctx: Context, value: string): string {
+  return formatInspectedString(value, ctx.maxStringLength ?? Infinity,
+    ctx.compact === true ? Infinity : ctx.breakLength, ctx.indentationLvl, ctx.stylize);
 }
 
 function formatPrimitive(ctx: Context, value: unknown): string | undefined {
@@ -1126,8 +945,22 @@ function formatWithKeys(
   }
 
   const marker = ctx.circular.get(value);
-  const wrapped = reduceToSingleString(ctx, output, base, braces, isArrayLike, recurseTimes, value);
-  return marker === undefined ? wrapped : `<ref *${marker}> ${wrapped}`;
+  const reference = marker === undefined ? "" : ctx.stylize(`<ref *${marker}>`, "special");
+  const open = base === "" ? braces[0] : `${base} ${braces[0]}`;
+  let padStart = isArrayLike;
+  if (isArrayLike && output.length > 6) {
+    for (let index = 0; index < output.length; index++) {
+      const item = value[String(index)];
+      if (typeof item !== "number" && typeof item !== "bigint") {
+        padStart = false;
+        break;
+      }
+    }
+  }
+  const last = output.at(-1);
+  const hasMore = last !== undefined && last.startsWith("... ");
+  return reduceToSingleString(ctx, output, reference, open, braces[1],
+    isArrayLike, recurseTimes, padStart, hasMore);
 }
 
 /**
@@ -1164,192 +997,9 @@ function hiddenErrorKeys(value: InspectableObject): string[] {
 }
 
 function formatKey(ctx: Context, key: string): string {
-  return /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key)
+  return isBareInspectKey(key)
     ? ctx.stylize(key, "name")
     : ctx.stylize(quoteString(key), "string");
-}
-
-/**
- * One line when it fits, one entry per line when it does not.
- *
- * Upstream `reduceToSingleString`. The six-entry cap is not about width: an
- * object with many keys reads better stacked even when it would fit, and node
- * applies it to objects but not to arrays.
- */
-function reduceToSingleString(
-  ctx: Context,
-  output: string[],
-  base: string,
-  braces: [string, string],
-  isArrayLike: boolean,
-  recurseTimes: number,
-  value: InspectableObject,
-): string {
-  if (ctx.compact !== false) {
-    const limit = typeof ctx.compact === "number" ? ctx.compact : 3;
-    let entries = output;
-    if (isArrayLike && output.length > 6) {
-      entries = groupArrayElements(ctx, output, value);
-    }
-    // `compact: 3` means "combine a subtree less than three levels deep". A
-    // deeper one reads better stacked even when it would fit on a line, and
-    // grouping having changed the entries rules out combining them again.
-    if (limit >= 1 && ctx.currentDepth - recurseTimes < limit && entries.length === output.length) {
-      const start = output.length + ctx.indentationLvl + braces[0].length + base.length +
-        (base === "" ? 0 : 1) + 10;
-      if (isBelowBreakLength(ctx, output, start, base)) {
-        const joined = output.join(", ");
-        if (!joined.includes("\n")) {
-          return `${base ? `${base} ` : ""}${braces[0]} ${joined} ${braces[1]}`;
-        }
-      }
-    }
-    output = entries;
-  }
-  const indentation = `\n${" ".repeat(ctx.indentationLvl)}`;
-  return `${base ? `${base} ` : ""}${braces[0]}${indentation}  ${output.join(
-    `,${indentation}  `,
-  )}${indentation}${braces[1]}`;
-}
-
-/**
- * Lay short array entries out as a padded grid, node's `groupArrayElements`.
- *
- * Thirty numbers one per line is unreadable and thirty numbers on one line is
- * too wide, so node picks a column count from the entry widths and pads to it.
- * Numbers are right-aligned and everything else left-aligned, which is why the
- * original values are needed here and not just their rendered form.
- *
- * The column arithmetic is upstream's, constants included. It is a fitted
- * heuristic rather than a derivation, and changing it changes the output.
- */
-function groupArrayElements(ctx: Context, output: string[], value: InspectableObject): string[] {
-  let totalLength = 0;
-  let maxLength = 0;
-  let i = 0;
-  // A trailing "... n more items" is not part of the grid.
-  const lastOutput = output.at(-1);
-  const hasMore = lastOutput !== undefined && lastOutput.startsWith("... ");
-  const outputLength = hasMore ? output.length - 1 : output.length;
-  const separatorSpace = 2; // ", "
-  const dataLen = new Array<number>(outputLength);
-
-  for (; i < outputLength; i++) {
-    const entry = output[i] ?? "";
-    const len = ctx.colors ? lengthWithoutInspectColors(entry) : entry.length;
-    dataLen[i] = len;
-    totalLength += len + separatorSpace;
-    if (maxLength < len) maxLength = len;
-  }
-
-  const actualMax = maxLength + separatorSpace;
-  if (
-    actualMax * 3 + ctx.indentationLvl < ctx.breakLength &&
-    (totalLength / actualMax > 5 || maxLength <= 6)
-  ) {
-    const approxCharHeights = 2.5;
-    const averageBias = Math.sqrt(actualMax - totalLength / outputLength);
-    const biasedMax = Math.max(actualMax - 3 - averageBias, 1);
-    const columns = Math.min(
-      Math.round(Math.sqrt(approxCharHeights * biasedMax * outputLength) / biasedMax),
-      Math.floor((ctx.breakLength - ctx.indentationLvl) / actualMax),
-      (typeof ctx.compact === "number" ? ctx.compact : 3) * 4,
-      15,
-    );
-    if (columns <= 1) {
-      return output;
-    }
-
-    const maxLineLength: number[] = [];
-    for (let c = 0; c < columns; c++) {
-      let lineLength = 0;
-      for (let j = c; j < outputLength; j += columns) {
-        const length = dataLen[j] ?? 0;
-        if (length > lineLength) lineLength = length;
-      }
-      maxLineLength.push(lineLength + separatorSpace);
-    }
-
-    // Right-align a column of numbers, left-align anything else.
-    let padStart = true;
-    for (let j = 0; j < outputLength; j++) {
-      const item = value[String(j)];
-      if (typeof item !== "number" && typeof item !== "bigint") {
-        padStart = false;
-        break;
-      }
-    }
-
-    const grouped: string[] = [];
-    for (let start = 0; start < outputLength; start += columns) {
-      const max = Math.min(start + columns, outputLength);
-      let line = "";
-      let j = start;
-      for (; j < max - 1; j++) {
-        const entry = output[j] ?? "";
-        const padding = (maxLineLength[j - start] ?? 0) + entry.length - (dataLen[j] ?? 0);
-        const cell = `${entry}, `;
-        line += padStart ? cell.padStart(padding, " ") : cell.padEnd(padding, " ");
-      }
-      const entry = output[j] ?? "";
-      if (padStart) {
-        const padding =
-          (maxLineLength[j - start] ?? 0) + entry.length - (dataLen[j] ?? 0) - separatorSpace;
-        line += entry.padStart(padding, " ");
-      } else {
-        line += entry;
-      }
-      grouped.push(line);
-    }
-    if (hasMore && lastOutput !== undefined) {
-      grouped.push(lastOutput);
-    }
-    return grouped;
-  }
-  return output;
-}
-
-function isBelowBreakLength(ctx: Context, output: string[], start: number, base: string): boolean {
-  let total = output.length + start;
-  if (total + output.length > ctx.breakLength) {
-    return false;
-  }
-  for (const entry of output) {
-    if (entry.includes("\n")) {
-      return false;
-    }
-    total += ctx.colors ? lengthWithoutInspectColors(entry) : entry.length;
-    if (total > ctx.breakLength) {
-      return false;
-    }
-  }
-  return base === "" || !base.includes("\n");
-}
-
-/** Visible length of text styled by this module's `ESC [ digits m` pairs. */
-function lengthWithoutInspectColors(value: string): number {
-  let length = 0;
-  let index = 0;
-  while (index < value.length) {
-    if (value.charCodeAt(index) === 27 && value[index + 1] === "[") {
-      let end = index + 2;
-      while (end < value.length) {
-        const code = value.charCodeAt(end);
-        if (code === 109) {
-          index = end + 1;
-          break;
-        }
-        if ((code < 48 || code > 57) && code !== 59) {
-          break;
-        }
-        end += 1;
-      }
-      if (index > end) continue;
-    }
-    length += 1;
-    index += 1;
-  }
-  return length;
 }
 
 /** Remove only the SGR color pairs emitted by `stylizeWithColor`. */

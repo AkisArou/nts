@@ -67,6 +67,7 @@ pub(super) struct LoweringSnapshot<'a> {
     /// The tuple types assertions give arrays of any length, asked only where an
     /// array is spread as a tuple (`tuple_claims`).
     pub(super) tuple_claims: std::cell::OnceCell<super::tuple_claims::TupleClaims>,
+    pub(super) inspect_entries: OnceLock<super::inspection::Entries>,
 }
 
 impl<'a> LoweringSnapshot<'a> {
@@ -78,6 +79,7 @@ impl<'a> LoweringSnapshot<'a> {
         Self {
             semantic,
             probe_context: std::cell::OnceCell::new(),
+            inspect_entries: OnceLock::new(),
             scopes: super::scopes::Index::new(semantic),
             rebound_static_calls: FxHashSet::default(),
             error_copies: FxHashSet::default(),

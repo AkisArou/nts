@@ -192,6 +192,7 @@ pub fn shape_of(ty: &HirType) -> Option<Shape> {
             | ManagedType::AnyView
             | ManagedType::DataView
             | ManagedType::Object(_)
+            | ManagedType::Identity
             | ManagedType::Array(_)
             | ManagedType::Template
             | ManagedType::Promise(_)

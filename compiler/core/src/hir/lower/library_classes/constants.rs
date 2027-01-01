@@ -5,8 +5,8 @@ use rustc_hash::FxHashSet;
 
 use super::super::{FuncBuilder, HirType, ManagedType, NodeId};
 
-/// The files of every module that supplies a library namespace, with the
-/// bundled modules they import.
+/// The source files of linked namespaces and compiler inspection entries,
+/// including their bundled dependencies.
 pub(in crate::hir::lower) fn files(
     snapshot: &SemanticSnapshot,
 ) -> FxHashSet<nts_diagnostics::SourceId> {
@@ -15,7 +15,7 @@ pub(in crate::hir::lower) fn files(
         .values()
         .map(|supplied| supplied.module)
         .collect();
-    let mut files = FxHashSet::default();
+    let mut files: FxHashSet<_> = super::super::inspection::files(snapshot).collect();
     while let Some(module) = pending.pop() {
         let module = &snapshot.modules[module.0 as usize];
         if snapshot.sources[module.file.0 as usize].bundled.is_some() && files.insert(module.file) {

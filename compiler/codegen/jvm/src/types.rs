@@ -995,6 +995,7 @@ pub fn descriptor(shape: Shape<'_>, ty: &HirType) -> Option<String> {
         // has no room for.
         HirType::Managed(ManagedType::Date) => nts_jvm_emitter::descriptor::object(DATE),
         HirType::Managed(ManagedType::RegExp) => nts_jvm_emitter::descriptor::object(REGEXP),
+        HirType::Managed(ManagedType::Identity) => "Ljava/lang/Object;".to_owned(),
         HirType::Managed(ManagedType::Region) => return None, // native counting only
         // A description and an identity. The identity is the whole of it --
         // two symbols with the same description are different values -- so it
@@ -1054,6 +1055,7 @@ pub fn kind(ty: &HirType) -> Option<Kind> {
         | HirType::BigInt
         | HirType::Managed(
             ManagedType::Object(_)
+            | ManagedType::Identity
             | ManagedType::String
             | ManagedType::Template
             | ManagedType::BoxedBigInt
@@ -1106,7 +1108,9 @@ pub fn vtype(shape: Shape<'_>, ty: &HirType) -> Option<VType> {
         Kind::Float => VType::Float,
         Kind::Double => VType::Double,
         Kind::Ref => match ty {
-            HirType::PossiblyUndefined(_) => VType::Object("java/lang/Object".to_owned()),
+            HirType::PossiblyUndefined(_) | HirType::Managed(ManagedType::Identity) => {
+                VType::Object("java/lang/Object".to_owned())
+            }
             HirType::Managed(ManagedType::Region) => return None,
             HirType::Erased => VType::Object(VALUE.to_owned()),
             HirType::BigInt | HirType::Managed(ManagedType::BoxedBigInt) => {
@@ -1180,6 +1184,7 @@ pub fn vtype(shape: Shape<'_>, ty: &HirType) -> Option<VType> {
 pub fn describe(ty: &HirType) -> String {
     match ty {
         HirType::Managed(ManagedType::Region) => "a region's handle".to_owned(),
+        HirType::Managed(ManagedType::Identity) => "an object identity".to_owned(),
         HirType::PossiblyUndefined(payload) => format!("possibly undefined {}", describe(payload)),
         HirType::Never => "a value of type `never`".to_owned(),
         HirType::NativePointer(name) => format!("a native pointer to {name}"),

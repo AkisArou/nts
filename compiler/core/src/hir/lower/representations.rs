@@ -54,7 +54,7 @@ pub(super) fn named_representation(ty: &HirType) -> &'static str {
             ManagedType::DataView => "a data view",
             // Exhaustive on purpose. A new representation should have to answer
             // here rather than inherit a sentence that is wrong about it.
-            ManagedType::Object(_) => "an object",
+            ManagedType::Object(_) | ManagedType::Identity => "an object",
         },
     }
 }
@@ -770,6 +770,14 @@ enum Decided {
 /// an Objective-C class of its own, registered as Swift registers one
 /// (`Program::foreign_classes`).
 fn decided_representation(snapshot: &SemanticSnapshot, ty: TypeId) -> Option<Decided> {
+    if snapshot
+        .types
+        .get(ty.0 as usize)?
+        .symbol
+        .is_some_and(|symbol| super::inspection::identity_type(snapshot, symbol))
+    {
+        return Some(Decided::As(HirType::Managed(ManagedType::Identity)));
+    }
     if let Some(brand) = crate::hir::native::scalar(snapshot, ty) {
         // What the program holds is what TypeScript says it is: a `number`
         // over any brand is a number -- `AsNumber<c_size_t>`, Swift's `Int` --
