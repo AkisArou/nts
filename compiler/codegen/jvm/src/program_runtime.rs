@@ -33,11 +33,16 @@ pub const NORMALIZE: &str = "nts/rt/NtsNormalize";
 pub const NORMALIZE_COMPAT: &str = "nts/rt/NtsNormalizeCompat";
 /// Exact string assembly and the text builders that use it.
 const TEXT: &str = "nts/rt/NtsText";
+pub(crate) const BIGINT_VIEWS: &str = "nts/rt/NtsBigIntViews";
+const BIGINT_VIEW_CLASSES: [&str; 3] = [BIGINT_VIEWS, "nts/rt/NtsViewI64", "nts/rt/NtsViewU64"];
 pub(crate) const CLAMPED_STORE: &str = "nts/rt/NtsClampedStore";
 pub(crate) const JSON_QUOTE: &str = "nts/rt/NtsJsonQuote";
 
 /// The classes of each group, by binary name; a nested class (`Outer$Inner`)
 /// belongs with its outer class.
+const OPTIONAL_RUNTIME_CLASSES: &[&str] =
+    &[CLAMPED_STORE, crate::regexp::SET, crate::regexp::SCRATCH];
+
 const CANONICAL: [&str; 2] = [NORMALIZE, "nts/rt/NtsNormalizeTables"];
 const COMPATIBILITY: [&str; 2] = [NORMALIZE_COMPAT, "nts/rt/NtsNormalizeCompatTables"];
 
@@ -109,9 +114,7 @@ enum JsonRuntime {
 
 struct RuntimeFeatures {
     normalization: Normalization,
-    clamped_store: bool,
-    regexp_set: bool,
-    regexp_scratch: bool,
+    optional_classes: rustc_hash::FxHashSet<String>,
     json: JsonRuntime,
 }
 
@@ -119,9 +122,7 @@ impl RuntimeFeatures {
     fn of(emitted: &Emitted) -> Self {
         let mut features = Self {
             normalization: Normalization::None,
-            clamped_store: false,
-            regexp_set: false,
-            regexp_scratch: false,
+            optional_classes: rustc_hash::FxHashSet::default(),
             json: JsonRuntime::None,
         };
         for class in &emitted.classes {
@@ -138,9 +139,13 @@ impl RuntimeFeatures {
         match name {
             NORMALIZE_COMPAT => self.normalization = Normalization::Compatibility,
             NORMALIZE => self.normalization = self.normalization.max(Normalization::Canonical),
-            crate::regexp::SET => self.regexp_set = true,
-            crate::regexp::SCRATCH => self.regexp_scratch = true,
-            CLAMPED_STORE => self.clamped_store = true,
+            name if BIGINT_VIEW_CLASSES.contains(&name) => {
+                self.optional_classes
+                    .extend(BIGINT_VIEW_CLASSES.map(str::to_owned));
+            }
+            name if OPTIONAL_RUNTIME_CLASSES.contains(&name) => {
+                self.optional_classes.insert(name.to_owned());
+            }
             JSON_QUOTE => self.json = JsonRuntime::Quote,
             crate::builder::TEXT_BUILDER => self.json = self.json.max(JsonRuntime::Builder),
             _ => {}
@@ -152,10 +157,13 @@ impl RuntimeFeatures {
             return notice;
         }
         match entry.strip_suffix(".class") {
-            Some(crate::regexp::SET) => self.regexp_set,
-            Some(crate::regexp::SCRATCH) => self.regexp_scratch,
+            Some(class)
+                if OPTIONAL_RUNTIME_CLASSES.contains(&class)
+                    || BIGINT_VIEW_CLASSES.contains(&class) =>
+            {
+                self.optional_classes.contains(class)
+            }
             Some(TEXT | crate::builder::TEXT_BUILDER) => self.json != JsonRuntime::None,
-            Some(CLAMPED_STORE) => self.clamped_store,
             Some(JSON_QUOTE) => self.json == JsonRuntime::Quote,
             _ => entry_group(entry) <= self.normalization,
         }

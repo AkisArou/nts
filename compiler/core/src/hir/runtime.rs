@@ -934,6 +934,42 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::BigInt),
         Raising::NoRaise,
     ),
+    ("nts_bigint_view_copy", None, None, Raising::NoRaise),
+    (
+        "nts_bigint_view_element",
+        Some(&[None, Some(HirType::NUMBER)]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_bigint_view_fill",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 64,
+                signed: false,
+            }),
+            Some(HirType::NUMBER),
+            Some(HirType::NUMBER),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_bigint_view_join_bounded",
+        BOUNDED_JOIN_PARAMETERS,
+        None,
+        Raising::NoRaise,
+    ),
+    ("nts_bigint_view_new", None, None, Raising::NoRaise),
+    ("nts_bigint_view_sort_signed", None, None, Raising::NoRaise),
+    (
+        "nts_bigint_view_sort_unsigned",
+        None,
+        None,
+        Raising::NoRaise,
+    ),
+    ("nts_bigint_view_to_string", None, None, Raising::NoRaise),
     (
         "nts_block_carry",
         Some(&[
@@ -1622,6 +1658,12 @@ static SIGNATURES: &[Declared] = &[
     (
         "nts_is_array",
         Some(&[None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_is_bigint_view_kind",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
         Some(HirType::Bool),
         Raising::NoRaise,
     ),
@@ -4177,6 +4219,7 @@ const ERASED_ANSWERS: &[(&str, ErasedArrays)] = &[
     ("nts_array_shift_bool", ErasedArrays::NeverMakes),
     ("nts_array_shift_optional", ErasedArrays::NeverMakes),
     ("nts_array_shift_value", ErasedArrays::NeverMakes),
+    ("nts_bigint_view_element", ErasedArrays::NeverMakes),
     // An unhandled rejection's reason lands here too (`nts_promise_reason`).
     ("nts_landing_thrown", ErasedArrays::MayMake),
     ("nts_map_entry_get", ErasedArrays::NeverMakes),
@@ -4301,6 +4344,7 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_promise_new"
         | "nts_promise_race"
         | "nts_view_new"
+        | "nts_bigint_view_new"
         | "nts_view_subarray"
         | "nts_view_slice"
         | "nts_view_like"
@@ -4384,6 +4428,7 @@ fn returns_acyclic_string(name: &str) -> bool {
             | "nts_array_join_str_bounded"
             | "nts_array_join_num_bounded"
             | "nts_view_join_bounded"
+            | "nts_bigint_view_join_bounded"
             | "nts_json_indent"
             | "nts_json_quote"
             | "nts_json_syntax_message"
@@ -4761,6 +4806,7 @@ pub const READS_ONLY: &[&str] = &[
     "nts_is_set",
     "nts_is_table",
     "nts_is_tagged_array",
+    "nts_is_bigint_view_kind",
     "nts_is_view_kind",
     "nts_json_key_index",
     "nts_json_number",
@@ -5075,7 +5121,7 @@ pub(super) fn leaves_slots_untouched(name: &str, foreign_counts: bool) -> bool {
 pub(super) fn makes_a_view_or_buffer(name: &str) -> bool {
     matches!(
         name,
-        "nts_buffer_new" | "nts_buffer_new_resizable" | "nts_view_new"
+        "nts_buffer_new" | "nts_buffer_new_resizable" | "nts_view_new" | "nts_bigint_view_new"
     )
 }
 

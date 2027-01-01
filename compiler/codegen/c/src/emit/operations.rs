@@ -1,6 +1,6 @@
 use super::calls::{call_text, native_column};
 use super::context::Context;
-use super::descriptors::{release_for, view_descriptor_name};
+use super::descriptors::{release_for, view_descriptor_header};
 use super::fields::{open_field_chain, slot_load};
 use super::functions::{units_name, value_name};
 use super::globals::{global_name, upcast_to_global};
@@ -147,8 +147,8 @@ pub(super) fn emit_op(
                 ));
             };
             format!(
-                "if ({subject}) {subject}->header.descriptor = &{}.descriptor;",
-                view_descriptor_name(described)
+                "if ({subject}) {subject}->header.descriptor = &{};",
+                view_descriptor_header(described)
             )
         }
         // The absent reference. Typed, because C distinguishes a null

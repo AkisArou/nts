@@ -647,6 +647,9 @@ impl FuncBuilder<'_> {
             // the elements joined for an array, `"[object Map]"` and its kin.
             // Through the conversion an erased value takes, so a typed object
             // and the same object erased cannot print differently.
+            HirType::Managed(ManagedType::View(kind)) if kind.is_bigint() => {
+                self.lower_view_to_string(from, value)
+            }
             HirType::Managed(_) if self.prints_off_its_descriptor(value) => {
                 let erased = self.coerce(value, &HirType::Erased, from)?;
                 self.printer_text(from, erased)

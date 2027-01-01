@@ -967,9 +967,15 @@ static napi_status nts_to_napi_view(napi_env env, const NtsView *view,
         case NTS_ELEMENT_U32: kind = napi_uint32_array; break;
         case NTS_ELEMENT_F32: kind = napi_float32_array; break;
         case NTS_ELEMENT_F64: kind = napi_float64_array; break;
-        /* Every kind the runtime defines is named above, so this is a kind the
-         * runtime grew without telling the boundary. Failing is right: the
-         * alternative is handing back the wrong width silently. */
+"#;
+
+const BIGINT_VIEW_KINDS: &str = concat!(
+    "        case NTS_ELEMENT_I64: kind = napi_bigint64_array; break;\n",
+    "        case NTS_ELEMENT_U64: kind = napi_biguint64_array; break;\n",
+);
+
+const SUPPORT_AFTER_VIEW_KINDS: &str = r#"
+        /* An unsupported kind cannot cross this boundary at the wrong width. */
         default: return napi_generic_failure;
     }
 
@@ -2444,6 +2450,20 @@ fn preamble(program: &hir::Program) -> String {
     );
     out.push_str(&error_class_table(program));
     out.push_str(SUPPORT);
+    let bigint_view =
+        |ty: &HirType| matches!(ty, HirType::Managed(ManagedType::View(kind)) if kind.is_bigint());
+    if program.funcs.iter().any(|func| {
+        bigint_view(&func.return_type) || func.values.iter().any(|value| bigint_view(&value.ty))
+    }) || program.globals.iter().any(|global| bigint_view(&global.ty))
+        || program
+            .layouts
+            .iter()
+            .flat_map(|layout| &layout.fields)
+            .any(|field| bigint_view(&field.ty))
+    {
+        out.push_str(BIGINT_VIEW_KINDS);
+    }
+    out.push_str(SUPPORT_AFTER_VIEW_KINDS.trim_start_matches('\n'));
     out.push('\n');
     out.push_str(PROGRAM_SYMBOLS_ARE_THE_ADDONS);
     out

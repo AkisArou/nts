@@ -456,7 +456,7 @@ public final class NtsValue {
             return "[object DataView]";
         }
         if (ref instanceof NtsView) {
-            return NtsView.joinBounded((NtsView) ref, ",", limit);
+            return ((NtsView) ref).joinErased(",", limit);
         }
         // A runtime class nobody taught to print -- a `Date`, whose text
         // depends on the time zone, among them -- stops by name rather than
@@ -980,7 +980,7 @@ public final class NtsValue {
         }
         if (ref instanceof NtsView) {
             NtsView view = (NtsView) ref;
-            return at < NtsView.length(view) ? ofNumber(NtsView.getElement(view, at)) : UNDEFINED_VALUE;
+            return at < NtsView.elements(view) ? view.erasedElement(at) : UNDEFINED_VALUE;
         }
         throw new NtsRefusal(
             "an indexed read of an erased array held as "

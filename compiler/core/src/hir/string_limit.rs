@@ -704,6 +704,7 @@ pub fn refuses(helper: &str) -> bool {
             | "nts_array_join_num_bounded"
             | "nts_array_join_str_bounded"
             | "nts_view_join_bounded"
+            | "nts_bigint_view_join_bounded"
             | "nts_json_indent"
     )
 }

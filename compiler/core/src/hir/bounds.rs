@@ -1097,7 +1097,65 @@ fn length_facts(
 /// and `rc::insert`, because `nts_array_element` answers an owned value where
 /// an `ArrayGet` borrows, and both passes have to see the call.
 pub fn answer_erased_reads(func: &mut Func) -> usize {
+    keep_bigint_view_copies_packed(func);
     rewrite_erased_reads(func, true)
+}
+
+/// Leave a load in its original block and at its original index. If every
+/// consumer stores it into another bigint view, no consumer needs extension
+/// or a bigint object: both signednesses have the same low bits.
+fn keep_bigint_view_copies_packed(func: &mut Func) {
+    let kind = |array: ValueId| match func.value(array).ty {
+        HirType::Managed(ManagedType::View(kind)) if kind.is_bigint() => Some(kind),
+        _ => None,
+    };
+    let mut candidates = FxHashMap::default();
+    for op in func.placed() {
+        if let OpKind::ArraySet { array, value, .. } = op.kind
+            && let Some(target) = kind(array)
+            && func.value(value).ty == HirType::BigInt
+        {
+            let storage = match func.value(value).kind {
+                OpKind::ArrayGet { array, .. } => kind(array),
+                OpKind::ConstInt(_) => Some(target),
+                _ => None,
+            };
+            if let Some(storage) = storage {
+                candidates.insert(value, storage);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    for op in func.placed() {
+        if let OpKind::ArraySet { array, index, .. } = op.kind
+            && kind(array).is_some()
+        {
+            candidates.remove(&array);
+            candidates.remove(&index);
+            continue;
+        }
+        for operand in super::operands_of(&op.kind) {
+            candidates.remove(&operand);
+        }
+    }
+    for block in &func.blocks {
+        for operand in super::operands_of_terminator(&block.terminator) {
+            candidates.remove(&operand);
+        }
+    }
+    for (value, kind) in candidates {
+        let op = &mut func.values[value.0 as usize];
+        op.ty = kind.storage_type().clone();
+        if let OpKind::ConstInt(bits) = &mut op.kind {
+            *bits = if kind == crate::hir::builtin::ElementKind::BigInt64 {
+                (*bits << 64) >> 64
+            } else {
+                *bits & i128::from(u64::MAX)
+            };
+        }
+    }
 }
 
 fn rewrite_erased_reads(func: &mut Func, answer_checked: bool) -> usize {
@@ -1138,19 +1196,24 @@ fn rewrite_erased_reads(func: &mut Func, answer_checked: bool) -> usize {
         func.blocks[block].ops = ops;
     }
     if !proved_views.is_empty() {
-        narrow_proved_view_text(func, &proved_views);
+        narrow_proved_view_uses(func, &proved_views);
     }
     answered
 }
 
-/// A proved element's text uses the same primitive formatter as a numeric
-/// load. Restore it before string planning so concatenation can fuse it.
-fn narrow_proved_view_text(func: &mut Func, proved: &FxHashMap<ValueId, ValueId>) {
+/// A proved element uses the primitive formatter, and a known bigint tag
+/// needs no box. Do this before string planning and erasure lowering.
+fn narrow_proved_view_uses(func: &mut Func, proved: &FxHashMap<ValueId, ValueId>) {
     for block in 0..func.blocks.len() {
         let old = std::mem::take(&mut func.blocks[block].ops);
         let mut ops = Vec::with_capacity(old.len());
         for id in old {
-            if let OpKind::Call {
+            if let OpKind::TagOf { value } = func.value(id).kind
+                && let Some(&payload) = proved.get(&value)
+                && func.value(payload).ty == HirType::BigInt
+            {
+                func.values[id.0 as usize].kind = OpKind::ConstInt(i128::from(super::tags::BIGINT));
+            } else if let OpKind::Call {
                 callee: Callee::External(helper),
                 args,
                 frame: None,
@@ -1163,10 +1226,11 @@ fn narrow_proved_view_text(func: &mut Func, proved: &FxHashMap<ValueId, ValueId>
                 && let Some(&payload) = proved.get(erased)
                 && matches!(
                     func.value(payload).ty,
-                    HirType::Float { .. } | HirType::Int { .. }
+                    HirType::Float { .. } | HirType::Int { .. } | HirType::BigInt
                 )
             {
-                let number = if func.value(payload).ty == HirType::NUMBER {
+                let bigint = func.value(payload).ty == HirType::BigInt;
+                let number = if bigint || func.value(payload).ty == HirType::NUMBER {
                     payload
                 } else {
                     let origin = func.value(id).origin.clone();
@@ -1179,7 +1243,14 @@ fn narrow_proved_view_text(func: &mut Func, proved: &FxHashMap<ValueId, ValueId>
                     )
                 };
                 func.values[id.0 as usize].kind = OpKind::Call {
-                    callee: Callee::External("nts_number_to_string".to_owned()),
+                    callee: Callee::External(
+                        if bigint {
+                            "nts_bigint_to_string"
+                        } else {
+                            "nts_number_to_string"
+                        }
+                        .to_owned(),
+                    ),
                     args: vec![number],
                     frame: None,
                 };
@@ -1226,12 +1297,24 @@ fn checked_erased_read(
     index: ValueId,
 ) -> OpKind {
     let origin = func.value(read).origin.clone();
-    let erased = append_read_op(func, ops, erase(array), HirType::Erased, &origin);
+    let bigint = matches!(func.value(array).ty, HirType::Managed(ManagedType::View(kind)) if kind.is_bigint());
+    let receiver = if bigint {
+        array
+    } else {
+        append_read_op(func, ops, erase(array), HirType::Erased, &origin)
+    };
     let index = if func.value(index).ty == HirType::NUMBER {
         index
     } else {
         append_read_op(func, ops, OpKind::Convert(index), HirType::NUMBER, &origin)
     };
+    if bigint {
+        return OpKind::Call {
+            callee: Callee::External("nts_bigint_view_element".to_owned()),
+            args: vec![receiver, index],
+            frame: None,
+        };
+    }
     // These reads have no reference slot whose null could stand for null.
     let null_slot = append_read_op(
         func,
@@ -1245,7 +1328,7 @@ fn checked_erased_read(
     );
     OpKind::Call {
         callee: Callee::External("nts_array_element".to_owned()),
-        args: vec![erased, index, null_slot],
+        args: vec![receiver, index, null_slot],
         frame: None,
     }
 }

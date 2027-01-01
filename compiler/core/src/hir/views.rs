@@ -211,8 +211,20 @@ fn can_hold_buffer(program: &Program, ty: &HirType, visited: &mut FxHashSet<Type
     }
 }
 
+/// The two view allocations share their geometry and differ in their printer.
+#[must_use]
+pub fn is_view_constructor(name: &str) -> bool {
+    matches!(name, "nts_view_new" | "nts_bigint_view_new")
+}
+
 /// Helpers that take a view and touch only its elements or its own geometry.
 const ELEMENTWISE: &[&str] = &[
+    "nts_bigint_view_copy",
+    "nts_bigint_view_element",
+    "nts_bigint_view_fill",
+    "nts_bigint_view_join_bounded",
+    "nts_bigint_view_sort_signed",
+    "nts_bigint_view_sort_unsigned",
     "nts_view_length",
     "nts_view_byte_length",
     "nts_view_byte_offset",
@@ -254,7 +266,7 @@ pub(super) fn made_length(func: &Func, view: ValueId) -> Option<ValueId> {
         return None;
     };
     match (name.as_str(), &args[..]) {
-        ("nts_view_new", &[_, _, length, _, tracking])
+        ("nts_view_new" | "nts_bigint_view_new", &[_, _, length, _, tracking])
             if matches!(
                 func.values[tracking.0 as usize].kind,
                 OpKind::ConstBool(false)
@@ -329,7 +341,7 @@ fn exposes(
                 ..
             } = &op.kind
         {
-            let private = if name == "nts_view_new" {
+            let private = if is_view_constructor(name) {
                 args.first()
                     .is_some_and(|&buffer| private_buffer(func, &readers, buffer, k))
             } else {
@@ -506,7 +518,7 @@ fn private_buffer(
             Use::Terminator => false,
             Use::Op(op) => match &func.values[op.0 as usize] {
                 user if matches!(&user.kind, OpKind::Call { callee: Callee::External(name), args, .. }
-                    if name == "nts_view_new" && args.first() == Some(&buffer)) =>
+                    if is_view_constructor(name) && args.first() == Some(&buffer)) =>
                 {
                     kind(&user.ty) == Some(k)
                 }

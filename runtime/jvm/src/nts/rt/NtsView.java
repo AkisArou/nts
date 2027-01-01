@@ -75,6 +75,16 @@ public abstract class NtsView extends NtsAnyView {
      */
     abstract double readAt(int index);
 
+    /** A proved element read where the caller does not know the content type. */
+    NtsValue erasedElement(int index) {
+        return NtsValue.ofNumber(readAt(index));
+    }
+
+    /** Joined text when the caller sees an erased receiver. */
+    String joinErased(String separator, int limit) {
+        return joinBounded(this, separator, limit);
+    }
+
     abstract void writeAt(int index, double value);
 
     /** Sort the {@code count} elements in ascending order of value. */
@@ -228,16 +238,8 @@ public abstract class NtsView extends NtsAnyView {
 
     /** `indexOf`, and `-1` where there is none. Strict equality, so NaN is never found. */
     /**
-     * `join` over a typed array, which is `Array.prototype.join`'s own text.
-     *
-     * <p>The parallel of {@link NtsArrayD#joinStr}, and deliberately written
-     * through {@link #readAt} rather than each subclass's own accessor:
-     * `NtsViewI64` and `NtsViewU64` **refuse** there, with *"a TypeError:
-     * cannot mix BigInt and other types"*, because a `double` cannot carry
-     * their top bits. That makes a bigint view a loud refusal here instead of a
-     * quiet wrong number, which is the property that matters -- node prints
-     * `1n` as `1` and would be right, and answering something else would not
-     * be caught by anything downstream.
+     * `join` over a numeric typed array, the parallel of {@link NtsArrayD#joinStr}.
+     * A receiver whose kind is erased calls {@link #joinErased}.
      */
     public static String joinBounded(NtsView view, String separator, int limit) {
         int n = elements(view);

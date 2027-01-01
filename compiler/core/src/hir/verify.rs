@@ -1124,7 +1124,7 @@ fn check_view_classes(program: &Program, problems: &mut Vec<Invalid>) {
                     let made_by_view_new = matches!(
                         &created.kind,
                         OpKind::Call { callee: super::Callee::External(name), .. }
-                            if name == "nts_view_new"
+                            if super::views::is_view_constructor(name)
                     );
                     let creation_kind_matches = match (&created.kind, &created.ty) {
                         (

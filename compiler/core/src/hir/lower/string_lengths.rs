@@ -88,7 +88,7 @@ pub(super) fn a_call_can_exceed_length(probe: &FuncBuilder<'_>, at: NodeId) -> b
             name == Some("join")
                 || (name == Some("toString")
                     && probe.arguments_of(at).is_empty()
-                    && super::typed_arrays::numeric_view_element(&ty).is_some()
+                    && super::typed_arrays::typed_view_element(&ty).is_some()
                     && probe
                         .view_member_owner(member.receiver, member.key)
                         .is_none())

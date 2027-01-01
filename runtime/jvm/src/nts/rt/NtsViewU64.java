@@ -79,6 +79,14 @@ public class NtsViewU64 extends NtsView {
         return unsigned(read64(view.buffer.bytes, atInt(view, index)));
     }
 
+    @Override NtsValue erasedElement(int index) {
+        return NtsValue.ofBigInt(NtsBigIntViews.getUnsignedProved(this, index));
+    }
+
+    @Override String joinErased(String separator, int limit) {
+        return NtsBigIntViews.joinBounded(this, separator, limit);
+    }
+
     /**
      * The low 64 bits, which is `BigInt.asIntN(64, v)` for the signed view and
      * `asUintN` for the unsigned one -- and the same bits either way, so the

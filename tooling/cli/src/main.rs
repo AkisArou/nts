@@ -3729,8 +3729,10 @@ fn render(ty: &HirType) -> String {
         HirType::Managed(ManagedType::Identity) => "managed<identity>".to_owned(),
         HirType::Managed(ManagedType::Buffer) => "managed<buffer>".to_owned(),
         HirType::Managed(ManagedType::View(element)) => match element {
-            nts_core::hir::builtin::ElementKind::Uint8Clamped => {
-                "managed<view<Uint8ClampedArray>>".to_owned()
+            nts_core::hir::builtin::ElementKind::Uint8Clamped
+            | nts_core::hir::builtin::ElementKind::BigInt64
+            | nts_core::hir::builtin::ElementKind::BigUint64 => {
+                format!("managed<view<{}>>", element.name())
             }
             _ => format!("managed<view<{}>>", render(element.value_type())),
         },

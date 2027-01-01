@@ -589,12 +589,24 @@ fn emit_view_class_descriptors(
         if !demand.classes.contains(&view.class) {
             continue;
         }
+        let (descriptor, printer) = if view.element.is_bigint() {
+            ("NtsBigIntViewDescriptor", "nts_bigint_view_to_string")
+        } else {
+            ("NtsViewDescriptor", "nts_view_to_string")
+        };
+        let bigint = view.element.is_bigint();
+        let inner = if bigint { "{" } else { "" };
+        let erased_read = if bigint {
+            "}, nts_bigint_view_element"
+        } else {
+            ""
+        };
         writer.line(
             origin,
             format!(
-                "static const NtsViewDescriptor {} = {{{{NTS_KIND_VIEW, (uint32_t)sizeof(NtsView), \
+                "static const {descriptor} {} = {{{inner}{{NTS_KIND_VIEW, (uint32_t)sizeof(NtsView), \
                  1u, 1u, (const uint32_t[]){{(uint32_t)offsetof(NtsView, buffer)}}, 0, {}, 0u, 0, \
-                 NTS_ARRAY_UNKNOWN, 0u, NULL, {{ nts_view_to_string }}, NULL, NULL, NULL, 0u, 0u, NULL}}, NULL}};",
+                 NTS_ARRAY_UNKNOWN, 0u, NULL, {{ {printer} }}, NULL, NULL, NULL, 0u, 0u, NULL}}, NULL{erased_read}}};",
                 view_descriptor_name(view),
                 c_string(&view.name)
             ),
@@ -602,12 +614,22 @@ fn emit_view_class_descriptors(
     }
 }
 
-/// The C name of a view class's descriptor, an `NtsViewDescriptor`.
-pub(super) fn view_descriptor_name(view: &nts_core::hir::ViewClass) -> String {
+/// The C name of a view class's descriptor object.
+fn view_descriptor_name(view: &nts_core::hir::ViewClass) -> String {
     format!(
         "__nts_view_desc_{}",
         nts_codegen_common::symbols::c_identifier(&view.name)
     )
+}
+
+/// The descriptor header shared by every managed object, within the view descriptor.
+pub(super) fn view_descriptor_header(view: &nts_core::hir::ViewClass) -> String {
+    let name = view_descriptor_name(view);
+    if view.element.is_bigint() {
+        format!("{name}.view.descriptor")
+    } else {
+        format!("{name}.descriptor")
+    }
 }
 
 /// The construction hole for a published class, and the only symbol among these

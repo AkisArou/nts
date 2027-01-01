@@ -64,6 +64,8 @@ fn callback_raises(owner: &str, target: &str) -> Option<bool> {
         | ("nts_node_timer_now", "timer_now")
         | ("nts_node_timer_refer", "timer_refer")
         | ("nts_post_from_any_thread", "post_from_any_thread")
+        // The bigint view descriptor installs nts_bigint_view_element.
+        | ("nts_array_element_non_array", "element")
         | ("nts_regexp_test", "search") => Some(false),
         _ => None,
     }

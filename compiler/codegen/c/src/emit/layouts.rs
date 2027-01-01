@@ -1,6 +1,6 @@
 use super::context::{Context, Emission};
 use super::descriptors::{
-    descriptor_for, emit_header_constants, identity_suffix, view_descriptor_name,
+    descriptor_for, emit_header_constants, identity_suffix, view_descriptor_header,
 };
 use super::fields::c_member_at;
 use super::functions::value_name;
@@ -531,7 +531,7 @@ pub(super) fn instance_of(
                 .program
                 .view_classes
                 .get(*class)
-                .map(|view| test(format!("{}.descriptor", view_descriptor_name(view))))
+                .map(|view| test(view_descriptor_header(view)))
         }))
         .collect();
     if tests.is_empty() {

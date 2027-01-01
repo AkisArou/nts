@@ -791,7 +791,11 @@ a host reads, stops by name at the missing element.
 - `Uint8ClampedArray` stores into the same byte layout as `Uint8Array`. A store
   clamps to 0–255 and rounds ties to even. An integer proved in range stores
   directly.
-- **Not provided:** `Float16Array`, `BigInt64Array`, `BigUint64Array`.
+- `BigInt64Array` and `BigUint64Array` store eight bytes per element.
+  Stores take the low 64 bits. Reads produce a signed or unsigned bigint
+  according to the view kind. A copy between the two kinds moves bytes,
+  including when their windows overlap.
+- **Not provided:** `Float16Array`.
 - Native code loads any width at any offset. A backend whose arrays are typed
   (Wasm GC) can store a view's elements at their own type where it is proved
   that nothing else sees the bytes (`hir::views`).

@@ -17,6 +17,9 @@ fn method(receiver: &str, member: &str, args: &str) -> String {
 
 fn typed_array_witness(name: &str, member: &str) -> String {
     let receiver = format!("new {name}(8)");
+    let bigint =
+        hir::builtin::typed_array_kind(name).is_some_and(hir::builtin::ElementKind::is_bigint);
+    let unit = if bigint { "n" } else { "" };
     let args = match member {
         "buffer" => return format!("return {receiver}.buffer.byteLength;"),
         "BYTES_PER_ELEMENT" | "length" | "byteLength" | "byteOffset" => {
@@ -25,28 +28,50 @@ fn typed_array_witness(name: &str, member: &str) -> String {
         "set" => return format!("const a = {receiver}; a.set(new {name}(2)); return a[0];"),
         "copyWithin" => return format!("const a = {receiver}; a.copyWithin(0, 1); return a[0];"),
         "forEach" => {
-            return format!("let n = 0; {receiver}.forEach(x => {{ n += x; }}); return n;");
+            return format!("let n = 0{unit}; {receiver}.forEach(x => {{ n += x; }}); return n;");
         }
         "entries" => {
+            let key = if bigint { "BigInt(k)" } else { "k" };
             return format!(
-                "let n = 0; for (const [k, v] of {receiver}.entries()) n += k + v; return n;"
+                "let n = 0{unit}; for (const [k, v] of {receiver}.entries()) n += {key} + v; return n;"
             );
         }
         "keys" | "values" => {
-            return format!("let n = 0; for (const v of {receiver}.{member}()) n += v; return n;");
+            let unit = if member == "keys" { "" } else { unit };
+            return format!(
+                "let n = 0{unit}; for (const v of {receiver}.{member}()) n += v; return n;"
+            );
         }
-        "at" | "fill" | "includes" | "indexOf" | "lastIndexOf" => "1",
+        "fill" | "includes" | "indexOf" | "lastIndexOf" => {
+            return method(&receiver, member, &format!("1{unit}"));
+        }
+        "at" => "1",
         "join" => "\",\"",
-        "slice" | "subarray" | "with" => "0, 2",
+        "with" => return method(&receiver, member, &format!("0, 2{unit}")),
+        "slice" | "subarray" => "0, 2",
         "every" | "some" | "filter" | "find" | "findLast" | "findIndex" | "findLastIndex" => {
-            "x => x > 0"
+            return method(&receiver, member, &format!("x => x > 0{unit}"));
         }
-        "map" => "x => x + 1",
-        "reduce" | "reduceRight" => "(a, b) => a + b, 0",
+        "map" => return method(&receiver, member, &format!("x => x + 1{unit}")),
+        "reduce" | "reduceRight" => {
+            return method(&receiver, member, &format!("(a, b) => a + b, 0{unit}"));
+        }
         "reverse" | "toReversed" | "sort" | "toSorted" => "",
         _ => panic!("missing typed array witness: {member}"),
     };
     method(&receiver, member, args)
+}
+
+fn bigint_view_static(name: &str, member: &str) -> String {
+    method(
+        name,
+        member,
+        match member {
+            "from" => "[1n, 2n]",
+            "of" => "1n, 2n",
+            _ => panic!("missing bigint view static witness: {member}"),
+        },
+    )
 }
 
 #[expect(
@@ -207,6 +232,7 @@ fn witness(row: &CompilerProvider, member: &str) -> String {
         }
     }
     match name {
+        "BigInt64Array" | "BigUint64Array" => bigint_view_static(name, member),
         "Math" => {
             if member.chars().next().is_some_and(char::is_uppercase) {
                 return format!("return Math.{member};");

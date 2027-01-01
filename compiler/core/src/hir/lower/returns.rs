@@ -422,7 +422,7 @@ impl FuncBuilder<'_> {
             return None;
         }
         if self.kind_of(body) != Some(syntax::BLOCK) {
-            return self.reads_numeric_view(body).then_some(result);
+            return self.reads_typed_view(body).then_some(result);
         }
         let mut nodes = Vec::new();
         self.subtree(body, &mut nodes);
@@ -434,7 +434,7 @@ impl FuncBuilder<'_> {
                     && self
                         .children(node)
                         .first()
-                        .is_some_and(|&value| self.reads_numeric_view(value))
+                        .is_some_and(|&value| self.reads_typed_view(value))
             })
             .then_some(result)
     }

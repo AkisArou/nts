@@ -770,7 +770,15 @@ typedef struct NtsViewDescriptor {
   const NtsViewSpecies *species;
 } NtsViewDescriptor;
 
-/* The nine element kinds. `Float16Array` is absent, as it is from the
+/* Only bigint view kinds have this extension. Erased reads use it after
+ * inspecting the view's kind, including for a view with a subclass descriptor.
+ */
+typedef struct NtsBigIntViewDescriptor {
+  NtsViewDescriptor view;
+  struct NtsValue (*element)(const NtsView *view, double index);
+} NtsBigIntViewDescriptor;
+
+/* The eleven element kinds. `Float16Array` is absent, as it is from the
  * lowering -- see `hir::builtin`, where the reason is that binary16 conversion
  * is a real conversion and not a name. */
 #define NTS_ELEMENT_I8 0u
@@ -782,6 +790,8 @@ typedef struct NtsViewDescriptor {
 #define NTS_ELEMENT_U32 6u
 #define NTS_ELEMENT_F32 7u
 #define NTS_ELEMENT_F64 8u
+#define NTS_ELEMENT_I64 9u
+#define NTS_ELEMENT_U64 10u
 /* A `DataView`: a window on an `NtsBuffer` with explicit endianness.
  *
  * The buffer rather than its bytes, because `transfer` replaces the block and a
@@ -2413,14 +2423,20 @@ nts_buffer_transfer(NtsBuffer *buffer, double byte_length, bool fixed);
 
 /* Typed-array views.
  *
- * `width` is bytes per element and `tracking` says the length follows the
- * buffer. The lowering has already made the arguments legal, on the division
+ * The constructors take a number kind or a bigint kind, respectively.
+ * `tracking` says the length follows the buffer. The lowering has already
+ * made the arguments legal, on the division
  * `ArrayBuffer` settled: a runtime here cannot throw, so every check the
  * *language* specifies is a branch the lowering emits, and what is left for
  * these is to be defined on what it lets through. */
 NTS_ALLOCATES_OR_NULL NtsView *nts_view_new(NtsBuffer *buffer,
                                             double byte_offset, double length,
                                             double kind, bool tracking);
+NTS_ALLOCATES_OR_NULL NtsView *nts_bigint_view_new(NtsBuffer *buffer,
+                                                   double byte_offset,
+                                                   double length, double kind,
+                                                   bool tracking);
+NtsString *nts_bigint_view_to_string(NtsHeader *object);
 
 /* One element, as a number, and one number written as an element.
  *
@@ -2429,6 +2445,14 @@ NTS_ALLOCATES_OR_NULL NtsView *nts_view_new(NtsBuffer *buffer,
  * a price a typed array can pay. */
 NTS_READS_ONLY double nts_view_get(const NtsView *view, double index);
 void nts_view_put(NtsView *view, double index, double value);
+
+NtsValue nts_bigint_view_element(const NtsView *view, double index);
+void nts_bigint_view_fill(NtsView *view, uint64_t bits, double from, double to);
+void nts_bigint_view_copy(NtsView *view, const NtsView *source, double offset);
+void nts_bigint_view_sort_signed(NtsView *view);
+void nts_bigint_view_sort_unsigned(NtsView *view);
+NtsString *nts_bigint_view_join_bounded(const NtsView *view,
+                                        const NtsString *sep, uint32_t limit);
 
 /* Elements. Computed for a tracking view, so it follows `resize`; zero when
  * the buffer has been detached, which makes a detached view empty rather than
@@ -2461,6 +2485,10 @@ NTS_READS_ONLY unsigned char *nts_view_bytes(const NtsView *view);
  * is *for*, and it is safe here for the reason it was not safe on
  * `nts_view_buffer`: this one does not retain. */
 #define NTS_VIEW_ITEMS(view, type) ((type *)nts_view_bytes(view))
+
+/* A bigint slot may share bytes with a view of any other element kind. */
+typedef int64_t NtsViewSignedWord __attribute__((__may_alias__));
+typedef uint64_t NtsViewUnsignedWord __attribute__((__may_alias__));
 
 /* Make `view`, just made by `nts_view_new`, an instance of a class extending a
  * typed array, whose descriptor is `descriptor` (`hir::OpKind::ViewOfClass`).
@@ -4636,13 +4664,12 @@ NTS_READS_ONLY bool nts_is_class(NtsValue value, const NtsDescriptor *klass);
  */
 NTS_READS_ONLY bool nts_is_array(NtsValue value);
 
-/* `value instanceof Uint8Array`, and the eight others.
+/* `value instanceof Uint8Array`, and the other typed arrays.
  *
  * By descriptor *and* kind, which is what makes it two tests rather than one:
- * all nine typed arrays share `nts_desc_view`, because they share a struct and
- * differ only in how their bytes are read. So the descriptor says "some typed
- * array" and the `kind` field says which -- and a version that compared only
- * the descriptor would answer `true` for `float32 instanceof Uint8Array`.
+ * the number kinds share `nts_desc_view` and the bigint kinds share
+ * `nts_desc_bigint_view`. Subclasses have their own descriptors with the same
+ * descriptor kind. The view's `kind` field identifies its element kind.
  *
  * The kind arrives as a `double` for the same reason every other numeric
  * argument in this header does: the lowering has one numeric representation to
@@ -4655,6 +4682,7 @@ NTS_READS_ONLY bool nts_is_array(NtsValue value);
 NTS_READS_ONLY bool nts_value_is_view(NtsValue value);
 
 NTS_READS_ONLY bool nts_is_view_kind(NtsValue value, double kind);
+NTS_READS_ONLY bool nts_is_bigint_view_kind(NtsValue value, double kind);
 
 /* `value instanceof ArrayBuffer`.
  *

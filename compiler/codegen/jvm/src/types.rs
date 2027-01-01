@@ -802,6 +802,8 @@ pub fn view_class(kind: nts_core::hir::builtin::ElementKind) -> &'static str {
         ElementKind::Int8 => "nts/rt/NtsViewI8",
         ElementKind::Uint8 => "nts/rt/NtsViewU8",
         ElementKind::Uint8Clamped => "nts/rt/NtsViewU8C",
+        ElementKind::BigInt64 => "nts/rt/NtsViewI64",
+        ElementKind::BigUint64 => "nts/rt/NtsViewU64",
         ElementKind::Int16 => "nts/rt/NtsViewI16",
         ElementKind::Uint16 => "nts/rt/NtsViewU16",
         ElementKind::Int32 => "nts/rt/NtsViewI32",

@@ -74,6 +74,10 @@ const COUNT_ADAPTER_COMPATIBILITY = [
   ["tooling/bench/src/build.rs", "acc8a9d756c3a8f4e8ed1936410e6e2287835d62", "89ce6c30b273c74365facd65b844cdefb565db41"],
   // #2001 changes only the refused-row unit test in main.rs.
   ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "7fd0e82537ebb55017e84366cb0d3e9d5d21fa70"],
+  // #1986 selects the native runtime beside each emitted program. The existing
+  // benchmark images match the base after stripping, and build.rs changes a test initializer.
+  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "3a2e2a7e8dd3a26c7cbf46feb33795231c81505b"],
+  ["tooling/bench/src/build.rs", "acc8a9d756c3a8f4e8ed1936410e6e2287835d62", "e027a29376b8ad17e4c5ca7593ac302b95d8fe1d"],
 ] as const;
 
 export interface HostTools { clang: string; perf: string }

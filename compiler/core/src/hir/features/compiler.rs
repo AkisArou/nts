@@ -659,11 +659,24 @@ pub fn compiler_providers() -> Vec<CompilerProvider> {
         });
     }
     for &name in builtin::TYPED_ARRAYS {
+        let bigint = builtin::typed_array_kind(name).is_some_and(builtin::ElementKind::is_bigint);
+        let mut members: Vec<_> = TYPED_ARRAY_MEMBERS
+            .iter()
+            .map(|member| format!("prototype.{member}"))
+            .collect();
+        let limits = if bigint {
+            members.splice(..0, ["from".to_owned(), "of".to_owned()]);
+            "Bigint typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. Static from accepts an array with no mapper."
+        } else {
+            "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of."
+        };
         providers.push(CompilerProvider {
-            feature: format!("es:{name}"), global: name, kind: ProviderKind::Compiler,
+            feature: format!("es:{name}"),
+            global: name,
+            kind: ProviderKind::Compiler,
             uses: vec![Construct],
-            members: TYPED_ARRAY_MEMBERS.iter().map(|member| format!("prototype.{member}")).collect(),
-            limits: "Numeric typed-array views; copyWithin is supported as a statement, not a returned view. A callback is an arrow written at the call, and the iterator-producing methods are walked, not held. No bigint element arrays or static from/of.",
+            members,
+            limits,
         });
     }
     providers.sort_by(|left, right| left.feature.cmp(&right.feature));

@@ -2,18 +2,16 @@
 //! searches, `at`, the callbacks' walks, and the four that answer their
 //! elements in another order.
 //!
-//! A typed array holds every element at its own width, and JavaScript sees each
-//! as a number, so a read here converts to one and a store converts back as
-//! `view[i] = v` does. The walks are the arrays' own loops
-//! ([`FuncBuilder::lower_iteration`]); what is here is what differs. A
-//! `BigInt64Array`'s elements are not numbers, and its methods stay refused.
+//! A typed array holds each element at its own width. Reads answer a number
+//! or bigint, and stores convert to the slot as `view[i] = v` does. The walks
+//! share the arrays' own loops ([`FuncBuilder::lower_iteration`]).
 
 use super::iteration_callbacks::{Iteration, IterationCallback, iteration_method};
 use super::{
     Absent, ArrayFill, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId,
     OpKind, Origin, Place, PropertyKey, Terminator, ValueId, syntax,
 };
-use crate::hir::array_helpers::ArrayOp;
+use crate::hir::{array_helpers::ArrayOp, builtin::ElementKind};
 
 pub(super) fn element_method(name: &str) -> bool {
     iteration_method(name).is_some()
@@ -94,9 +92,16 @@ impl FuncBuilder<'_> {
         self.refuse_when(id, invalid, "TypeError", message)
     }
 
-    /// The element a typed array holds, where its elements are numbers.
+    pub(super) fn view_kind(&self, value: ValueId) -> Option<ElementKind> {
+        match self.values[value.0 as usize].ty {
+            HirType::Managed(ManagedType::View(kind)) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// The TypeScript value a typed array holds.
     pub(super) fn view_element(&self, value: ValueId) -> Option<HirType> {
-        super::typed_arrays::numeric_view_element(&self.values[value.0 as usize].ty).cloned()
+        super::typed_arrays::typed_view_element(&self.values[value.0 as usize].ty).cloned()
     }
 
     /// `name` on the typed array `receiver`; `None` for a method that is not
@@ -150,22 +155,34 @@ impl FuncBuilder<'_> {
 
     /// `view[at]` as the number it is.
     pub(super) fn view_read(&mut self, view: ValueId, at: ValueId, origin: &Origin) -> ValueId {
-        let read = self.view_slot(view, at, origin);
-        self.element_as_number(read, origin)
+        let kind = self.view_kind(view).expect("a typed array receiver");
+        let read = self.view_load(view, at, kind.value_type(), origin);
+        if kind.is_bigint() {
+            read
+        } else {
+            self.element_as_number(read, origin)
+        }
     }
 
     fn view_slot(&mut self, view: ValueId, at: ValueId, origin: &Origin) -> ValueId {
-        let element = match &self.values[view.0 as usize].ty {
-            HirType::Managed(ManagedType::View(element)) => element.value_type().clone(),
-            other => unreachable!("a typed array's element read of {other:?}"),
-        };
+        let kind = self.view_kind(view).expect("a typed array receiver");
+        self.view_load(view, at, kind.storage_type(), origin)
+    }
+
+    fn view_load(
+        &mut self,
+        view: ValueId,
+        at: ValueId,
+        element: &HirType,
+        origin: &Origin,
+    ) -> ValueId {
         self.push(
             OpKind::ArrayGet {
                 array: view,
                 index: at,
                 checked: true,
             },
-            element,
+            element.clone(),
             origin.clone(),
         )
     }
@@ -203,14 +220,17 @@ impl FuncBuilder<'_> {
             && matches!(read.kind, OpKind::ArrayGet { array, .. } if self.view_element(array).is_some())
     }
 
-    /// The numeric result slot converts absence the same way a typed-array
-    /// store converts an ordinary number.
-    pub(super) fn view_callback_number(
+    /// Convert a walk's result according to the new view's content type.
+    pub(super) fn view_callback_value(
         &mut self,
         id: NodeId,
+        view: ValueId,
         value: ValueId,
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
+        if self.view_kind(view).is_some_and(ElementKind::is_bigint) {
+            return self.coerce(value, &HirType::BigInt, id);
+        }
         if self.is_erased_view_read(value) {
             return Ok(self.call_runtime(
                 "nts_value_to_number",
@@ -250,14 +270,14 @@ impl FuncBuilder<'_> {
         if !self.admits_undefined(Some(*self.snapshot.node_types.get(&annotation)?)) {
             return None;
         }
-        (initializer.is_some_and(|value| self.reads_numeric_view(value))
+        (initializer.is_some_and(|value| self.reads_typed_view(value))
             || self
                 .snapshot
                 .mentions_of(nts_semantic_schema::SymbolId(symbol))
                 .iter()
                 .any(|&at| {
                     self.assigned_value(at)
-                        .is_some_and(|value| self.reads_numeric_view(value))
+                        .is_some_and(|value| self.reads_typed_view(value))
                 }))
         .then_some(HirType::Erased)
     }
@@ -277,7 +297,7 @@ impl FuncBuilder<'_> {
         } else {
             None
         };
-        super::typed_arrays::numeric_view_element(present.as_ref().unwrap_or(&receiver))?;
+        super::typed_arrays::typed_view_element(present.as_ref().unwrap_or(&receiver))?;
         if self
             .view_member_owner(member.receiver, member.key)
             .is_some()
@@ -298,7 +318,7 @@ impl FuncBuilder<'_> {
             .then_some(HirType::Erased)
     }
 
-    pub(super) fn reads_numeric_view(&self, value: NodeId) -> bool {
+    pub(super) fn reads_typed_view(&self, value: NodeId) -> bool {
         let read = self.through_parentheses(value);
         if self.kind_of(read) != Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
             return false;
@@ -312,7 +332,7 @@ impl FuncBuilder<'_> {
             Some(HirType::Int { .. } | HirType::Float { .. })
         ) && self
             .type_of(*receiver)
-            .is_some_and(|ty| super::typed_arrays::numeric_view_element(&ty).is_some())
+            .is_some_and(|ty| super::typed_arrays::typed_view_element(&ty).is_some())
     }
 
     /// Calls in a callback may resize or detach the view between iterations,
@@ -389,7 +409,7 @@ impl FuncBuilder<'_> {
         let counted = self.push_block_param(rest, HirType::NUMBER, origin.clone());
         self.range_branch(cond, (keeping, Vec::new()), (rest, vec![kept]));
         self.switch_to(keeping);
-        let element = self.view_callback_number(id, element, &origin)?;
+        let element = self.view_callback_value(id, view, element, &origin)?;
         self.write_place(
             id,
             &Place::Element {
@@ -483,7 +503,8 @@ impl FuncBuilder<'_> {
         let origin = self.origin(id);
         let index = self.view_index_argument(id, Some(index))?;
         let value = self.lower_expression(*value)?;
-        let value = self.coerce(value, &HirType::NUMBER, id)?;
+        let kind = self.view_kind(view).expect("a typed array receiver");
+        let value = self.coerce(value, kind.content_type(), id)?;
         self.validate_view(id, view, "with")?;
         let at = self.view_position(id, view, index);
         let length = self.push(OpKind::Length(view), HirType::NUMBER, origin.clone());
@@ -495,7 +516,7 @@ impl FuncBuilder<'_> {
             self.refuse_when(id, outside, "RangeError", "Invalid typed array index")?;
         }
         let copy = self.fresh_view(id, view, length)?;
-        self.copy_view(copy, view, zero, &origin);
+        self.copy_view(id, copy, view, zero)?;
         self.write_place(
             id,
             &Place::Element {
@@ -573,8 +594,23 @@ impl FuncBuilder<'_> {
         let last = self.range_arithmetic(BinOp::Sub, length, one, &origin);
         self.each_index(length, &origin, |lower, index| {
             let from = lower.range_arithmetic(BinOp::Sub, last, index, &origin);
-            let value = lower.view_read(view, from, &origin);
-            lower.write_place(id, &Place::Element { array: copy, index }, value)
+            if lower.view_kind(view).is_some_and(ElementKind::is_bigint) {
+                let value = lower.view_slot(view, from, &origin);
+                lower.push(
+                    OpKind::ArraySet {
+                        array: copy,
+                        index,
+                        value,
+                        checked: true,
+                    },
+                    HirType::Void,
+                    origin.clone(),
+                );
+                Ok(())
+            } else {
+                let value = lower.view_read(view, from, &origin);
+                lower.write_place(id, &Place::Element { array: copy, index }, value)
+            }
         })?;
         Ok(copy)
     }
@@ -600,13 +636,21 @@ impl FuncBuilder<'_> {
             let target = if name == "toSorted" {
                 let zero = self.range_number(0.0, &origin);
                 let copy = self.fresh_view(id, view, length)?;
-                self.copy_view(copy, view, zero, &origin);
+                self.copy_view(id, copy, view, zero)?;
                 copy
             } else {
                 view
             };
-            self.call_runtime("nts_view_sort", vec![target], HirType::Void, &origin);
+            let helper = match self.view_kind(view) {
+                Some(ElementKind::BigInt64) => "nts_bigint_view_sort_signed",
+                Some(ElementKind::BigUint64) => "nts_bigint_view_sort_unsigned",
+                _ => "nts_view_sort",
+            };
+            self.call_runtime(helper, vec![target], HirType::Void, &origin);
             return Ok(target);
+        }
+        if self.view_kind(view).is_some_and(ElementKind::is_bigint) {
+            return self.sort_bigint_view_with(id, (view, length), name, arguments);
         }
         let numbers = self.view_as_numbers(view, length, &origin);
         let ty = self.values[numbers.0 as usize].ty.clone();
@@ -695,11 +739,30 @@ impl FuncBuilder<'_> {
 
     pub(super) fn copy_view(
         &mut self,
+        id: NodeId,
         to: ValueId,
         from: ValueId,
         start: ValueId,
-        origin: &Origin,
-    ) {
-        self.call_runtime("nts_view_set", vec![to, from, start], HirType::Void, origin);
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        let bigint = |value| self.view_kind(value).is_some_and(ElementKind::is_bigint);
+        let same_content = bigint(to) == bigint(from);
+        let bigint_target = bigint(to);
+        if !same_content {
+            let invalid = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+            self.refuse_when(
+                id,
+                invalid,
+                "TypeError",
+                "Cannot mix BigInt and other types, use explicit conversions",
+            )?;
+            return Ok(self.push(OpKind::ConstFloat(0.0), HirType::Void, origin));
+        }
+        let helper = if bigint_target {
+            "nts_bigint_view_copy"
+        } else {
+            "nts_view_set"
+        };
+        Ok(self.call_runtime(helper, vec![to, from, start], HirType::Void, &origin))
     }
 }

@@ -637,7 +637,14 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
                 renderable: false,
                 initializes: false,
                 links: crate::Links::default(),
-                pair_lanes: crate::PairLanes::default(),
+                runtime_lanes: crate::RuntimeLanes {
+                    specialized: nts_codegen_c::runtime_source(
+                        &nts_core::hir::Program::default(),
+                        "",
+                    ),
+                    plain: None,
+                    llvm: None,
+                },
                 refused: Some("work"),
             },
             None,

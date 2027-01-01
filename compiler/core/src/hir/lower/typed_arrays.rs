@@ -83,7 +83,15 @@ struct ViewShape {
     ty: HirType,
 }
 
-pub(super) fn numeric_view_element(ty: &HirType) -> Option<&HirType> {
+fn view_constructor(kind: ElementKind) -> &'static str {
+    if kind.is_bigint() {
+        "nts_bigint_view_new"
+    } else {
+        "nts_view_new"
+    }
+}
+
+pub(super) fn typed_view_element(ty: &HirType) -> Option<&HirType> {
     match ty {
         HirType::Managed(ManagedType::View(kind)) => Some(kind.value_type()),
         _ => None,
@@ -137,7 +145,10 @@ impl FuncBuilder<'_> {
             ));
         };
         let shape = Self::typed_array_shape(element);
-        let wanted = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
+        if let Some(view) = self.view_from_bigint_literal(id, *source, &shape, None)? {
+            return Ok(view);
+        }
+        let wanted = HirType::Managed(ManagedType::Array(Box::new(element.content_type().clone())));
         let values = if self.kind_of(*source) == Some(syntax::ARRAY_LITERAL_EXPRESSION) {
             self.lower_expecting(*source, &wanted)?
         } else {
@@ -171,7 +182,8 @@ impl FuncBuilder<'_> {
         element: ElementKind,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        let bigint = *element.value_type() == HirType::BigInt;
+        let bigint = element.is_bigint();
+        let content = element.content_type();
         let shape = Self::typed_array_shape(element);
         let arguments_values =
             self.builtin_arguments(id, NumericBuiltin::TypedOf { bigint }, arguments)?;
@@ -187,17 +199,25 @@ impl FuncBuilder<'_> {
             HirType::NUMBER,
             origin.clone(),
         );
+        if bigint {
+            let items = arguments
+                .iter()
+                .zip(arguments_values)
+                .map(|(&argument, value)| self.coerce(value, content, argument))
+                .collect::<Result<Vec<_>, _>>()?;
+            return self.view_from_bigint_items(id, &shape, None, count, items);
+        }
         let values = self.push(
             OpKind::ArrayNew {
                 length: count,
                 fill: ArrayFill::Uninitialized,
                 region: None,
             },
-            HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER))),
+            HirType::Managed(ManagedType::Array(Box::new(content.clone()))),
             origin.clone(),
         );
         for (at, (argument, value)) in arguments.iter().zip(arguments_values).enumerate() {
-            let value = self.coerce(value, &HirType::NUMBER, *argument)?;
+            let value = self.coerce(value, content, *argument)?;
             let index = self.push(
                 OpKind::ConstFloat(f64::from(u32::try_from(at).unwrap_or(u32::MAX))),
                 HirType::NUMBER,
@@ -236,35 +256,23 @@ impl FuncBuilder<'_> {
             let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
             return self.view_over_fresh_buffer(id, zero, zero, &shape, made_as);
         };
+        if arguments.len() == 1
+            && let Some(view) = self.view_from_bigint_literal(id, *first, &shape, made_as)?
+        {
+            return Ok(view);
+        }
         // **An array literal is lowered at the view's element type.** `new
         // Uint8Array([])` types its literal `never[]` and falls back to the
         // *contextual* type, which is the constructor's `ArrayLike<number> |
         // Iterable<number>` -- not an array, so the literal refused for the
         // shape it was about to be given. Asked of the node rather than of the
         // lowered value, because the value is what the expectation decides.
-        let count = match (
-            self.kind_of(*first) == Some(syntax::ARRAY_LITERAL_EXPRESSION),
-            &shape.ty,
-        ) {
-            // **At `number[]`, not at the view's own element.** Expecting
-            // `Array(u8)` builds a `u8` array, which is not a representation an
-            // array literal otherwise has, and the specialized copy of the
-            // enclosing function then read zeroes out of it for small integer
-            // arguments while every other value was right. The narrowing
-            // belongs at the store into the view, where `a[i] = v` already puts
-            // it; this expectation exists only so that `new Uint8Array([])`
-            // has an array type to be, rather than the constructor's
-            // `ArrayLike<number> | Iterable<number>`.
-            (true, HirType::Managed(ManagedType::View(element)))
-                if matches!(
-                    element.value_type(),
-                    HirType::Int { .. } | HirType::Float { .. }
-                ) =>
-            {
-                let wanted = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
-                self.lower_expecting(*first, &wanted)?
-            }
-            _ => self.lower_expression(*first)?,
+        let count = if self.kind_of(*first) == Some(syntax::ARRAY_LITERAL_EXPRESSION) {
+            let wanted =
+                HirType::Managed(ManagedType::Array(Box::new(element.content_type().clone())));
+            self.lower_expecting(*first, &wanted)?
+        } else {
+            self.lower_expression(*first)?
         };
         // `new Uint8Array(buffer, offset, length)` is a *window* onto storage
         // that already exists, which is the whole reason a view is a distinct
@@ -284,8 +292,8 @@ impl FuncBuilder<'_> {
         }
         // From another typed array it copies too, each element converted to the
         // kind being made.
-        if numeric_view_element(&shape.ty).is_some()
-            && numeric_view_element(&self.values[count.0 as usize].ty).is_some()
+        if typed_view_element(&shape.ty).is_some()
+            && typed_view_element(&self.values[count.0 as usize].ty).is_some()
         {
             self.require_live_view(
                 id,
@@ -295,7 +303,7 @@ impl FuncBuilder<'_> {
             let length = self.push(OpKind::Length(count), HirType::NUMBER, origin.clone());
             let view = self.view_of_count(id, length, &shape, made_as)?;
             let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-            self.copy_view(view, count, zero, &origin);
+            self.copy_view(id, view, count, zero)?;
             return Ok(view);
         }
         if !matches!(
@@ -375,7 +383,7 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let view = self.call_runtime(
-            "nts_view_new",
+            view_constructor(kind),
             vec![buffer, offset, count, kind_value, tracking],
             ty.clone(),
             &origin,
@@ -649,6 +657,70 @@ impl FuncBuilder<'_> {
         self.refuse_when(id, past, "RangeError", message)
     }
 
+    /// A plain literal only supplies this view's initial values. Evaluate
+    /// them in source order before allocating the view, then store them in
+    /// its own slots without building an intermediate bigint array.
+    fn view_from_bigint_literal(
+        &mut self,
+        id: NodeId,
+        source: NodeId,
+        shape: &ViewShape,
+        made_as: Option<TypeId>,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        if !shape.kind.is_bigint() || self.kind_of(source) != Some(syntax::ARRAY_LITERAL_EXPRESSION)
+        {
+            return Ok(None);
+        }
+        let nodes = self.children(source);
+        if nodes.iter().any(|&node| {
+            matches!(
+                self.kind_of(node),
+                Some(syntax::SPREAD_ELEMENT | syntax::OMITTED_EXPRESSION)
+            )
+        }) {
+            return Ok(None);
+        }
+        let length = u32::try_from(nodes.len()).map_err(|_| {
+            self.unsupported(id, "a bigint view literal with more than 2^32 elements")
+        })?;
+        let items = nodes
+            .into_iter()
+            .map(|node| {
+                let value = self.lower_expecting(node, &HirType::BigInt)?;
+                self.coerce(value, &HirType::BigInt, node)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let count = self.range_number(f64::from(length), &self.origin(id));
+        self.view_from_bigint_items(id, shape, made_as, count, items)
+            .map(Some)
+    }
+
+    fn view_from_bigint_items(
+        &mut self,
+        id: NodeId,
+        shape: &ViewShape,
+        made_as: Option<TypeId>,
+        count: ValueId,
+        items: Vec<ValueId>,
+    ) -> Result<ValueId, Diagnostic> {
+        let view = self.view_of_count(id, count, shape, made_as)?;
+        let origin = self.origin(id);
+        for (index, value) in (0u32..).zip(items) {
+            let index = self.range_number(f64::from(index), &origin);
+            self.push(
+                OpKind::ArraySet {
+                    array: view,
+                    index,
+                    value,
+                    checked: false,
+                },
+                HirType::Void,
+                origin.clone(),
+            );
+        }
+        Ok(view)
+    }
+
     /// A buffer of `bytes`, and a view of `count` elements over the whole of it.
     /// `new Uint8Array([1, 2, 3])` -- a view sized to the array, then filled.
     ///
@@ -743,7 +815,7 @@ impl FuncBuilder<'_> {
         // only `new Uint8Array(buffer)` follows the buffer through a resize.
         let tracking = self.push(OpKind::ConstBool(false), HirType::Bool, origin.clone());
         let view = self.call_runtime(
-            "nts_view_new",
+            view_constructor(kind),
             vec![buffer, zero, count, kind_value, tracking],
             ty.clone(),
             &origin,
@@ -835,7 +907,7 @@ impl FuncBuilder<'_> {
         }) {
             return Ok(self.hierarchy.declaring(class, key).map(|_| class));
         }
-        if matches!(&receiver_op.kind, OpKind::Call { callee: Callee::External(helper), .. } if helper == "nts_view_new")
+        if matches!(&receiver_op.kind, OpKind::Call { callee: Callee::External(helper), .. } if crate::hir::views::is_view_constructor(helper))
         {
             return Ok(None);
         }
@@ -989,14 +1061,33 @@ impl FuncBuilder<'_> {
                         .unsupported(id, "`fill` on a typed array with no value to fill it with"));
                 };
                 let value = self.lower_expression(*node)?;
-                let value = self.coerce(value, &HirType::NUMBER, id)?;
+                let kind = self.view_kind(receiver).expect("a typed array receiver");
+                let value = self.coerce(value, kind.content_type(), id)?;
+                let value = if kind.is_bigint() {
+                    self.push(
+                        OpKind::Convert(value),
+                        HirType::Int {
+                            bits: 64,
+                            signed: false,
+                        },
+                        origin.clone(),
+                    )
+                } else {
+                    value
+                };
                 let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
                 let from = self.view_number(id, arguments.get(1), zero)?;
                 let length =
                     self.call_runtime("nts_view_length", vec![receiver], HirType::NUMBER, &origin);
                 let to = self.view_number(id, arguments.get(2), length)?;
+                let helper = if kind.is_bigint() {
+                    self.validate_view(id, receiver, "fill")?;
+                    "nts_bigint_view_fill"
+                } else {
+                    "nts_view_fill"
+                };
                 self.call_runtime(
-                    "nts_view_fill",
+                    helper,
                     vec![receiver, value, from, to],
                     HirType::Void,
                     &origin,
@@ -1014,7 +1105,7 @@ impl FuncBuilder<'_> {
             // `inspectValueWithin` to `StringDecoder#constructor`.
             "join" => {
                 let separator = self.join_separator(id, arguments)?;
-                self.checked_array_join(id, "nts_view_join_bounded", receiver, separator)
+                self.checked_array_join(id, self.view_join_helper(receiver), receiver, separator)
             }
             "toString" if arguments.is_empty() && self.view_element(receiver).is_some() => {
                 self.lower_view_to_string(id, receiver)
@@ -1026,7 +1117,15 @@ impl FuncBuilder<'_> {
         }
     }
 
-    fn lower_view_to_string(
+    fn view_join_helper(&self, receiver: ValueId) -> &'static str {
+        if self.view_kind(receiver).is_some_and(ElementKind::is_bigint) {
+            "nts_bigint_view_join_bounded"
+        } else {
+            "nts_view_join_bounded"
+        }
+    }
+
+    pub(super) fn lower_view_to_string(
         &mut self,
         id: NodeId,
         receiver: ValueId,
@@ -1041,7 +1140,7 @@ impl FuncBuilder<'_> {
         }
         self.validate_view(id, receiver, "join")?;
         let separator = self.join_separator(id, &[])?;
-        self.checked_array_join(id, "nts_view_join_bounded", receiver, separator)
+        self.checked_array_join(id, self.view_join_helper(receiver), receiver, separator)
     }
 
     /// `copyWithin` and `set`: the two that move bytes within storage the
@@ -1128,12 +1227,7 @@ impl FuncBuilder<'_> {
                     Some(start) => start,
                     None => self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone()),
                 };
-                Ok(self.call_runtime(
-                    "nts_view_set",
-                    vec![receiver, source, offset],
-                    HirType::Void,
-                    &origin,
-                ))
+                self.copy_view(id, receiver, source, offset)
             }
         }
     }

@@ -370,13 +370,48 @@ typed_arrays! {
     Uint32 = 6, "Uint32Array", 4, HirType::Int { bits: 32, signed: false };
     Float32 = 7, "Float32Array", 4, HirType::Float { bits: 32 };
     Float64 = 8, "Float64Array", 8, HirType::Float { bits: 64 };
+    BigInt64 = 9, "BigInt64Array", 8, HirType::BigInt;
+    BigUint64 = 10, "BigUint64Array", 8, HirType::BigInt;
+}
+
+impl ElementKind {
+    #[must_use]
+    pub const fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
+
+    /// The physical slot. Bigint arithmetic uses a wider value than a view stores.
+    #[must_use]
+    pub const fn storage_type(self) -> &'static HirType {
+        match self {
+            Self::BigInt64 => &HirType::Int {
+                bits: 64,
+                signed: true,
+            },
+            Self::BigUint64 => &HirType::Int {
+                bits: 64,
+                signed: false,
+            },
+            _ => self.value_type(),
+        }
+    }
+
+    /// The element type of an ordinary array used to construct this view.
+    #[must_use]
+    pub const fn content_type(self) -> &'static HirType {
+        if self.is_bigint() {
+            &HirType::BigInt
+        } else {
+            &HirType::NUMBER
+        }
+    }
 }
 
 // Preserve existing view spellings in HIR dumps.
 impl std::fmt::Debug for ElementKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Uint8Clamped => f.write_str(self.name()),
+            Self::Uint8Clamped | Self::BigInt64 | Self::BigUint64 => f.write_str(self.name()),
             _ => self.value_type().fmt(f),
         }
     }

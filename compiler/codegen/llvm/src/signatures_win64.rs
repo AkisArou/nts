@@ -970,6 +970,58 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
+        name: "nts_bigint_view_copy",
+        returns: "void",
+        params: &["ptr", "ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_bigint_view_element",
+        returns: "void",
+        params: &[
+            "ptr dead_on_unwind writable sret({ i32, i64 }) align 8",
+            "ptr",
+            "double",
+        ],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_bigint_view_fill",
+        returns: "void",
+        params: &["ptr", "i64", "double", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_bigint_view_join_bounded",
+        returns: "ptr",
+        params: &["ptr", "ptr", "i32"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_bigint_view_new",
+        returns: "noalias ptr",
+        params: &["ptr", "double", "double", "double", "i1 zeroext"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_bigint_view_sort_signed",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_bigint_view_sort_unsigned",
+        returns: "void",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_bigint_view_to_string",
+        returns: "ptr",
+        params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_block_carry",
         returns: "void",
         params: &["ptr", "ptr", "i64", "ptr", "i32", "ptr"],
@@ -1938,6 +1990,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_is_array",
         returns: "zeroext i1",
         params: &["ptr align 8 dead_on_return"],
+        attributes: &["nounwind", "willreturn", "memory(read, argmem: readwrite)"],
+    },
+    Signature {
+        name: "nts_is_bigint_view_kind",
+        returns: "zeroext i1",
+        params: &["ptr align 8 dead_on_return", "double"],
         attributes: &["nounwind", "willreturn", "memory(read, argmem: readwrite)"],
     },
     Signature {

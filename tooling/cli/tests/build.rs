@@ -3000,6 +3000,22 @@ export default defineConfig({
 });
 "#,
     );
+    let source = project.join("src/main.ts");
+    let mut entry = std::fs::read_to_string(&source).expect("addon entry");
+    entry.push_str(
+        r"
+export function signedView(): BigInt64Array {
+  return new BigInt64Array([-2n, 5n]);
+}
+export function unsignedView(): BigUint64Array {
+  return new BigUint64Array([-2n, 5n]);
+}
+export function numberView(): Float64Array {
+  return new Float64Array([-2, 5]);
+}
+",
+    );
+    std::fs::write(&source, entry).expect("write view exports");
     let output = Command::new(env!("CARGO_BIN_EXE_nts"))
         .arg("build")
         .arg(project.join("tsconfig.json"))
@@ -3018,7 +3034,10 @@ export default defineConfig({
     let loaded = Command::new("node")
         .arg("-e")
         .arg(format!(
-            "const a = require({:?}); process.stdout.write(String(a.published(2)));",
+            "const a = require({:?});\
+             const views = [a.signedView(), a.unsignedView(), a.numberView()];\
+             process.stdout.write([a.published(2), ...views.map(v =>\
+               `${{v.constructor.name}}:${{v.join(',')}}`)].join(' '));",
             artifact.to_string_lossy(),
         ))
         .output()
@@ -3030,7 +3049,10 @@ export default defineConfig({
     );
     // `helper(2)` is 3 and the entry triples it. A wrong answer here would mean
     // the addon loaded and published something other than what it compiled.
-    assert_eq!(String::from_utf8_lossy(&loaded.stdout), "9");
+    assert_eq!(
+        String::from_utf8_lossy(&loaded.stdout),
+        "9 BigInt64Array:-2,5 BigUint64Array:18446744073709551614,5 Float64Array:-2,5"
+    );
 }
 
 /// An addon's unbounded recursion throws node a catchable `RangeError`, on the

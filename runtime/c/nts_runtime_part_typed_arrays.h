@@ -33,6 +33,38 @@ static const NtsViewDescriptor nts_desc_view = {
     .species = NULL,
 };
 
+static const NtsBigIntViewDescriptor nts_desc_bigint_view = {
+    .view.descriptor =
+        {
+            .kind = NTS_KIND_VIEW,
+            .size = (uint32_t)sizeof(NtsView),
+            .references = 1u,
+            .cyclic = 1u,
+            .offsets = (const uint32_t[]){(uint32_t)offsetof(NtsView, buffer)},
+            .name = "TypedArray",
+            .element = NTS_ARRAY_UNKNOWN,
+            .to_string = nts_bigint_view_to_string,
+        },
+    .element = nts_bigint_view_element,
+};
+
+NtsView *nts_bigint_view_new(NtsBuffer *buffer, double byte_offset,
+                             double length, double kind, bool tracking) {
+  NtsView *view = nts_view_new(buffer, byte_offset, length, kind, tracking);
+  if (view) {
+    view->header.descriptor = &nts_desc_bigint_view.view.descriptor;
+  }
+  return view;
+}
+
+NtsString *nts_bigint_view_to_string(NtsHeader *object) {
+  NtsString *separator = nts_string_from_utf8(",", 1);
+  NtsString *result = nts_bigint_view_join_bounded((const NtsView *)object,
+                                                   separator, NTS_STRING_LIMIT);
+  nts_release(separator);
+  return result;
+}
+
 /* Beside the descriptor it compares against, rather than with the other
  * `nts_is_*` helpers: a file-scope `static const` has no forward declaration
  * here, so the test has to sit below the thing it tests for. */
@@ -41,9 +73,9 @@ static const NtsViewDescriptor nts_desc_view = {
  * True for every typed array *and* for a `DataView`, which is the one place
  * those two are one answer -- `instanceof` separates them and this does not.
  * So it is the descriptor's kind or one comparison: `NTS_KIND_VIEW` covers the
- * nine typed arrays, which share a struct and differ in how their bytes are
+ * typed arrays, which share a struct and differ in how their bytes are
  * read, and every class extending one, whose descriptor is the program's; and
- * `nts_desc_dataview` is the tenth thing the predicate is true of.
+ * `nts_desc_dataview` is the separate descriptor for `DataView`.
  *
  * Not `nts_is_view_kind` with a wildcard, because there is no element kind
  * that means "any" and inventing one would put a value in the view's `kind`
@@ -154,6 +186,10 @@ bool nts_is_view_kind(NtsValue value, double kind) {
     return false;
   }
   return ((const NtsView *)object)->kind == (uint8_t)kind;
+}
+
+bool nts_is_bigint_view_kind(NtsValue value, double kind) {
+  return nts_is_view_kind(value, kind);
 }
 
 /* Bytes per element, from the kind. One place, so a width and a kind cannot
@@ -708,8 +744,15 @@ NtsView *nts_view_from_elements(const void *elements, double count,
   if (bytes) {
     memcpy(copy->bytes, elements, bytes);
   }
+#ifdef NTS_NUMERIC_ERASED_VIEWS
   NtsView *out = nts_view_new(copy, 0.0, (double)length, kind, false);
-  /* `nts_view_new` retained it, and this function is the only other owner. */
+#else
+  NtsView *out =
+      element == NTS_ELEMENT_I64 || element == NTS_ELEMENT_U64
+          ? nts_bigint_view_new(copy, 0.0, (double)length, kind, false)
+          : nts_view_new(copy, 0.0, (double)length, kind, false);
+#endif
+  /* The view retained the buffer, and this function is the only other owner. */
   nts_release((NtsHeader *)copy);
   return out;
 }
@@ -809,6 +852,101 @@ void nts_view_set(NtsView *view, const NtsView *source, double offset) {
   if (snapshot) {
     nts_release((NtsHeader *)snapshot);
   }
+}
+
+/* Signed and unsigned bigint views share the same 64-bit slot. Signedness
+ * matters only when interpreting a value, never when copying or storing it. */
+static inline __int128 nts_bigint_view_slot(const unsigned char *at,
+                                            bool signed_view) {
+  uint64_t bits;
+  memcpy(&bits, at, sizeof bits);
+  return signed_view ? (__int128)(int64_t)bits : (__int128)bits;
+}
+
+NtsValue nts_bigint_view_element(const NtsView *view, double index) {
+  if (!(index >= 0.0 && index < nts_view_length(view) &&
+        index == trunc(index))) {
+    return nts_value_of_undefined();
+  }
+  __int128 value = nts_bigint_view_slot(
+      nts_view_bytes(view) + (size_t)index * 8u, view->kind == NTS_ELEMENT_I64);
+  return nts_value_of_reference((NtsHeader *)nts_bigint_box(value),
+                                NTS_TAG_BIGINT);
+}
+
+void nts_bigint_view_fill(NtsView *view, uint64_t bits, double from,
+                          double to) {
+  uint32_t length = (uint32_t)nts_view_length(view);
+  if (length == 0) {
+    return;
+  }
+  uint32_t start = nts_str_clamp(from, length, 1);
+  uint32_t end = nts_str_clamp(to, length, 1);
+  unsigned char *bytes = nts_view_bytes(view);
+  for (uint32_t i = start; i < end; i++) {
+    memcpy(bytes + (size_t)i * 8u, &bits, sizeof bits);
+  }
+}
+
+void nts_bigint_view_copy(NtsView *view, const NtsView *source, double offset) {
+  size_t count = (size_t)nts_view_length(source);
+  if (count != 0) {
+    /* Lowering has checked that the whole source fits. The two kinds'
+       conversions are identical modulo 2^64, even if the windows overlap. */
+    memmove(nts_view_bytes(view) + nts_buffer_index(offset) * 8u,
+            nts_view_bytes(source), count * 8u);
+  }
+}
+
+static inline void nts_sort_bigint_view(NtsView *view, NtsSortOrder order) {
+  size_t count = (size_t)nts_view_length(view);
+  if (count > 1u &&
+      !nts_sort_elements_u64(nts_view_bytes(view), count, order)) {
+    fprintf(stderr, "nts: out of memory sorting a typed array\n");
+    abort();
+  }
+}
+
+void nts_bigint_view_sort_signed(NtsView *view) {
+  nts_sort_bigint_view(view, NTS_SORT_SIGNED);
+}
+
+void nts_bigint_view_sort_unsigned(NtsView *view) {
+  nts_sort_bigint_view(view, NTS_SORT_UNSIGNED);
+}
+
+NtsString *nts_bigint_view_join_bounded(const NtsView *view,
+                                        const NtsString *sep, uint32_t limit) {
+  NTS_NOT_REFUSED(sep);
+  const uint32_t count = (uint32_t)nts_view_length(view);
+  const unsigned char *bytes = nts_view_bytes(view);
+  const bool signed_view = view->kind == NTS_ELEMENT_I64;
+  const bool wide = count > 1u && (sep->flags & NTS_TWO_BYTE) != 0;
+  char digits[21];
+  char *end = digits + sizeof digits;
+  uint64_t total = count > 1u ? (uint64_t)sep->length * (count - 1u) : 0u;
+  for (uint32_t i = 0; i < count && total <= limit; i++) {
+    const char *start = nts_bigint_digits(
+        end, nts_bigint_view_slot(bytes + (size_t)i * 8u, signed_view));
+    total += (uint64_t)(end - start);
+  }
+  NtsString *result = nts_str_join_allocation(total, wide, limit);
+  if (!result) {
+    return NTS_REFUSED_STRING;
+  }
+  uint32_t offset = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (i != 0) {
+      nts_copy_units(result, offset, sep, wide);
+      offset += sep->length;
+    }
+    const char *start = nts_bigint_digits(
+        end, nts_bigint_view_slot(bytes + (size_t)i * 8u, signed_view));
+    const uint32_t length = (uint32_t)(end - start);
+    nts_join_put(result, offset, start, length, wide);
+    offset += length;
+  }
+  return result;
 }
 
 uint8_t nts_to_uint8_clamped(double value) { return view_clamped_byte(value); }

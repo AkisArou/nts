@@ -171,6 +171,7 @@ impl<'a> Walk<'_, 'a> {
                 | "nts_buffer_slice"
                 | "nts_buffer_transfer" => Some(local),
                 "nts_view_new"
+                | "nts_bigint_view_new"
                 | "nts_dataview_over"
                 | "nts_dataview_part"
                 | "nts_view_buffer"

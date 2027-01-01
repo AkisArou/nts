@@ -1829,6 +1829,8 @@ pub(crate) fn spell(ty: &super::HirType) -> String {
         HirType::Managed(ManagedType::Buffer) => "buffer".to_owned(),
         HirType::Managed(ManagedType::View(kind)) => match kind {
             super::builtin::ElementKind::Uint8Clamped => "viewu8clamped".to_owned(),
+            super::builtin::ElementKind::BigInt64 => "viewbigint64".to_owned(),
+            super::builtin::ElementKind::BigUint64 => "viewbiguint64".to_owned(),
             _ => format!("view{}", spell(kind.value_type())),
         },
         HirType::Managed(ManagedType::DataView) => "dataview".to_owned(),

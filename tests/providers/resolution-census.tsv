@@ -3,6 +3,8 @@ android	android	jvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	expe
 android	android	jvm	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+android	android	jvm	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+android	android	jvm	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 android	android	jvm	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -58,6 +60,8 @@ chromium	linux	c	es:AggregateError	@nts/compiler	compiler	preference 1	-	experim
 chromium	linux	c	es:Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:ArrayBuffer	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:BigInt	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	c	es:BigInt64Array	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	c	es:BigUint64Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Boolean	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:DataView	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	c	es:Date	@nts/compiler	compiler	preference 1	-	experimental
@@ -112,6 +116,8 @@ chromium	linux	llvm	es:AggregateError	@nts/compiler	compiler	preference 1	-	expe
 chromium	linux	llvm	es:Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:ArrayBuffer	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:BigInt	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	llvm	es:BigInt64Array	@nts/compiler	compiler	preference 1	-	experimental
+chromium	linux	llvm	es:BigUint64Array	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Boolean	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:DataView	@nts/compiler	compiler	preference 1	-	experimental
 chromium	linux	llvm	es:Date	@nts/compiler	compiler	preference 1	-	experimental
@@ -167,6 +173,8 @@ gtk	linux	c	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	c	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	c	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	c	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -221,6 +229,8 @@ gtk	linux	llvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimen
 gtk	linux	llvm	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	llvm	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+gtk	linux	llvm	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 gtk	linux	llvm	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -275,6 +285,8 @@ jvm	jvm	jvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+jvm	jvm	jvm	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+jvm	jvm	jvm	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 jvm	jvm	jvm	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -330,6 +342,8 @@ macos	macos	c	es:AggregateError	@nts/compiler	compiler	preference 0	-	experiment
 macos	macos	c	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	c	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	c	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	c	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -384,6 +398,8 @@ macos	macos	llvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	experim
 macos	macos	llvm	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	llvm	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+macos	macos	llvm	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 macos	macos	llvm	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -438,6 +454,8 @@ native	linux	c	es:AggregateError	@nts/compiler	compiler	preference 0	-	experimen
 native	linux	c	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	c	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	c	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	c	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -492,6 +510,8 @@ native	linux	llvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	experi
 native	linux	llvm	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	llvm	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+native	linux	llvm	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 native	linux	llvm	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -546,6 +566,8 @@ node-addon	linux	c	es:AggregateError	@nts/compiler	compiler	preference 0	-	exper
 node-addon	linux	c	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	c	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	c	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	c	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -600,6 +622,8 @@ node-addon	linux	llvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	ex
 node-addon	linux	llvm	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	llvm	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+node-addon	linux	llvm	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 node-addon	linux	llvm	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -658,6 +682,8 @@ windows	windows	c	es:AggregateError	@nts/compiler	compiler	preference 0	-	experi
 windows	windows	c	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	c	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	c	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	c	es:Date	@nts/compiler	compiler	preference 0	-	experimental
@@ -712,6 +738,8 @@ windows	windows	llvm	es:AggregateError	@nts/compiler	compiler	preference 0	-	exp
 windows	windows	llvm	es:Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:ArrayBuffer	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:BigInt	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	llvm	es:BigInt64Array	@nts/compiler	compiler	preference 0	-	experimental
+windows	windows	llvm	es:BigUint64Array	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Boolean	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:DataView	@nts/compiler	compiler	preference 0	-	experimental
 windows	windows	llvm	es:Date	@nts/compiler	compiler	preference 0	-	experimental

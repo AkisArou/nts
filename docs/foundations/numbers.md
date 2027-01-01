@@ -143,8 +143,10 @@ backend. Arbitrary precision is to come (see [Decisions](#decisions)).
 
 The stop at a result past 128 bits is not a catchable error, like the other
 run-time stops (L14 in [open questions](../open-questions.md)).
-`BigInt64Array` and `BigUint64Array` are not provided; `DataView`'s 64-bit
-accessors read and write the low 64 bits.
+`BigInt64Array`, `BigUint64Array` and `DataView` store the low 64 bits.
+Reads sign-extend or zero-extend according to the accessor or view kind.
+The JVM moves packed slots as `long` values and materializes an `NtsBigInt`
+when a read supplies a bigint to the program.
 
 ## Number and text
 

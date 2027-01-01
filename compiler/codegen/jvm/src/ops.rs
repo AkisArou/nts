@@ -24,7 +24,7 @@ use nts_jvm_emitter::{Compare, Kind, Pool, insn};
 
 use crate::body::{Emitter, Placed, RUNTIME, comparison, refuse};
 use crate::builder::slots::WriteBack;
-use crate::program_runtime::{NORMALIZE, NORMALIZE_COMPAT};
+use crate::program_runtime::{BIGINT_VIEWS, NORMALIZE, NORMALIZE_COMPAT};
 use crate::types::{self, ArrayGrowth};
 
 /// The runtime class holding `toLocaleLowerCase` and `toLocaleUpperCase`.
@@ -810,6 +810,7 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
             "(Lnts/rt/NtsView;Ljava/lang/String;I)Ljava/lang/String;",
         ),
         "nts_is_view_kind" => (types::VALUE, "isViewKind", "(Lnts/rt/NtsValue;D)Z"),
+        "nts_is_bigint_view_kind" => (BIGINT_VIEWS, "isKind", "(Lnts/rt/NtsValue;D)Z"),
         _ => return None,
     })
 }
@@ -1699,7 +1700,7 @@ fn view_write(element: &HirType) -> Option<(&'static str, &'static str)> {
 #[must_use]
 pub fn view_external(name: &str, class: &str) -> Option<(&'static str, &'static str, String)> {
     Some(match name {
-        "nts_view_new" => (
+        "nts_view_new" | "nts_bigint_view_new" => (
             leak(class.to_owned()),
             "create",
             format!("(L{};DDDZ)L{class};", types::BUFFER),
@@ -1793,6 +1794,47 @@ pub fn view_external(name: &str, class: &str) -> Option<(&'static str, &'static 
     })
 }
 
+/// The packed bigint view helpers do not need a concrete receiver class in
+/// their ABI. The constructor still uses the result class in `view_external`.
+fn bigint_view_external(name: &str) -> Option<(&'static str, &'static str, String)> {
+    Some(match name {
+        "nts_bigint_view_element" => (
+            BIGINT_VIEWS,
+            "element",
+            format!("(L{};D)Lnts/rt/NtsValue;", types::VIEW_BASE),
+        ),
+        "nts_bigint_view_copy" => (
+            BIGINT_VIEWS,
+            "copyBigInt",
+            format!("(L{};L{};D)V", types::VIEW_BASE, types::VIEW_BASE),
+        ),
+        "nts_bigint_view_fill" => (
+            BIGINT_VIEWS,
+            "fillBigInt",
+            format!("(L{};JDD)V", types::VIEW_BASE),
+        ),
+        "nts_bigint_view_join_bounded" => (
+            BIGINT_VIEWS,
+            "joinBounded",
+            format!(
+                "(L{};Ljava/lang/String;I)Ljava/lang/String;",
+                types::VIEW_BASE
+            ),
+        ),
+        "nts_bigint_view_to_string" => (
+            BIGINT_VIEWS,
+            "toText",
+            format!("(L{};)Ljava/lang/String;", types::VIEW_BASE),
+        ),
+        "nts_bigint_view_sort_signed" | "nts_bigint_view_sort_unsigned" => (
+            types::VIEW_BASE,
+            "sort",
+            format!("(L{};)V", types::VIEW_BASE),
+        ),
+        _ => return None,
+    })
+}
+
 /// How this lane renders a runtime name it emits inline rather than calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Inline {
@@ -1825,6 +1867,10 @@ pub fn inline(name: &str) -> Option<Inline> {
 
 #[must_use]
 pub fn external(name: &str) -> Option<(&'static str, &'static str, String)> {
+    if let Some(helper) = bigint_view_external(name) {
+        return Some(helper);
+    }
+
     let found = core_external(name)
         .or_else(|| crate::regexp::external(name))
         .or_else(|| global_external(name))
@@ -5177,7 +5223,7 @@ impl Emitter<'_> {
             OpKind::ArrayGet { array, .. } | OpKind::ArraySet { array, .. }
                 if self.view_receiver(*array).is_some() =>
             {
-                self.view_element(code, pool, kind, origin)
+                self.view_element(code, pool, kind, ty, origin)
             }
             // A wrapper at an allocation whose length may change. Every
             // index is a `double` across this boundary, matching the C ABI:
@@ -5347,6 +5393,7 @@ impl Emitter<'_> {
         code: &mut Code,
         pool: &mut Pool,
         kind: &OpKind,
+        result: &HirType,
         origin: &nts_semantic_schema::Origin,
     ) -> Result<Placed, Diagnostic> {
         let (array, index, value, checked) = match *kind {
@@ -5369,6 +5416,12 @@ impl Emitter<'_> {
             }
         };
         let (class, element) = self.view_receiver(array).expect("the arm tested this");
+        if element.is_bigint() {
+            let logical = value.map_or(result, |stored| self.ty(stored)) == &HirType::BigInt;
+            self.load(code, pool, array)?;
+            self.view_subscript(code, pool, index, checked, origin)?;
+            return self.bigint_view_slot(code, pool, value, (checked, logical), &class, origin);
+        }
         let accessor = if value.is_some() {
             view_write(element.value_type())
         } else {
@@ -5418,6 +5471,56 @@ impl Emitter<'_> {
             &format!("(L{class};I{spelled})V"),
         );
         Ok(Placed::Stored)
+    }
+
+    fn bigint_view_slot(
+        &mut self,
+        code: &mut Code,
+        pool: &mut Pool,
+        value: Option<ValueId>,
+        (checked, logical): (bool, bool),
+        class: &str,
+        origin: &nts_semantic_schema::Origin,
+    ) -> Result<Placed, Diagnostic> {
+        let payload = if logical { "Lnts/rt/NtsBigInt;" } else { "J" };
+        let (owner, receiver) = if checked && logical {
+            (class, class)
+        } else {
+            (BIGINT_VIEWS, types::VIEW_BASE)
+        };
+        if let Some(value) = value {
+            self.load(code, pool, value)?;
+            let method = match (logical, checked) {
+                (true, true) => "setAt",
+                (true, false) => "setProved",
+                (false, true) => "setBits",
+                (false, false) => "setProvedBits",
+            };
+            code.invoke_static(
+                origin,
+                pool,
+                owner,
+                method,
+                &format!("(L{receiver};I{payload})V"),
+            );
+            Ok(Placed::Stored)
+        } else {
+            let method = match (logical, checked) {
+                (true, true) => "getAt",
+                (true, false) if class == "nts/rt/NtsViewI64" => "getSignedProved",
+                (true, false) => "getUnsignedProved",
+                (false, true) => "getBits",
+                (false, false) => "getProvedBits",
+            };
+            code.invoke_static(
+                origin,
+                pool,
+                owner,
+                method,
+                &format!("(L{receiver};I){payload}"),
+            );
+            Ok(Placed::OnStack)
+        }
     }
 
     /// The class and element of a value that is a typed array, or `None`.
@@ -7611,6 +7714,16 @@ impl Emitter<'_> {
         if matches!(from, HirType::BigInt) || matches!(to, HirType::BigInt) {
             let (name, signature) = match (from, to) {
                 (HirType::BigInt, HirType::Float { .. }) => ("toNumber", "(Lnts/rt/NtsBigInt;)D"),
+                (HirType::BigInt, HirType::Int { bits: 64, .. }) => {
+                    ("lowBits", "(Lnts/rt/NtsBigInt;)J")
+                }
+                (
+                    HirType::Int {
+                        bits: 64,
+                        signed: false,
+                    },
+                    HirType::BigInt,
+                ) => ("fromUnsignedLong", "(J)Lnts/rt/NtsBigInt;"),
                 (HirType::Float { .. }, HirType::BigInt) => ("fromNumber", "(D)Lnts/rt/NtsBigInt;"),
                 // A boolean is an `int` here and converts to `1n` or `0n`; an
                 // integer of any width widens the same way.
@@ -7640,7 +7753,12 @@ impl Emitter<'_> {
             if matches!(from, HirType::Float { bits: 32 }) {
                 code.convert(origin, insn::F2D, Kind::Float, Kind::Double);
             }
-            code.invoke_static(origin, pool, types::BIGINT, name, signature);
+            let owner = if matches!(name, "lowBits" | "fromUnsignedLong") {
+                BIGINT_VIEWS
+            } else {
+                types::BIGINT
+            };
+            code.invoke_static(origin, pool, owner, name, signature);
             return Ok(());
         }
         let source = types::kind(from)
@@ -8617,7 +8735,7 @@ impl Emitter<'_> {
             }
             Callee::Direct(name) => name,
             Callee::External(name) => {
-                if name == "nts_view_new"
+                if nts_core::hir::views::is_view_constructor(name)
                     && let Some(class) = self.view_makers.get(&value)
                 {
                     let described = self

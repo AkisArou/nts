@@ -60,7 +60,8 @@ impl FuncBuilder<'_> {
             }
         };
         let needle = self.lower_expression(*value)?;
-        let needle = self.coerce(needle, &HirType::NUMBER, *value)?;
+        let kind = self.view_kind(view).expect("a typed array receiver");
+        let needle = self.coerce(needle, kind.content_type(), *value)?;
         let from = match from {
             Some(node) => {
                 let from = self.lower_expression(*node)?;
@@ -69,7 +70,7 @@ impl FuncBuilder<'_> {
             None => None,
         };
         self.validate_view(id, view, name)?;
-        Ok(self.search_range(id, op, (view, &HirType::NUMBER), (needle, from)))
+        Ok(self.search_range(id, op, (view, kind.content_type()), (needle, from)))
     }
 
     /// The search's loop, from `from` or from the end it starts at.
@@ -134,7 +135,12 @@ impl FuncBuilder<'_> {
             self.switch_to(present);
         }
         let read = self.walked_element(receiver, at, element, &origin);
-        let found = self.search_matches(read, needle, includes, &origin);
+        let found = self.search_matches(
+            read,
+            needle,
+            includes && *element != HirType::BigInt,
+            &origin,
+        );
         let answer = if includes { found } else { at };
         self.range_branch(found, (done, vec![answer]), (next, Vec::new()));
         self.leave_range(next, (header, at), step, &origin);

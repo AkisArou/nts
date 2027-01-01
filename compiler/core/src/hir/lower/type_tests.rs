@@ -618,6 +618,7 @@ impl FuncBuilder<'_> {
         }
         let kind = crate::hir::builtin::typed_array_kind(&name);
         let helper = match (name.as_str(), kind) {
+            (_, Some(kind)) if kind.is_bigint() => "nts_is_bigint_view_kind",
             (_, Some(_)) => "nts_is_view_kind",
             ("ArrayBuffer", _) => "nts_is_buffer",
             // One struct and one descriptor, so no per-class layout exists to

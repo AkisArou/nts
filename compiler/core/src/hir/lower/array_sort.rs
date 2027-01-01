@@ -253,6 +253,75 @@ impl FuncBuilder<'_> {
         Ok(target)
     }
 
+    /// Sort private packed snapshots of a bigint view. Only arguments to the
+    /// comparator need the bigint value representation.
+    pub(super) fn sort_bigint_view_with(
+        &mut self,
+        id: NodeId,
+        (view, length): (ValueId, ValueId),
+        name: &str,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let [compare] = arguments else {
+            return Err(self.unsupported(id, "a typed-array sort with more than a comparator"));
+        };
+        let (parameters, returns) = self.comparator_signature(*compare).ok_or_else(|| {
+            self.unsupported(
+                *compare,
+                "a typed-array comparator without a readable signature",
+            )
+        })?;
+        if returns != HirType::NUMBER || parameters.len() > 2 {
+            return Err(self.unsupported(*compare, "a typed-array comparator that does not take up to two elements and return a number"));
+        }
+        let function = self.lower_expression(*compare)?;
+        let callee = self.closure_callee(id, *compare, function)?;
+        let comparator = Comparator {
+            node: *compare,
+            function,
+            callee,
+            parameters,
+            argument_source: None,
+            snapshot: None,
+        };
+        let origin = self.origin(id);
+        let zero = self.range_number(0.0, &origin);
+        let from = self.fresh_view(id, view, length)?;
+        self.copy_view(id, from, view, zero)?;
+        let to = self.fresh_view(id, view, length)?;
+        let kind = self.view_kind(view).expect("a typed array receiver");
+        let storage = kind.storage_type();
+        let sorted = self.merge_passes(id, (from, to), storage, &comparator, &origin)?;
+        if name == "toSorted" {
+            return Ok(sorted);
+        }
+        let current = self.push(OpKind::Length(view), HirType::NUMBER, origin.clone());
+        let count = self.range_arithmetic(BinOp::Min, length, current, &origin);
+        self.each_index(count, &origin, |lower, index| {
+            let value = lower.push(
+                OpKind::ArrayGet {
+                    array: sorted,
+                    index,
+                    checked: false,
+                },
+                storage.clone(),
+                origin.clone(),
+            );
+            lower.push(
+                OpKind::ArraySet {
+                    array: view,
+                    index,
+                    value,
+                    checked: true,
+                },
+                HirType::Void,
+                origin.clone(),
+            );
+            Ok::<(), Diagnostic>(())
+        })?;
+        Ok(view)
+    }
+
     /// Read one merge element. Managed sorts read an index and then borrow
     /// from the private counted snapshot, which survives every comparator and
     /// every write-back. Both bounds follow from the index permutation.
@@ -409,64 +478,14 @@ impl FuncBuilder<'_> {
         self.test_loop(more, &merge);
         self.switch_to(merge.body);
         let (left_at, right_at) = (self.bindings[&left], self.bindings[&right]);
-        let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
-        let left_next = binary(self, BinOp::Add, left_at, one, HirType::NUMBER);
-        let right_next = binary(self, BinOp::Add, right_at, one, HirType::NUMBER);
-        // The index taken, and the runs' next positions: `(left, left + 1,
-        // right)` or `(right, left, right + 1)`.
-        let merged = self.new_block();
-        let chosen = self.push_block_param(merged, HirType::NUMBER, origin.clone());
-        let next_left = self.push_block_param(merged, HirType::NUMBER, origin.clone());
-        let next_right = self.push_block_param(merged, HirType::NUMBER, origin.clone());
-        let by_left = vec![left_at, left_next, right_at];
-        let by_right = vec![right_at, left_at, right_next];
-        let left_has = binary(self, BinOp::Lt, left_at, middle, HirType::Bool);
-        let right_open = self.new_block();
-        self.terminate(Terminator::Branch {
-            cond: left_has,
-            then_target: right_open,
-            then_args: Vec::new(),
-            else_target: merged,
-            else_args: by_right.clone(),
-        });
-        self.switch_to(right_open);
-        let right_has = binary(self, BinOp::Lt, right_at, high, HirType::Bool);
-        let both = self.new_block();
-        self.terminate(Terminator::Branch {
-            cond: right_has,
-            then_target: both,
-            then_args: Vec::new(),
-            else_target: merged,
-            else_args: by_left.clone(),
-        });
-        self.switch_to(both);
-        let first = self.sort_element((source, left_at), element, comparator.snapshot, origin);
-        let second = self.sort_element((source, right_at), element, comparator.snapshot, origin);
-        let answer = self.sort_compare(id, (first, second), comparator)?;
-        let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-        let right_first = binary(self, BinOp::Gt, answer, zero, HirType::Bool);
-        // One block per answer rather than both arms into `merged`: an edge is
-        // a (block, block) pair, and two of them between the same two blocks
-        // with different arguments are one phi entry with two values.
-        let (take_right, take_left) = (self.new_block(), self.new_block());
-        self.terminate(Terminator::Branch {
-            cond: right_first,
-            then_target: take_right,
-            then_args: Vec::new(),
-            else_target: take_left,
-            else_args: Vec::new(),
-        });
-        self.switch_to(take_right);
-        self.terminate(Terminator::Jump {
-            target: merged,
-            args: by_right,
-        });
-        self.switch_to(take_left);
-        self.terminate(Terminator::Jump {
-            target: merged,
-            args: by_left,
-        });
-        self.switch_to(merged);
+        let (chosen, next_left, next_right) = self.choose_merge_element(
+            id,
+            (source, left_at, right_at),
+            (middle, high),
+            element,
+            comparator,
+            origin,
+        )?;
         let stored = if comparator.snapshot.is_some() {
             HirType::Int {
                 bits: 32,
@@ -498,6 +517,98 @@ impl FuncBuilder<'_> {
         self.bindings.insert(left, next_left);
         self.bindings.insert(right, next_right);
         self.end_loop(&merge, Step::Count { name: at, by: 1.0 })
+    }
+
+    /// Select the next run and join the two possible cursor updates.
+    fn choose_merge_element(
+        &mut self,
+        id: NodeId,
+        (source, left_at, right_at): (ValueId, ValueId, ValueId),
+        (middle, high): (ValueId, ValueId),
+        element: &HirType,
+        comparator: &Comparator,
+        origin: &Origin,
+    ) -> Result<(ValueId, ValueId, ValueId), Diagnostic> {
+        let binary = |this: &mut Self, op: BinOp, lhs: ValueId, rhs: ValueId, ty: HirType| {
+            this.push(OpKind::Binary { op, lhs, rhs }, ty, origin.clone())
+        };
+        let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
+        let left_next = binary(self, BinOp::Add, left_at, one, HirType::NUMBER);
+        let right_next = binary(self, BinOp::Add, right_at, one, HirType::NUMBER);
+        // The index taken, and the runs' next positions: `(left, left + 1,
+        // right)` or `(right, left, right + 1)`.
+        let merged = self.new_block();
+        let chosen = self.push_block_param(merged, HirType::NUMBER, origin.clone());
+        let next_left = self.push_block_param(merged, HirType::NUMBER, origin.clone());
+        let next_right = self.push_block_param(merged, HirType::NUMBER, origin.clone());
+        let by_left = vec![left_at, left_next, right_at];
+        let by_right = vec![right_at, left_at, right_next];
+        let left_has = binary(self, BinOp::Lt, left_at, middle, HirType::Bool);
+        let right_open = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: left_has,
+            then_target: right_open,
+            then_args: Vec::new(),
+            else_target: merged,
+            else_args: by_right.clone(),
+        });
+        self.switch_to(right_open);
+        let right_has = binary(self, BinOp::Lt, right_at, high, HirType::Bool);
+        let both = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: right_has,
+            then_target: both,
+            then_args: Vec::new(),
+            else_target: merged,
+            else_args: by_left.clone(),
+        });
+        self.switch_to(both);
+        let comparator_element = if self
+            .view_kind(source)
+            .is_some_and(crate::hir::builtin::ElementKind::is_bigint)
+        {
+            &HirType::BigInt
+        } else {
+            element
+        };
+        let first = self.sort_element(
+            (source, left_at),
+            comparator_element,
+            comparator.snapshot,
+            origin,
+        );
+        let second = self.sort_element(
+            (source, right_at),
+            comparator_element,
+            comparator.snapshot,
+            origin,
+        );
+        let answer = self.sort_compare(id, (first, second), comparator)?;
+        let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+        let right_first = binary(self, BinOp::Gt, answer, zero, HirType::Bool);
+        // One block per answer rather than both arms into `merged`: an edge is
+        // a (block, block) pair, and two of them between the same two blocks
+        // with different arguments are one phi entry with two values.
+        let (take_right, take_left) = (self.new_block(), self.new_block());
+        self.terminate(Terminator::Branch {
+            cond: right_first,
+            then_target: take_right,
+            then_args: Vec::new(),
+            else_target: take_left,
+            else_args: Vec::new(),
+        });
+        self.switch_to(take_right);
+        self.terminate(Terminator::Jump {
+            target: merged,
+            args: by_right,
+        });
+        self.switch_to(take_left);
+        self.terminate(Terminator::Jump {
+            target: merged,
+            args: by_left,
+        });
+        self.switch_to(merged);
+        Ok((chosen, next_left, next_right))
     }
 
     fn sort_compare(

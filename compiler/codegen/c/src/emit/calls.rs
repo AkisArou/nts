@@ -36,6 +36,7 @@ pub(super) const ERASES_CLASS: &[(&str, usize)] = &[
     ("nts_array_push_ref_in", 0),
     ("nts_array_push_value_in", 0),
     ("nts_array_to_string", 0),
+    ("nts_bigint_view_to_string", 0),
     ("nts_bound_function_to_string", 0),
     ("nts_callback_task", 0),
     ("nts_closure_lend", 0),

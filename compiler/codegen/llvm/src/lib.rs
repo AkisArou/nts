@@ -961,6 +961,7 @@ fn tbaa(ty: &str) -> &'static str {
 /// through a `double *` and C converts on the way in. Here it is written down.
 fn array_element(func: &Func, array: ValueId) -> Result<&HirType, Diagnostic> {
     match &func.values[array.0 as usize].ty {
+        HirType::Managed(nts_core::hir::ManagedType::View(kind)) => Ok(kind.storage_type()),
         HirType::Managed(nts_core::hir::ManagedType::Template) => {
             Ok(&HirType::Managed(nts_core::hir::ManagedType::String))
         }
@@ -2095,16 +2096,28 @@ fn view_class_descriptors(out: &mut String, program: &Emission<'_>) {
         out,
         "@nts_view_refs = internal constant [1 x i32] [i32 {VIEW_BUFFER_OFFSET}]"
     );
+    if views.iter().any(|view| view.element.is_bigint()) {
+        out.push_str("declare ptr @nts_bigint_view_to_string(ptr)\n");
+    }
     for view in views {
         let tag = format!("view_{}", view_tag(view));
         name_constant(out, &tag, &view.name);
+        let (printer, extension, erased_read) = if view.element.is_bigint() {
+            (
+                "nts_bigint_view_to_string",
+                ", ptr",
+                ", ptr @nts_bigint_view_element",
+            )
+        } else {
+            ("nts_view_to_string", "", "")
+        };
         let _ = writeln!(
             out,
-            "@nts_view_desc_{} = internal constant {{ %NtsDescriptor, ptr }} \
+            "@nts_view_desc_{} = internal constant {{ %NtsDescriptor, ptr{extension} }} \
              {{ %NtsDescriptor {{ i32 {KIND_VIEW}, i32 {VIEW_SIZE}, i32 1, i32 1, \
              ptr @nts_view_refs, ptr null, ptr @nts_name_{tag}, i32 0, ptr null, i32 0, \
-             i32 0, ptr null, ptr @nts_view_to_string, ptr null, ptr null, ptr null, i32 0, i32 0, ptr null }}, \
-             ptr null }}",
+             i32 0, ptr null, ptr @{printer}, ptr null, ptr null, ptr null, i32 0, i32 0, ptr null }}, \
+             ptr null{erased_read} }}",
             view_tag(view)
         );
     }
@@ -4883,6 +4896,15 @@ fn unnamed_helpers(program: &Emission<'_>) -> Vec<&'static str> {
                 ..
             } => &["nts_array_mark_null_slots"],
             OpKind::KeyIndex { .. } => &["nts_key_index"],
+            _ if nts_core::hir::described_classes(op).any(|class| {
+                program
+                    .view_classes
+                    .iter()
+                    .any(|view| view.class == class && view.element.is_bigint())
+            }) =>
+            {
+                &["nts_bigint_view_element"]
+            }
             _ => continue,
         };
         for &name in names {
@@ -6723,7 +6745,8 @@ fn element_access(
     };
     // The descriptor describes memory with the array's element type. HIR
     // verification makes both the load and the store agree with it.
-    let element = ty_of(array_element(func, array)?, func)?;
+    let slot = array_element(func, array)?;
+    let element = ty_of(slot, func)?;
     let growing = stored.is_some() && checked && nts_core::hir::array_write_may_grow(func, array);
     let mut lines = index_lines(
         platform,
@@ -6753,11 +6776,50 @@ fn element_access(
         nonnegative,
     ));
     let at = format!("{out}.at");
-    lines.push(match stored {
-        Some(value) => typed_store(element, &name(value), &at, &at),
-        None => typed_load(out, element, &at),
+    let bigint = matches!(
+        func.value(array).ty,
+        HirType::Managed(nts_core::hir::ManagedType::View(kind)) if kind.is_bigint()
+    );
+    lines.push(if bigint {
+        bigint_view_slot_access(func, value, stored, slot, out, &at)
+    } else {
+        match stored {
+            Some(value) => typed_store(element, &name(value), &at, &at),
+            None => typed_load(out, element, &at),
+        }
     });
     Ok(lines.join("\n  "))
+}
+
+fn bigint_view_slot_access(
+    func: &Func,
+    read: ValueId,
+    stored: Option<ValueId>,
+    slot: &HirType,
+    out: &str,
+    at: &str,
+) -> String {
+    // The buffer can also be viewed through a float or byte array.
+    match stored {
+        Some(value) if func.value(value).ty == HirType::BigInt => {
+            let narrowed = format!("{out}.low");
+            format!(
+                "{narrowed} = trunc i128 {} to i64\n  store i64 {narrowed}, ptr {at}",
+                name(value)
+            )
+        }
+        Some(value) => format!("store i64 {}, ptr {at}", name(value)),
+        None if func.value(read).ty == HirType::BigInt => {
+            let low = format!("{out}.low");
+            let extend = if matches!(slot, HirType::Int { signed: true, .. }) {
+                "sext"
+            } else {
+                "zext"
+            };
+            format!("{low} = load i64, ptr {at}\n  {out} = {extend} i64 {low} to i128")
+        }
+        None => format!("{out} = load i64, ptr {at}"),
+    }
 }
 
 fn record_access(

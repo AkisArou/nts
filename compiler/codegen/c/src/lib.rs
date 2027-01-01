@@ -32,7 +32,8 @@ pub use emit::{
     UnicodeNeeds, WINRT_SOURCE, WINRT_SOURCE_NAME, ZMIJ_HEADER, ZMIJ_HEADER_NAME, ZMIJ_SOURCE,
     ZMIJ_SOURCE_NAME, c_global, c_identifier, c_member, class_instance_name, emit, emit_planned,
     every_support_name, leaves_the_program_inconsistent, main_for, object_field_name,
-    object_type_name, reaches_json, standalone_main, standalone_main_in_glib, support_files,
+    object_type_name, reaches_json, runtime_source, standalone_main, standalone_main_in_glib,
+    support_files,
 };
 
 #[cfg(test)]

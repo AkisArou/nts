@@ -1002,6 +1002,14 @@ fn memory_operands(
             }
             _ => None,
         },
+        // A packed bigint slot already holds the bits to write. Widen it only
+        // when an operation asks for the bigint value, not at another store.
+        OpKind::ArraySet { array, value, .. }
+            if matches!(func.value(array).ty, HirType::Managed(super::ManagedType::View(kind)) if kind.is_bigint())
+                && matches!(func.value(value).ty, HirType::Int { bits: 64, .. }) =>
+        {
+            None
+        }
         OpKind::ArraySet {
             array,
             index,

@@ -109,6 +109,7 @@ fn fixed_buffer_alignment(program: &Program) -> u8 {
                     }
                     (
                         "nts_view_new"
+                        | "nts_bigint_view_new"
                         | "nts_dataview_over"
                         | "nts_view_subarray"
                         | "nts_view_buffer"

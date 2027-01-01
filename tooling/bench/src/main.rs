@@ -1327,7 +1327,7 @@ fn run_workload_case(
     let selection = Selection::new(lanes, mode);
     let emitted = emit_row(root, case, &tsconfig, provider, selection.as_ref(), builds)?;
     let renderable = emitted.write(&specialized, &plain, &rendered)?;
-    let pair_lanes = PairLanes::of(&emitted);
+    let runtime_lanes = RuntimeLanes::of(&emitted);
     let workload = emitted.workload;
     if let Ok(numeric) = workload.numeric() {
         println!("workload: {shown}: {}({})", numeric.callee, numeric.input());
@@ -1339,9 +1339,9 @@ fn run_workload_case(
 
     let emission = Emission {
         renderable,
-        initializes: emitted.specialized.contains("void module__init(void)"),
-        links: Links::of(&emitted.specialized),
-        pair_lanes,
+        initializes: emitted.specialized.text.contains("void module__init(void)"),
+        links: Links::of(&emitted.specialized.text),
+        runtime_lanes,
         refused: emitted.refused.as_deref(),
     };
     let (results, absences, reference) = variants(
@@ -1405,16 +1405,21 @@ struct Emissions {
     /// The specialized C program. It is emitted for every row, whichever
     /// lanes run, because its text is the row's facts: the entry lowering
     /// refused, the runtime units it links, and whether `module__init` exists.
-    specialized: String,
+    specialized: NativeProgram,
     /// The entry point lowering refused, if it refused one.
     refused: Option<String>,
     /// The unspecialized control, when its column runs.
-    plain: Option<String>,
+    plain: Option<NativeProgram>,
     /// The LLVM text, when its column runs and the backend rendered it.
-    rendered: Option<String>,
+    rendered: Option<NativeProgram>,
     /// The class files, or the decline that left the column empty, when the
     /// JVM column runs.
     jvm: Option<Result<JvmProgram>>,
+}
+
+struct NativeProgram {
+    text: String,
+    runtime: nts_codegen_c::Support<'static>,
 }
 
 impl Emissions {
@@ -1423,14 +1428,17 @@ impl Emissions {
     /// selected, or the row refused) leaves no file behind from an earlier
     /// run, so nothing in the build directory claims to be this run's output.
     fn write(&self, specialized: &Utf8Path, plain: &Utf8Path, rendered: &Utf8Path) -> Result<bool> {
-        std::fs::write(specialized, &self.specialized)
+        std::fs::write(specialized, &self.specialized.text)
             .with_context(|| format!("writing {specialized}"))?;
-        written_or_absent(plain, self.plain.as_deref())?;
+        written_or_absent(
+            plain,
+            self.plain.as_ref().map(|program| program.text.as_str()),
+        )?;
         // The second backend is allowed to fail here and further down. Anything
         // it cannot render leaves its column empty rather than taking the row
         // with it.
         Ok(match &self.rendered {
-            Some(text) => std::fs::write(rendered, text).is_ok(),
+            Some(program) => std::fs::write(rendered, &program.text).is_ok(),
             None => written_or_absent(rendered, None).map(|()| false)?,
         })
     }
@@ -1479,8 +1487,11 @@ fn emit_row(
         })?;
     let entry = &workload.roots;
     let native = |specialize: bool, backend| {
-        prepare_snapshot(&snapshot, entry, specialize, provider, backend)
-            .map(|program| emit_program(&program, backend == nts_codegen_common::Backend::Llvm))
+        prepare_snapshot(&snapshot, entry, specialize, provider, backend).map(|program| {
+            let text = emit_program(&program, backend == nts_codegen_common::Backend::Llvm);
+            let runtime = nts_codegen_c::runtime_source(&program, &text);
+            NativeProgram { text, runtime }
+        })
     };
     let specialized = builds.thread("nts C", "prepare/emit", || {
         native(true, nts_codegen_common::Backend::C)
@@ -1490,7 +1501,7 @@ fn emit_row(
     // and the references and the engines still measure, so the row is a real row
     // with `--` in four cells rather than a case that vanished. Nothing more of
     // ours is emitted for it: every backend loses the same function.
-    let refused = missing_entry(&specialized, &driver_entries(entry));
+    let refused = missing_entry(&specialized.text, &driver_entries(entry));
     let wants = |generated| refused.is_none() && runs(selection, variant(generated));
     let plain = wants(Generated::Unspecialized)
         .then(|| {
@@ -1674,56 +1685,53 @@ struct Emission<'a> {
     initializes: bool,
     /// The optional runtime units the program reaches, linked only then.
     links: Links,
-    pair_lanes: PairLanes,
+    runtime_lanes: RuntimeLanes,
     /// The entry point lowering refused, if it refused one. `Some` takes all
     /// four of this compiler's lanes rather than one: the refusal is in the
     /// middle end, above every backend.
     refused: Option<&'a str>,
 }
 
-/// Which lanes' programs have a closed-pair test, and so its runtime.
-#[derive(Clone, Copy, Default)]
-struct PairLanes {
-    specialized: bool,
-    plain: bool,
-    llvm: bool,
+/// Each native lane's runtime, selected beside its program.
+#[derive(Clone, Copy)]
+struct RuntimeLanes {
+    specialized: nts_codegen_c::Support<'static>,
+    plain: Option<nts_codegen_c::Support<'static>>,
+    llvm: Option<nts_codegen_c::Support<'static>>,
 }
 
-impl PairLanes {
+impl RuntimeLanes {
     fn of(emitted: &Emissions) -> Self {
-        use nts_codegen_common::release::reaches_closed_pairs;
         Self {
-            specialized: reaches_closed_pairs(&emitted.specialized),
-            plain: emitted.plain.as_deref().is_some_and(reaches_closed_pairs),
-            llvm: emitted
-                .rendered
-                .as_deref()
-                .is_some_and(reaches_closed_pairs),
+            specialized: emitted.specialized.runtime,
+            plain: emitted.plain.as_ref().map(|program| program.runtime),
+            llvm: emitted.rendered.as_ref().map(|program| program.runtime),
         }
     }
 
-    fn has(self, generated: Generated) -> bool {
+    fn for_lane(self, generated: Generated) -> Option<nts_codegen_c::Support<'static>> {
         match generated {
-            Generated::Specialized => self.specialized,
+            Generated::Specialized => Some(self.specialized),
             Generated::Unspecialized => self.plain,
             Generated::Llvm => self.llvm,
-            _ => false,
+            _ => None,
         }
     }
 }
 
-/// The runtime sources of one lane: the closed-pair runtime takes the ordinary
-/// one's place when that lane's program has a test.
+/// The runtime sources of one lane, with the shared runtime file replaced
+/// by the lane's specialization when it has one.
 fn lane_runtime(
     out: &Utf8Path,
     emission: &Emission<'_>,
     generated: Generated,
 ) -> Result<Vec<Utf8PathBuf>> {
     let mut sources = runtime_sources(out, emission.links);
-    if emission.pair_lanes.has(generated) {
-        let runtime = out.join(nts_codegen_c::CLOSED_PAIR_RUNTIME_SOURCE_NAME);
-        std::fs::write(&runtime, nts_codegen_c::CLOSED_PAIR_RUNTIME_SOURCE)?;
-        sources[0] = runtime;
+    if let Some(runtime) = emission.runtime_lanes.for_lane(generated)
+        && runtime.name != nts_codegen_c::RUNTIME_SOURCE_NAME
+    {
+        runtime.write(out.as_std_path())?;
+        sources[0] = out.join(runtime.name);
     }
     Ok(sources)
 }
@@ -5030,7 +5038,7 @@ mod tests {
             refused.refused.as_deref(),
             Some("work"),
             "{}",
-            refused.specialized
+            refused.specialized.text
         );
         assert!(refused.plain.is_none() && refused.rendered.is_none() && refused.jvm.is_none());
         assert!(
@@ -5049,7 +5057,7 @@ mod tests {
         );
 
         let control = row("control", "")?;
-        assert_eq!(control.refused, None, "{}", control.specialized);
+        assert_eq!(control.refused, None, "{}", control.specialized.text);
         assert!(
             write(&control, "control")?,
             "the control's LLVM program builds"

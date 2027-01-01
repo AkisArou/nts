@@ -85,6 +85,7 @@ pub struct Emitted {
     /// program names no foreign declaration, and then no file is written:
     /// an empty witness reads as "checked" and has checked nothing.
     pub witness: String,
+    runtime: Support<'static>,
 }
 
 impl Emitted {
@@ -123,12 +124,11 @@ impl Emitted {
         // holds a boxed record (`nts_gobject_boxed`, `_copy`, `_new`), or asks
         // whether a value is one (`nts_gobject_is_boxed`).
         let text = self.writer.text();
-        if nts_codegen_common::release::reaches_closed_pairs(text)
-            && let Some(runtime) = files
-                .iter_mut()
-                .find(|file| file.name == super::support::RUNTIME_SOURCE_NAME)
+        if let Some(runtime) = files
+            .iter_mut()
+            .find(|file| file.name == super::support::RUNTIME_SOURCE_NAME)
         {
-            runtime.contents = super::support::CLOSED_PAIR_RUNTIME_SOURCE;
+            runtime.contents = self.runtime.contents;
         }
         // Or erases a `GObject` handle into a value (`NTS_TAG_HANDLE_GOBJECT`),
         // which the family's registration in that file is what counts. Or,
@@ -380,6 +380,7 @@ impl Emitted {
         refused: Vec<String>,
         plan: &EntryAbi<'_>,
     ) -> Self {
+        let runtime = super::support::runtime_source(plan.program(), writer.text());
         Self {
             publication: dispatch_abi::Published::empty(plan, &diagnostics),
             writer,
@@ -390,6 +391,7 @@ impl Emitted {
             exported_symbols: Vec::new(),
             published_without_a_symbol: Vec::new(),
             witness: String::new(),
+            runtime,
         }
     }
 }
@@ -811,6 +813,7 @@ pub fn emit_planned_for_census<'p>(
         entries_available,
         &diagnostics,
     );
+    let runtime = super::support::runtime_source(program, writer.text());
     Emitted {
         publication,
         writer,
@@ -821,6 +824,7 @@ pub fn emit_planned_for_census<'p>(
         exported_symbols,
         published_without_a_symbol,
         witness,
+        runtime,
     }
 }
 

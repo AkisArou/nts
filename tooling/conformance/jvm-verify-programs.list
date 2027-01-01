@@ -194,3 +194,8 @@
 ../../tests/programs/a-json-parse-with-recursive-aliases/tsconfig.json
 ../../tests/programs/a-module-binding-initialized-on-first-use/tsconfig.json
 ../../tests/programs/a-module-binding-initialized-on-first-use-control/tsconfig.json
+../../tests/programs/bigint64-array/tsconfig.json
+../../tests/programs/biguint64-array/tsconfig.json
+../../tests/programs/bigint-array-byte-control/tsconfig.json
+../../tests/programs/bigint-view-union-destructure/tsconfig.json
+../../tests/programs/bigint-view-erased-destructure/tsconfig.json

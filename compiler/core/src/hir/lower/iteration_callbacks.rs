@@ -1128,7 +1128,7 @@ impl FuncBuilder<'_> {
                 let origin = self.origin(id);
                 let at = self.bindings[index];
                 if self.view_element(*array).is_some() {
-                    let value = self.view_callback_number(id, value, &origin)?;
+                    let value = self.view_callback_value(id, *array, value, &origin)?;
                     let place = Place::Element {
                         array: *array,
                         index: at,

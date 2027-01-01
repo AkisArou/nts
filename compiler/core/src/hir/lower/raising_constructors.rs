@@ -24,7 +24,7 @@
 //! that ends the program by name.
 
 use super::made_instance::NativeConstructor;
-use super::typed_arrays::numeric_view_element;
+use super::typed_arrays::typed_view_element;
 use super::{FuncBuilder, HirType, ManagedType, NodeId, syntax};
 use crate::hir::builtin::{ElementKind, typed_array_kind};
 
@@ -158,7 +158,7 @@ impl FuncBuilder<'_> {
             Some(HirType::Erased) | None => true,
             // Copying a view checks that its buffer is still there. An array
             // has no length its copy cannot have.
-            Some(ty) => numeric_view_element(&ty).is_some(),
+            Some(ty) => typed_view_element(&ty).is_some(),
         }
     }
 

@@ -68,7 +68,7 @@ pub use support::{
     UNICODE_SOURCE, UNICODE_SOURCE_NAME, UV_HOST_HEADER, UV_HOST_HEADER_NAME, UV_HOST_SOURCE,
     UV_HOST_SOURCE_NAME, UnicodeNeeds, WIN_HOST_HEADER, WIN_HOST_HEADER_NAME, WIN_HOST_SOURCE,
     WIN_HOST_SOURCE_NAME, WINRT_SOURCE, WINRT_SOURCE_NAME, ZMIJ_HEADER, ZMIJ_HEADER_NAME,
-    ZMIJ_SOURCE, ZMIJ_SOURCE_NAME, every_support_name, reaches_json, support_files,
+    ZMIJ_SOURCE, ZMIJ_SOURCE_NAME, every_support_name, reaches_json, runtime_source, support_files,
 };
 
 #[cfg(test)]

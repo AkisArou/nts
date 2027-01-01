@@ -206,6 +206,13 @@ nts_array_element_non_array(NtsValue array, double index) {
   if (header && header->descriptor &&
       header->descriptor->kind == NTS_KIND_VIEW) {
     const NtsView *view = (const NtsView *)header;
+#ifndef NTS_NUMERIC_ERASED_VIEWS
+    if (view->kind == NTS_ELEMENT_I64 || view->kind == NTS_ELEMENT_U64) {
+      const NtsBigIntViewDescriptor *descriptor =
+          (const NtsBigIntViewDescriptor *)header->descriptor;
+      return descriptor->element(view, index);
+    }
+#endif
     return (index >= 0.0 && index < nts_view_length(view) &&
             index == trunc(index))
                ? nts_value_of_number(nts_view_get(view, index))

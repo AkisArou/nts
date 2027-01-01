@@ -52,6 +52,64 @@ pub const CLOSED_PAIR_RUNTIME_SOURCE: &str = concat!(
     "#define NTS_CLOSED_PAIRS 1\n",
     include_str!("../../../../../runtime/c/nts_runtime.c")
 );
+const NUMERIC_VIEW_RUNTIME_SOURCE: &str = concat!(
+    "#define NTS_NUMERIC_ERASED_VIEWS 1\n",
+    include_str!("../../../../../runtime/c/nts_runtime.c")
+);
+const CLOSED_PAIR_NUMERIC_VIEW_RUNTIME_SOURCE: &str = concat!(
+    "#define NTS_CLOSED_PAIRS 1\n#define NTS_NUMERIC_ERASED_VIEWS 1\n",
+    include_str!("../../../../../runtime/c/nts_runtime.c")
+);
+
+/// A library can receive a view from another product. A closed application
+/// needs bigint dispatch only if it can construct or receive a bigint view.
+fn numeric_erased_views(program: &nts_core::hir::Program) -> bool {
+    use nts_core::hir::{Callee, HirType, ManagedType, OpKind, reachable::OwnedRoots};
+    matches!(program.roots, Some(OwnedRoots::Entry(_)))
+        && !program
+            .funcs
+            .iter()
+            .flat_map(nts_core::hir::Func::placed)
+            .any(|op| {
+                matches!(&op.ty, HirType::Managed(ManagedType::View(kind)) if kind.is_bigint())
+                    || match &op.kind {
+                        OpKind::Call {
+                            callee: Callee::Native(_),
+                            ..
+                        } => true,
+                        OpKind::Call {
+                            callee: Callee::External(name),
+                            ..
+                        } => {
+                            name == "nts_view_from_elements"
+                                || name == "nts_bigint_view_new"
+                                || (op.ty == HirType::Erased
+                                    && nts_core::hir::runtime::raising(name).is_none())
+                        }
+                        _ => false,
+                    }
+            })
+}
+
+/// The native runtime selected from the prepared program and its emitted code.
+#[must_use]
+pub fn runtime_source(program: &nts_core::hir::Program, text: &str) -> Support<'static> {
+    let pairs = nts_codegen_common::release::reaches_closed_pairs(text);
+    let (name, contents) = match (pairs, numeric_erased_views(program)) {
+        (false, false) => (RUNTIME_SOURCE_NAME, RUNTIME_SOURCE),
+        (true, false) => (CLOSED_PAIR_RUNTIME_SOURCE_NAME, CLOSED_PAIR_RUNTIME_SOURCE),
+        (false, true) => ("nts_runtime_numeric_views.c", NUMERIC_VIEW_RUNTIME_SOURCE),
+        (true, true) => (
+            "nts_runtime_closed_pairs_numeric_views.c",
+            CLOSED_PAIR_NUMERIC_VIEW_RUNTIME_SOURCE,
+        ),
+    };
+    Support {
+        name,
+        contents,
+        compiled: true,
+    }
+}
 
 /// The libuv host, for a standalone program.
 ///
@@ -248,7 +306,7 @@ pub const NORMALIZE_SOURCE: &str = include_str!("../../../../../runtime/c/nts_no
 /// rather than letting each caller match on `.c` means the several places that
 /// build a program cannot disagree about it -- and there is nothing to get
 /// wrong when a helper arrives with a new file.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Support<'a> {
     pub name: &'static str,
     pub contents: &'a str,

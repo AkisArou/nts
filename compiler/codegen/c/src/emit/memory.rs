@@ -95,6 +95,7 @@ fn length_expression(ty: &HirType, value: ValueId) -> String {
 /// types can differ and share a spelling only by accident.
 fn element_declared(array: &HirType) -> Option<HirType> {
     match array {
+        HirType::Managed(ManagedType::View(kind)) => Some(kind.storage_type().clone()),
         HirType::Managed(ManagedType::Template) => Some(HirType::Managed(ManagedType::String)),
         _ => array.indexed_element().cloned(),
     }
@@ -197,6 +198,15 @@ pub(super) fn element_type(
     array: &HirType,
     origin: &Origin,
 ) -> Result<String, Diagnostic> {
+    match array {
+        HirType::Managed(ManagedType::View(nts_core::hir::builtin::ElementKind::BigInt64)) => {
+            return Ok("NtsViewSignedWord".to_owned());
+        }
+        HirType::Managed(ManagedType::View(nts_core::hir::builtin::ElementKind::BigUint64)) => {
+            return Ok("NtsViewUnsignedWord".to_owned());
+        }
+        _ => {}
+    }
     let element = element_declared(array).ok_or_else(|| {
         Diagnostic::error(
             "NTS2005",
@@ -670,8 +680,10 @@ pub(super) fn memory_op(
             let cast = match element_declared(&func.values[array.0 as usize].ty) {
                 Some(declared)
                     if declared != *stored_ty
-                        && declared.is_managed()
-                        && !context.same_object_type(&declared, stored_ty) =>
+                        && (declared.is_managed()
+                            && !context.same_object_type(&declared, stored_ty)
+                            || *stored_ty == HirType::BigInt
+                                && matches!(func.value(*array).ty, HirType::Managed(ManagedType::View(kind)) if kind.is_bigint())) =>
                 {
                     format!("({element})")
                 }

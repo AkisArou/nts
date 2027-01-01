@@ -89,8 +89,8 @@ not hold`. So does `BigInt(1.5)`, where node throws a `RangeError`, and
   `BigInt(x)` for a double outside the 128-bit range.
 - `BigInt("123")`, a conversion from a string, is refused, and so is `==`
   between a `bigint` and a `number`, since it coerces.
-- `DataView` reads and writes 64-bit integers as bigints; `BigInt64Array` and
-  `BigUint64Array` are not provided.
+- `DataView`, `BigInt64Array` and `BigUint64Array` read and write 64-bit
+  integers as bigints. Stores take the low 64 bits.
 
 Unbounded bigints are the decided end state (below). The run-time stops are
 listed with the other uncatchable errors in [errors.md](errors.md#which-run-time-errors-a-program-can-catch).
