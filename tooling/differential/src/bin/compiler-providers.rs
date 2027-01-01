@@ -104,7 +104,14 @@ mod tests {
         let output = Command::new("node")
             .arg("-e")
             .arg(include_str!("compiler-realm-oracle.js"))
-            .args(["Array", "Number", "String", "parseFloat", "parseInt"])
+            .args([
+                "Array",
+                "Number",
+                "Object.prototype.hasOwnProperty",
+                "String",
+                "parseFloat",
+                "parseInt",
+            ])
             .output()
             .expect("run Node to enumerate the covered builtin roots");
         assert!(

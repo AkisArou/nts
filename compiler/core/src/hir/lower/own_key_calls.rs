@@ -13,7 +13,7 @@ use super::held_members::HeldMembers;
 use super::{
     FuncBuilder, HirType, ManagedType, NodeId, SemanticSnapshot, TypeId, TypeKind, syntax,
 };
-use crate::hir::presence::BITS;
+use crate::hir::{builtin::CAUSE_FIELD, presence::BITS};
 
 /// What is asked of a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,26 +49,95 @@ impl FuncBuilder<'_> {
     /// Whether a call may ask an error about this name. The constructor need
     /// only retain the presence of a non-enumerable key where it is observed.
     pub(super) fn an_error_is_asked_for(&self, name: &str) -> bool {
-        (0..=u32::MAX).zip(&self.snapshot.nodes).any(|(at, _)| {
-            let Some(call) = self
-                .key_call(NodeId(at))
+        let probe = self.in_no_copy();
+        (0..=u32::MAX).zip(&probe.snapshot.nodes).any(|(at, _)| {
+            let id = NodeId(at);
+            let question = probe
+                .observed_key_call(id)
                 .filter(|call| call.question == Question::Own)
-            else {
+                .map(|call| (call.receiver, call.key))
+                .or_else(|| {
+                    (name == CAUSE_FIELD)
+                        .then(|| probe.in_question(id))
+                        .flatten()
+                });
+            let Some((receiver, key)) = question else {
                 return false;
             };
-            if self
-                .checked_expression_key(call.key)
-                .is_some_and(|key| !key.is_name(name))
+            if probe.in_on_a_function(receiver)
+                || probe
+                    .checked_expression_key(key)
+                    .is_some_and(|key| !key.is_name(name))
             {
                 return false;
             }
-            match self.type_of(call.receiver) {
-                Some(HirType::Managed(ManagedType::Object(ty))) => {
-                    self.hierarchy.names_an_error(ty) || self.hierarchy.cast_faces.contains(&ty)
-                }
+            match probe.type_of(receiver) {
+                Some(HirType::Managed(ManagedType::Object(ty))) => probe.can_ask_an_error(ty),
                 Some(HirType::Erased) | None => true,
                 _ => false,
             }
+        })
+    }
+
+    /// Only the written generic declaration may carry a base edge in the
+    /// snapshot. Recover it at each level, including the base of a base.
+    fn can_ask_an_error(&self, ty: TypeId) -> bool {
+        // The layout dispatch also admits Errors through structural faces.
+        if self
+            .snapshot
+            .types
+            .get(ty.0 as usize)
+            .is_some_and(|record| matches!(record.kind, TypeKind::Object { .. }))
+            && self.an_error_has_what(ty)
+        {
+            return true;
+        }
+        let mut pending = vec![ty];
+        let mut seen = FxHashSet::default();
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            if self.hierarchy.names_an_error(ty)
+                || self.hierarchy.cast_faces.contains(&ty)
+                || super::provided(self.snapshot, ty).is_some_and(crate::hir::builtin::is_error)
+            {
+                return true;
+            }
+            pending.extend(self.snapshot.base_types.get(&ty).into_iter().flatten());
+            pending.extend(self.hierarchy.made_at(ty));
+            pending.extend(self.snapshot.polymorphic_this_constraint(ty));
+            let written = self
+                .class_declaration_at(ty)
+                .and_then(|declaration| super::instance_type_of(self.snapshot, declaration))
+                .filter(|written| *written != ty);
+            pending.extend(written);
+        }
+        false
+    }
+
+    /// A known stored intrinsic still calls through its value. Its question
+    /// must be visible to the presence census before that callable is emitted.
+    fn observed_key_call(&self, id: NodeId) -> Option<OwnKeyCall> {
+        self.key_call(id).or_else(|| {
+            let site = self.call_site(id)?;
+            let (method, member) = self.member_access(self.through_parentheses(site.callee))?;
+            if member != "call"
+                || self.intrinsic_binding(method) != Some(super::realm_functions::HAS_OWN_PROPERTY)
+            {
+                return None;
+            }
+            let [receiver, key] = *site.arguments(self).as_slice() else {
+                return None;
+            };
+            (!matches!(self.kind_of(receiver), Some(syntax::SPREAD_ELEMENT))
+                && !matches!(self.kind_of(key), Some(syntax::SPREAD_ELEMENT)))
+            .then_some(OwnKeyCall {
+                receiver,
+                key,
+                question: Question::Own,
+                borrowed: true,
+            })
         })
     }
 
@@ -125,6 +194,13 @@ impl FuncBuilder<'_> {
         })
     }
 
+    /// The standard method read as a value from a receiver that has no
+    /// override. The empty literal needs no object when only its method is read.
+    pub(super) fn own_key_function_read(&self, at: NodeId) -> Option<NodeId> {
+        let (holder, method) = self.member_access(self.through_assertions(at))?;
+        (method == "hasOwnProperty" && self.has_the_first_prototype(holder)).then_some(holder)
+    }
+
     /// Whether `Object.prototype`'s methods are read off `holder` whatever the
     /// program does: `Object.prototype`, `Object` and `{}`.
     fn has_the_first_prototype(&self, holder: NodeId) -> bool {
@@ -146,13 +222,20 @@ impl FuncBuilder<'_> {
 
     /// The receiver and the key of a question at `id`, `in` among them.
     fn key_question(&self, id: NodeId) -> Option<(NodeId, NodeId)> {
-        if self.kind_of(id) == Some(syntax::BINARY_EXPRESSION) {
-            let [key, operator, object] = *self.children(id).as_slice() else {
-                return None;
-            };
-            return (self.kind_of(operator) == Some(syntax::IN_KEYWORD)).then_some((object, key));
+        self.in_question(id).or_else(|| {
+            self.observed_key_call(id)
+                .map(|call| (call.receiver, call.key))
+        })
+    }
+
+    fn in_question(&self, id: NodeId) -> Option<(NodeId, NodeId)> {
+        if self.kind_of(id) != Some(syntax::BINARY_EXPRESSION) {
+            return None;
         }
-        self.key_call(id).map(|call| (call.receiver, call.key))
+        let [key, operator, object] = *self.children(id).as_slice() else {
+            return None;
+        };
+        (self.kind_of(operator) == Some(syntax::IN_KEYWORD)).then_some((object, key))
     }
 
     /// Whether a question at `at` may throw because what it asks is no object:

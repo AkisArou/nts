@@ -307,24 +307,29 @@ impl FuncBuilder<'_> {
 
     /// The non-enumerable keys whose presence the error's constructor records.
     pub(super) fn error_own_keys(&self, owner: TypeId, layout: &Layout) -> [(String, Has); 2] {
-        use crate::hir::presence::{self, Presence};
-        let message = if self.error_message_is_asked()
-            && !self.may_be_changed(owner, "message")
-            && self.keys_an_error_class_gives(owner).is_ok()
-        {
+        let message = if self.error_message_is_asked() {
             Has::ErrorMessage(owner)
         } else {
             Has::Unsure
         };
+        [
+            ("message".to_owned(), message),
+            self.error_cause_key(layout),
+        ]
+    }
+
+    pub(super) fn error_cause_key(&self, layout: &Layout) -> (String, Has) {
+        use crate::hir::{builtin::CAUSE_FIELD, presence};
+        let name = CAUSE_FIELD.to_owned();
         let cause = match presence::of(
             layout,
             |key| self.keeps_presence(key),
-            &PropertyKey::Name("cause".to_owned()),
+            &PropertyKey::Name(name.clone()),
         ) {
-            Presence::Bit(bit) => Has::Bit(bit),
+            presence::Presence::Bit(bit) => Has::Bit(bit),
             _ => Has::Unsure,
         };
-        [("message".to_owned(), message), ("cause".to_owned(), cause)]
+        (name, cause)
     }
 
     /// `enumerable`, the public fields of `owner`'s layout, as the keys an
@@ -339,13 +344,7 @@ impl FuncBuilder<'_> {
         if !self.hierarchy.names_an_error(owner) {
             return Ok(enumerable);
         }
-        for (_, name) in &enumerable {
-            if an_error_has(name) && self.may_be_changed(owner, name) {
-                return Err(format!(
-                    "an error whose `{name}` the program may assign, which can make it a key"
-                ));
-            }
-        }
+        self.check_error_key_writes(owner, &enumerable)?;
         let literals = &self.added_keys.errors.literals;
         if !literals.laid_out_as(self, owner, layout).is_empty() {
             return Err("an error that may be an object literal, which has other keys".to_owned());
@@ -356,6 +355,40 @@ impl FuncBuilder<'_> {
             enumerable.retain(|(_, name)| !an_error_has(name));
             return Ok(enumerable);
         }
+        self.order_error_instance_keys(owner, enumerable)
+    }
+
+    /// The caller has distinguished an actual Error instance from any plain
+    /// literal using its layout.
+    pub(super) fn keys_of_an_error_instance(
+        &self,
+        owner: TypeId,
+        enumerable: Vec<(Enumerated, String)>,
+    ) -> Result<Vec<(Enumerated, String)>, String> {
+        self.check_error_key_writes(owner, &enumerable)?;
+        self.order_error_instance_keys(owner, enumerable)
+    }
+
+    fn check_error_key_writes(
+        &self,
+        owner: TypeId,
+        enumerable: &[(Enumerated, String)],
+    ) -> Result<(), String> {
+        for (_, name) in enumerable {
+            if an_error_has(name) && self.may_be_changed(owner, name) {
+                return Err(format!(
+                    "an error whose `{name}` the program may assign, which can make it a key"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn order_error_instance_keys(
+        &self,
+        owner: TypeId,
+        mut enumerable: Vec<(Enumerated, String)>,
+    ) -> Result<Vec<(Enumerated, String)>, String> {
         let mut keys = Vec::with_capacity(enumerable.len());
         for name in self.keys_an_error_class_gives(owner)? {
             let Some(at) = enumerable.iter().position(|(_, held)| *held == name) else {

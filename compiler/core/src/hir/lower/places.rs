@@ -1261,7 +1261,7 @@ impl FuncBuilder<'_> {
 
     /// Store into a field, and record that it was written.
     ///
-    /// **The only way a `FieldSet` is emitted.** Recording presence at each of
+    /// **The path for an ordinary field write.** Recording presence at each of
     /// the fourteen sites that used to push one directly would have been
     /// fourteen chances to forget, and a forgotten one is not a crash: the bit
     /// stays clear, `"x" in o` answers false for a property that is there, and
@@ -1280,16 +1280,14 @@ impl FuncBuilder<'_> {
         value: ValueId,
         origin: &Origin,
     ) {
-        self.push(
-            OpKind::FieldSet {
-                object,
-                field,
-                value,
-            },
-            HirType::Void,
-            origin.clone(),
-        );
-        let Some(bit) = self.presence_bit_of(object, field) else {
+        self.write_field_payload(object, field, value, origin);
+        let Some((ty, name)) = self.property_at(object, field) else {
+            return;
+        };
+        if name.is_name("message") {
+            self.record_error_message_write(object, ty, origin);
+        }
+        let Some(bit) = self.presence_bit_for(ty, &name) else {
             return;
         };
         let index = self.push(
@@ -1305,19 +1303,16 @@ impl FuncBuilder<'_> {
         );
     }
 
-    /// Remove a field: store the absent tag, and record that the property is
-    /// gone.
-    ///
-    /// The second of exactly two operations that emit a `FieldSet`, and it is
-    /// separate from [`Self::field_set`] rather than a flag on it because the
-    /// two record *opposite* facts. Routing a deletion through the write path
-    /// emitted `nts_presence_set` immediately followed by `nts_presence_clear`
-    /// -- correct, and two instructions saying the thing and then unsaying it.
-    ///
-    /// The tag and the bit are both written because they are different facts:
-    /// the tag says the value is absent, the bit says the property is, and
-    /// `{ x: undefined }` is the program that tells them apart.
-    fn field_delete(&mut self, object: ValueId, field: u32, value: ValueId, origin: &Origin) {
+    /// Store the backing value of a property without changing its presence.
+    /// Error construction uses this for the message string, which is empty
+    /// even when the constructor did not install an own message.
+    pub(super) fn write_field_payload(
+        &mut self,
+        object: ValueId,
+        field: u32,
+        value: ValueId,
+        origin: &Origin,
+    ) {
         self.push(
             OpKind::FieldSet {
                 object,
@@ -1327,6 +1322,21 @@ impl FuncBuilder<'_> {
             HirType::Void,
             origin.clone(),
         );
+    }
+
+    /// Remove a field: store the absent tag, and record that the property is
+    /// gone.
+    ///
+    /// Separate from [`Self::field_set`] rather than a flag on it because the
+    /// two record *opposite* facts. Routing a deletion through the write path
+    /// emitted `nts_presence_set` immediately followed by `nts_presence_clear`
+    /// -- correct, and two instructions saying the thing and then unsaying it.
+    ///
+    /// The tag and the bit are both written because they are different facts:
+    /// the tag says the value is absent, the bit says the property is, and
+    /// `{ x: undefined }` is the program that tells them apart.
+    fn field_delete(&mut self, object: ValueId, field: u32, value: ValueId, origin: &Origin) {
+        self.write_field_payload(object, field, value, origin);
         let Some(bit) = self.presence_bit_of(object, field) else {
             return;
         };
@@ -1404,14 +1414,18 @@ impl FuncBuilder<'_> {
     /// cost `callback-field` one counted operation against a floor of zero.
     fn presence_bit_of(&self, object: ValueId, field: u32) -> Option<u32> {
         let (ty, name) = self.property_at(object, field)?;
+        self.presence_bit_for(ty, &name)
+    }
+
+    fn presence_bit_for(&self, ty: TypeId, name: &PropertyKey) -> Option<u32> {
         let error_cause =
             name.is_name(crate::hir::builtin::CAUSE_FIELD) && self.hierarchy.is_an_error(ty);
-        if !self.keeps_presence(&name)
-            || !error_cause && self.declares(ty, &name) != Declares::Optionally
+        if !self.keeps_presence(name)
+            || !error_cause && self.declares(ty, name) != Declares::Optionally
         {
             return None;
         }
-        match self.presence_of_key(ty, &name)? {
+        match self.presence_of_key(ty, name)? {
             crate::hir::presence::Presence::Bit(bit) => Some(bit),
             crate::hir::presence::Presence::Always
             | crate::hir::presence::Presence::TooMany { .. } => None,

@@ -7,12 +7,11 @@ use super::super::{
     ClosureSource, TypeId, TypeKind, closure_index, declares_a_class, is_static_member,
 };
 use super::{
-    BinOp, Diagnostic, FuncBuilder, HirType, Key, ManagedType, NodeId, OBJECT_PROTOTYPE_MEMBERS,
-    Question, Subject, ValueId,
+    BinOp, Diagnostic, FUNCTION_PROTOTYPE_MEMBERS, FuncBuilder, HirType, Key, ManagedType, NodeId,
+    OBJECT_PROTOTYPE_MEMBERS, OpKind, Question, Subject, ValueId,
 };
 
 const OWN: [&str; 2] = ["length", "name"];
-const INHERITED: [&str; 5] = ["apply", "arguments", "bind", "call", "caller"];
 const MIXED_PROTOTYPE: &str =
     "whether a function held by its signature has `prototype`, which depends on its kind";
 const UNKNOWN_FUNCTION_KEY: &str = "a key whose presence depends on the function's declaration";
@@ -40,7 +39,7 @@ impl FunctionKeys {
             .filter(move |_| visible)
             .chain((self.prototype(question) == Some(true) && visible).then_some("prototype"))
             .chain(
-                INHERITED
+                FUNCTION_PROTOTYPE_MEMBERS
                     .into_iter()
                     .chain(OBJECT_PROTOTYPE_MEMBERS.iter().copied())
                     .filter(move |_| question == Question::Member),
@@ -147,7 +146,7 @@ impl FuncBuilder<'_> {
         let Some(ty) = self.read_type(node) else {
             return false;
         };
-        self.is_call_signature(ty) || self.is_a_signature(ty) && self.plain_class_for_keys(node)
+        self.is_call_signature(ty) || self.is_a_declared_class(ty)
     }
 
     pub(super) fn answer_function_key(
@@ -159,7 +158,7 @@ impl FuncBuilder<'_> {
         function: FunctionKeys,
     ) -> Result<ValueId, Diagnostic> {
         if question == Question::Member {
-            self.require_function_for_in(id, subject, &key)?;
+            self.require_member_receiver(id, subject, &key)?;
         }
         if let Key::Name(name) = &key {
             let has = function.names(question).any(|key| key == name);
@@ -238,12 +237,18 @@ impl FuncBuilder<'_> {
         ))
     }
 
-    fn require_function_for_in(
+    pub(super) fn require_member_receiver(
         &mut self,
         id: NodeId,
         subject: Subject,
         key: &Key,
     ) -> Result<(), Diagnostic> {
+        if matches!(
+            self.values[subject.value.0 as usize].kind,
+            OpKind::ClosureStatic
+        ) {
+            return Ok(());
+        }
         let Some(absent) = self.absence_of(subject.node, subject.value) else {
             return Ok(());
         };

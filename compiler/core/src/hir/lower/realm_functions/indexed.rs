@@ -123,7 +123,7 @@ impl FuncBuilder<'_> {
                 );
                 Ok(None)
             }
-            RealmEntry::Number | RealmEntry::StringIdentity => {
+            RealmEntry::Number | RealmEntry::OwnKey | RealmEntry::StringIdentity => {
                 unreachable!("other intrinsic entry")
             }
         }

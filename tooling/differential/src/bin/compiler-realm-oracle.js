@@ -79,7 +79,10 @@ function slotsOf(object) {
 
 // Register all root names before visiting properties. Number.parseInt and
 // Number.parseFloat must reach the already registered global identity.
-for (const name of names) idOf(globalThis[name], name);
+for (const name of names) {
+  const value = name.split(".").reduce((object, key) => object[key], globalThis);
+  idOf(value, name);
+}
 for (const object of pending) {
   const id = seen.get(object);
   rows.set(id, {

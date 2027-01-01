@@ -17,6 +17,7 @@ use crate::hir::features::{
 };
 use crate::hir::{UNIFORM_THIS, tags};
 
+pub(super) const HAS_OWN_PROPERTY: IntrinsicId = IntrinsicId("Object.prototype.hasOwnProperty");
 const STRING: HirType = HirType::Managed(ManagedType::String);
 
 pub(super) fn number_constructor(closures: &[ClosureInfo]) -> Option<TypeId> {
@@ -60,7 +61,10 @@ pub(super) fn arity(intrinsic: IntrinsicId) -> usize {
             "Number.prototype.valueOf" => 0,
             _ => 1,
         },
-        RealmEntry::ArrayAt | RealmEntry::StringIndex(_) | RealmEntry::StringRepeat => 1,
+        RealmEntry::OwnKey
+        | RealmEntry::ArrayAt
+        | RealmEntry::StringIndex(_)
+        | RealmEntry::StringRepeat => 1,
         RealmEntry::StringSearch { .. } => 2,
         RealmEntry::StringHelper { numbers, .. } => usize::from(numbers),
         RealmEntry::StringIdentity | RealmEntry::Unsupported => 0,
@@ -107,7 +111,8 @@ pub(super) fn result_type(intrinsic: IntrinsicId) -> HirType {
         RealmEntry::StringIndex(StringIndex::CodeUnit) | RealmEntry::StringSearch { .. } => {
             HirType::NUMBER
         }
-        RealmEntry::StringHelper {
+        RealmEntry::OwnKey
+        | RealmEntry::StringHelper {
             predicate: true, ..
         } => HirType::Bool,
         RealmEntry::StringIdentity
@@ -220,8 +225,16 @@ impl FuncBuilder<'_> {
                 if member.receiver != at {
                     return false;
                 }
-                return self
-                    .realm_key(member)
+                let method = self.realm_key(member);
+                if method.as_deref() == Some("call")
+                    && self
+                        .node(parent)
+                        .parent
+                        .is_some_and(|call| self.key_call(call).is_some_and(|key| key.borrowed))
+                {
+                    return false;
+                }
+                return method
                     .is_some_and(|name| matches!(name.as_str(), "call" | "apply" | "bind"));
             }
             if let Some(site) = self.call_site(parent)
@@ -238,6 +251,9 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn realm_function(&self, at: NodeId) -> Option<IntrinsicId> {
+        if self.own_key_function_read(at).is_some() {
+            return Some(HAS_OWN_PROPERTY);
+        }
         let object = if let Some(operand) = self.known_realm_object(at) {
             operand.object
         } else {
@@ -282,6 +298,8 @@ impl FuncBuilder<'_> {
         Some((|| {
             if let Some(operand) = operand {
                 self.check_global_reference_initialized(operand.at, &operand.global)?;
+            } else if intrinsic == HAS_OWN_PROPERTY {
+                self.read_own_key_holder(at)?;
             } else if let Some(member) = self.member_reference(self.through_assertions(at)) {
                 let receiver = self.lower_expression(member.receiver)?;
                 // Number's constructor is the value of its own constructor
@@ -304,6 +322,24 @@ impl FuncBuilder<'_> {
             let ty = HirType::Managed(ManagedType::Object(closure_type(index)));
             Ok(self.push(OpKind::ClosureStatic, ty, self.origin(at)))
         })())
+    }
+
+    fn read_own_key_holder(&mut self, at: NodeId) -> Result<(), Diagnostic> {
+        let Some(holder) = self.own_key_function_read(at) else {
+            return Ok(());
+        };
+        let holder = self.through_parentheses(holder);
+        if self.kind_of(holder) == Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+            self.lower_expression(holder)?;
+            return Ok(());
+        }
+        let global_node = self
+            .member_access(holder)
+            .map_or(holder, |(object, _)| object);
+        if let Some(global) = self.checked_global_reference(global_node) {
+            self.check_global_reference_initialized(global_node, &global)?;
+        }
+        Ok(())
     }
 
     pub(super) fn demand_intrinsic_layout(&mut self, index: usize) {
@@ -667,6 +703,7 @@ impl FuncBuilder<'_> {
                 Some(self.call_number_method(at, intrinsic, receiver, first)?)
             }
             RealmEntry::Number => Some(self.call_number_function(at, intrinsic, first)?),
+            RealmEntry::OwnKey => Some(self.lower_extracted_has_own_property(at, this, first)?),
             entry => self.call_indexed_intrinsic(at, intrinsic, entry, this, first)?,
         };
         let ty = self.returns.clone();

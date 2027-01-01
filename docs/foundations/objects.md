@@ -218,8 +218,10 @@ time.
 - **A private static** belongs to the class declaring it. Reaching it through a
   subclass is JavaScript's `TypeError`.
 - **A class value holds no fields.** Its statics are the module's storage and
-  functions, so `Object.hasOwn(B, "x")` is answered from the body of `B`, or by
-  the bit of a slot a write gives it.
+  functions. A written or computed string asks for a name from the class's
+  body, or from the slot a write gives it. `in` also asks the known base classes
+  and the function prototype. A written name with a settled answer folds at
+  the site.
 
 Refused by name: a copy of a body that declares a class or an object with
 methods; a class held in a value where two classes it may be are evaluated more
@@ -368,7 +370,9 @@ A name whose value needs an accessor or a method also stops by name.
 `Object.hasOwn(o, k)`, `o.hasOwnProperty(k)`,
 `Object.prototype.hasOwnProperty.call(o, k)`, `propertyIsEnumerable` in the same
 spellings, and `k in o`. All of them are one question with one lowering
-(`hir/lower/key_membership.rs`).
+(`hir/lower/key_membership.rs`). A read of the standard
+`Object.prototype.hasOwnProperty` as a value uses the builtin callable
+representation. Calling that value asks the same question of its receiver.
 
 - **What made the object answers, never the type it is held at.** The kinds of
   object the value may be are a closed set: the classes, whose fields are own

@@ -33,6 +33,9 @@ use nts_semantic_schema::WellKnownSymbol;
 
 mod function_keys;
 
+pub(super) const FUNCTION_PROTOTYPE_MEMBERS: [&str; 5] =
+    ["apply", "arguments", "bind", "call", "caller"];
+
 /// A key, evaluated and not yet converted to a property key.
 #[derive(Debug, Clone)]
 enum Key {
@@ -85,6 +88,25 @@ impl FuncBuilder<'_> {
             value,
         };
         self.ask_of(id, subject, call)
+    }
+
+    /// Uniform callable entry for a borrowed hasOwnProperty held as a value.
+    pub(super) fn lower_extracted_has_own_property(
+        &mut self,
+        id: NodeId,
+        receiver: ValueId,
+        key: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        self.answer_question(
+            id,
+            Subject {
+                node: id,
+                value: receiver,
+            },
+            id,
+            Key::Any(key),
+            Question::Own,
+        )
     }
 
     /// `o.hasOwnProperty(k)` and `o.propertyIsEnumerable(k)` on `receiver`,
@@ -241,11 +263,12 @@ impl FuncBuilder<'_> {
         key: Key,
         question: Question,
     ) -> Result<ValueId, Diagnostic> {
-        if let Key::Name(name) = &key
-            && question == Question::Own
-            && let Some(own) = self.class_has_own(id, subject.node, subject.value, name)
+        if question != Question::Enumerable
+            && let HirType::Managed(ManagedType::Object(ty)) =
+                self.values[subject.value.0 as usize].ty
+            && self.is_a_declared_class(ty)
         {
-            return own;
+            return self.answer_class_key(id, subject, key, question);
         }
         if !matches!(key, Key::Symbol(_) | Key::AnySymbol) {
             let cases = self.json_record_cases(id, subject.value, subject.node);
@@ -266,6 +289,36 @@ impl FuncBuilder<'_> {
             }
         }
         self.answer_layout_question(id, subject, key_node, key, question)
+    }
+
+    fn answer_class_key(
+        &mut self,
+        id: NodeId,
+        subject: Subject,
+        key: Key,
+        question: Question,
+    ) -> Result<ValueId, Diagnostic> {
+        if !matches!(&key, Key::Name(_))
+            && let Some(function) = self.function_keys(subject)
+        {
+            return self.answer_function_key(id, subject, key, question, function);
+        }
+        if question == Question::Member {
+            self.require_member_receiver(id, subject, &key)?;
+        }
+        if let Key::Name(name) = key {
+            return self.class_has_name(id, subject.node, &name, question);
+        }
+        self.by_key(
+            id,
+            key,
+            |lower, text| lower.class_has_text(id, subject.node, text, question),
+            |lower, _| {
+                let always = lower.truth(id, true);
+                lower.stop_when(id, always, "a symbol key asked of a class");
+                Ok(lower.truth(id, false))
+            },
+        )
     }
 
     fn json_key_question(
@@ -434,6 +487,12 @@ impl FuncBuilder<'_> {
 
     /// `f.call(o, k)` on an `o` that may be missing.
     fn require_there(&mut self, id: NodeId, subject: Subject) -> Result<(), Diagnostic> {
+        if matches!(
+            self.values[subject.value.0 as usize].kind,
+            OpKind::ClosureStatic
+        ) {
+            return Ok(());
+        }
         let Some(absent) = self.absence_of(subject.node, subject.value) else {
             return Ok(());
         };
@@ -556,6 +615,20 @@ impl FuncBuilder<'_> {
         if self.known_allocation(object).is_some() {
             return self.answer_here(id, object, inquiry, text);
         }
+        if inquiry.question == Question::Member
+            && let Asked::Name(name) = &inquiry.asked
+            && matches!(inquiry.reach, Reach::Held(_))
+            && matches!(
+                self.values[object.0 as usize].ty,
+                HirType::Managed(ManagedType::Object(_))
+            )
+            && self
+                .absences_of(subject.node)
+                .is_some_and(|absent| absent.is_empty())
+            && let Some(has) = self.uniform_membership(id, object, &inquiry.reach, name)
+        {
+            return Ok(self.said(id, object, has));
+        }
         if let Asked::Name(name) = &inquiry.asked
             && let Some(ty) = self.says_of_names(object, inquiry)
             && !self.is_answered(inquiry, object)
@@ -564,6 +637,21 @@ impl FuncBuilder<'_> {
             return self.own_as_held(id, object, ty, name);
         }
         Ok(self.call_an_answer(id, inquiry, object, text))
+    }
+
+    /// A named question needs no dispatch if all receiver layouts answer
+    /// with the same constant or with the same bit of their header.
+    fn uniform_membership(
+        &mut self,
+        id: NodeId,
+        object: ValueId,
+        reach: &Reach,
+        name: &str,
+    ) -> Option<Has> {
+        let kinds = self.kinds_by_name(id, object, reach, name, Question::Member);
+        let has = kinds.first()?.keys;
+        (matches!(has, Has::Constant(_) | Has::Bit(_)) && kinds.iter().all(|kind| kind.keys == has))
+            .then_some(has)
     }
 
     /// Write the whole of an answer.

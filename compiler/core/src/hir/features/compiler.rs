@@ -59,6 +59,7 @@ impl Root {
         match self.global {
             "Array" => realm::ARRAY,
             "Number" => realm::NUMBER,
+            "Object" => realm::OBJECT,
             "String" => realm::STRING,
             "parseFloat" => realm::PARSE_FLOAT,
             "parseInt" => realm::PARSE_INT,

@@ -23,7 +23,10 @@ pub(super) fn apply(
     let mut rewriter = Rewriter {
         analysis,
         out: snapshot.clone(),
-        plan: StaticReceivers::default(),
+        plan: StaticReceivers {
+            source_nodes: Some(snapshot.nodes.len()),
+            ..StaticReceivers::default()
+        },
         sites: analysis.sites.clone(),
         shadows: BTreeMap::new(),
         copies: BTreeMap::new(),

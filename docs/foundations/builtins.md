@@ -302,8 +302,8 @@ per-target check (decision 11). Upstream declarations stay as written.
 ### Read-only builtin objects
 
 The realm catalogue covers the Number, Array and String constructors and
-prototypes, their methods, and the shared `parseFloat` and `parseInt`
-identities. Lowering uses it
+prototypes, their methods, the shared `parseFloat` and `parseInt`
+identities, and the callable `Object.prototype.hasOwnProperty`. Lowering uses it
 for direct function metadata reads and for `Object.keys`,
 `Object.getOwnPropertyNames`, and `Object.hasOwn` when their operands prove
 the identity and any property key. A key list is a fresh array on each call.

@@ -273,7 +273,7 @@ impl FuncBuilder<'_> {
     }
 
     /// Whether an error has every member `face` requires.
-    fn an_error_has_what(&self, face: TypeId) -> bool {
+    pub(super) fn an_error_has_what(&self, face: TypeId) -> bool {
         self.properties_of(face)
             .iter()
             .filter(|property| !property.optional)
@@ -371,15 +371,20 @@ impl FuncBuilder<'_> {
             keys.add(inherited, BTreeSet::new());
             return keys;
         }
-        let special = if question == Question::Own {
-            self.error_own_keys(class, layout).into()
-        } else {
-            Vec::new()
+        let special = match question {
+            Question::Own => self.error_own_keys(class, layout).into(),
+            Question::Member => vec![self.error_cause_key(layout)],
+            Question::Enumerable => Vec::new(),
         };
         if question == Question::Member {
+            // The class test identifies real errors even when a plain literal
+            // shares their layout and makes its enumerable keys ambiguous.
             inherited.extend(["message".to_owned(), "name".to_owned()]);
         }
-        let Ok(own) = self.keys_of_an_error(class, layout, own) else {
+        if question != Question::Enumerable {
+            inherited.insert("stack".to_owned());
+        }
+        let Ok(own) = self.keys_of_an_error_instance(class, own) else {
             return Keys {
                 open: true,
                 always: inherited.into_iter().collect(),
@@ -391,7 +396,6 @@ impl FuncBuilder<'_> {
         keys.special = special;
         let mut unsure = BTreeSet::new();
         if question != Question::Enumerable {
-            inherited.insert("stack".to_owned());
             for name in members_of_an_error().filter(|name| *name != "stack") {
                 match question {
                     // `Error.prototype` has a `name` and a `message`.
@@ -417,9 +421,14 @@ impl FuncBuilder<'_> {
         own: &[(Enumerated, String)],
     ) -> Keys {
         let optional = |key: &PropertyKey| {
-            types
-                .iter()
-                .any(|ty| self.declares(*ty, key) == Declares::Optionally)
+            types.iter().any(|ty| {
+                self.declares(*ty, key) == Declares::Optionally
+                    // A plain literal can use Error's layout. Its reserved
+                    // cause slot also carries a value only when written.
+                    || key.is_name(crate::hir::builtin::CAUSE_FIELD)
+                        && self.keeps_presence(key)
+                        && self.hierarchy.is_an_error(*ty)
+            })
         };
         let named = |name: &str| own.iter().any(|(_, own)| own == name);
         let mut recorded: Vec<Option<&str>> = layout

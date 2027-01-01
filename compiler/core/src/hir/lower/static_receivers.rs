@@ -40,6 +40,8 @@ use super::{
 /// What the rewritten snapshot cannot say by itself.
 #[derive(Default)]
 pub(super) struct StaticReceivers {
+    /// Nodes appended by the static rewrite are implementation details.
+    source_nodes: Option<usize>,
     /// Static fields that are a class's own only once something defines them.
     slots: Vec<InheritedSlot>,
     /// Sites whose receiver this compiler cannot bind, with the reason.

@@ -118,6 +118,7 @@ pub enum RealmSlots {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RealmEntry {
     Number,
+    OwnKey,
     ArrayAt,
     StringIdentity,
     StringIndex(StringIndex),
@@ -138,7 +139,8 @@ impl RealmEntry {
     /// inside the callable entry. Coercion can run user code.
     pub(crate) const fn indexed_call_can_raise(self) -> bool {
         match self {
-            Self::ArrayAt
+            Self::OwnKey
+            | Self::ArrayAt
             | Self::StringIdentity
             | Self::StringIndex(_)
             | Self::StringSearch { .. }
@@ -269,6 +271,15 @@ const NUMBER_PROTOTYPE: &[RealmProperty] = &[
     RealmProperty::method("valueOf", "Number.prototype.valueOf"),
     RealmProperty::method("toLocaleString", "Number.prototype.toLocaleString"),
 ];
+
+pub(super) const OBJECT: &[RealmObject] = &[RealmObject::function(
+    "Object.prototype.hasOwnProperty",
+    "hasOwnProperty",
+    1,
+    false,
+    &[],
+)
+.with_entry(RealmEntry::OwnKey)];
 
 pub(super) const NUMBER: &[RealmObject] = &[
     RealmObject::function("Number", "Number", 1, true, NUMBER_PROPERTIES),

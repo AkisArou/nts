@@ -4065,6 +4065,41 @@
         "provider": null,
         "slots": "ordinary"
       },
+      "Object.prototype.hasOwnProperty": {
+        "function": {
+          "constructible": false
+        },
+        "id": "Object.prototype.hasOwnProperty",
+        "parent": "Function.prototype",
+        "properties": [
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "length"
+            },
+            "kind": "data",
+            "value": {
+              "number": "3ff0000000000000"
+            },
+            "writable": false
+          },
+          {
+            "configurable": true,
+            "enumerable": false,
+            "key": {
+              "string": "name"
+            },
+            "kind": "data",
+            "value": {
+              "string": "hasOwnProperty"
+            },
+            "writable": false
+          }
+        ],
+        "provider": null,
+        "slots": "ordinary"
+      },
       "String": {
         "function": {
           "constructible": true

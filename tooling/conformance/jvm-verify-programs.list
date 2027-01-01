@@ -169,3 +169,7 @@
 ../../tests/programs/a-union-with-a-mixed-discriminant/tsconfig.json
 ../../tests/programs/a-generic-literal-with-a-capturing-getter/tsconfig.json
 ../../tests/programs/a-generic-literal-with-a-capturing-getter-control/tsconfig.json
+../../tests/programs/an-error-has-its-inherited-and-own-keys/tsconfig.json
+../../tests/programs/a-class-answers-both-key-spellings/tsconfig.json
+../../tests/programs/a-borrowed-own-key-method-held-as-a-value/tsconfig.json
+../../tests/programs/a-written-key-on-generic-this/tsconfig.json

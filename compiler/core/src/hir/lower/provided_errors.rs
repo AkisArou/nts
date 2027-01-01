@@ -296,12 +296,7 @@ impl FuncBuilder<'_> {
         let object = HirType::Managed(ManagedType::Object(ty));
         self.materialize(id, &object)?;
         let error = self.allocate(object, &origin);
-        for (field, value) in [("message", message), ("name", name)] {
-            let Some(at) = layout.index_of(field) else {
-                continue;
-            };
-            self.field_set(error, at, value, &origin);
-        }
+        self.store_initial_error_fields(error, &layout, message, name, &origin);
         if self.error_message_is_asked() {
             self.mark_own_error_message(error, None, &origin);
         }
@@ -696,12 +691,7 @@ impl FuncBuilder<'_> {
             text,
             origin.clone(),
         );
-        for (field, value) in [("message", message), ("name", name)] {
-            let Some(field) = layout.index_of(field) else {
-                continue;
-            };
-            self.field_set(receiver, field, value, &origin);
-        }
+        self.store_initial_error_fields(receiver, &layout, message, name, &origin);
         if let Some(cause) = cause
             && let Some(field) = layout.index_of(crate::hir::builtin::CAUSE_FIELD)
         {
@@ -722,6 +712,77 @@ impl FuncBuilder<'_> {
             self.field_set(receiver, field, errors, &origin);
         }
         Ok(())
+    }
+
+    fn store_initial_error_fields(
+        &mut self,
+        receiver: ValueId,
+        layout: &Layout,
+        message: ValueId,
+        name: ValueId,
+        origin: &Origin,
+    ) {
+        if let Some(field) = layout.index_of("message") {
+            self.write_field_payload(receiver, field, message, origin);
+        }
+        if let Some(field) = layout.index_of("name") {
+            self.field_set(receiver, field, name, origin);
+        }
+    }
+
+    /// An ordinary store to an Error message installs an own property,
+    /// including when the constructor supplied no message.
+    pub(super) fn record_error_message_write(
+        &mut self,
+        receiver: ValueId,
+        ty: TypeId,
+        origin: &Origin,
+    ) {
+        if !self.error_message_is_asked() {
+            return;
+        }
+        if self.hierarchy.is_an_error(ty) {
+            self.mark_own_error_message(receiver, None, origin);
+            return;
+        }
+        if let Some(owner) = self.known_allocation(receiver) {
+            if self.hierarchy.is_an_error(owner) {
+                self.printers.record_error_message_owner(owner);
+                self.record_supplied_error_message(receiver, None, origin);
+            }
+            return;
+        }
+        let owners: Vec<_> = self
+            .held_as(ty)
+            .into_iter()
+            .filter(|&owner| self.hierarchy.is_an_error(owner))
+            .collect();
+        if owners.is_empty() {
+            return;
+        }
+        for &owner in &owners {
+            self.printers.record_error_message_owner(owner);
+        }
+        let actual = self.erased(receiver, Absent::Impossible, origin);
+        let is_error = self.push(
+            OpKind::InstanceOf {
+                value: actual,
+                classes: owners,
+                test: super::ClassTest::Class,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        let write = self.new_block();
+        let done = self.new_block();
+        self.branch_empty(is_error, write, done);
+        self.switch_to(write);
+        self.record_supplied_error_message(receiver, None, origin);
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: Vec::new(),
+        });
+        self.switch_to(done);
     }
 
     /// Remember an own message where its presence can be observed.

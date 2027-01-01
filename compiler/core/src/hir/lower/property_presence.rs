@@ -1346,7 +1346,9 @@ impl FuncBuilder<'_> {
             return self.in_by_the_tag(id, rhs, &key);
         }
         if !brand
-            && (key == "message" && self.hierarchy.names_an_error(ty)
+            && (self.hierarchy.names_an_error(ty)
+                && matches!(key.as_str(), "cause" | "message" | "name" | "stack")
+                || self.is_instantiated_this(rhs)
                 || !self.json_record_owners(ty).is_empty()
                 || self.can_hold_a_rest(ty))
         {
@@ -1420,6 +1422,24 @@ impl FuncBuilder<'_> {
             return self.in_by_presence(id, rhs, &members, &optional, &key);
         }
         self.in_over_the_arms(id, rhs, &members, declaring, &origin)
+    }
+
+    /// The receiver in a specialized body has the instance's layout, even
+    /// when the checker's source type still names the generic class.
+    fn is_instantiated_this(&self, receiver: NodeId) -> bool {
+        let receiver = self.through_assertions(receiver);
+        if self.kind_of(receiver) != Some(syntax::THIS_KEYWORD) {
+            return false;
+        }
+        let Some(value) = self.this else {
+            return false;
+        };
+        let HirType::Managed(ManagedType::Object(actual)) = self.values[value.0 as usize].ty else {
+            return false;
+        };
+        self.this_instance_type(receiver).is_ok_and(|template| {
+            template != actual && self.hierarchy.made_at(template).any(|ty| ty == actual)
+        })
     }
 
     /// The key the source writes, and whether it is a private name. `None` for
