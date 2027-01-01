@@ -2,33 +2,33 @@
   "version": 1,
   "node": "v26.13.0",
   "bun": {
-    "version": "1.4.4-canary.1+89452d2ac",
-    "commit": "89452d2ac13773aee8a6d632c4c30074bd1bb4fa",
-    "webkitCommit": "873ab3a426f858450b4bdba51e230f79a8feec85",
-    "path": "pins/bun-89452d2ac13773aee8a6d632c4c30074bd1bb4fa/bun",
-    "sha256": "016caa84e2b1bd3ead0be5d5d961bd6bee3f54c55d2172732311130df66006a1"
+    "version": "1.5.0",
+    "commit": "9749a871ac9f4fec0bc51eea60116890314e5e37",
+    "webkitCommit": "98ba5155977261a0fdb17431816ab17b7fff031b",
+    "path": "pins/bun-9749a871ac9f4fec0bc51eea60116890314e5e37/bun",
+    "sha256": "323303f7f3d43ff465f76d452a6a3a4a95c1493f76a4441b3f819f9a4e197f63"
   },
   "scriptc": {
-    "version": "0.4.5",
-    "commit": "8971d694b18a81a9a52b8f8208be22b182cb092b",
-    "directory": "src/scriptc-8971d694b18a81a9a52b8f8208be22b182cb092b",
-    "command": "packages/cli/dist/main.js",
+    "version": "0.6.1",
+    "commit": "75341ca903a974bc2ac1b900ce065d8370d6b98e",
+    "directory": "src/scriptc-0.6.1",
+    "command": "node_modules/scriptc/launcher.mjs",
     "files": [
       {
-        "path": "packages/cli/dist/main.js",
-        "sha256": "a177dda72def2b3ef26637d330e687627749de440ccbaf5c58c9653311c6e0bc"
+        "path": "node_modules/scriptc/launcher.mjs",
+        "sha256": "1f9a1ac06f5ab2dd37a10337df5dbb971dcbe39c8dcabeb194cde9fb2a5a7142"
       },
       {
-        "path": "packages/compiler/dist/index.js",
-        "sha256": "d000050624a073e58935b9c4b0b729ff5ef3c232333f266c2cc0ea5d27a00c18"
+        "path": "node_modules/@scriptc/cli-linux-x64-gnu/dist/bin/scriptc",
+        "sha256": "e1cd9f2ad28fb28678829433bf92f0a701a1dc32600ca3e92397838d666d7f15"
       },
       {
-        "path": "packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen",
-        "sha256": "2fab2e742db12a4c5f24e0c9da90cef259687b0712e96621c36f565dc2eea5d3"
+        "path": "node_modules/@scriptc/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen",
+        "sha256": "edeca1e80f4c0f0a93c5c0736321dab48ac623ea2b8a67113002d4cf6a754e59"
       },
       {
-        "path": "packages/runtime-linux-x64-gnu/runtime-pack.json",
-        "sha256": "05e89ac94d4699ae8ed431936f8de344e2a558b1f52592f4c25d5d5ca73f0237"
+        "path": "node_modules/@scriptc/runtime-linux-x64-gnu/runtime-pack.json",
+        "sha256": "0e099dbb356d4d3da0d86963a20f8a07f3bc153ab6ef835013f785964be5d6d3"
       }
     ],
     "nodeIslands": "off",
