@@ -1370,7 +1370,10 @@ impl FuncBuilder<'_> {
             slot,
             origin.clone(),
         );
-        let value = self.coerce(read, element, source_node)?;
+        let have = self.values[read.0 as usize].ty.clone();
+        let absent = self.absence_held_by(source_node, &have);
+        let value = self.element_for(read, Some(absent), Some(element), &origin);
+        let value = self.coerce(value, element, source_node)?;
         self.push(
             OpKind::Call {
                 callee: Callee::External(helper.to_owned()),

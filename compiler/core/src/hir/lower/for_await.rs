@@ -400,7 +400,7 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         walk: Walk,
-        sequence: ValueId,
+        (walked, sequence): (NodeId, ValueId),
         yields: &HirType,
     ) -> Result<(), Diagnostic> {
         let origin = self.origin(id);
@@ -429,9 +429,8 @@ impl FuncBuilder<'_> {
         self.test_from_sync(&from, cond, completion, &record, &origin)?;
         self.switch_to(record.body);
         let turn = (sequence, at, stepped);
-        let element = self.walk_element_into(&walk, turn, Some(yields), &origin)?;
-        let element = self.await_an_element(&from, element, Some(yields), &origin)?;
-        self.await_nothing(&origin);
+        let element =
+            self.awaited_element_into(&from, (&walk, walked), turn, Some(yields), &origin)?;
         let element = self.coerce(element, yields, id)?;
         self.lower_closing_body(id, Exit::FromSync(from), record.depth, |this| {
             this.answer_with_an_element(id, element, |this, _| {

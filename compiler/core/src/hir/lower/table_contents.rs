@@ -499,7 +499,7 @@ impl FuncBuilder<'_> {
                 // A member the source says nothing of is what the table's own
                 // type says it may be.
                 let held = Some(&HirType::Erased);
-                let member = self.walk_element_into(walk, turn, held, origin)?;
+                let member = self.walk_element_into(walk, Some(sequence), turn, held, origin)?;
                 return Ok(self.insertion_arguments(member, None, written, origin));
             }
             let element = self.walk_element(walk, source, at, stepped, origin)?;

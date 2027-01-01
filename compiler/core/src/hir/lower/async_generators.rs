@@ -545,7 +545,17 @@ impl FuncBuilder<'_> {
             }
             Some(operand) => {
                 let value = self.lower_expression(operand)?;
+                let promised = matches!(
+                    self.values[value.0 as usize].ty,
+                    HirType::Managed(ManagedType::Promise(_))
+                );
                 let awaited = self.await_operand(operand, value, &yields)?;
+                // The operand's type is the promise's, which is silent about
+                // the absence it settles with.
+                let absent =
+                    promised.then(|| self.settles_absent(self.through_assertions(operand)));
+                let origin = self.origin(id);
+                let awaited = self.element_for(awaited, absent, Some(&yields), &origin);
                 Some((awaited, operand))
             }
         };
@@ -710,7 +720,7 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         inner: &AsyncClose,
-        element: &HirType,
+        (walk, element): (&Walk, &HirType),
         yields: &HirType,
     ) -> Result<(), Diagnostic> {
         let origin = self.origin(id);
@@ -742,7 +752,9 @@ impl FuncBuilder<'_> {
         let (finished, answered) = self.split_on(done);
 
         self.switch_to(answered);
+        let absent = self.absence_in_a_walk(walk, None, element);
         let element = self.field(stepped, FIELD_YIELDED, element.clone(), &origin);
+        let element = self.element_for(element, absent, Some(yields), &origin);
         let element = self.coerce(element, yields, id)?;
         if let Some(queue) = body.queue.clone() {
             let (kind, sent) = self.stop_for_a_request(&queue, body.own, element, &origin);

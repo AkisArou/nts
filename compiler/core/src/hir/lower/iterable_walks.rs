@@ -2195,20 +2195,26 @@ impl FuncBuilder<'_> {
         }
         self.switch_to(record.body);
 
-        let values = if stepped.is_some() {
+        let values = if wanted == 1 {
             let turn = (sequence_value, at, stepped);
             let bound = head.bound().and_then(|name| self.type_of(name));
-            vec![self.walk_element_into(&walk, turn, bound.as_ref(), &origin)?]
+            let bound = bound.as_ref();
+            vec![match &from_sync {
+                Some(from) => {
+                    self.awaited_element_into(from, (&walk, sequence), turn, bound, &origin)?
+                }
+                None => self.walk_element_into(&walk, Some(sequence), turn, bound, &origin)?,
+            }]
         } else {
             let read = self.read_element(&walk, sequence_value, at, &origin)?;
-            match (&pair, <[ValueId; 2]>::try_from(read)) {
+            let values = match (&pair, <[ValueId; 2]>::try_from(read)) {
                 (Some(pair), Ok(halves)) => vec![self.pair_of(id, pair, halves, Some(sequence))?],
                 (_, read) => read.map_or_else(|one| one, Vec::from),
+            };
+            match &from_sync {
+                Some(from) => self.await_from_sync(from, &head, values, &origin)?,
+                None => values,
             }
-        };
-        let values = match &from_sync {
-            Some(from) => self.await_from_sync(from, &head, values, &origin)?,
-            None => values,
         };
         let each = |this: &mut Self| {
             this.bind_head(id, &head, &element_symbols, values)?;

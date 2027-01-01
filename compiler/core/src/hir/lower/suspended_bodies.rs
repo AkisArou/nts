@@ -610,9 +610,9 @@ impl FuncBuilder<'_> {
             if let (Some(inner), Walk::Generator { element, .. }) =
                 (Self::async_close_of(&walk, id), &walk)
             {
-                self.delegate_to_async(id, &inner, element, &yields)?;
+                self.delegate_to_async(id, &inner, (&walk, element), &yields)?;
             } else {
-                self.delegate_from_sync(id, walk, sequence_value, &yields)?;
+                self.delegate_from_sync(id, walk, (sequence, sequence_value), &yields)?;
             }
             return Ok(self.push(OpKind::ConstFloat(0.0), HirType::Void, origin));
         }
@@ -637,7 +637,8 @@ impl FuncBuilder<'_> {
         self.switch_to(record.body);
 
         let turn = (sequence_value, at, stepped);
-        let element = self.walk_element_into(&walk, turn, Some(&yields), &origin)?;
+        let element =
+            self.walk_element_into(&walk, Some(sequence), turn, Some(&yields), &origin)?;
         // At the outer frame's element representation, exactly as a plain
         // `yield` is: the store and the outer walk's load are the same field,
         // and coercing at one end only is how they come to disagree.

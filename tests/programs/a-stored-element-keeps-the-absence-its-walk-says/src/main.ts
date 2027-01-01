@@ -14,6 +14,13 @@
 //   delegated  `yield*` of each, in a generator of `unknown`
 //   assigned   a loop over each into a variable and a field of `unknown`
 //   mapped     a mapper whose parameter is `unknown`
+//   listed     an array, a tuple and a `Map`'s values, by a loop, a copy,
+//              `new Set` and `yield*`
+//   awaited    the control: `for await` into a name, whose type says
+//   settled    `for await` over promises into a variable and a field, where the
+//              promise's own type is silent about what it settles with
+//   handed     `yield*` of promises, `yield` of one, and `yield*` of an async
+//              generator, in an async generator of `unknown`
 function word(value: unknown): string {
   if (value === null) return "null";
   if (value === undefined) return "undefined";
@@ -173,4 +180,123 @@ export function mapped(n: number): string {
   const words = Array.from(new Undeclared(), (value: unknown) => word(value));
   const more = Array.from(made(), (value: unknown, at) => `${at}${word(value)}`);
   return `${words.join(" ")} ${more.join(" ")} ${n}`;
+}
+
+const nullable: (string | null)[] = ["one", null];
+const optional: (string | undefined)[] = ["one", undefined];
+const both: [string | null, string | null] = ["one", null];
+const table = new Map<string, string | null>([["a", "one"], ["b", null]]);
+
+function* lists(): Generator<unknown> {
+  yield* nullable;
+  yield* optional;
+  yield* table.values();
+}
+
+export function listed(n: number): string {
+  let text = "";
+  let value: unknown = n;
+  for (value of nullable) text += `${word(value)} `;
+  for (value of optional) text += `${word(value)} `;
+  for (value of both) text += `${word(value)} `;
+  for (value of table.values()) text += `${word(value)} `;
+  for (const held of Array.from<unknown>(nullable)) text += `${word(held)} `;
+  for (const held of new Set<unknown>(optional)) text += `${word(held)} `;
+  const copied: unknown[] = [...nullable];
+  copied.push(...optional);
+  for (const held of copied) text += `${word(held)} `;
+  for (const held of lists()) text += `${word(held)} `;
+  return `${text}${n}`;
+}
+
+function later(at: number): Promise<string | null> {
+  return Promise.resolve(orNull(at));
+}
+async function laterUndefined(at: number): Promise<string | undefined> {
+  return orUndefined(at);
+}
+function laterPoint(at: number): Promise<Point | null> {
+  return Promise.resolve(orNoPoint(at));
+}
+
+class Promises {
+  [Symbol.iterator]() {
+    let at = 0;
+    return {
+      next() {
+        at++;
+        return { value: later(at), done: at > 3 };
+      },
+    };
+  }
+}
+
+class Points {
+  [Symbol.iterator]() {
+    let at = 0;
+    return {
+      next() {
+        at++;
+        if (at < 4) return { value: laterPoint(at), done: false as const };
+        return { value: undefined, done: true as const };
+      },
+    };
+  }
+}
+
+function* promised(): Generator<Promise<string | undefined>> {
+  yield laterUndefined(1);
+  yield laterUndefined(2);
+}
+
+export async function awaited(n: number): Promise<string> {
+  let text = "";
+  let length = n;
+  for await (const value of new Promises()) {
+    text += `${word(value)} `;
+    if (value !== null) length += value.length;
+  }
+  return `${text}${length}`;
+}
+
+export async function settled(n: number): Promise<string> {
+  let text = "";
+  let length = n;
+  let value: unknown = n;
+  for await (value of new Promises()) {
+    text += `${word(value)} `;
+    if (typeof value === "string") length += value.length;
+  }
+  const holder: { held: unknown } = { held: value };
+  for await (holder.held of new Promises()) text += `${word(holder.held)} `;
+  for await (value of new Points()) text += `${word(value)} `;
+  for await (value of promised()) text += `${word(value)} `;
+  for await (value of [later(1), later(2)]) text += `${word(value)} `;
+  for await (value of nullable) text += `${word(value)} `;
+  return `${text}${length}`;
+}
+
+async function* names(): AsyncGenerator<string | null> {
+  yield later(1);
+  yield null;
+  yield orNull(2);
+}
+
+async function* hands(): AsyncGenerator<unknown> {
+  yield* new Promises();
+  yield* promised();
+  yield* nullable;
+  yield* names();
+  yield later(2);
+  yield laterUndefined(2);
+}
+
+export async function handed(n: number): Promise<string> {
+  let text = "";
+  let length = n;
+  for await (const value of hands()) {
+    text += `${word(value)} `;
+    if (typeof value === "string") length += value.length;
+  }
+  return `${text}${length}`;
 }

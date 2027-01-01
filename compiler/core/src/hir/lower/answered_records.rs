@@ -145,12 +145,28 @@ impl Answer {
                 HirType::Managed(ManagedType::Object(record)) => vec![*record],
                 _ => Vec::new(),
             },
-            Self::Records(records) => records
-                .iter()
-                .flat_map(|record| record.types.iter().copied())
-                .collect(),
+            Self::Records(records) => types_of(records.iter()),
         }
     }
+
+    /// Those whose `value` a walk reads: not one that only says it is over.
+    pub(super) fn records_read(&self) -> Vec<TypeId> {
+        match self {
+            Self::Record { .. } => self.records(),
+            Self::Records(records) => types_of(
+                records
+                    .iter()
+                    .filter(|record| !matches!(record.value, Value::Last)),
+            ),
+        }
+    }
+}
+
+fn types_of<'a>(records: impl IntoIterator<Item = &'a Record>) -> Vec<TypeId> {
+    records
+        .into_iter()
+        .flat_map(|record| record.types.iter().copied())
+        .collect()
 }
 
 /// What the elements of a walk are whose steps answer `records`. The checker let

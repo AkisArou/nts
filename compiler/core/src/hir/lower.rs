@@ -3081,6 +3081,7 @@ mod unreached;
 mod unset_fields;
 mod view_methods;
 mod virtual_returns;
+mod walked_absence;
 
 #[cfg(test)]
 mod immutable_context_tests;

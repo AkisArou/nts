@@ -19,14 +19,10 @@
 
 use nts_semantic_schema::{NodeId, TypeId, TypeKind, syntax};
 
-use super::answered_records::Answer;
 use super::{
     Absent, BinOp, BlockId, Branch, ClassTest, Diagnostic, Exit, FuncBuilder, HirType, ManagedType,
     Native, OpKind, Origin, PatternScope, Place, Step, Terminator, UnOp, ValueId, absent_of_result,
-    binding_element_parts, claimed_reads,
-    elision_patterns::names_nothing,
-    generator_iteration::{iterator_result_element, iterator_result_value},
-    iterable_walks::Walk,
+    binding_element_parts, claimed_reads, elision_patterns::names_nothing, iterable_walks::Walk,
     iterator_close::Action,
 };
 use crate::hir::tags;
@@ -1214,7 +1210,7 @@ impl FuncBuilder<'_> {
                 // A source whose type and records both say nothing answers what
                 // running out of it does.
                 let absent = this
-                    .absence_in_a_walk(walk, &have)
+                    .absence_in_a_walk(walk, None, &have)
                     .unwrap_or(Absent::Undefined);
                 let element = this.erased(element, absent, origin);
                 this.terminate(Terminator::Jump {
@@ -1280,52 +1276,6 @@ impl FuncBuilder<'_> {
     fn kind_is(&mut self, held: ValueId, kind: i32, origin: &Origin) -> ValueId {
         let kind = self.push(OpKind::ConstInt(i128::from(kind)), KIND, origin.clone());
         self.compare(BinOp::Eq, held, kind, origin)
-    }
-
-    /// The absence a null pointer among a walk's elements stands for: what the
-    /// source's type says of them, or else what its `next()` laid out. `None`
-    /// where neither says anything, and for a walk that steps nothing. Only a
-    /// reference can be one.
-    pub(super) fn absence_in_a_walk(&self, walk: &Walk, element: &HirType) -> Option<Absent> {
-        if !tags::payload_is_a_reference(element) {
-            return Some(Absent::Impossible);
-        }
-        let object = |value: ValueId| match self.values[value.0 as usize].ty {
-            HirType::Managed(ManagedType::Object(ty)) => Some(ty),
-            _ => None,
-        };
-        let source = match walk {
-            Walk::Protocol { iterator, .. } => Source::Iterator(object(*iterator)?),
-            Walk::Generator { frame, .. } => Source::Generator(object(*frame)?),
-            _ => return None,
-        };
-        let declared = self
-            .element_of_a_source(source)
-            .map(|ty| self.absence_of_type(ty, element, false));
-        let answered = walk.answer().and_then(Answer::absent);
-        declared
-            .filter(|declared| *declared != Absent::Impossible)
-            .or(answered)
-            .or(declared)
-    }
-
-    /// The checker's type of what a source yields.
-    fn element_of_a_source(&self, source: Source) -> Option<TypeId> {
-        match source {
-            Source::Generator(ty) => {
-                let declared = self.generator_declared(ty).unwrap_or(ty);
-                self.snapshot
-                    .type_arguments
-                    .get(&declared)
-                    .and_then(|arguments| arguments.first())
-                    .copied()
-            }
-            Source::Iterator(ty) => {
-                let result = self.implicit_answer(ty, &super::MemberKey::named("next"))?;
-                iterator_result_element(self.snapshot, result)
-                    .or_else(|| iterator_result_value(self.snapshot, result))
-            }
-        }
     }
 
     /// Run `lower` in the arm where the source is each of those `wanted`, with
