@@ -85,6 +85,30 @@ export function inspectObjectLeave(
   return inspectLabelledFinish(state, identity, depth, output, "", "{");
 }
 
+export function inspectDictionaryEnter(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  empty: boolean,
+  nullPrototype: boolean,
+): string {
+  const early = inspectEnter(state, identity, depth, false, empty);
+  if (!nullPrototype) return early;
+  if (early === "{}") return "[Object: null prototype] {}";
+  if (early === "[Object]") return "[Object: null prototype]";
+  return early;
+}
+
+export function inspectDictionaryLeave(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  output: string[],
+  nullPrototype: boolean,
+): string {
+  return inspectLabelledFinish(state, identity, depth, output, nullPrototype ? "[Object: null prototype]" : "", "{");
+}
+
 export function inspectString(value: string, depth: number): string {
   return formatInspectedString(value, 10000, 80, depth * 2, stylizeNoColor);
 }

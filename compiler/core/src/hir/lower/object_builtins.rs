@@ -1347,7 +1347,7 @@ impl FuncBuilder<'_> {
         );
         Ok(self.push(
             OpKind::Call {
-                callee: Callee::External("nts_table_new".to_owned()),
+                callee: Callee::External(self.inspected_table_constructor().to_owned()),
                 args: vec![kind],
                 frame: None,
             },

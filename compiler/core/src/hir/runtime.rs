@@ -3479,6 +3479,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_table_has_null_proto",
+        Some(&[None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
         "nts_table_membership",
         Some(&[None, None]),
         Some(HirType::Int {
@@ -3489,6 +3495,12 @@ static SIGNATURES: &[Declared] = &[
     ),
     (
         "nts_table_new",
+        Some(&[Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_table_new_null_proto",
         Some(&[Some(HirType::Float { bits: 64 })]),
         None,
         Raising::NoRaise,
@@ -4347,6 +4359,7 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_set_new"
         | "nts_set_new_f64"
         | "nts_table_new"
+        | "nts_table_new_null_proto"
         | "nts_promise_all"
         | "nts_promise_new"
         | "nts_promise_race"
@@ -4822,6 +4835,7 @@ pub const READS_ONLY: &[&str] = &[
     "nts_promise_is_rejected",
     "nts_promise_pair",
     "nts_promise_state",
+    "nts_table_has_null_proto",
     "nts_thrown_class",
     "nts_to_index",
     "nts_value_is_view",
@@ -5003,7 +5017,8 @@ pub(super) fn memory_effect(name: &str) -> Option<MemoryEffect> {
         | "nts_map_new_f64"
         | "nts_promise_new"
         | "nts_set_new"
-        | "nts_table_new" => MemoryEffect::FreshAllocation,
+        | "nts_table_new"
+        | "nts_table_new_null_proto" => MemoryEffect::FreshAllocation,
         "nts_str_to_locale_lower_case"
         | "nts_str_to_locale_upper_case"
         | "nts_str_to_lower_case"

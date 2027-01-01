@@ -112,6 +112,7 @@ const SLOT_ROLES: &[(&str, SlotRole)] = &[
         SlotRole::IntoArray(CollectionSlot::Value),
     ),
     ("nts_table_new", SlotRole::Allocate),
+    ("nts_table_new_null_proto", SlotRole::Allocate),
 ];
 
 pub(super) fn slot_role(helper: &str) -> Option<SlotRole> {
@@ -131,7 +132,7 @@ pub(super) fn slot_role(helper: &str) -> Option<SlotRole> {
     }
     if !helper.starts_with("nts_map_")
         && !helper.starts_with("nts_set_")
-        && helper != "nts_table_new"
+        && !matches!(helper, "nts_table_new" | "nts_table_new_null_proto")
     {
         return None;
     }

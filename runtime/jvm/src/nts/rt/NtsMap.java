@@ -45,6 +45,12 @@ public class NtsMap<K, V> extends NtsTable implements java.util.Map<K, V> {
     /** A `Record<string, number>`: a dictionary whose values are a number column. */
     public static NtsMap newTableOfNumberValues(double kind) { return new NtsDictionary(true); }
 
+    public static NtsMap newNullPrototypeTable(double kind) { return new NtsDictionary.NullPrototype(false); }
+
+    public static NtsMap newNullPrototypeTableOfNumberValues(double kind) { return new NtsDictionary.NullPrototype(true); }
+
+    public static boolean hasNullPrototype(NtsMap table) { return table instanceof NtsDictionary.NullPrototype; }
+
     /**
      * Insert, and hand back the receiver.
      *

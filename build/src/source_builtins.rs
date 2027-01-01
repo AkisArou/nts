@@ -560,6 +560,9 @@ fn inspects_aggregate(snapshot: &SemanticSnapshot, site: NodeId) -> bool {
 }
 
 fn inspect_shape(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
+    if snapshot.index_signatures.contains_key(&ty) {
+        return true;
+    }
     let provided = snapshot.provided_name(ty);
     if provided.is_some_and(|name| {
         name == "ArrayBuffer" || nts_core::hir::builtin::typed_array_kind(name).is_some()

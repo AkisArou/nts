@@ -225,7 +225,11 @@ impl ContentsConsumer {
             return None;
         };
         match tables::slot_role(helper)? {
-            SlotRole::Allocate if helper == "nts_table_new" => None,
+            SlotRole::Allocate
+                if matches!(helper, "nts_table_new" | "nts_table_new_null_proto") =>
+            {
+                None
+            }
             SlotRole::Allocate => Some(Self::ColumnAllocation),
             SlotRole::Copy => Some(Self::CleanupAllocation),
             SlotRole::Read { slot, optional } => {

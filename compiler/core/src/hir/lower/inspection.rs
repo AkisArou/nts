@@ -6,6 +6,7 @@ mod collection;
 mod intrinsic;
 mod object;
 mod symbol;
+mod table;
 mod view;
 
 use std::cell::RefCell;
@@ -178,6 +179,7 @@ struct Frame {
 enum Format {
     Array,
     Object,
+    Dictionary { null_proto: ValueId },
     View { name: ValueId, prefix: ValueId },
     Named { name: ValueId, prefix: ValueId },
 }
@@ -198,6 +200,7 @@ impl FuncBuilder<'_> {
                             | ManagedType::View(_)
                             | ManagedType::Buffer,
                         )) => true,
+                        Some(HirType::Managed(ManagedType::Table(key, _))) => *key == TEXT,
                         Some(HirType::Managed(ManagedType::Date | ManagedType::RegExp)) => true,
                         Some(HirType::Managed(ManagedType::Object(owner))) => {
                             self.inspects_object(owner) || self.inspects_callable(owner)
@@ -301,6 +304,7 @@ impl FuncBuilder<'_> {
                 | ManagedType::Buffer,
             ) => {}
             HirType::Managed(ManagedType::Date | ManagedType::RegExp) => {}
+            HirType::Managed(ManagedType::Table(key, _)) if **key == TEXT => {}
             HirType::Managed(ManagedType::Object(owner)) if self.inspects_callable(*owner) => {}
             HirType::Managed(ManagedType::Object(owner)) if self.inspects_object(*owner) => {}
             _ => return None,
@@ -446,6 +450,17 @@ impl FuncBuilder<'_> {
             HirType::Erased => self.inspect_erased(frame, value, source),
             HirType::Managed(ManagedType::Date) => self.inspect_date(site, value),
             HirType::Managed(ManagedType::RegExp) => self.inspect_regexp(frame, value),
+            HirType::Managed(ManagedType::Table(ref key, _)) if **key == TEXT => {
+                let entry = self.inspect_table_entry_type(source);
+                Ok(self.inspect_walk(
+                    frame,
+                    value,
+                    Shape {
+                        held,
+                        children: [entry, None],
+                    },
+                ))
+            }
             HirType::Managed(ManagedType::Array(_)) => {
                 let element = source.and_then(|ty| self.inspect_element_type(ty));
                 Ok(self.inspect_walk(
@@ -681,6 +696,11 @@ impl FuncBuilder<'_> {
             self.origin(site),
         );
         let early = match format {
+            Format::Dictionary { null_proto } => self.inspect_call(
+                site,
+                "inspectDictionaryEnter",
+                vec![frame.state, identity, frame.depth, empty, null_proto],
+            )?,
             Format::View { name, prefix } => self.inspect_call(
                 site,
                 "inspectViewEnter",
@@ -836,6 +856,7 @@ pub(super) fn lower_walks(
         builder.harvest(wanted, &mut lowered.arrivals);
         layouts.collect(&mut lowered.program, builder.layouts.into_layouts());
     }
+    table::discard_unobserved_prototypes(&mut lowered.program, &shared.inspections);
 }
 
 fn write(builder: &mut FuncBuilder<'_>, walk: &Walk) -> Result<Func, Diagnostic> {
@@ -866,6 +887,9 @@ fn write(builder: &mut FuncBuilder<'_>, walk: &Walk) -> Result<Func, Diagnostic>
         }
         HirType::Managed(ManagedType::Map(..) | ManagedType::Set(_)) => {
             builder.inspect_collection(frame, values[0], &walk.shape)?
+        }
+        HirType::Managed(ManagedType::Table(_, entry)) => {
+            builder.inspect_dictionary(frame, values[0], entry, walk.shape.children[0])?
         }
         HirType::Managed(ManagedType::View(kind)) => {
             builder.inspect_view(frame, values[0], *kind)?

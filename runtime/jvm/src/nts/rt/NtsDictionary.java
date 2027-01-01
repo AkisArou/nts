@@ -8,9 +8,13 @@ package nts.rt;
  * (`hir::ManagedType::Table`). `runtime/c` tells them apart by descriptor,
  * `nts_desc_table`; here the class is the descriptor.
  */
-public final class NtsDictionary extends NtsMap<Object, Object> {
+public class NtsDictionary extends NtsMap<Object, Object> {
     public NtsDictionary() { this(false); }
 
     /** With {@code numberValues}, the values in a number column; see {@link NtsTable}. */
     NtsDictionary(boolean numberValues) { super(false, numberValues); }
+
+    static final class NullPrototype extends NtsDictionary {
+        NullPrototype(boolean numberValues) { super(numberValues); }
+    }
 }

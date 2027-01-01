@@ -49,6 +49,7 @@ const MAKES_A_CONTAINER: &[&str] = &[
     "nts_map_new",
     "nts_map_new_f64",
     "nts_table_new",
+    "nts_table_new_null_proto",
     "nts_map_copy",
     "nts_map_extend",
 ];

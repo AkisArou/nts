@@ -3665,6 +3665,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_table_has_null_proto",
+        returns: "i1",
+        params: &["ptr"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_table_membership",
         returns: "i32",
         params: &["[2 x i64]", "[2 x i64]"],
@@ -3672,6 +3678,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
     },
     Signature {
         name: "nts_table_new",
+        returns: "noalias nonnull ptr",
+        params: &["double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_table_new_null_proto",
         returns: "noalias nonnull ptr",
         params: &["double"],
         attributes: &[],

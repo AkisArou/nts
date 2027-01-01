@@ -1302,6 +1302,8 @@ fn collection_external(name: &str) -> Option<(&'static str, &'static str, &'stat
             "(Lnts/rt/NtsValue;Lnts/rt/NtsValue;)I",
         ),
         "nts_table_new" => (types::MAP, "newTable", "(D)Lnts/rt/NtsMap;"),
+        "nts_table_new_null_proto" => (types::MAP, "newNullPrototypeTable", "(D)Lnts/rt/NtsMap;"),
+        "nts_table_has_null_proto" => (types::MAP, "hasNullPrototype", "(Lnts/rt/NtsMap;)Z"),
         "nts_map_get" => (types::TABLE, "get", MAP_KEY_TO_VALUE),
         "nts_map_has" => (types::TABLE, "has", "(Lnts/rt/NtsTable;Lnts/rt/NtsValue;)Z"),
         "nts_map_set" => (
@@ -10452,6 +10454,11 @@ fn table_constructor(member: &'static str, made: &HirType) -> &'static str {
             if **value == HirType::NUMBER =>
         {
             "newTableOfNumberValues"
+        }
+        ("newNullPrototypeTable", HirType::Managed(ManagedType::Table(_, value)))
+            if **value == HirType::NUMBER =>
+        {
+            "newNullPrototypeTableOfNumberValues"
         }
         ("newSet", HirType::Managed(ManagedType::Set(key))) if **key == HirType::NUMBER => {
             "newSetOfNumbers"
