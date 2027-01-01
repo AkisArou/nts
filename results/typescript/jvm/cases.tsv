@@ -5008,7 +5008,7 @@ tests/typescript/json-routes-controls/stringify-union-string-escaping-control.ts
 tests/typescript/json-routes-controls/unknown-deep-object-narrowing-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/json-routes-controls/unknown-duplicate-key-value-kinds-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/json-routes-controls/unknown-duplicate-nested-container-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
-tests/typescript/json-routes-controls/unknown-integer-key-order-control.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"java.lang.ClassCastException: class nts.gen.TypeN cannot be cast to class nts.rt.NtsMap (nts.gen.TypeN and nts.rt.NtsMap are in unnamed module of loader 'app')"}}
+tests/typescript/json-routes-controls/unknown-integer-key-order-control.ts	{"kind":"runtime-abort","failure":{"exit":1,"signal":null,"output":"nts: refused: a value read as a dictionary, which it is not"}}
 tests/typescript/json-routes-controls/unknown-proto-own-key-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/json-routes-controls/unknown-whitespace-token-boundaries-control.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"}]}
 tests/typescript/json-routes/replacers-array-key-order.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"}]}
