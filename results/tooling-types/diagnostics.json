@@ -1257,6 +1257,7 @@
         "tooling/migrate/old-paths.ts",
         "tooling/migrate/table.ts",
         "tooling/records/delta.ts",
+        "tooling/records/measured.ts",
         "tooling/records/memory-census-paths.ts",
         "tooling/records/memory-census-record-family.ts",
         "tooling/records/memory-census.test.ts",
@@ -1266,6 +1267,7 @@
         "tooling/records/native-counts.test.ts",
         "tooling/records/native-counts.ts",
         "tooling/records/oracle-owner-fix.ts",
+        "tooling/records/pending-outcome-cli.test.ts",
         "tooling/records/pending-when-absent.ts",
         "tooling/records/pending.test.ts",
         "tooling/records/pending.ts",
@@ -1491,7 +1493,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:6a245993c9a6cdf4ed95d1acd1e537e16c57bab056fbc4a65bafc375d05fc11a"
+      "source": "sha256:356b22c1b5d08e70d88c089eaa4e2bac07252270832ddbd5e9ddf69d0a059f04"
     }
   }
 }
