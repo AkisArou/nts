@@ -100,7 +100,29 @@ function newShapes(n: number): string {
   return String(value.children.length);
 }
 
+function viewOrString(text: string): string {
+  const value: Uint8Array | string = JSON.parse(text);
+  return typeof value === "string" ? value : String(value[0]);
+}
+
+function bigintOrString(text: string): string {
+  const value: bigint | string = JSON.parse(text);
+  return typeof value === "string" ? value : String(value + 1n);
+}
+
+function numberOrString(text: string): string {
+  const value: number | string = JSON.parse(text);
+  return typeof value === "string" ? value : String(value + 1);
+}
+
 function run(n: number): string {
+  if (n === 29) return viewOrString('[1]');
+  if (n === 30) return bigintOrString('1');
+  if (n === 31) return viewOrString('"text"');
+  if (n === 32) return bigintOrString('"text"');
+  if (n === 33) return numberOrString('[1]');
+  if (n === 34) return numberOrString('1');
+  if (n === 35) return numberOrString('"text"');
   if (n > 20) return newShapes(n);
   if (n > 16) return listedElsewhere(n);
   if (n === 0) return setting('{"mode":"off","level":2,"value":[1],"table":{"a":1},"inner":[]}');

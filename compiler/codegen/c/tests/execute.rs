@@ -216,7 +216,7 @@ extern double report(double);
 extern void module__init(void);
 int main(void) {
     module__init();
-    for (int n = 0; n < 29; n++) report(n);
+    for (int n = 0; n < 36; n++) report(n);
     return 0;
 }
 ";
@@ -248,7 +248,14 @@ int main(void) {
         TypeError: JSON.parse as TaggedSetting: $.figure: missing the property \"kind\"\n\
         TypeError: JSON.parse as TaggedSetting: $.figure.width: expected a number, found a boolean\n\
         parsed circle\n\
-        TypeError: JSON.parse as Tree: $.children[0].value: expected a number, found a boolean\n";
+        TypeError: JSON.parse as Tree: $.children[0].value: expected a number, found a boolean\n\
+        TypeError: JSON.parse as string | Uint8Array: $: no JSON value has the representation required by this read\n\
+        TypeError: JSON.parse as string | bigint: $: no JSON value has the representation required by this read\n\
+        parsed text\n\
+        parsed text\n\
+        TypeError: JSON.parse as string | number: $: expected a number or a string, found an array\n\
+        parsed 2\n\
+        parsed text\n";
     for provider in [hir::Memory::NoGc, hir::Memory::ReferenceCounting] {
         let Some(output) = build_and_run_with(
             "a-json-parse-names-what-a-wider-type-mismatches",

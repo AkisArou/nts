@@ -169,7 +169,10 @@ exist.
   order. The program narrows the answer as it does any `unknown`. A place whose
   union no reader reads (`Point | Date`, two object types without a
   discriminator) takes the tree too,
-  since it holds any value with its tag. A dictionary is no other object type,
+  since it holds any value with its tag. A narrowed read of the parsed value
+  as a typed array or a bigint raises a `TypeError` naming the union and
+  path, because JSON supplies neither representation. The tag is available
+  to guards before the read. A dictionary is no other object type,
   and an array of tagged values no `T[]` or tuple: one a parse built, typed or
   not, stops the program by name where it is read as an interface, a class, a
   tuple or an array of another element (`nts_is_table`, `nts_is_tagged_array`),

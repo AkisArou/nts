@@ -458,6 +458,40 @@ impl FuncBuilder<'_> {
         self.as_implicit_string_at(id, text, value)
     }
 
+    /// An open parser preserves the JSON kind for observations such as
+    /// `typeof`. If this very SSA value is then read as a kind no JSON text
+    /// writes, the mismatch belongs to that read.
+    pub(super) fn check_open_json_read(
+        &mut self,
+        id: NodeId,
+        value: ValueId,
+        want: &HirType,
+    ) -> Result<(), Diagnostic> {
+        if !matches!(
+            want,
+            HirType::BigInt | HirType::Managed(ManagedType::BoxedBigInt | ManagedType::View(_))
+        ) || !matches!(
+            &self.values[value.0 as usize].kind,
+            OpKind::Call { callee: Callee::Direct(name), .. } if name == untyped::READ
+        ) {
+            return Ok(());
+        }
+        let Some(target) = self
+            .declared_type_of_a_read(id)
+            .filter(|ty| matches!(self.snapshot.types[ty.0 as usize].kind, TypeKind::Union(_)))
+        else {
+            return Ok(());
+        };
+        let message = format!(
+            "JSON.parse as {}: $: no JSON value has the representation required by this read",
+            self.json_type_spelled(target)
+        );
+        self.throw_provided_error(id, "TypeError", &message)?;
+        let unreachable = self.new_block();
+        self.switch_to(unreachable);
+        Ok(())
+    }
+
     /// Valid JSON that is not a `T`: where, and what.
     fn throw_json_mismatch(
         &mut self,

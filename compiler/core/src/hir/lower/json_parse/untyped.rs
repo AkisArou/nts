@@ -12,7 +12,7 @@ use crate::hir::{
 };
 
 /// The reader of the whole text, and the one of the value at an entry.
-const READ: &str = "JSON#readValue";
+pub(super) const READ: &str = "JSON#readValue";
 const READ_INNER: &str = "JSON#readInnerValue";
 
 /// Whether `func` is a reader whose result can be taken for another layout:

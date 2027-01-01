@@ -333,7 +333,7 @@ fn a_typed_json_parse_names_the_path_it_mismatches() {
 #[test]
 fn a_typed_json_parse_names_what_a_wider_type_mismatches() {
     let body = format!(
-        "    nts.gen.Program.{}();\n    for (int n = 0; n < 29; n++) nts.gen.Program.report(n);",
+        "    nts.gen.Program.{}();\n    for (int n = 0; n < 36; n++) nts.gen.Program.report(n);",
         nts_codegen_jvm::module_init_method()
     );
     let Some((out, _)) = run_project(
@@ -374,7 +374,14 @@ fn a_typed_json_parse_names_what_a_wider_type_mismatches() {
         TypeError: JSON.parse as TaggedSetting: $.figure: missing the property \"kind\"\n\
         TypeError: JSON.parse as TaggedSetting: $.figure.width: expected a number, found a boolean\n\
         parsed circle\n\
-        TypeError: JSON.parse as Tree: $.children[0].value: expected a number, found a boolean\n"
+        TypeError: JSON.parse as Tree: $.children[0].value: expected a number, found a boolean\n\
+        TypeError: JSON.parse as string | Uint8Array: $: no JSON value has the representation required by this read\n\
+        TypeError: JSON.parse as string | bigint: $: no JSON value has the representation required by this read\n\
+        parsed text\n\
+        parsed text\n\
+        TypeError: JSON.parse as string | number: $: expected a number or a string, found an array\n\
+        parsed 2\n\
+        parsed text\n"
     );
 }
 

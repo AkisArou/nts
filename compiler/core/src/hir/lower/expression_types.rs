@@ -587,6 +587,7 @@ impl FuncBuilder<'_> {
         value: ValueId,
         want: HirType,
     ) -> Result<ValueId, Diagnostic> {
+        self.check_open_json_read(id, value, &want)?;
         if want == HirType::Managed(ManagedType::RegExp) {
             // Erased objects share a tag. Establish matcher storage before
             // exposing the pointer to a compiled RegExp operation.
