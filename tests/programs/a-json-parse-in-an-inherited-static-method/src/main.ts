@@ -36,14 +36,19 @@ class Shelf extends Store {
   }
 }
 
-const row = (n: number): string => `{"id":${n},"tags":["a","b${n}"]}`;
+// The numeric case pool includes NaN, which is not a JSON number.
+function whole(n: number): number {
+  return Number.isFinite(n) ? n | 0 : 0;
+}
+
+const row = (n: number): string => `{"id":${whole(n)},"tags":["a","b${n}"]}`;
 
 export function declared(n: number): string {
   return Store.declared(row(n)) + " " + Shelf.declared(row(n + 1));
 }
 
 export function held(n: number): string {
-  const text = `[${n},4,5]`;
+  const text = `[${whole(n)},4,5]`;
   return Store.held(text) + " " + Shelf.held(text);
 }
 
