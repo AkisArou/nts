@@ -1,14 +1,6 @@
-// A typed `JSON.parse` whose objects' keys the program lists: a layout keeps
-// neither the text's order nor a key the type does not declare, so the reader
-// checks that the text has the type's own keys in the type's order, and what
-// is listed is what node lists. Before the check, every parse here was refused.
-//
-// A text with another key, or another order, is a `TypeError`: node is not the
-// oracle for that, and the C and JVM execute tests assert it over
-// `compiler/core/tests/programs/a-json-parse-names-what-a-wider-type-mismatches`.
-//
-// The control is `unlisted`: nothing lists a `Point`'s keys, so its text may
-// have any order and any others.
+// Observers of typed JSON agree on the object's own keys. The layout-order
+// and repeated-key cases use the usual layout. The control is `unlisted`,
+// which reads declared fields from text with extra and reordered keys.
 
 interface Row {
   id: number;

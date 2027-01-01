@@ -50,6 +50,15 @@ impl Machine {
         self.steps.iter().map(|step| step.name.as_str())
     }
 
+    pub(super) fn observed_layout(&self, step: usize) -> Option<TypeId> {
+        match &self.steps[step].shape {
+            Shape::Object {
+                ty, listed: true, ..
+            } => Some(*ty),
+            _ => None,
+        }
+    }
+
     pub(super) fn returns(&self, step: usize) -> HirType {
         self.steps[step].returns()
     }

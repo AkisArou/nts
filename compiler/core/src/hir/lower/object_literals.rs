@@ -1,5 +1,7 @@
 //! Lower object literal storage, contextual record choice, and spread writes.
 
+mod json_spread;
+
 use crate::hir::presence::Presence;
 
 use super::{
@@ -328,7 +330,14 @@ impl FuncBuilder<'_> {
         let origin = self.origin(id);
         if let Some(copy) = self.single_json_spread(id, type_id, &layout, &origin)? {
             return Ok(if erase_afterwards {
-                self.erased(copy, super::Absent::Impossible, &origin)
+                self.erased(copy, Absent::Impossible, &origin)
+            } else {
+                copy
+            });
+        }
+        if let Some(copy) = self.lower_json_spread_literal(id, type_id, &layout, &origin)? {
+            return Ok(if erase_afterwards {
+                self.erased(copy, Absent::Impossible, &origin)
             } else {
                 copy
             });

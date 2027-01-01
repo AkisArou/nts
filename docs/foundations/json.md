@@ -48,7 +48,7 @@ bound use the compact writers and the runtime formatter (`nts_json_indent`).
 
 **Refused by name,** in the program or, where only the value says so, when the
 writer meets it: a replacer, `toJSON` and with it `Date`, a getter, and an
-object whose keys, or their order, its layout does not hold; and
+object whose construction leaves its own keys or their order unknown; and
 
 - an entry of a record that is not of the kind the record's type states: a
   `Record<string, number>` is a `Record<string, unknown>` too, and any value is
@@ -90,8 +90,8 @@ exist.
 - **One reader per type**, ordinary HIR over the tape, building the layout
   directly with no intermediate tree. An object reader finds each declared
   key's last value (a duplicate key takes the final value, and only that one
-  is checked), skips an undeclared value in one step however deep it is, and
-  reads the members in declaration order. An array reader allocates the
+  is checked) and reads the members in declaration order. An unobserved reader
+  skips an undeclared value in one step however deep it is. An array reader allocates the
   counted length, and a dictionary's reads each entry. A number is read by the
   runtime's decimal kernel, a string copied once, unescaped where it has an
   escape. A string of a set of literals is compared in the text, and the
@@ -121,16 +121,15 @@ exist.
   of variable length, an object union without a discriminator, a union of
   two array types, `Map`, `Date`, `bigint` and recursive aliases whose
   collection cycle has no representable layout.
-- **Key order and undeclared keys.** A layout keeps neither, and most programs
-  never ask. Where the program can list the keys of an object of some type,
-  that type's reader also checks that the text has the declared keys only, in
-  the order the layout lists them, and a text that has not is a mismatch:
-  `JSON.parse as Row: $.rows[3]: the key "extra" is not one the type declares,
-  and the program lists this object's keys`. So what is listed is what
-  JavaScript lists. An optional member may be left out, a repeated key keeps
-  the place it was first met in and its last value, and a name that is an array
-  index is listed first wherever it stands. The check is per type: a type
-  nothing lists is read without it.
+- **Key order and undeclared keys.** An observed object uses its ordinary
+  layout while the text's keys fit it. On the first difference the reader
+  builds an ordered key record and allocates an extended layout with a slot
+  for it. The record holds the actual keys and the values of undeclared keys.
+  Declared values stay in their typed slots, which observers read live. An
+  optional member can be absent, a repeated key keeps its first position and
+  its last value, and array indices come first in ascending order. Observers
+  use the record where the object has one and the layout otherwise. An
+  unobserved type emits no record, layout extension or order check.
 - **What lists keys** is own-key reflection (`Object.keys` and its family,
   `Reflect.ownKeys`, `hasOwnProperty`, `for...in`, object spread, `in`, an
   object pattern's rest element) and what can reach one unseen, all the way
@@ -182,10 +181,10 @@ generated parsers.
   statically, nts's own non-ASCII scan, and no depth limit:
   [log](../records/notebooks/decisions-log.md#numbers-and-json-10-22).
 - Typed parsing is one decision, taken before lowering from the place a call is
-  written into; the whole text is checked first; a type whose keys the program
-  lists is read with a check of its keys and their order, and a text that fails
-  it is a `TypeError`; a dictionary cast to an interface stops by name (#1972,
-  12-31, [log](../records/notebooks/decisions-log.md#a-parses-type-is-its-places-12-31)).
+  written into. The whole text is checked first. An observable order or
+  undeclared key that differs from the layout uses an ordered record. A
+  dictionary cast to an interface stops by name.
+  [Log](../records/notebooks/decisions-log.md#a-parses-type-is-its-places-12-31).
 - An untyped `JSON.parse` is the compiler's own parser, and the TypeScript JSON
   parser is the test oracle (G9; 10-28,
   [log](../records/notebooks/decisions-log.md#builtins-and-globals-10-28)).

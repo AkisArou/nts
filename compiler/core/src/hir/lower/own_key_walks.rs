@@ -115,14 +115,27 @@ impl FuncBuilder<'_> {
                 let array = self.object_keys_value(id, argument, object)?;
                 return Ok(self.push(OpKind::Length(array), HirType::NUMBER, origin));
             }
-            self.over_own_keys(
-                (id, argument),
+            let records = self.json_record_cases(id, object, argument);
+            self.over_json_records(
                 object,
-                iteration.name(),
+                records,
                 &HirType::NUMBER,
-                |lower, object, own| {
-                    let present = lower.own_key_presence(object, &own.keys, &origin);
-                    Ok(lower.count_present_keys(&present, &origin))
+                &origin,
+                |lower, record, _, _, _| {
+                    let keys = lower.json_record_keys(record, &origin);
+                    Ok(lower.push(OpKind::Length(keys), HirType::NUMBER, origin.clone()))
+                },
+                |lower| {
+                    lower.over_own_keys(
+                        (id, argument),
+                        object,
+                        iteration.name(),
+                        &HirType::NUMBER,
+                        |lower, object, own| {
+                            let present = lower.own_key_presence(object, &own.keys, &origin);
+                            Ok(lower.count_present_keys(&present, &origin))
+                        },
+                    )
                 },
             )
         })())

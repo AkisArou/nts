@@ -135,13 +135,26 @@ pub(super) fn erasable(builder: &FuncBuilder<'_>, lowered: &Lowered) -> Vec<Type
         }
     }
     let mut erased = BTreeSet::new();
-    let mut made = BTreeSet::new();
+    // The writer worklist runs before the readers' bodies are generated.
+    // These parsed layouts can still arrive through an erased field or array.
+    let mut made: BTreeSet<_> = lowered
+        .arrivals
+        .json_readers
+        .iter()
+        .filter_map(super::super::json_parse::Reader::observed_layout)
+        .collect();
     for func in &lowered.program.funcs {
         for op in &func.values {
             if let OpKind::Erase { value, .. } = op.kind {
                 faces(&func.values[value.0 as usize].ty, &mut erased);
             }
-            made.extend(made_class(op).filter(|ty| ty.0 < SYNTHETIC_TYPE_FLOOR));
+            if let Some(ty) = made_class(op) {
+                if ty.0 < SYNTHETIC_TYPE_FLOOR {
+                    made.insert(ty);
+                } else if crate::hir::is_json_record(ty) {
+                    made.insert(TypeId(ty.0 - SYNTHETIC_TYPE_FLOOR));
+                }
+            }
         }
     }
     // A type that states no members (`object`) holds any object.

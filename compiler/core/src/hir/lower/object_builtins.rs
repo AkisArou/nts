@@ -1082,10 +1082,23 @@ impl FuncBuilder<'_> {
         id: NodeId,
         argument: NodeId,
     ) -> Result<ValueId, Diagnostic> {
-        // Lowered for its effects even though the answer does not depend on it:
-        // `Object.keys(f())` calls `f`.
-        let table = self.lower_expression(argument)?;
-        self.object_keys_value(id, argument, table)
+        // A type assertion does not make an object into a dictionary.
+        // List its own keys directly where an observed parse can reach it.
+        let original = self.through_assertions(argument);
+        let argument = if original != argument
+            && matches!(
+                self.type_of(argument),
+                Some(HirType::Managed(ManagedType::Table(_, _)))
+            )
+            && let Some(HirType::Managed(ManagedType::Object(ty))) = self.type_of(original)
+            && !self.json_record_owners(ty).is_empty()
+        {
+            original
+        } else {
+            argument
+        };
+        let object = self.lower_expression(argument)?;
+        self.object_keys_value(id, argument, object)
     }
 
     pub(super) fn object_keys_value(

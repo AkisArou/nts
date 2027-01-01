@@ -38,11 +38,11 @@
 //!
 //! # Keys the program lists
 //!
-//! A layout keeps neither the text's key order nor its undeclared keys. Where
-//! the program can see the keys of an object of some type ([`observers`]),
-//! that type's reader also checks that the text has the declared keys only,
-//! in the order the layout lists them, and a text that has not is a mismatch
-//! too. No other type pays for the check.
+//! Where a program can see a parsed object's keys, the typed reader tests
+//! the text's order on its ordinary key walk. A different order or an
+//! undeclared key opens an ordered record on the parsed object. The object
+//! still holds declared values in its typed slots. Readers of unobserved
+//! objects emit the positions walk alone.
 
 mod members;
 mod observers;
@@ -210,6 +210,18 @@ struct Reading {
     /// status says that there was a mismatch.
     root: bool,
     stack: Option<WorkStack>,
+}
+
+impl Reader {
+    pub(super) fn observed_layout(&self) -> Option<TypeId> {
+        match &self.shape {
+            Shape::Object {
+                ty, listed: true, ..
+            } => Some(*ty),
+            Shape::Open { machine, step } => machine.observed_layout(*step),
+            _ => None,
+        }
+    }
 }
 
 /// Build every reader the lowered bodies named, once each.
@@ -616,14 +628,7 @@ impl FuncBuilder<'_> {
             Keys::LayoutOrder(target) => Some(target),
             Keys::Ignore | Keys::Record(_) => None,
         };
-        let kind = self.tape_entry(context.tape, at, 0.0, origin);
-        let is_object = self.read_is(kind, f64::from(Kind::Object as i32), origin);
-        let (walk, wrong) = (self.new_block(), self.new_block());
-        self.read_branch(is_object, walk, wrong);
-        self.switch_to(wrong);
-        self.read_fail(context, at, "an object", origin);
-
-        self.switch_to(walk);
+        self.expect_json_object(context, at, origin);
         let end = self.tape_entry(context.tape, at, 1.0, origin);
         let first = self.read_add(at, ENTRY, origin);
         let minus_one = self.read_number(-1.0, origin);
@@ -651,21 +656,7 @@ impl FuncBuilder<'_> {
 
         // member: which declared key this is, and its value's entry.
         self.switch_to(member_block);
-        let keys = self.push(
-            OpKind::ConstString(nts_semantic_schema::JsText::from_utf16(key_table(
-                members
-                    .iter()
-                    .map(|member| member.key.encode_utf16().collect()),
-            ))),
-            STRING,
-            origin.clone(),
-        );
-        let ordinal = self.runtime_call(
-            "nts_json_key_index",
-            vec![context.text, context.tape, head_j, keys, head_expect],
-            HirType::NUMBER,
-            origin.clone(),
-        );
+        let ordinal = self.json_key_ordinal(context, members, (head_j, head_expect), origin);
         let value_at = self.read_add(head_j, ENTRY, origin);
         let next = self.tape_next(context.tape, value_at, origin);
         for (index, member) in members.iter().enumerate() {
@@ -709,7 +700,64 @@ impl FuncBuilder<'_> {
         // done: every required member there, then each read in order.
         self.switch_to(done);
         self.read_required((context, at, zero), members, &head_found, origin);
+        if let Some(different) = different {
+            self.check_layout_presence(different, (members, &head_found), zero, origin);
+        }
         (head_found, zero)
+    }
+
+    fn json_key_ordinal(
+        &mut self,
+        context: Reading,
+        members: &[Member],
+        (head_j, head_expect): (ValueId, ValueId),
+        origin: &Origin,
+    ) -> ValueId {
+        let keys = self.push(
+            OpKind::ConstString(nts_semantic_schema::JsText::from_utf16(key_table(
+                members
+                    .iter()
+                    .map(|member| member.key.encode_utf16().collect()),
+            ))),
+            STRING,
+            origin.clone(),
+        );
+        self.runtime_call(
+            "nts_json_key_index",
+            vec![context.text, context.tape, head_j, keys, head_expect],
+            HirType::NUMBER,
+            origin.clone(),
+        )
+    }
+
+    /// A declaration that admits undefined may be absent from the text.
+    /// Its ordinary layout's observers assume the key is present.
+    fn check_layout_presence(
+        &mut self,
+        different: BlockId,
+        (members, found): (&[Member], &[ValueId]),
+        zero: ValueId,
+        origin: &Origin,
+    ) {
+        for (member, position) in members.iter().zip(found) {
+            if member.layout_requires_key {
+                let absent = self.read_compare(BinOp::Lt, *position, zero, origin);
+                let present = self.new_block();
+                self.read_branch(absent, different, present);
+                self.switch_to(present);
+            }
+        }
+    }
+
+    fn expect_json_object(&mut self, context: Reading, at: ValueId, origin: &Origin) {
+        let kind = self.tape_entry(context.tape, at, 0.0, origin);
+        let is_object = self.read_is(kind, f64::from(Kind::Object as i32), origin);
+        let (walk, wrong) = (self.new_block(), self.new_block());
+        self.read_branch(is_object, walk, wrong);
+        self.switch_to(wrong);
+        self.read_fail(context, at, "an object", origin);
+
+        self.switch_to(walk);
     }
 
     /// Test that every member that may not be left out was found.

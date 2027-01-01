@@ -1,6 +1,5 @@
-// What a typed `JSON.parse` says of a text that is not its type, where the type
-// is wider than a plain object, or the program lists the parsed object's keys.
-// Node checks nothing and cannot be the oracle. Run by
+// Typed JSON reports value-shape mismatches and keeps keys in source order
+// when the program can list them. The type-boundary errors are asserted by
 // `compiler/codegen/c/tests/execute.rs` and `compiler/codegen/jvm/tests/execute.rs`.
 interface Setting {
   mode: "on" | "off";

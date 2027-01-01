@@ -353,16 +353,16 @@ fn a_typed_json_parse_names_what_a_wider_type_mismatches() {
         TypeError: JSON.parse as Point | null: $: missing the property \"y\"\n\
         TypeError: JSON.parse as Point[]: $[1].y: expected a number, found null\n\
         parsed a,b,c\n\
-        TypeError: JSON.parse as Listed: $: the key \"d\" is not one the type declares, and the program lists this object's keys\n\
-        TypeError: JSON.parse as Listed: $: the key \"b\" is out of the type's order, and the program lists this object's keys\n\
-        TypeError: JSON.parse as Listed: $: missing the property \"c\"\n\
-        TypeError: JSON.parse as Listed: $: the key \"__proto__\" is not one the type declares, and the program lists this object's keys\n\
+        parsed a,c,d\n\
+        parsed a,c,b\n\
+        parsed a\n\
+        parsed a,c,__proto__\n\
         parsed corners1\n\
-        TypeError: JSON.parse as Shape: $: the key \"more\" is not one the type declares, and the program lists this object's keys\n\
-        TypeError: JSON.parse as ByWider: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
-        TypeError: JSON.parse as ByStore: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
-        TypeError: JSON.parse as ByExport: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
-        TypeError: JSON.parse as ByCast: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
+        parsed corners1\n\
+        parsed {\"w\":1,\"z\":2}\n\
+        parsed stored\n\
+        parsed 1\n\
+        parsed t,z\n\
         TypeError: JSON.parse as EnumSetting: $.level: expected 1 or 2, found a number\n\
         TypeError: JSON.parse as TupleSetting: $.pair: expected a tuple of length 2, found an array\n\
         TypeError: JSON.parse as TupleSetting: $.pair[1]: expected a string, found a boolean\n\
@@ -386,9 +386,9 @@ fn a_typed_json_parse_whose_keys_a_generic_lists_checks_every_type() {
     };
     assert_eq!(
         out,
-        "parsed corners\n\
-        TypeError: JSON.parse as Shape: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
-        TypeError: JSON.parse as Shape: $.corners[0]: the key \"x\" is out of the type's order, and the program lists this object's keys\n"
+        "parsed corners x,y\n\
+        parsed corners,z\n\
+        parsed corners y,x\n"
     );
 }
 

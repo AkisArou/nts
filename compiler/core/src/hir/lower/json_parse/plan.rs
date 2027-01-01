@@ -194,6 +194,7 @@ pub(super) struct Member {
     pub ty: HirType,
     pub slot: Slot,
     pub required: bool,
+    pub layout_requires_key: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -521,10 +522,8 @@ impl FuncBuilder<'_> {
             return Err(format!("an object whose member `{name}` has no field"));
         };
         let ty = layout.fields[field as usize].ty.clone();
-        // One the type requires and lets be `undefined` is not there when the
-        // text leaves it out, and only a listing of the keys tells.
-        let required =
-            !property.optional && (listed || !self.read_admits(property.ty, Absence::Undefined));
+        let required = !property.optional && !self.read_admits(property.ty, Absence::Undefined);
+        let layout_requires_key = listed && !property.optional && !required;
         let slot = self
             .read_plan(at, property.ty, &ty, plan)
             .map_err(|why| format!("{why}, in the member `{name}`"))?;
@@ -537,6 +536,7 @@ impl FuncBuilder<'_> {
             ty,
             slot,
             required,
+            layout_requires_key,
         })
     }
 

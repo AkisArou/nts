@@ -100,7 +100,9 @@ impl FuncBuilder<'_> {
             copies.dedup();
         }
         for literal in copies {
-            self.copy_of(id, literal, &layout_keys, (lister, optional), seen)?;
+            if self.json_spread_members(literal, layout).is_none() {
+                self.copy_of(id, literal, &layout_keys, (lister, optional), seen)?;
+            }
         }
         Ok(())
     }

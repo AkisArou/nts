@@ -141,8 +141,7 @@ impl FuncBuilder<'_> {
         let object = self.allocate(ty, origin);
         self.read_jump(done, vec![object]);
         self.switch_to(extended);
-        // The record is immutable. Its markers read the receiving object's
-        // slots, and its extra values are copied by reference as spread does.
+        let record = self.runtime_call("nts_map_copy", vec![record], record_type(), origin.clone());
         let object = self.object_with_json_record(owner, record, origin);
         self.read_jump(done, vec![object]);
         self.switch_to(done);
@@ -185,10 +184,15 @@ impl FuncBuilder<'_> {
             _ => None,
         };
         let Some(face) = face else { return Vec::new() };
-        if self.known_allocation(object).is_some() {
-            return Vec::new();
-        }
-        self.json_record_owners(face)
+        let allocation = self.known_allocation(object);
+        let owners = match allocation {
+            Some(made) if crate::hir::is_json_record(made) => {
+                vec![TypeId(made.0 - crate::hir::SYNTHETIC_TYPE_FLOOR)]
+            }
+            Some(_) => return Vec::new(),
+            None => self.json_record_owners(face),
+        };
+        owners
             .into_iter()
             .filter_map(|ty| self.layout_of(site, ty).ok().map(|layout| (ty, layout)))
             .collect()
@@ -212,6 +216,17 @@ impl FuncBuilder<'_> {
         ) -> Result<ValueId, Diagnostic>,
         fallback: impl FnOnce(&mut Self) -> Result<ValueId, Diagnostic>,
     ) -> Result<ValueId, Diagnostic> {
+        if let (Some(made), [(owner, base)]) = (self.known_allocation(object), cases.as_slice())
+            && made == json_record_type(*owner)
+        {
+            let extended = self.push(
+                OpKind::Convert(object),
+                HirType::Managed(ManagedType::Object(made)),
+                origin.clone(),
+            );
+            let record = self.json_record_load(extended, base, origin);
+            return read(self, record, object, *owner, base);
+        }
         if cases.is_empty() {
             return fallback(self);
         }
@@ -223,7 +238,7 @@ impl FuncBuilder<'_> {
         let done = self.new_block();
         let answer = self.push_block_param(done, ty.clone(), origin.clone());
         for (owner, base) in cases {
-            let (ty, field) = self.json_record_layout(owner, base.clone());
+            let (ty, _) = self.json_record_layout(owner, base.clone());
             let extended = self.push(
                 OpKind::InstanceOf {
                     value: erased,
@@ -241,14 +256,7 @@ impl FuncBuilder<'_> {
                 HirType::Managed(ManagedType::Object(ty)),
                 origin.clone(),
             );
-            let record = self.push(
-                OpKind::FieldGet {
-                    object: held,
-                    field,
-                },
-                record_type(),
-                origin.clone(),
-            );
+            let record = self.json_record_load(held, &base, origin);
             let concrete = self.push(
                 OpKind::Convert(held),
                 HirType::Managed(ManagedType::Object(owner)),
@@ -262,6 +270,122 @@ impl FuncBuilder<'_> {
         self.read_jump(done, vec![ordinary]);
         self.switch_to(done);
         Ok(answer)
+    }
+
+    fn json_record_load(&mut self, object: ValueId, base: &Layout, origin: &Origin) -> ValueId {
+        let field = u32::try_from(base.fields.len()).expect("field count");
+        self.push(
+            OpKind::FieldGet { object, field },
+            record_type(),
+            origin.clone(),
+        )
+    }
+
+    pub(in crate::hir::lower) fn new_json_record(&mut self, origin: &Origin) -> ValueId {
+        self.new_json_table(record_type(), origin)
+    }
+
+    pub(in crate::hir::lower) fn json_record_set(
+        &mut self,
+        record: ValueId,
+        key: ValueId,
+        value: ValueId,
+        origin: &Origin,
+    ) {
+        self.keyed_call(
+            "nts_map_set",
+            &record_type(),
+            vec![record, key, value],
+            HirType::Void,
+            origin.clone(),
+        );
+    }
+
+    pub(in crate::hir::lower) fn json_record_has(
+        &mut self,
+        record: ValueId,
+        key: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
+        self.keyed_call(
+            "nts_map_has",
+            &record_type(),
+            vec![record, key],
+            HirType::Bool,
+            origin.clone(),
+        )
+    }
+
+    pub(in crate::hir::lower) fn json_record_get(
+        &mut self,
+        record: ValueId,
+        key: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
+        self.keyed_call(
+            "nts_map_get",
+            &record_type(),
+            vec![record, key],
+            HirType::Erased,
+            origin.clone(),
+        )
+    }
+
+    /// Erase a declared property value using its declaration's meaning of a
+    /// null pointer. Tagged slots keep both absences in their payloads.
+    pub(in crate::hir::lower) fn erase_json_property(
+        &mut self,
+        (owner, key): (TypeId, &PropertyKey),
+        value: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
+        let absent = self
+            .declared_type_of(owner, key)
+            .map_or(Absent::Impossible, |ty| self.parts_of(ty).absent());
+        if self.values[value.0 as usize].ty == HirType::Erased {
+            value
+        } else {
+            self.erased(value, absent, origin)
+        }
+    }
+
+    pub(in crate::hir::lower) fn update_json_property(
+        &mut self,
+        site: NodeId,
+        object: ValueId,
+        name: &str,
+        delete: bool,
+        origin: &Origin,
+    ) {
+        let cases = self.json_record_cases(site, object, site);
+        if cases.is_empty() {
+            return;
+        }
+        self.over_json_records(
+            object,
+            cases,
+            &HirType::Bool,
+            origin,
+            |this, record, _, _, _| {
+                let key = this.push(OpKind::ConstString(name.into()), STRING, origin.clone());
+                let key = this.erased(key, Absent::Impossible, origin);
+                if delete {
+                    this.keyed_call(
+                        "nts_map_delete",
+                        &record_type(),
+                        vec![record, key],
+                        HirType::Bool,
+                        origin.clone(),
+                    );
+                } else {
+                    let marker = this.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
+                    this.json_record_set(record, key, marker, origin);
+                }
+                Ok(this.push(OpKind::ConstBool(true), HirType::Bool, origin.clone()))
+            },
+            |this| Ok(this.push(OpKind::ConstBool(true), HirType::Bool, origin.clone())),
+        )
+        .expect("recording a property write is infallible");
     }
 
     /// The record's own string keys in JavaScript enumeration order.
@@ -306,25 +430,12 @@ impl FuncBuilder<'_> {
                 field.ty.clone(),
                 origin.clone(),
             );
-            let absent = self
-                .declared_type_of(owner, &field.name)
-                .map_or(Absent::Impossible, |ty| self.parts_of(ty).absent());
-            let value = if field.ty == HirType::Erased {
-                value
-            } else {
-                self.erased(value, absent, origin)
-            };
+            let value = self.erase_json_property((owner, &field.name), value, origin);
             self.read_jump(done, vec![value]);
             self.switch_to(other);
         }
         let key = self.erased(key, Absent::Impossible, origin);
-        let value = self.keyed_call(
-            "nts_map_get",
-            &record_type(),
-            vec![record, key],
-            HirType::Erased,
-            origin.clone(),
-        );
+        let value = self.json_record_get(record, key, origin);
         self.read_jump(done, vec![value]);
         self.switch_to(done);
         answer

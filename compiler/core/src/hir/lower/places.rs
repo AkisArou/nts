@@ -291,6 +291,11 @@ impl FuncBuilder<'_> {
         // and no static answer can follow that.
         let absent = self.coerce_to_slot(id, &place, absent)?;
         self.field_delete(object, field, absent, &origin);
+        if let Some((_, name)) = self.property_at(object, field)
+            && let Some(name) = name.public_name()
+        {
+            self.update_json_property(id, object, name, true, &origin);
+        }
         Ok(self.push(OpKind::ConstBool(true), HirType::Bool, origin))
     }
 
@@ -1485,6 +1490,15 @@ impl FuncBuilder<'_> {
             }
             Place::Field { object, field } => {
                 self.field_set(object, field, value, &origin);
+                if let Some((ty, name)) = self.property_at(object, field)
+                    && (self.declares(ty, &name) == Declares::Optionally
+                        || self
+                            .declared_type_of(ty, &name)
+                            .is_some_and(|ty| self.parts_of(ty).undefined))
+                    && let Some(name) = name.public_name()
+                {
+                    self.update_json_property(id, object, name, false, &origin);
+                }
                 self.notify_property(id, (object, field), origin)?;
             }
             // `xs.length = n`. The variant follows the element, the same way

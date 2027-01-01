@@ -152,19 +152,20 @@ fn parsed_objects(snapshot: &SemanticSnapshot, probe: &FuncBuilder<'_>) -> Vec<T
     let mut copies = Vec::new();
     if !objects.is_empty() {
         for literal in super::super::copied_keys::copies(probe) {
-            let parts = probe.children(literal);
-            let [spread] = parts.as_slice() else { continue };
-            let spread = *spread;
-            if probe.kind_of(spread) != Some(syntax::SPREAD_ASSIGNMENT) {
-                continue;
-            }
-            let source = probe.children(spread).first().copied();
-            let from = source.and_then(|source| snapshot.node_types.get(&source).copied());
-            let Some(from) = from else { continue };
-            if let Some(HirType::Managed(ManagedType::Object(into))) =
+            let Some(HirType::Managed(ManagedType::Object(into))) =
                 probe.literal_context_type(literal)
-            {
-                copies.push((from, into));
+            else {
+                continue;
+            };
+            for spread in probe.children(literal) {
+                if probe.kind_of(spread) == Some(syntax::SPREAD_ASSIGNMENT)
+                    && let Some(from) = probe
+                        .children(spread)
+                        .first()
+                        .and_then(|source| snapshot.node_types.get(source))
+                {
+                    copies.push((*from, into));
+                }
             }
         }
         let mut changed = true;

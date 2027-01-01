@@ -105,3 +105,5 @@
 ../../tests/programs/an-extracted-string-method-reaches-its-handler/tsconfig.json
 ../../tests/programs/an-extracted-string-method-reaches-its-handler-control/tsconfig.json
 ../../tests/programs/a-missing-record-entry-passed-to-a-callback/tsconfig.json
+../../tests/programs/a-typed-json-object-keeps-its-text-keys/tsconfig.json
+../../tests/programs/a-typed-json-object-keeps-its-text-keys-control/tsconfig.json

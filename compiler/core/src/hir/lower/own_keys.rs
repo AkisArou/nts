@@ -103,6 +103,12 @@ impl FuncBuilder<'_> {
         object: ValueId,
         reads_values: bool,
     ) -> Option<OwnKeys> {
+        if self
+            .known_allocation(object)
+            .is_some_and(crate::hir::is_json_record)
+        {
+            return None;
+        }
         let own = self.own_keys(id, argument, object).ok()?;
         if self.known_allocation(object).is_none() && !self.json_record_owners(own.owner).is_empty()
         {
