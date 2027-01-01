@@ -27,7 +27,11 @@ fn callback_raises(owner: &str, target: &str) -> Option<bool> {
         ("nts_free_storage", "free")
         | ("nts_each_erased_slot", "each")
         | (
-            "nts_visit_managed" | "nts_promise_trace_fields" | "nts_reaction_trace_fields",
+            "nts_visit_managed"
+            | "nts_promise_trace_fields"
+            | "nts_reaction_trace_fields"
+            | "nts_all_trace_fields"
+            | "nts_all_reaction_trace_fields",
             "visit",
         )
         | ("nts_each_holder", "node" | "visit")
