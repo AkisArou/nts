@@ -94,6 +94,9 @@ pub(super) struct Hierarchy {
     /// literal's lowering. Inference needs the complete receiver set, including
     /// named owners whose structural table rows are not built yet.
     pub(super) literal_methods: std::sync::Arc<literal_methods::Supplies>,
+    /// The literals built at their own type, with it, though an interface is what
+    /// they are written for: see `member_layouts`.
+    pub(super) literals_apart: std::sync::Arc<rustc_hash::FxHashMap<super::NodeId, TypeId>>,
     /// Hidden fields holding the captures of table members supplied by literals.
     pub(super) literal_environments: super::literal_environments::Environments,
     /// A complete, shared contract for reads and writes through a field face.
@@ -342,6 +345,18 @@ impl Hierarchy {
     pub(super) fn is_field_face(&self, ty: TypeId) -> bool {
         self.faces.contains(&ty) || self.face_instances.contains_key(&ty)
     }
+    /// What a question asked while the hierarchy is still being collected may
+    /// know of it.
+    fn for_a_probe(&self) -> Self {
+        Self {
+            cast_faces: self.cast_faces.clone(),
+            accessor_symbols: std::sync::Arc::clone(&self.accessor_symbols),
+            declaration_symbols: self.declaration_symbols.clone(),
+            literals_apart: std::sync::Arc::clone(&self.literals_apart),
+            ..Self::default()
+        }
+    }
+
     /// The declaration an instantiated face's methods are declared on, and any
     /// other face itself.
     pub(super) fn declared_face(&self, ty: TypeId) -> TypeId {
@@ -1408,12 +1423,7 @@ pub(super) fn collect_hierarchy(
     }
 
     collect_interfaces(snapshot, &probe, &mut hierarchy, &instantiations);
-    let probe_hierarchy = Hierarchy {
-        cast_faces: hierarchy.cast_faces.clone(),
-        accessor_symbols: std::sync::Arc::clone(&hierarchy.accessor_symbols),
-        declaration_symbols: hierarchy.declaration_symbols.clone(),
-        ..Hierarchy::default()
-    };
+    let probe_hierarchy = hierarchy.for_a_probe();
     probe.hierarchy = &probe_hierarchy;
     (hierarchy.template_instances, hierarchy.parameter_sources) =
         template_instances(snapshot, &instantiations);
@@ -1422,6 +1432,8 @@ pub(super) fn collect_hierarchy(
     // must not also be numbered a slot. Before the slot loop for the same
     // reason.
     let environments = collect_stored_members(snapshot, &mut probe, closures, &mut hierarchy);
+    let probe_hierarchy = hierarchy.for_a_probe();
+    probe.hierarchy = &probe_hierarchy;
     std::sync::Arc::make_mut(&mut hierarchy.literal_methods)
         .collect_writes(&probe, &hierarchy.faces);
     infer_implements(snapshot, &probe, &mut hierarchy);

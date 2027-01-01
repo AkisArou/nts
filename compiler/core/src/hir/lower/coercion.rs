@@ -325,6 +325,19 @@ impl FuncBuilder<'_> {
         {
             return Ok(self.push(OpKind::GlobalGet(global), want.clone(), self.origin(id)));
         }
+        // An absence is no object to convert: `n ? undefined : { … }` writes it
+        // at the literal's own type, and the choice goes to an interface.
+        let absent = matches!(
+            self.values[value.0 as usize].kind,
+            OpKind::ConstNull | OpKind::ConstUndefined
+        );
+        if let (HirType::Managed(ManagedType::Object(_)), HirType::Managed(ManagedType::Object(_))) =
+            (&have, want)
+            && absent
+        {
+            let kind = self.values[value.0 as usize].kind.clone();
+            return Ok(self.push(kind, want.clone(), self.origin(id)));
+        }
         if let (
             HirType::Managed(ManagedType::Object(owner)),
             HirType::Managed(ManagedType::Object(face)),
@@ -1182,13 +1195,11 @@ impl FuncBuilder<'_> {
         // class of a program that keeps no object of it: the JVM then declines
         // the store as one into that class. So the questions are asked of a
         // copy, which a store between two object types alone pays for.
-        let asked = super::layout_collection::BuilderLayouts::Local(self.layouts.to_vec());
-        let kept = std::mem::replace(&mut self.layouts, asked);
-        let why = self
-            .not_a_prefix(source, *owner, *face)
-            .filter(|_| self.read_as_another_layout(source, *owner, *face));
-        self.layouts = kept;
-        let why = why?;
+        let why = self.asking_of_layouts(|asked| {
+            asked
+                .not_a_prefix(source, *owner, *face)
+                .filter(|_| asked.read_as_another_layout(source, *owner, *face))
+        })?;
         // A probe of what module evaluation cuts lowers past a layout refusal,
         // as the typed place's does.
         if self.probing_cut_writes() && !matches!(why, NotAPrefix::Unknown) {
@@ -1198,6 +1209,23 @@ impl FuncBuilder<'_> {
             &self.type_in_a_message(*owner),
             &self.type_in_a_message(*face),
         ))
+    }
+
+    /// `ask` with a copy of the layouts, so that one it makes is not kept.
+    fn asking_of_layouts<T>(&mut self, ask: impl FnOnce(&mut Self) -> T) -> T {
+        let copy = super::layout_collection::BuilderLayouts::Local(self.layouts.to_vec());
+        let kept = std::mem::replace(&mut self.layouts, copy);
+        let answer = ask(self);
+        self.layouts = kept;
+        answer
+    }
+
+    /// Whether every field `face` declares is read right off an object of type
+    /// `owner`: at the interface's own position, or by the owner's accessors.
+    pub(super) fn is_read_right_as(&mut self, id: NodeId, owner: TypeId, face: TypeId) -> bool {
+        owner == face
+            || self.hierarchy.access_families.carries(owner, face)
+            || self.asking_of_layouts(|asked| asked.laid_out_as_a_prefix(id, owner, face))
     }
 
     /// Whether some read of an entry kept at `face` takes a field of it by its
@@ -1348,6 +1376,69 @@ impl FuncBuilder<'_> {
         self.laid_out_as_a_prefix(id, *from, *to) && self.laid_out_as_a_prefix(id, *to, *from)
     }
 
+    /// Whether every object the literals of `owner` make has the method `key`,
+    /// in the type's table rather than in a field.
+    pub(super) fn literals_have_the_method(&self, owner: TypeId, key: &PropertyKey) -> bool {
+        use super::literal_methods::Holds;
+
+        !self.literal_member_is_storage(owner, key)
+            && self.hierarchy.literal_methods.holds(self, owner, key) == Holds::Always
+    }
+
+    /// Whether `{ key: undefined }` is all the type says of the member: there,
+    /// and nothing to call.
+    fn holds_only_undefined(&self, owner: TypeId, key: &PropertyKey) -> bool {
+        super::interfaces::property(self.snapshot, owner, key)
+            .and_then(|property| self.snapshot.types.get(property.ty.0 as usize))
+            .is_some_and(|record| matches!(record.kind, TypeKind::Undefined))
+    }
+
+    /// The types declaring the method `key` optionally whose literals write it.
+    ///
+    /// A literal built at `interface Shown { show?(): string }` is a `Shown`,
+    /// and `Shown` does not say whether an object has `show`. Its literals do.
+    fn literals_with_the_method(
+        &self,
+        id: NodeId,
+        object: NodeId,
+        key: &PropertyKey,
+    ) -> Result<Vec<TypeId>, Diagnostic> {
+        use super::literal_methods::Holds;
+
+        let faces = self
+            .snapshot
+            .node_types
+            .get(&object)
+            .map(|ty| self.classes_of(object, *ty))
+            .unwrap_or_default();
+        let mut found = Vec::new();
+        for owner in self.hierarchy.literal_methods.owners() {
+            if self.declares(owner, key) != Declares::Optionally {
+                continue;
+            }
+            match self.hierarchy.literal_methods.holds(self, owner, key) {
+                Holds::Always => found.push(owner),
+                Holds::Never => {}
+                Holds::Sometimes => {
+                    if faces
+                        .iter()
+                        .any(|face| self.hierarchy.descends_from(owner, *face))
+                    {
+                        return Err(self.unsupported(
+                            id,
+                            &format!(
+                                "asking an object for its optional method `{key}` where not every \
+                                 object literal of its type surely has it, and a class \
+                                 implements the type too"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// `v === undefined` where `v` is erased, as the tag test it is.
     ///
     /// A `number | undefined` is one erased value, and its absence is the
@@ -1413,7 +1504,9 @@ impl FuncBuilder<'_> {
         let mut declaring: Vec<TypeId> = (0..self.snapshot.types.len())
             .filter_map(|at| u32::try_from(at).ok().map(TypeId))
             .filter(|class| matches!(self.declares(*class, key), Declares::Always))
+            .filter(|class| !self.holds_only_undefined(*class, key))
             .collect();
+        declaring.extend(self.literals_with_the_method(id, object, key)?);
         declaring.sort_unstable_by_key(|ty| ty.0);
         declaring.dedup();
         if declaring.is_empty() {

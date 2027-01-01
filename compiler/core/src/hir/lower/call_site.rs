@@ -2,7 +2,9 @@
 
 use nts_semantic_schema::{SemanticSnapshot, SymbolId};
 
-use super::{FuncBuilder, HirType, ManagedType, MemberKey, NodeId, TypeId, probe_kind, syntax};
+use super::{
+    FuncBuilder, HirType, ManagedType, MemberKey, NodeId, PropertyKey, TypeId, probe_kind, syntax,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct CallSite {
@@ -142,7 +144,26 @@ impl CallSite {
         if !asserted {
             return None;
         }
-        let member = probe.member_reference(callee)?;
+        self.optional_member_method(probe, probe.member_reference(callee)?)
+    }
+
+    /// The optional interface method this call runs, however the program made
+    /// sure it is there: `o.m!()`, `o.m?.()`, or `o.m()` where `o.m` was tested.
+    pub(super) fn optional_interface_method(
+        self,
+        probe: &FuncBuilder,
+    ) -> Option<(TypeId, MemberKey)> {
+        if self.construct || self.template.is_some() {
+            return None;
+        }
+        self.optional_member_method(probe, self.member(probe)?)
+    }
+
+    fn optional_member_method(
+        self,
+        probe: &FuncBuilder,
+        member: MemberReference,
+    ) -> Option<(TypeId, MemberKey)> {
         if self.crosses_optional_chain_boundary(probe, member) {
             return None;
         }
@@ -155,24 +176,7 @@ impl CallSite {
         } else {
             source
         };
-        let HirType::Managed(ManagedType::Object(face)) = probe.represent(source)? else {
-            return None;
-        };
-        if !probe.hierarchy.faces.contains(&face) {
-            return None;
-        }
-        let key = probe.access_key(member.access, "")?;
-        let property = super::interfaces::property(probe.snapshot, face, &key)?;
-        if !property.optional
-            || property.kind != nts_semantic_schema::MemberKind::Method
-            || probe.projected_callable(face, &key).is_some()
-        {
-            return None;
-        }
-        let method = MemberKey::method(key);
-        probe.hierarchy.declaring(face, &method)?;
-        (!super::interfaces::optional_method_uses_storage(probe, face, &method))
-            .then_some((face, method))
+        optional_method_at(probe, source, probe.access_key(member.access, "")?)
     }
 
     pub(super) fn arguments(self, probe: &FuncBuilder) -> Vec<NodeId> {
@@ -229,6 +233,32 @@ impl CallSite {
         }
         operands.iter().position(|&node| node == operand)
     }
+}
+
+/// The optional interface method `key` of a value of type `source`, with the
+/// interface, where the interface's table holds it.
+pub(super) fn optional_method_at(
+    probe: &FuncBuilder,
+    source: TypeId,
+    key: PropertyKey,
+) -> Option<(TypeId, MemberKey)> {
+    let HirType::Managed(ManagedType::Object(face)) = probe.represent(source)? else {
+        return None;
+    };
+    if !probe.hierarchy.faces.contains(&face) {
+        return None;
+    }
+    let property = super::interfaces::property(probe.snapshot, face, &key)?;
+    if !property.optional
+        || property.kind != nts_semantic_schema::MemberKind::Method
+        || probe.projected_callable(face, &key).is_some()
+    {
+        return None;
+    }
+    let method = MemberKey::method(key);
+    probe.hierarchy.declaring(face, &method)?;
+    (!super::interfaces::optional_method_uses_storage(probe, face, &method))
+        .then_some((face, method))
 }
 
 /// Whether an invocation's child after the callee is a runtime argument:

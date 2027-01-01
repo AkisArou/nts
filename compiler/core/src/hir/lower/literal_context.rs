@@ -60,6 +60,53 @@ impl<'s> FuncBuilder<'s> {
         self.member_written(id, &target)
     }
 
+    /// What the literal `id` is wanted as, where only one type is: the type the
+    /// whole expression it is a part of goes to, past every choice, comma and
+    /// grouping that hands its value on.
+    ///
+    /// `n ? { show() {} } : new T()` returned as a `Shown` is a union of the
+    /// literal's own type and `T`, which says nothing about `Shown`. The slot
+    /// does, and it is read off the syntax: the collector of a literal's methods
+    /// asks before anything is lowered, and has to name the type the object is
+    /// then built as.
+    pub(super) fn contextual_destination(&self, id: NodeId) -> Option<HirType> {
+        let mut wanted = self.destinations(id, 0);
+        // An absence beside it is no other object to be.
+        wanted.retain(|ty| !self.holds_only_absences(*ty));
+        let [only] = wanted.as_slice() else {
+            return None;
+        };
+        // One extending a type nts has no layout for cannot be built.
+        self.represent(*only).filter(|ty| {
+            !matches!(ty, HirType::Managed(ManagedType::Object(object))
+                if self.representable_bases(id, *object).is_err())
+        })
+    }
+
+    /// Whether `id` is a value a conditional, a logical operator or a comma may
+    /// hand on.
+    pub(super) fn is_an_arm(&self, id: NodeId) -> bool {
+        let Some(parent) = self.operand_parent(id) else {
+            return false;
+        };
+        match self.kind_of(parent) {
+            Some(syntax::CONDITIONAL_EXPRESSION) => true,
+            Some(syntax::PARENTHESIZED_EXPRESSION | syntax::SATISFIES_EXPRESSION) => {
+                self.is_an_arm(parent)
+            }
+            Some(syntax::BINARY_EXPRESSION) => {
+                matches!(self.children(parent)[..], [_, operator, _]
+                if matches!(self.kind_of(operator), Some(
+                    syntax::BAR_BAR_TOKEN
+                        | syntax::AMPERSAND_AMPERSAND_TOKEN
+                        | syntax::QUESTION_QUESTION_TOKEN
+                        | syntax::COMMA_TOKEN
+                )))
+            }
+            _ => false,
+        }
+    }
+
     fn member_written(&self, id: NodeId, target: &[TypeId]) -> Option<TypeId> {
         let fits = self.members_written(id, target);
         let first = *fits.first()?;
@@ -87,7 +134,7 @@ impl<'s> FuncBuilder<'s> {
     /// `other`, as far as the two types' properties say: what the literal
     /// writes is where `other` looks for it, and what it does not write reads
     /// as absent.
-    fn reads_alike(&self, id: NodeId, member: TypeId, other: TypeId) -> bool {
+    pub(super) fn reads_alike(&self, id: NodeId, member: TypeId, other: TypeId) -> bool {
         let slots = |ty: TypeId| -> Vec<(&PropertyRecord, Option<HirType>)> {
             self.properties(ty)
                 .iter()
@@ -398,7 +445,7 @@ impl<'s> FuncBuilder<'s> {
             .collect()
     }
 
-    fn properties(&self, ty: TypeId) -> &[PropertyRecord] {
+    pub(super) fn properties(&self, ty: TypeId) -> &[PropertyRecord] {
         match self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind) {
             Some(TypeKind::Object { properties }) => properties,
             _ => &[],
@@ -649,7 +696,7 @@ impl<'s> FuncBuilder<'s> {
     }
 
     /// What `ty` holds at a string it does not name.
-    fn indexed(&self, ty: TypeId) -> Option<TypeId> {
+    pub(super) fn indexed(&self, ty: TypeId) -> Option<TypeId> {
         self.snapshot
             .index_signatures
             .get(&ty)?
@@ -809,6 +856,9 @@ impl<'s> FuncBuilder<'s> {
                 .result_written(self.enclosing_callable(parent)?)
                 .map(|ty| vec![ty]),
             syntax::ARROW_FUNCTION => self.result_written(parent).map(|ty| vec![ty]),
+            syntax::YIELD_EXPRESSION if self.yielded_value(parent) == Some(id) => self
+                .yield_written(self.enclosing_callable(parent)?)
+                .map(|ty| vec![ty]),
             syntax::BINARY_EXPRESSION => {
                 let parts = self.children(parent);
                 let [left, operator, right] = parts.as_slice() else {
@@ -845,7 +895,9 @@ impl<'s> FuncBuilder<'s> {
             syntax::CONDITIONAL_EXPRESSION if self.children(parent).first() != Some(&id) => {
                 onward()
             }
-            syntax::PARENTHESIZED_EXPRESSION | syntax::SATISFIES_EXPRESSION => onward(),
+            syntax::PARENTHESIZED_EXPRESSION
+            | syntax::SATISFIES_EXPRESSION
+            | syntax::NON_NULL_EXPRESSION => onward(),
             syntax::AS_EXPRESSION => typed(parent),
             syntax::PROPERTY_ASSIGNMENT => {
                 let literal = self.syntactic_parent(parent)?;
@@ -888,9 +940,28 @@ impl<'s> FuncBuilder<'s> {
         }
     }
 
+    /// The value `yield value` hands over. `yield*` hands over another
+    /// iterable's.
+    pub(super) fn yielded_value(&self, id: NodeId) -> Option<NodeId> {
+        match self.children(id).as_slice() {
+            [value] if self.kind_of(*value) != Some(syntax::ASTERISK_TOKEN) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// What the generator `callable` hands over: the first argument of the
+    /// `Generator`, `Iterable` or `Iterator` it is declared to return.
+    pub(super) fn yield_written(&self, callable: NodeId) -> Option<TypeId> {
+        self.snapshot
+            .type_arguments
+            .get(&self.declared_result_type(callable)?)?
+            .first()
+            .copied()
+    }
+
     /// What `callable` returns, or fulfils its promise with. A generator's
     /// `return` answers its iterator and is left alone.
-    fn result_written(&self, callable: NodeId) -> Option<TypeId> {
+    pub(super) fn result_written(&self, callable: NodeId) -> Option<TypeId> {
         let modifiers = self.node(callable).modifiers;
         if modifiers.contains(DeclarationModifiers::GENERATOR) {
             return None;

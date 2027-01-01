@@ -188,6 +188,27 @@ result where the interface says `number`), its row is an adapter. On native
 the tables keep only the columns some call reads (`hir::native_dispatch`), and
 descriptors with identical rows share one table.
 
+**An object literal behind an interface** is laid out as the interface it is
+written for: the type its whole expression goes to, past every conditional, `??`,
+`||`, `&&`, comma, assertion and grouping (`literal_context`). The collector of
+its methods and the allocation ask that one question, so a method is always
+declared for the type the object is built as.
+
+- One literal's method fills the interface's own row.
+- Where the interface's table cannot say what its literals have (two write the
+  method, one captures, one leaves an optional method out) and nothing but
+  literals arrives, the method is a field holding a closure.
+- Where a class arrives there too, or such a method reads `this`, each literal is
+  laid out at its own type with its own row, as a class is
+  (`hir::lower::member_layouts`).
+- So is one literal beside a class that keeps a field of the interface at another
+  place. The interface then has no object of its own, and nothing has to ask
+  which layout an access through it finds.
+
+`o.m?.()`, `o.m !== undefined` and `"m" in o` ask the object's class whether it
+has the method. A class that declares it has it, and so does an object whose
+literal writes it.
+
 **Fields through an interface:**
 
 - **Direct** where the object's class is known, or where every class that can

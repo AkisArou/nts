@@ -1603,7 +1603,7 @@ pub(super) fn raising_method(
             // **Unless that name is taken**, which only an *object literal* can do: two
             // literals built at one named type each declaring the member are two
             // implementations with one name, and the ordinary member is refused by name
-            // for exactly that (`blockers/two-literals-at-one-interface`). Pushing the
+            // for exactly that (`lower_literal_members_at`). Pushing the
             // copy anyway would make the program invalid HIR, which `emit-c` reports by
             // writing nothing and exiting 0 -- the worst of the failure modes. Nothing
             // is recorded here because the ordinary member's refusal already names the

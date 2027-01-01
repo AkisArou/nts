@@ -292,14 +292,13 @@ fn lower_literal_members_at(
             // because nothing was. A false sentence and a silently unbuilt
             // program.
             //
-            // Refused here by name instead. The refusal is honest about what it
-            // is: this needs *dispatch*, because two literals at one interface
-            // are two implementations of it, and the call site has only the
-            // interface. The anonymous case was solved on 2026-09-17 by giving
-            // each literal its own identity — `__object` is not a nominal name —
-            // and the named case is the same question with the answer already
-            // taken by the interface. `blockers/two-literals-at-one-interface`
-            // carries it.
+            // Refused here by name instead. Two literals at one interface are
+            // two implementations of it, and each is laid out at its own type
+            // with its own row where it can be (`member_layouts`,
+            // `tests/programs/two-literals-at-one-interface`). One that leaves
+            // out a field the interface has cannot: its own type keeps the
+            // others elsewhere
+            // (`tests/refusals/interface-literals-with-different-method-bodies`).
             Ok(func)
                 if lowered
                     .program

@@ -597,7 +597,9 @@ impl FuncBuilder<'_> {
                 .objc_optional_call(id, (object, member), &selector)
                 .map(Some);
         }
-        if !self.declares_an_optional_method(receiver_ty, &key) {
+        if !self.declares_an_optional_method(receiver_ty, &key)
+            || self.stores_its_methods(object, receiver_ty, &key)
+        {
             return Ok(None);
         }
         let Some((receiver, present)) = self.has_the_slot(id, object, &key)? else {

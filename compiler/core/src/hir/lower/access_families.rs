@@ -2433,11 +2433,21 @@ fn supply(
                     Some(syntax::PROPERTY_DECLARATION | syntax::PARAMETER)
                 )
             });
+            // `n ? new T() : { v: 7 }` has a type of its own, a copy of the
+            // literal's at which no literal is built. The literal it is copied
+            // from writes the field.
+            let written_by_a_literal = !sources.literals.contains_key(&owner)
+                && found.declaration.is_some_and(|at| {
+                    matches!(
+                        probe.kind_of(at),
+                        Some(syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
+                    )
+                });
             let all_ready = (!sources.literals.contains_key(&owner) || literal_ready)
                 && if class_field {
                     sources.ready.contains(found) || probe.promises_a_write(found)
                 } else {
-                    literal_ready
+                    literal_ready || written_by_a_literal
                 };
             if ty != HirType::Erased && !admits_undefined && !all_ready {
                 return Err("a narrow stored field without initialization before publication");

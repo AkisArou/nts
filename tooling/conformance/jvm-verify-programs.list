@@ -87,3 +87,16 @@
 ../../tests/programs/invalid-array-and-view-lengths/tsconfig.json
 ../../tests/programs/extracted-string-indexing/tsconfig.json
 ../../tests/programs/extracted-string-indexing-control/tsconfig.json
+../../tests/programs/a-literal-from-a-conditional-returned-as-an-interface/tsconfig.json
+../../tests/programs/an-optional-call-of-a-literals-method/tsconfig.json
+../../tests/programs/a-literal-chosen-behind-an-interface/tsconfig.json
+../../tests/programs/a-literal-chosen-behind-an-interface-control/tsconfig.json
+../../tests/programs/an-optional-method-a-literal-writes/tsconfig.json
+../../tests/programs/an-optional-method-a-literal-writes-control/tsconfig.json
+../../tests/programs/literals-and-a-class-behind-one-interface/tsconfig.json
+../../tests/programs/literals-and-a-class-behind-one-interface-control/tsconfig.json
+../../tests/programs/two-literals-at-one-interface/tsconfig.json
+../../tests/programs/a-capturing-literal-at-an-implemented-interface/tsconfig.json
+../../tests/programs/a-capturing-literal-at-a-shared-interface/tsconfig.json
+../../tests/programs/an-async-method-an-object-literal-writes/tsconfig.json
+../../tests/programs/an-async-method-an-object-literal-writes-control/tsconfig.json

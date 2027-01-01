@@ -384,22 +384,18 @@ fn asking_for_an_active_capture_plan_refuses_the_cycle() {
 
 #[test]
 fn a_shared_interface_stays_available_to_the_class_supplier() {
-    let lowered = lowered("refusals", "a-capturing-literal-at-a-shared-interface");
-    assert!(lowered.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "NTS1001"
-            && diagnostic
-                .message
-                .contains("`n`, a name from an enclosing scope")
-    }));
+    let lowered = lowered("programs", "a-capturing-literal-at-a-shared-interface");
     assert!(
-        lowered
-            .program
-            .funcs
-            .iter()
-            .any(|func| func.name == "throughPlain"),
-        "the class still supplies Reader: {:?}",
+        lowered.diagnostics.is_empty(),
+        "the literal has its own layout beside the class: {:?}",
         lowered.diagnostics
     );
+    for name in ["throughPlain", "throughLiteral"] {
+        assert!(
+            lowered.program.funcs.iter().any(|func| func.name == name),
+            "{name}"
+        );
+    }
 }
 
 #[test]

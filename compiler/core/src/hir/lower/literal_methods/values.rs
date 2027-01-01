@@ -112,7 +112,9 @@ fn legacy_faces(
         let expression = outer_expression(probe, access);
         let parent = walk::parent(probe.snapshot, expression);
         if parent.is_some_and(|parent| {
+            // Asking whether the method is there takes no closure out either.
             probe.kind_of(parent) == Some(syntax::TYPE_OF_EXPRESSION)
+                || compared_with_undefined(probe, parent)
                 || probe
                     .call_site(parent)
                     .is_some_and(|site| site.callee == expression)
@@ -129,6 +131,20 @@ fn legacy_faces(
         }
     }
     legacy
+}
+
+/// Whether `id` is `o.m === undefined` or its negation. Read off the syntax:
+/// this runs before the hierarchy knows which interfaces have a table.
+fn compared_with_undefined(probe: &FuncBuilder, id: NodeId) -> bool {
+    probe.kind_of(id) == Some(syntax::BINARY_EXPRESSION)
+        && matches!(probe.children(id)[..], [left, operator, right]
+            if matches!(probe.kind_of(operator), Some(
+                syntax::EQUALS_EQUALS_TOKEN
+                    | syntax::EQUALS_EQUALS_EQUALS_TOKEN
+                    | syntax::EXCLAMATION_EQUALS_TOKEN
+                    | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN
+            )) && (probe.presence_operand(left, right, true).is_some()
+                || probe.presence_operand(right, left, true).is_some()))
 }
 
 fn receiver_position(

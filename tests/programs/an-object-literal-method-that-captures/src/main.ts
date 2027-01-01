@@ -39,13 +39,13 @@
 //     `tests/programs/a-method-on-an-object-literal` is the control, and its
 //     function list is unchanged.
 //   * A method reading `this`. It binds its own, the way a `function` does,
-//     and a closure cannot be it. One such literal at a type settles the type
-//     on the table, and a capturing literal beside it keeps today's refusal.
-//     `blockers/two-literals-at-one-interface` is that shape.
+//     and a closure cannot be it. Several literals at such a type are each laid
+//     out at their own, as `tests/programs/two-literals-at-one-interface` is.
 //   * A type anything but a literal can be --- a class implementing it, an
 //     interface extending it or extended by it. A class instance read through
 //     a layout with a field where the class has a slot is a `FieldGet` at an
-//     index that means something else, so such a type keeps its refusal.
+//     index that means something else, so there too each literal has a layout
+//     of its own (`tests/programs/literals-and-a-class-behind-one-interface`).
 //
 // # An instantiation has no table, so its literals are stored
 //

@@ -1,8 +1,6 @@
-// expect: NTS1001 `n`, a name from an enclosing scope
-//
-// The literal is allocated at the same layout that views Plain. Its captures
-// need their own concrete supplier layout (#1266). The control throughPlain
-// still sees Plain's method through the unchanged interface.
+// A literal capturing a parameter, at an interface a class implements too. It has
+// a layout of its own, so `throughPlain` still reads `Plain`'s method through the
+// unchanged interface.
 interface Reader {
   read(): number;
 }

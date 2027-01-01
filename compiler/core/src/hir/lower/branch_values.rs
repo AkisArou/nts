@@ -799,7 +799,121 @@ impl FuncBuilder<'_> {
                 .type_of(id)
                 .ok_or_else(|| self.unrepresentable(id, "a conditional"))?,
         };
+        let ty = self.objects_where_they_go(id, ty);
         Ok(self.instead_of_an_unchosen_collection(id, ty))
+    }
+
+    /// The interface a choice between objects goes to, where it is what they
+    /// have in common: `n ? { show: () => "own" } : new T(n)` returned as a
+    /// `Shown`. Each arm becomes a `Shown` on its own. Held as an erased value
+    /// between, it could not become one again.
+    ///
+    /// A choice between literals has a type of its own, the literals', but each
+    /// is built at the interface it goes to, so the choice is one too. A choice
+    /// between objects of one class stays that class.
+    ///
+    /// Only where the interface reads each object right. One that keeps a field
+    /// elsewhere stays erased, which finds the field by the object.
+    fn objects_where_they_go(&mut self, id: NodeId, ty: HirType) -> HirType {
+        let chosen = match &ty {
+            HirType::Erased => None,
+            HirType::Managed(ManagedType::Object(object)) => Some(*object),
+            _ => return ty,
+        };
+        let Some(wanted) = self.contextual_destination(id) else {
+            return ty;
+        };
+        let HirType::Managed(ManagedType::Object(face)) = wanted else {
+            return ty;
+        };
+        if chosen == Some(face) || !self.hierarchy.is_field_face(face) {
+            return ty;
+        }
+        let parts = self
+            .snapshot
+            .node_types
+            .get(&id)
+            .map(|whole| self.parts_of(*whole));
+        if parts.is_none_or(|parts| parts.null && parts.undefined) {
+            return ty;
+        }
+        let mut arms = Vec::new();
+        self.values_chosen_between(id, &mut arms);
+        let is_a_literal =
+            |arm: &NodeId| self.kind_of(*arm) == Some(syntax::OBJECT_LITERAL_EXPRESSION);
+        if chosen.is_some() && !arms.iter().any(is_a_literal) {
+            return ty;
+        }
+        let mut objects = Vec::new();
+        for arm in arms {
+            if !self.objects_of_an_arm(arm, &mut objects) {
+                return ty;
+            }
+        }
+        let carried = !objects.is_empty()
+            && objects
+                .into_iter()
+                .all(|object| self.is_read_right_as(id, object, face));
+        if carried { wanted } else { ty }
+    }
+
+    /// The expressions one of which is the value of `id`, through every
+    /// operator that hands an operand on.
+    fn values_chosen_between(&self, id: NodeId, into: &mut Vec<NodeId>) {
+        if self.kind_of(id) == Some(syntax::CONDITIONAL_EXPRESSION)
+            && let Some([_, _, Some(yes), _, Some(no)]) = self.child_slots::<5>(id)
+        {
+            self.values_chosen_between(yes, into);
+            self.values_chosen_between(no, into);
+            return;
+        }
+        let parts = self.children(id);
+        match (self.kind_of(id), parts.as_slice()) {
+            (
+                Some(syntax::PARENTHESIZED_EXPRESSION | syntax::SATISFIES_EXPRESSION),
+                [inner, ..],
+            ) => self.values_chosen_between(*inner, into),
+            (Some(syntax::BINARY_EXPRESSION), [left, operator, right]) => {
+                match self.kind_of(*operator) {
+                    Some(syntax::COMMA_TOKEN) => {}
+                    Some(
+                        syntax::BAR_BAR_TOKEN
+                        | syntax::AMPERSAND_AMPERSAND_TOKEN
+                        | syntax::QUESTION_QUESTION_TOKEN,
+                    ) => self.values_chosen_between(*left, into),
+                    _ => return into.push(id),
+                }
+                self.values_chosen_between(*right, into);
+            }
+            _ => into.push(id),
+        }
+    }
+
+    /// Adds the types of the objects `arm` can be, and answers whether it can
+    /// be nothing else but absent.
+    fn objects_of_an_arm(&mut self, arm: NodeId, into: &mut Vec<TypeId>) -> bool {
+        if self.kind_of(arm) == Some(syntax::OBJECT_LITERAL_EXPRESSION)
+            && let Some(built) = self.literal_context_type(arm)
+        {
+            let HirType::Managed(ManagedType::Object(object)) = built else {
+                return false;
+            };
+            into.push(object);
+            return true;
+        }
+        if self.is_a_written_absence(arm) {
+            return true;
+        }
+        let Some(&ty) = self.snapshot.node_types.get(&arm) else {
+            return false;
+        };
+        self.parts_of(ty).present.iter().all(|part| {
+            let Some(HirType::Managed(ManagedType::Object(object))) = self.represent(*part) else {
+                return false;
+            };
+            into.push(object);
+            true
+        })
     }
 
     /// The collection `id` is, where its type is [`an_unchosen_collection`]

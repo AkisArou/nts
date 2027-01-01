@@ -254,6 +254,9 @@ impl<'p, 's> Graph<'p, 's> {
                     pending.extend(items.elements.iter().map(|item| (*element, *item)));
                 }
                 (TypeKind::Object { properties: one }, TypeKind::Object { properties: other }) => {
+                    if let Some(entry) = self.probe.indexed(target) {
+                        pending.extend(one.iter().map(|property| (property.ty, entry)));
+                    }
                     for wanted in other {
                         if let Some(found) = one.iter().find(|found| found.name == wanted.name) {
                             pending.push((found.ty, wanted.ty));
@@ -311,16 +314,7 @@ impl<'p, 's> Graph<'p, 's> {
         match probe.kind_of(at) {
             Some(
                 syntax::VARIABLE_DECLARATION | syntax::PROPERTY_DECLARATION | syntax::PARAMETER,
-            ) => {
-                let initializer = if probe.kind_of(at) == Some(syntax::PROPERTY_DECLARATION) {
-                    probe.child_slots::<5>(at).and_then(|slots| slots[4])
-                } else {
-                    probe.child_slots::<4>(at).and_then(|slots| slots[3])
-                };
-                if let Some(initializer) = initializer {
-                    self.transfer(self.expression(initializer, literals), self.declared(at));
-                }
-            }
+            ) => self.initialized(at, literals),
             Some(syntax::IDENTIFIER) => self.identifier(at),
             Some(syntax::BINARY_EXPRESSION) => self.assignment(at, literals),
             Some(syntax::CONDITIONAL_EXPRESSION) => {
@@ -334,14 +328,24 @@ impl<'p, 's> Graph<'p, 's> {
                 if let Some(value) = probe.children(at).first()
                     && let Some(callable) = probe.enclosing_callable(at)
                 {
-                    self.transfer(self.expression(*value, literals), self.result(callable));
+                    self.returned(*value, callable, literals);
+                }
+            }
+            Some(syntax::YIELD_EXPRESSION) => {
+                if let Some(callable) = probe.enclosing_callable(at)
+                    && let Some(value) = probe.yielded_value(at)
+                {
+                    self.transfer(
+                        self.expression(value, literals),
+                        probe.yield_written(callable),
+                    );
                 }
             }
             Some(syntax::ARROW_FUNCTION) => {
                 if let Some(body) = probe.children(at).last()
                     && probe.kind_of(*body) != Some(syntax::BLOCK)
                 {
-                    self.transfer(self.expression(*body, literals), self.result(at));
+                    self.returned(*body, at, literals);
                 }
             }
             _ if self.probe.invocation(at).is_some() => self.call(at, literals),
@@ -402,6 +406,29 @@ impl<'p, 's> Graph<'p, 's> {
             }
             _ => {}
         }
+    }
+
+    /// What a variable, a class field or a parameter starts as goes into it.
+    fn initialized(&mut self, at: NodeId, literals: &FxHashMap<NodeId, TypeId>) {
+        let probe = self.probe;
+        let initializer = match probe.kind_of(at) {
+            Some(syntax::PROPERTY_DECLARATION) => {
+                probe.child_slots::<5>(at).and_then(|slots| slots[4])
+            }
+            Some(syntax::PARAMETER) => probe.child_slots::<6>(at).and_then(|slots| slots[5]),
+            _ => probe.child_slots::<4>(at).and_then(|slots| slots[3]),
+        };
+        if let Some(initializer) = initializer {
+            self.transfer(self.expression(initializer, literals), self.declared(at));
+        }
+    }
+
+    /// What `callable` returns is its result, and what a promise it returns is
+    /// fulfilled with.
+    fn returned(&mut self, value: NodeId, callable: NodeId, literals: &FxHashMap<NodeId, TypeId>) {
+        let value = self.expression(value, literals);
+        self.transfer(value, self.result(callable));
+        self.transfer(value, self.probe.result_written(callable));
     }
 
     fn identifier(&mut self, at: NodeId) {

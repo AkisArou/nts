@@ -160,6 +160,9 @@ impl FuncBuilder<'_> {
                 HirType::Managed(ManagedType::Object(_) | ManagedType::Table(_, _))
             )
         };
+        if let Some(own) = self.hierarchy.literals_apart.get(&id) {
+            return self.represent(*own);
+        }
         // An object, or a table where the member is an index signature. Asked
         // first: an element's context otherwise reads the array literal's own
         // type, which is what the elements are rather than what they are for.
@@ -169,9 +172,43 @@ impl FuncBuilder<'_> {
                     .unwrap_or(HirType::Managed(ManagedType::Object(member)))
             })
             .or_else(|| self.contextual_tuple_element(id).filter(object_or_table))
+            // An arm of a choice is asked for by the choice, whose own type is
+            // only what its arms are: `n ? { x: 1 } : { x: 2 }` is an `{ x }`
+            // where a `P` with an optional `y` is wanted.
+            .or_else(|| {
+                self.is_an_arm(id)
+                    .then(|| self.contextual_destination(id))
+                    .flatten()
+                    .filter(object_or_table)
+            })
             .or_else(|| self.contextual_type(id, 0).filter(object_or_table))
-            .or_else(|| self.expecting.clone().filter(object_or_table))
+            .or_else(|| self.contextual_destination(id).filter(object_or_table))
+            .or_else(|| self.expected_record(id).filter(object_or_table))
             .or_else(|| self.type_of(id))
+    }
+
+    /// What the literal `id` is being lowered for, where only lowering knows it.
+    ///
+    /// Not where the literal writes one of that type's methods: the method was
+    /// lowered under the type the collector found, before this was known, and an
+    /// object of another type would have no such method.
+    fn expected_record(&self, id: NodeId) -> Option<HirType> {
+        let expected = self.expecting.clone()?;
+        if let HirType::Managed(ManagedType::Object(ty)) = expected
+            && let Some(TypeKind::Object { properties }) =
+                self.snapshot.types.get(ty.0 as usize).map(|it| &it.kind)
+            && self.children(id).into_iter().any(|member| {
+                self.member_key(member).is_some_and(|key| {
+                    properties.iter().any(|property| {
+                        property.name == key
+                            && property.kind == nts_semantic_schema::MemberKind::Method
+                    })
+                })
+            })
+        {
+            return None;
+        }
+        Some(expected)
     }
 
     /// A literal a native call marked as never built (`mark_literals`):
@@ -199,10 +236,7 @@ impl FuncBuilder<'_> {
             self.evaluate_property_name(name, &key)?;
             return Ok(Some(key));
         }
-        Ok(self
-            .children(member)
-            .first()
-            .and_then(|&name| self.property_key(name)))
+        Ok(self.member_key(member))
     }
 
     /// An unused literal evaluates its keys and initializers in source order.

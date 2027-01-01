@@ -701,16 +701,19 @@ impl FuncBuilder<'_> {
         let candidates: Vec<TypeId> = (0..self.snapshot.types.len())
             .filter_map(|at| u32::try_from(at).ok().map(TypeId))
             .collect();
+        let asked = if brand {
+            PropertyKey::Private(key.to_owned())
+        } else {
+            PropertyKey::Name(key.to_owned())
+        };
         for class in candidates {
-            match self.declares(
-                class,
-                &if brand {
-                    PropertyKey::Private(key.to_owned())
-                } else {
-                    PropertyKey::Name(key.to_owned())
-                },
-            ) {
+            match self.declares(class, &asked) {
                 Declares::Always => declaring.push(class),
+                // A method its literals write is in the type's table, which has
+                // no presence bit to ask.
+                Declares::Optionally if self.literals_have_the_method(class, &asked) => {
+                    declaring.push(class);
+                }
                 // An optional property is refused for a *union* arm and is
                 // refused here for the same reason: the slot exists whether or
                 // not it was written, and `{}` and `{ k: undefined }` disagree.
@@ -1755,7 +1758,7 @@ impl FuncBuilder<'_> {
     }
 
     /// The text of a string literal used as a key, where it is one.
-    fn literal_key(&self, node: NodeId) -> Option<String> {
+    pub(super) fn literal_key(&self, node: NodeId) -> Option<String> {
         match &self
             .snapshot
             .types

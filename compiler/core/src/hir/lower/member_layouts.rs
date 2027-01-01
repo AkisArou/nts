@@ -49,6 +49,9 @@ pub(super) fn literal_member_is_storage(
 ///   * a second literal of the type supplying it at all. Two literals at one
 ///     interface are two implementations, and the table has room for one ---
 ///     `lower_object_literal_members` refused the second by name;
+///   * a method that another literal of the type leaves out: `{ show() {…} }`
+///     and `{}` at one interface. A table says the same of both objects, and a
+///     field holds the method in one and `undefined` in the other;
 ///   * any method at all, where the type is an *instantiation* of a generic
 ///     interface. An instantiation has no table -- the hierarchy registers the
 ///     declaration's id -- and a slot needs neither a table nor a name.
@@ -69,79 +72,49 @@ pub(super) fn collect_stored_members(
     closures: &[ClosureInfo],
     hierarchy: &mut Hierarchy,
 ) -> Vec<(TypeId, NodeId, PropertyKey)> {
-    let mut supplied: rustc_hash::FxHashMap<(TypeId, PropertyKey), Supply> =
-        rustc_hash::FxHashMap::default();
     let collected: rustc_hash::FxHashMap<NodeId, &ClosureInfo> = closures
         .iter()
         .filter(|closure| closure.source.has_authored_captures())
         .map(|closure| (closure.node, closure))
         .collect();
-    let mut environments = Vec::new();
+    let mut literals: Vec<(NodeId, TypeId)> = Vec::new();
     for (index, node) in snapshot.nodes.iter().enumerate() {
         if node.kind != NodeKind::Syntax(syntax::OBJECT_LITERAL_EXPRESSION) {
             continue;
         }
         let literal = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
-        let Some(ty) = probe.literal_member_owner(literal) else {
-            continue;
-        };
-        let stands_alone = hierarchy.stands_alone(ty);
-        std::sync::Arc::make_mut(&mut hierarchy.literal_methods).register(
-            ty,
-            literal,
-            stands_alone,
-        );
-        // An instantiation of a generic interface has no dispatch table: the
-        // hierarchy registers the declaration's type id and a `Box<number>`
-        // is another, so a literal's method there was `a method with no
-        // declaration in the hierarchy` whether or not it captured. A slot
-        // needs no table and no per-instantiation function name, so every
-        // literal method at an instantiation is stored -- which is what
-        // makes `Box<number>` and `Box<string>` two layouts rather than one
-        // name.
-        let instantiated = is_an_instantiation(snapshot, probe, ty);
-        for member in probe.children(literal) {
-            if collected
-                .get(&member)
-                .is_some_and(|closure| closure.refusal.is_none() && !closure.captures.is_empty())
-                && let Some(key) = super::member_dispatch_key(probe, member)
-            {
-                environments.push((ty, member, key.key));
-            }
-            let (with_environment, binds_this) = match probe.kind_of(member) {
-                Some(syntax::METHOD_DECLARATION) => match collected.get(&member) {
-                    Some(closure) if closure.source == ClosureSource::Authored => {
-                        (instantiated || !closure.captures.is_empty(), false)
-                    }
-                    // Not collected: it reads `this`, or is a generator.
-                    _ => (false, true),
-                },
-                Some(syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => {
-                    (true, false)
-                }
-                _ => continue,
-            };
-            let Some(name) = probe
-                .name_node(member)
-                .and_then(|node| probe.property_key(node))
-            else {
-                continue;
-            };
-            if !declares_a_method_alone(snapshot, probe, ty, &name) {
-                continue;
-            }
-            let supply = supplied.entry((ty, name)).or_default();
-            supply.literals += 1;
-            supply.with_environment |= with_environment;
-            supply.binds_this |= binds_this;
+        if let Some(ty) = probe.literal_member_owner(literal) {
+            literals.push((literal, ty));
         }
     }
+    let mut supplies = Supplies::of(snapshot, probe, &collected, &literals);
+    let apart = supplies.literals_apart(probe, hierarchy, &literals);
+    if !apart.is_empty() {
+        for (literal, ty) in &mut literals {
+            if let Some(own) = apart.get(literal) {
+                *ty = *own;
+            }
+        }
+        hierarchy.literals_apart = std::sync::Arc::new(apart);
+        supplies = Supplies::of(snapshot, probe, &collected, &literals);
+    }
+    for (literal, ty) in &literals {
+        let stands_alone = hierarchy.stands_alone(*ty);
+        std::sync::Arc::make_mut(&mut hierarchy.literal_methods).register(
+            *ty,
+            *literal,
+            stands_alone,
+        );
+    }
+    let Supplies {
+        members,
+        plain,
+        environments,
+    } = supplies;
     // A literal reading `this` keeps the member on the table for the type.
-    let mut forced: Vec<(TypeId, PropertyKey)> = supplied
+    let mut forced: Vec<(TypeId, PropertyKey)> = members
         .into_iter()
-        .filter(|(_, supply)| {
-            (supply.with_environment || supply.literals > 1) && !supply.binds_this
-        })
+        .filter(|((ty, _), supply)| supply.needs_a_field(plain[ty]) && !supply.binds_this)
         .map(|(key, _)| key)
         .collect();
     // Sorted so the field order a layout gets does not depend on hash order.
@@ -175,6 +148,184 @@ pub(super) fn collect_stored_members(
         }
     }
     environments
+}
+
+/// What the literals of a program supply, by the type each is built at.
+struct Supplies {
+    members: rustc_hash::FxHashMap<(TypeId, PropertyKey), Supply>,
+    /// How many literals of each type copy no other object, whose members would
+    /// be theirs too.
+    plain: rustc_hash::FxHashMap<TypeId, usize>,
+    /// The table members that capture.
+    environments: Vec<(TypeId, NodeId, PropertyKey)>,
+}
+
+impl Supply {
+    /// Whether a table cannot say what the objects of the type have: a method
+    /// with an environment, two methods, or a method one of them lacks.
+    const fn needs_a_field(&self, plain: usize) -> bool {
+        self.with_environment || self.literals > 1 || plain > self.literals
+    }
+}
+
+impl Supplies {
+    fn of(
+        snapshot: &LoweringSnapshot<'_>,
+        probe: &FuncBuilder,
+        collected: &rustc_hash::FxHashMap<NodeId, &ClosureInfo>,
+        literals: &[(NodeId, TypeId)],
+    ) -> Self {
+        let mut found = Self {
+            members: rustc_hash::FxHashMap::default(),
+            plain: rustc_hash::FxHashMap::default(),
+            environments: Vec::new(),
+        };
+        for &(literal, ty) in literals {
+            let members = probe.children(literal);
+            let plain = !members
+                .iter()
+                .any(|member| probe.kind_of(*member) == Some(syntax::SPREAD_ASSIGNMENT));
+            *found.plain.entry(ty).or_default() += usize::from(plain);
+            // An instantiation of a generic interface has no dispatch table: the
+            // hierarchy registers the declaration's type id and a `Box<number>`
+            // is another, so a literal's method there was `a method with no
+            // declaration in the hierarchy` whether or not it captured. A slot
+            // needs no table and no per-instantiation function name, so every
+            // literal method at an instantiation is stored -- which is what
+            // makes `Box<number>` and `Box<string>` two layouts rather than one
+            // name.
+            let instantiated = is_an_instantiation(snapshot, probe, ty);
+            for member in members {
+                if collected.get(&member).is_some_and(|closure| {
+                    closure.refusal.is_none() && !closure.captures.is_empty()
+                }) && let Some(key) = super::member_dispatch_key(probe, member)
+                {
+                    found.environments.push((ty, member, key.key));
+                }
+                let (with_environment, binds_this) = match probe.kind_of(member) {
+                    Some(syntax::METHOD_DECLARATION) => match collected.get(&member) {
+                        Some(closure) if closure.source == ClosureSource::Authored => {
+                            (instantiated || !closure.captures.is_empty(), false)
+                        }
+                        // Not collected: it reads `this`, or is a generator.
+                        _ => (false, true),
+                    },
+                    Some(syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => {
+                        (true, false)
+                    }
+                    _ => continue,
+                };
+                let Some(name) = probe
+                    .name_node(member)
+                    .and_then(|node| probe.property_key(node))
+                else {
+                    continue;
+                };
+                if !declares_a_method_alone(snapshot, probe, ty, &name) {
+                    continue;
+                }
+                let supply = found.members.entry((ty, name)).or_default();
+                supply.literals += 1;
+                supply.with_environment |= with_environment;
+                supply.binds_this |= binds_this;
+            }
+        }
+        found
+    }
+
+    /// The literals built at their own type instead of the interface they are
+    /// written for, with that type.
+    ///
+    /// One layout serves every object of an interface, so its literals share a
+    /// table, or a field each fills with a closure. Neither works where the
+    /// interface has another object behind it that the field would be missing
+    /// from -- a class, `[{ show() {…} }, { show() {…} }, new T()]` -- or where a
+    /// closure cannot be the method, because it reads `this`. There each
+    /// literal is what a class would be: a type of its own, whose table row
+    /// holds its method, with a call through the interface choosing by the
+    /// object it finds.
+    ///
+    /// So is one literal beside a class that keeps the interface's field at
+    /// another place, `{ v: 7, show() {…} }` beside `class T { t; v; show() }`:
+    /// a type that is only ever an interface is read through its holders, and
+    /// one that is also an object reads its own field where `T` has another,
+    /// so C tests each access and the JVM, where it is a class `T` does not
+    /// extend, has no spelling for it.
+    ///
+    /// Only where an object laid out as the literal's own type is read right as
+    /// the interface: a literal leaving out an optional field is not, and `{}`
+    /// has no type of its own to be laid out as. It stays at the interface,
+    /// whose table then has no row for what `{}` lacks.
+    fn literals_apart(
+        &self,
+        probe: &FuncBuilder,
+        hierarchy: &Hierarchy,
+        literals: &[(NodeId, TypeId)],
+    ) -> rustc_hash::FxHashMap<NodeId, TypeId> {
+        let reach = super::stopped_rows::Reach::default();
+        let own = |literal: NodeId| probe.snapshot.node_types.get(&literal).copied();
+        // An object literal's own type declares its methods as a class does.
+        let is_a_class = |ty: TypeId| {
+            let symbol = probe.snapshot.types.get(ty.0 as usize)?.symbol?;
+            let symbol = probe.snapshot.symbols.get(symbol.0 as usize)?;
+            symbol
+                .declarations
+                .iter()
+                .any(|at| probe.kind_of(*at).is_some_and(super::declares_a_class))
+                .then_some(())
+        };
+        // A literal kept in a variable first is built at its own type too.
+        let built: rustc_hash::FxHashSet<TypeId> = literals.iter().map(|(_, ty)| *ty).collect();
+        let mut decided = rustc_hash::FxHashMap::default();
+        for ((ty, name), supply) in &self.members {
+            if !hierarchy.faces.contains(ty)
+                || hierarchy.cast_faces.contains(ty)
+                || decided.get(ty) == Some(&true)
+            {
+                continue;
+            }
+            let member = MemberKey::method(name.clone());
+            let needs_a_field = supply.needs_a_field(self.plain[ty]);
+            let another = || {
+                hierarchy.declares.iter().any(|(class, members)| {
+                    !hierarchy.faces.contains(class)
+                        && (is_a_class(*class).is_some() || built.contains(class))
+                        && members.contains(&member)
+                        && (needs_a_field || keeps_a_field_elsewhere(probe, *class, *ty))
+                        && reach.arrives(probe, hierarchy, *class, *ty)
+                })
+            };
+            let shared =
+                needs_a_field && (supply.binds_this || !hierarchy.stands_alone(*ty)) || another();
+            decided.insert(*ty, shared);
+        }
+        literals
+            .iter()
+            .filter(|(_, ty)| decided.get(ty) == Some(&true))
+            .filter_map(|&(literal, ty)| {
+                let own = own(literal)?;
+                let object = matches!(
+                    probe.represent(own),
+                    Some(HirType::Managed(ManagedType::Object(_)))
+                );
+                (own != ty && object && probe.reads_alike(literal, own, ty))
+                    .then_some((literal, own))
+            })
+            .collect()
+    }
+}
+
+/// Whether `class` holds a field of `face` at another place than `face` does.
+fn keeps_a_field_elsewhere(probe: &FuncBuilder, class: TypeId, face: TypeId) -> bool {
+    let fields = |ty: TypeId| {
+        probe
+            .properties(ty)
+            .iter()
+            .filter(|property| property.kind.is_stored())
+            .map(|property| &property.name)
+    };
+    let mut held = fields(class);
+    fields(face).any(|name| held.next() != Some(name))
 }
 
 /// Whether `ty` declares `member` as a method of its own: a signature written

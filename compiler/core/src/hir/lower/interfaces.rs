@@ -1075,8 +1075,19 @@ fn infer_face(
         let Some(has) = object_properties(probe.snapshot, *class) else {
             continue;
         };
-        let found =
-            |member: &PropertyRecord| has.iter().find(|candidate| candidate.name == member.name);
+        // An optional method no literal at this owner writes is one the object
+        // lacks, though the interface it is built at declares it.
+        let found = |member: &PropertyRecord| {
+            has.iter()
+                .find(|candidate| candidate.name == member.name)
+                .filter(|_| {
+                    !(literal
+                        && member.optional
+                        && hierarchy
+                            .literal_methods
+                            .leaves_out(probe, *class, &member.name))
+                })
+        };
         // **Only a class with every member the interface requires counts**:
         // anything else never reaches a slot of it without a lie the
         // checker was told. By name, which is wider than what TypeScript
@@ -1182,6 +1193,9 @@ fn fit_of(
     }
 }
 
+/// The optional methods some code calls through an interface, or asks for:
+/// `o.m !== undefined`, `"m" in o`. Each such call is made only where the method
+/// is there, so a class without it can stand behind the interface.
 fn checked_optional_methods(
     snapshot: &super::LoweringSnapshot<'_>,
     hierarchy: &Hierarchy,
@@ -1198,13 +1212,46 @@ fn checked_optional_methods(
         }
         if let Some((face, key)) = probe
             .call_site(call)
-            .and_then(|site| site.checked_optional_method(&probe))
+            .and_then(|site| site.optional_interface_method(&probe))
         {
             let root = hierarchy.root_declaring(face, &key).unwrap_or(face);
             checked.entry(root).or_default().insert(key);
         }
     }
+    for index in 0..snapshot.nodes.len() {
+        let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
+        if let Some((face, key)) = asked_optional_method(&probe, id) {
+            let root = hierarchy.root_declaring(face, &key).unwrap_or(face);
+            checked.entry(root).or_default().insert(key);
+        }
+    }
     checked
+}
+
+/// The optional interface method the comparison `id` asks an object for.
+fn asked_optional_method(probe: &FuncBuilder<'_>, id: NodeId) -> Option<(TypeId, MemberKey)> {
+    if probe.kind_of(id) != Some(syntax::BINARY_EXPRESSION) {
+        return None;
+    }
+    let parts = probe.children(id);
+    let [left, operator, right] = parts.as_slice() else {
+        return None;
+    };
+    let (object, key) = match probe.kind_of(*operator)? {
+        syntax::IN_KEYWORD => (*right, super::PropertyKey::Name(probe.literal_key(*left)?)),
+        syntax::EQUALS_EQUALS_TOKEN
+        | syntax::EQUALS_EQUALS_EQUALS_TOKEN
+        | syntax::EXCLAMATION_EQUALS_TOKEN
+        | syntax::EXCLAMATION_EQUALS_EQUALS_TOKEN => {
+            let (access, _) = probe
+                .presence_operand(*left, *right, true)
+                .or_else(|| probe.presence_operand(*right, *left, true))?;
+            probe.member_access_key(access)?
+        }
+        _ => return None,
+    };
+    let source = *probe.snapshot.node_types.get(&object)?;
+    super::call_site::optional_method_at(probe, source, key)
 }
 
 /// A checked call can observe a missing slot. Adding an implementation edge
@@ -1704,19 +1751,32 @@ pub(super) fn raising_members_filling(
     key: &MemberKey,
 ) -> Vec<NodeId> {
     let mut members = members_filling(snapshot, probe, hierarchy, root, key);
-    // A literal allocated at the face itself fills the same dispatch family
-    // as its class suppliers. The face's signature is not that body.
-    if hierarchy.faces.contains(&root)
-        && matches!(
-            literal_methods::table_supply(probe, root, root, key),
-            Some(TableSupply::DirectLiteral)
-        )
-    {
-        members.extend(
-            hierarchy
-                .literal_methods
-                .method_declarations(probe, root, key),
-        );
+    // A literal fills the same dispatch family as its class suppliers, whether
+    // it is allocated at the face, whose signature is not that body, or at its
+    // own type.
+    if hierarchy.faces.contains(&root) {
+        let suppliers = hierarchy
+            .member_fillers
+            .get()
+            .and_then(|fillers| fillers.suppliers.get(&root));
+        for owner in suppliers
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|owner| *owner != root)
+            .chain(std::iter::once(root))
+        {
+            if matches!(
+                literal_methods::table_supply(probe, owner, root, key),
+                Some(TableSupply::DirectLiteral)
+            ) {
+                members.extend(
+                    hierarchy
+                        .literal_methods
+                        .method_declarations(probe, owner, key),
+                );
+            }
+        }
     }
     members
 }
@@ -1811,6 +1871,7 @@ pub(super) fn declare_interface_methods(
     builder.layouts = BuilderLayouts::Collected(std::mem::take(layout_collector));
     let mut declare: Vec<Func> = Vec::new();
     let mut packed_calls = std::collections::BTreeMap::new();
+    let mut borrowed = std::collections::BTreeMap::new();
     let mut slots: Vec<_> = hierarchy.slots.iter().collect();
     slots.sort_unstable_by_key(|(_, slot)| **slot);
     for ((root, member, raising), slot) in slots {
@@ -1884,9 +1945,19 @@ pub(super) fn declare_interface_methods(
                 );
             }
         }
+        if !hierarchy.faces.contains(root) {
+            borrowed.insert(declared.clone(), shell.params.clone());
+        }
         declare.push(shell);
     }
+    borrowed.extend(stopped_rows::declare_called(
+        program,
+        hierarchy,
+        &bodies,
+        &mut declare,
+    ));
     refuse_packed_calls(program, &packed_calls);
+    stopped_rows::fit_calls(program, &borrowed);
     // Sorted, so one compiler on one input emits them in one order.
     declare.sort_by(|a, b| a.name.cmp(&b.name));
     program.funcs.extend(declare);

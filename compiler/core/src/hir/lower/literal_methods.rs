@@ -13,6 +13,14 @@ mod adapters;
 mod values;
 pub(super) use adapters::declare;
 
+/// What the literals built at one type say of a method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Holds {
+    Always,
+    Never,
+    Sometimes,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Supplies {
     owners: FxHashMap<TypeId, Vec<NodeId>>,
@@ -68,6 +76,53 @@ impl Supplies {
                         .is_some_and(|name| !name.is_name(key) && !name.is_name("__proto__"))
             })
         })
+    }
+
+    /// Whether the objects built at `owner` have the method `key`, as its
+    /// literals write it. One layout serves them all, so an answer that differs
+    /// between two literals is no answer about an object.
+    pub(super) fn holds(
+        &self,
+        probe: &FuncBuilder,
+        owner: TypeId,
+        key: &super::PropertyKey,
+    ) -> Holds {
+        let mut held = [false; 2];
+        for literal in self.owners.get(&owner).into_iter().flatten() {
+            let members = probe.children(*literal);
+            if members
+                .iter()
+                .any(|member| probe.member_key(*member).as_ref() == Some(key))
+            {
+                held[1] = true;
+            } else if members
+                .iter()
+                .any(|member| probe.kind_of(*member) == Some(syntax::SPREAD_ASSIGNMENT))
+            {
+                // What is copied can have it.
+                return Holds::Sometimes;
+            } else {
+                held[0] = true;
+            }
+        }
+        match held {
+            [_, false] => Holds::Never,
+            [false, true] => Holds::Always,
+            [true, true] => Holds::Sometimes,
+        }
+    }
+
+    /// Whether no literal at `owner` writes `key` and nothing assigns it later.
+    pub(super) fn leaves_out(
+        &self,
+        probe: &FuncBuilder,
+        owner: TypeId,
+        key: &super::PropertyKey,
+    ) -> bool {
+        self.holds(probe, owner, key) == Holds::Never
+            && [Some(key.clone()), None]
+                .into_iter()
+                .all(|written| !self.writes.contains_key(&(owner, written)))
     }
 
     /// The authored bodies reached by a method call on this literal owner.
@@ -567,7 +622,19 @@ pub(super) fn table_supply<'a>(
     {
         return Some(TableSupply::UnfilledClassField);
     }
-    let owner = hierarchy.declaring(owner, member)?;
+    let above = hierarchy.declaring(owner, member)?;
+    // An object built at one interface and passed as another lacks an optional
+    // method its literal leaves out. The other's signature is no body for it.
+    if above != owner
+        && hierarchy.faces.contains(&above)
+        && hierarchy.literal_methods.contains(owner)
+        && hierarchy
+            .literal_methods
+            .leaves_out(probe, owner, &member.key)
+    {
+        return None;
+    }
+    let owner = above;
     let name = hierarchy.name.get(&owner)?;
     Some(TableSupply::Declared { owner, name })
 }

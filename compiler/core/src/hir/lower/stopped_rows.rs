@@ -26,8 +26,9 @@ use nts_semantic_schema::PropertyRecord;
 
 use super::access_family_flow::Bound;
 use super::{
-    FuncBuilder, Hierarchy, MemberKey, NodeId, Program, RAISING_SUFFIX, TypeId, TypeKind,
-    declares_a_class, elision_patterns, parameters_of, syntax,
+    Callee, Func, FuncBuilder, Hierarchy, HirType, ManagedType, MemberKey, NodeId, OpKind, Param,
+    Program, RAISING_SUFFIX, TypeId, TypeKind, declares_a_class, elision_patterns, parameters_of,
+    syntax,
 };
 
 /// How a class's method answers a slot.
@@ -106,6 +107,130 @@ fn entry_name(
         member.emitted_name(),
         hierarchy.name.get(&root)?
     ))
+}
+
+/// Declare each refused method a call names, from the first body in its slot
+/// (`bodies`), and answer the parameters each took from there.
+///
+/// `declare_interface_methods` declares a slot's first method. One that
+/// overrides it, was refused, and is overridden again has a table to be called
+/// through and no function to say what the call passes.
+pub(super) fn declare_called(
+    program: &Program,
+    hierarchy: &Hierarchy,
+    bodies: &rustc_hash::FxHashMap<u32, usize>,
+    declare: &mut Vec<Func>,
+) -> BTreeMap<String, Vec<Param>> {
+    let mut borrowed = BTreeMap::new();
+    for (slot, declared, owner) in undeclared(program, hierarchy, declare) {
+        if let Some(at) = bodies.get(&slot) {
+            let shell = super::interfaces::declaration_shell(
+                &program.funcs[*at],
+                &declared,
+                HirType::Managed(ManagedType::Object(owner)),
+            );
+            borrowed.insert(declared, shell.params.clone());
+            declare.push(shell);
+        }
+    }
+    borrowed
+}
+
+/// The refused overrides a call names as its method, with their slot and class.
+fn undeclared(
+    program: &Program,
+    hierarchy: &Hierarchy,
+    declared: &[Func],
+) -> Vec<(u32, String, TypeId)> {
+    let refused: BTreeSet<&str> = program
+        .uncompiled
+        .iter()
+        .filter(|entry| entry.kind == crate::hir::UncompiledKind::RefusedBody)
+        .map(|entry| entry.name.as_str())
+        .collect();
+    if refused.is_empty() {
+        return Vec::new();
+    }
+    let mut called = BTreeMap::new();
+    for value in program.funcs.iter().flat_map(|func| &func.values) {
+        if let OpKind::Call {
+            callee: Callee::Virtual { declared, slot, .. },
+            ..
+        } = &value.kind
+            && refused.contains(declared.as_str())
+        {
+            called.insert(declared.as_str(), *slot);
+        }
+    }
+    for func in program.funcs.iter().chain(declared) {
+        called.remove(func.name.as_str());
+    }
+    called
+        .into_iter()
+        .filter_map(|(name, slot)| {
+            let (owner, _) = name.split_once('#')?;
+            let class = hierarchy
+                .name
+                .iter()
+                .filter(|(_, known)| known.as_str() == owner)
+                .map(|(class, _)| *class)
+                .min()?;
+            Some((slot, name.to_owned(), class))
+        })
+        .collect()
+}
+
+/// Give each call through a refused method what the method's slot takes.
+///
+/// A refused method that a subclass overrides is declared from the override,
+/// which `borrowed` holds the parameters of: `show(l)` was refused for `l`, and
+/// `show()` overrides it. A call passes what the refused method declares. The
+/// override ignores an argument it has no parameter for, so the call leaves it
+/// out, evaluated; the refused method's own row stops whatever it is given. An
+/// argument the override would read as something else ends the program by name.
+pub(super) fn fit_calls(program: &mut Program, borrowed: &BTreeMap<String, Vec<Param>>) {
+    let reasons: BTreeMap<_, _> = program
+        .uncompiled
+        .iter()
+        .filter(|entry| {
+            entry.kind == crate::hir::UncompiledKind::RefusedBody
+                && borrowed.contains_key(&entry.name)
+        })
+        .map(|entry| (entry.name.clone(), entry.reason.clone()))
+        .collect();
+    if reasons.is_empty() {
+        return;
+    }
+    for func in &mut program.funcs {
+        for block in 0..func.blocks.len() {
+            for at in 0..func.blocks[block].ops.len() {
+                let value = func.blocks[block].ops[at];
+                let OpKind::Call {
+                    callee: Callee::Virtual { declared, .. },
+                    args,
+                    ..
+                } = &func.value(value).kind
+                else {
+                    continue;
+                };
+                let name = declared.strip_suffix(RAISING_SUFFIX).unwrap_or(declared);
+                let Some(reason) = reasons.get(name) else {
+                    continue;
+                };
+                let takes = &borrowed[name];
+                if args.iter().zip(takes).skip(1).any(|(given, param)| {
+                    !crate::hir::verify::compatible(&func.value(*given).ty, &param.ty)
+                }) {
+                    let message = format!("`{name}` was refused: {reason}");
+                    crate::hir::refused::stop_at_call(func, block, at, message);
+                    break;
+                }
+                if let OpKind::Call { args, .. } = &mut func.values[value.0 as usize].kind {
+                    args.truncate(takes.len());
+                }
+            }
+        }
+    }
 }
 
 /// Which classes reach which interfaces, worked out once something asks.

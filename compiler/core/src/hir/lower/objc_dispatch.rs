@@ -1,8 +1,8 @@
 //! Select and emit Objective-C message and property dispatch, including optional selectors and class receivers.
 
 use super::{
-    BinOp, BlockId, Branch, Callee, Diagnostic, FuncBuilder, HirType, LinkTag, NodeId, OpKind,
-    Origin, PropertyKey, Terminator, TypeId, TypeKind, UnOp, ValueId, absence_of_member,
+    BinOp, BlockId, Branch, Callee, Diagnostic, FuncBuilder, HirType, LinkTag, ManagedType, NodeId,
+    OpKind, Origin, PropertyKey, Terminator, TypeId, TypeKind, UnOp, ValueId, absence_of_member,
     default_setter, instance_type_of, is_static_member, syntax, synthesized,
 };
 
@@ -190,6 +190,28 @@ impl FuncBuilder<'_> {
             }
             _ => false,
         }
+    }
+
+    /// The object types `object`, of the checker's type `ty`, can be: the class
+    /// a copy was made for, where the function is one.
+    pub(super) fn classes_of(&self, object: NodeId, ty: TypeId) -> Vec<TypeId> {
+        let retyped = self
+            .node(object)
+            .symbol
+            .and_then(|symbol| self.retyped_symbols.get(&symbol.0));
+        match retyped {
+            Some(HirType::Managed(ManagedType::Object(class))) => vec![*class],
+            _ => self.parts_of(ty).present,
+        }
+    }
+
+    /// Whether `object`, of the checker's type `ty`, holds its method `key` in a
+    /// field, where a read finds the method or its absence
+    /// (`Hierarchy::stored`).
+    pub(super) fn stores_its_methods(&self, object: NodeId, ty: TypeId, key: &PropertyKey) -> bool {
+        self.classes_of(object, ty)
+            .into_iter()
+            .any(|ty| self.hierarchy.stores(ty, key))
     }
 
     /// Whether this *object* type declares `key` as a method, optionally.
@@ -1407,7 +1429,9 @@ impl FuncBuilder<'_> {
         }
         let key = self.property_key(member)?;
         let receiver_ty = *self.snapshot.node_types.get(&object)?;
-        if !self.declares_an_optional_method(receiver_ty, &key) {
+        if !self.declares_an_optional_method(receiver_ty, &key)
+            || self.stores_its_methods(object, receiver_ty, &key)
+        {
             return None;
         }
         // **`present` and not the operator from here on.** Four comparisons
