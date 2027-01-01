@@ -1,14 +1,15 @@
-//! Reads of fixed-layout data properties by a string whose type lists no names.
+//! Accesses to fixed-layout data properties by a string whose type lists no names.
 //! The key is resolved against the layout of the actual receiver.
 
-use super::assertions::{PayloadUse, read_payload};
+use super::assertions::{self, PayloadUse, read_payload};
 use super::key_answers::{Asked, Inquiry};
 use super::layout_keys::{Has, Keys, Kind, Reach};
 use super::own_key_calls::{Question, settled_objects};
 use super::{
     Absent, BinOp, ClassTest, Diagnostic, Field, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
-    Terminator, TypeId, ValueId, erasable, interfaces,
+    Terminator, TypeId, TypeKind, ValueId, erasable, interfaces,
 };
+use crate::hir::tags;
 
 const TEXT: HirType = HirType::Managed(ManagedType::String);
 
@@ -54,13 +55,16 @@ impl FuncBuilder<'_> {
         .then_some((member.receiver, member.key))
     }
 
-    pub(super) fn lower_open_key_read(
+    pub(super) fn lower_open_key(
         &mut self,
         at: NodeId,
-        (receiver, key): (NodeId, NodeId),
         object: ValueId,
         index: ValueId,
+        stored: Option<ValueId>,
     ) -> Result<ValueId, Diagnostic> {
+        let (receiver, key) = self
+            .open_key_nodes(at)
+            .ok_or_else(|| self.not_an_array(at))?;
         let text = if self.values[index.0 as usize].ty == HirType::Erased {
             read_payload(self, key, index, TEXT, PayloadUse::ConcreteSlot)?
         } else {
@@ -68,33 +72,41 @@ impl FuncBuilder<'_> {
         };
         let reach = self.reach_of(receiver, object);
         if self.known_allocation(object).is_some() {
-            return self.read_open_key(at, object, text, &reach);
+            return self.access_open_key(at, object, text, &reach, stored);
         }
         let inquiry = Inquiry {
             question: Question::Member,
-            asked: Asked::Read,
+            asked: stored.map_or(Asked::Read, |value| {
+                Asked::Write(self.values[value.0 as usize].ty.clone())
+            }),
             reach,
         };
-        Ok(self.call_an_answer(at, &inquiry, object, Some(text)))
+        Ok(self.call_an_answer(at, &inquiry, object, [text].into_iter().chain(stored)))
     }
 
-    pub(super) fn read_open_key(
+    pub(super) fn access_open_key(
         &mut self,
         at: NodeId,
         object: ValueId,
         text: ValueId,
         reach: &Reach,
+        stored: Option<ValueId>,
     ) -> Result<ValueId, Diagnostic> {
         let shapes = self.open_key_shapes(at, object, reach);
+        let result = if stored.is_some() {
+            HirType::Bool
+        } else {
+            HirType::Erased
+        };
         self.over_kinds(
             at,
             object,
-            HirType::Erased,
+            result,
             shapes,
-            |builder, shape| builder.open_key_in_shape(at, object, text, shape),
+            |builder, shape| builder.open_key_in_shape(at, object, text, shape, stored),
             |builder| {
                 builder.stop_by_name(
-                    "a computed field read on an object with no known layout",
+                    "a computed field access on an object with no known layout",
                     &builder.origin(at),
                 );
                 Ok(None)
@@ -137,6 +149,7 @@ impl FuncBuilder<'_> {
         object: ValueId,
         text: ValueId,
         shape: &Shape,
+        stored: Option<ValueId>,
     ) -> Result<ValueId, Diagnostic> {
         let owner = shape.owners[0];
         let layout = self.layout_of(at, owner)?;
@@ -161,8 +174,8 @@ impl FuncBuilder<'_> {
         let others: Vec<_> = shape.other_names(&names).collect();
         let checks_other_names = !others.is_empty();
         names.extend(others);
-        if names.is_empty() && !shape.keys.open {
-            return Ok(self.push(OpKind::ConstUndefined, HirType::Erased, self.origin(at)));
+        if names.is_empty() {
+            return Ok(self.missing_open_key(at, stored.is_some(), shape.keys.open));
         }
         let position = self.place_among(at, text, names);
         let origin = self.origin(at);
@@ -174,11 +187,18 @@ impl FuncBuilder<'_> {
             let (selected, next) = (self.new_block(), self.new_block());
             self.branch_empty(matches, selected, next);
             self.switch_to(selected);
-            self.read_open_slot(at, shape, object, &slot, missing, join);
+            if self.open_slot_exists(at, object, &slot, missing) {
+                let answer = match stored {
+                    Some(value) => self.write_open_slot(at, shape, object, &slot, value),
+                    None => self.read_open_slot(at, shape, object, &slot),
+                };
+                self.answer_with(join, answer);
+            }
             self.switch_to(next);
         }
-        if shape.keys.open {
-            self.stop_by_name("a computed read of an unrecorded property", &origin);
+        if shape.keys.open || stored.is_some() {
+            let answer = self.missing_open_key(at, stored.is_some(), shape.keys.open);
+            self.answer_with(join, answer);
         } else {
             if checks_other_names {
                 let other = self.names_a_closed_key(at, position);
@@ -194,10 +214,29 @@ impl FuncBuilder<'_> {
             });
         }
         self.switch_to(missing);
-        let absent = self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
+        let absent = self.missing_open_key(at, stored.is_some(), false);
         self.answer_with(join, absent);
         self.switch_to(join);
-        Ok(self.push_block_param(join, HirType::Erased, origin))
+        let result = if stored.is_some() {
+            HirType::Bool
+        } else {
+            HirType::Erased
+        };
+        Ok(self.push_block_param(join, result, origin))
+    }
+
+    fn missing_open_key(&mut self, at: NodeId, write: bool, open: bool) -> ValueId {
+        let origin = self.origin(at);
+        let (kind, ty) = if write {
+            (OpKind::ConstBool(false), HirType::Bool)
+        } else {
+            (OpKind::ConstUndefined, HirType::Erased)
+        };
+        let answer = self.push(kind, ty, origin.clone());
+        if write || open {
+            self.stop_by_name("a computed key without a known stored field", &origin);
+        }
+        answer
     }
 
     fn open_key_object(&mut self, at: NodeId, object: ValueId, owner: TypeId) -> ValueId {
@@ -214,15 +253,43 @@ impl FuncBuilder<'_> {
         self.push(view, want, self.origin(at))
     }
 
+    fn open_slot_exists(
+        &mut self,
+        at: NodeId,
+        object: ValueId,
+        slot: &Slot<'_>,
+        missing: super::BlockId,
+    ) -> bool {
+        let origin = self.origin(at);
+        if slot.has == Has::Unsure {
+            let name = slot.field.name.public_name().unwrap_or_default();
+            self.stop_by_name(
+                &format!("a computed access of the unrecorded field `{name}`"),
+                &origin,
+            );
+            return false;
+        }
+        if let Has::Bit(bit) = slot.has {
+            let bit = self.push(
+                OpKind::ConstInt(i128::from(bit)),
+                super::PRESENCE_INDEX,
+                origin,
+            );
+            let present = self.presence_bit(at, object, bit);
+            let found = self.new_block();
+            self.branch_empty(present, found, missing);
+            self.switch_to(found);
+        }
+        true
+    }
+
     fn read_open_slot(
         &mut self,
         at: NodeId,
         shape: &Shape,
         object: ValueId,
         slot: &Slot<'_>,
-        missing: super::BlockId,
-        join: super::BlockId,
-    ) {
+    ) -> ValueId {
         let origin = self.origin(at);
         let representation = &slot.field.ty;
         let mut erasure = shape.owners.iter().map(|&owner| {
@@ -240,27 +307,16 @@ impl FuncBuilder<'_> {
         let (absent, slots) = erasure
             .next()
             .unwrap_or((Absent::Impossible, Absent::Impossible));
-        if slot.has == Has::Unsure
-            || (*representation != HirType::Erased && !erasable(representation))
+        if (*representation != HirType::Erased && !erasable(representation))
             || erasure.any(|other| other != (absent, slots))
         {
+            let undefined = self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
             let name = slot.field.name.public_name().unwrap_or_default();
             self.stop_by_name(
                 &format!("a computed read of the unrecorded field `{name}`"),
                 &origin,
             );
-            return;
-        }
-        if let Has::Bit(bit) = slot.has {
-            let bit = self.push(
-                OpKind::ConstInt(i128::from(bit)),
-                super::PRESENCE_INDEX,
-                origin.clone(),
-            );
-            let present = self.presence_bit(at, object, bit);
-            let read = self.new_block();
-            self.branch_empty(present, read, missing);
-            self.switch_to(read);
+            return undefined;
         }
         let value = self.push(
             OpKind::FieldGet {
@@ -270,7 +326,7 @@ impl FuncBuilder<'_> {
             representation.clone(),
             origin.clone(),
         );
-        let value = if *representation == HirType::Erased {
+        if *representation == HirType::Erased {
             value
         } else {
             self.push(
@@ -282,8 +338,99 @@ impl FuncBuilder<'_> {
                 HirType::Erased,
                 origin,
             )
-        };
-        self.answer_with(join, value);
+        }
+    }
+
+    fn write_open_slot(
+        &mut self,
+        at: NodeId,
+        shape: &Shape,
+        object: ValueId,
+        slot: &Slot<'_>,
+        value: ValueId,
+    ) -> ValueId {
+        let origin = self.origin(at);
+        let name = slot.field.name.public_name().unwrap_or_default();
+        let reason = format!("a computed write of a value that does not fit field `{name}`");
+        let answer = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+        match self.open_store_value(at, shape, slot, value, &reason) {
+            Ok(value) => self.field_set(object, slot.index, value, &origin),
+            Err(_) => self.stop_by_name(&reason, &origin),
+        }
+        answer
+    }
+
+    fn open_store_value(
+        &mut self,
+        at: NodeId,
+        shape: &Shape,
+        slot: &Slot<'_>,
+        value: ValueId,
+        reason: &str,
+    ) -> Result<ValueId, Diagnostic> {
+        let field = slot.field;
+        if field.readonly || field.written.is_some() {
+            return Err(self.unsupported(at, reason));
+        }
+        let mut types: Vec<_> = shape
+            .owners
+            .iter()
+            .filter_map(|&owner| interfaces::property(self.snapshot, owner, &field.name))
+            .map(|field| field.ty)
+            .collect();
+        types.sort_unstable();
+        types.dedup();
+        let have = self.values[value.0 as usize].ty.clone();
+        let tagged = self.coerce(value, &HirType::Erased, at)?;
+        for ty in types {
+            self.check_open_store_type(at, tagged, &have, ty, reason);
+        }
+        if have == HirType::Erased && field.ty != HirType::Erased {
+            if !matches!(
+                field.ty,
+                HirType::Bool | HirType::Float { .. } | HirType::Int { .. } | TEXT
+            ) {
+                return Err(self.unsupported(at, reason));
+            }
+            return self.read_narrowed_representation(at, value, field.ty.clone());
+        }
+        self.coerce(value, &field.ty, at)
+    }
+
+    fn check_open_store_type(
+        &mut self,
+        at: NodeId,
+        value: ValueId,
+        have: &HirType,
+        ty: TypeId,
+        reason: &str,
+    ) {
+        let parts = self.parts_of(ty);
+        let mut accepted = Vec::new();
+        for member in parts.present {
+            let Some(record) = self.snapshot.types.get(member.0 as usize) else {
+                continue;
+            };
+            let tag = match &record.kind {
+                TypeKind::Any | TypeKind::Unknown => return,
+                TypeKind::String => tags::STRING,
+                TypeKind::Number => tags::NUMBER,
+                TypeKind::Boolean => tags::BOOLEAN,
+                TypeKind::BigInt => tags::BIGINT,
+                _ if have.is_managed() && self.represent(member).as_ref() == Some(have) => return,
+                _ => continue,
+            };
+            accepted.push(tag);
+        }
+        if parts.null {
+            accepted.push(tags::NULL);
+        }
+        if parts.undefined {
+            accepted.push(tags::UNDEFINED);
+        }
+        let never = self.push(OpKind::ConstBool(false), HirType::Bool, self.origin(at));
+        let wrong = assertions::disallowed(self, at, value, never, &accepted);
+        self.stop_when(at, wrong, reason);
     }
 }
 

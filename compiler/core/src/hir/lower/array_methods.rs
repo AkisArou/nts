@@ -316,8 +316,8 @@ impl FuncBuilder<'_> {
             let read = property_keys::apply(self, id, array, key, property_keys::Action::Get)?;
             return claimed_reads::narrowed(self, id, read);
         }
-        if let Some(nodes) = self.open_key_nodes(id) {
-            return self.lower_open_key_read(id, nodes, array, index);
+        if self.open_key_nodes(id).is_some() {
+            return self.lower_open_key(id, array, index, None);
         }
 
         // An array the checker proved and the representation did not. There is

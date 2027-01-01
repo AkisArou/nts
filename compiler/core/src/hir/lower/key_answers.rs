@@ -28,6 +28,8 @@ pub(super) enum Asked {
     Text,
     /// Read the stored field the text names.
     Read,
+    /// Store in the field the text names.
+    Write(HirType),
     /// The name the source writes.
     Name(String),
     /// The one symbol the source names, or any.
@@ -36,13 +38,20 @@ pub(super) enum Asked {
 
 impl Asked {
     fn takes_text(&self) -> bool {
-        matches!(self, Self::Text | Self::Read)
+        matches!(self, Self::Text | Self::Read | Self::Write(_))
     }
 
     fn result(&self) -> HirType {
         match self {
             Self::Read => HirType::Erased,
             _ => HirType::Bool,
+        }
+    }
+
+    fn prefix(&self) -> &'static str {
+        match self {
+            Self::Write(_) => "¢storeKey",
+            _ => NAME,
         }
     }
 }
@@ -119,7 +128,7 @@ impl FuncBuilder<'_> {
         if let Some(known) = answers.iter().find(|answer| answer.contract == contract) {
             return known.name.clone();
         }
-        let name = format!("{NAME}{}", answers.len());
+        let name = format!("{}{}", contract.inquiry.asked.prefix(), answers.len());
         let suffix = match contract.inquiry.reach {
             Reach::Any => String::new(),
             Reach::Held(_) => self.suffix.clone(),
@@ -133,19 +142,18 @@ impl FuncBuilder<'_> {
         name
     }
 
-    /// Call the function that answers `inquiry`, with the key where it is
-    /// [`Asked::Text`].
+    /// Call the function that answers `inquiry`, with its additional operands.
     pub(super) fn call_an_answer(
         &mut self,
         id: NodeId,
         inquiry: &Inquiry,
         object: ValueId,
-        text: Option<ValueId>,
+        operands: impl IntoIterator<Item = ValueId>,
     ) -> ValueId {
         let contract = self.contract_of(inquiry, object);
         let name = self.name_of_an_answer(id, contract);
         let mut args = vec![object];
-        args.extend(text);
+        args.extend(operands);
         self.push(
             OpKind::Call {
                 callee: Callee::Direct(name),
@@ -208,6 +216,9 @@ fn write(builder: &mut FuncBuilder<'_>, answer: &Answer) -> Result<Func, Diagnos
     if inquiry.asked.takes_text() {
         declared.push(("key", HirType::Managed(ManagedType::String)));
     }
+    if let Asked::Write(ty) = &inquiry.asked {
+        declared.push(("value", ty.clone()));
+    }
     let mut params = Vec::new();
     let mut values = Vec::new();
     for (at, (name, ty)) in (0..).zip(declared) {
@@ -224,7 +235,13 @@ fn write(builder: &mut FuncBuilder<'_>, answer: &Answer) -> Result<Func, Diagnos
     let result = inquiry.asked.result();
     builder.returns = result.clone();
     let value = match inquiry.asked {
-        Asked::Read => builder.read_open_key(answer.site, values[0], values[1], &inquiry.reach)?,
+        Asked::Read | Asked::Write(_) => builder.access_open_key(
+            answer.site,
+            values[0],
+            values[1],
+            &inquiry.reach,
+            values.get(2).copied(),
+        )?,
         _ => builder.answer_here(answer.site, values[0], inquiry, values.get(1).copied())?,
     };
     if !builder.is_terminated() {

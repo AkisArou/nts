@@ -694,9 +694,10 @@ impl FuncBuilder<'_> {
             }
             // A table has no slot until a key is written, so there is no
             // declared width to coerce toward -- `write_place` erases instead.
-            Place::Entry { .. } | Place::UninitializedBinding { .. } | Place::Unwritable { .. } => {
-                None
-            }
+            Place::Entry { .. }
+            | Place::OpenKey { .. }
+            | Place::UninitializedBinding { .. }
+            | Place::Unwritable { .. } => None,
             Place::Global(global) => self.module.types.get(global as usize).cloned(),
             // A binding is an SSA value rather than a slot, and it still has a
             // declared type that every assignment has to keep: `let held:

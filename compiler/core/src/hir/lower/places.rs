@@ -82,6 +82,11 @@ pub(super) enum Place {
         position: ValueId,
         places: std::sync::Arc<[Result<Self, Diagnostic>]>,
     },
+    OpenKey {
+        at: NodeId,
+        object: ValueId,
+        index: ValueId,
+    },
     /// `xs.length = n` on an **array**, which JavaScript uses to truncate in
     /// place. Not a field store: the element run has to stop being reachable,
     /// so it is the runtime's `nts_array_set_length` family.
@@ -760,6 +765,18 @@ impl FuncBuilder<'_> {
         }
         if self.kind_of(target) == Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
             let (array, index, guard) = self.element_access_parts(target)?;
+            if self.open_key_nodes(target).is_some() {
+                let place = Place::OpenKey {
+                    at: target,
+                    object: array,
+                    index,
+                };
+                return Ok(access::protect(
+                    place,
+                    guard,
+                    access::index_key(self, target, index),
+                ));
+            }
             if matches!(self.values[array.0 as usize].ty, HirType::NativePointer(_)) {
                 return self.native_element_place(target, array, index);
             }
@@ -1037,6 +1054,7 @@ impl FuncBuilder<'_> {
                 position,
                 ref places,
             } => self.read_closed_place(access, position, places)?,
+            Place::OpenKey { at, object, index } => self.lower_open_key(at, object, index, None)?,
             Place::Field { object, field } => {
                 let layout = match self.values[object.0 as usize].ty.clone() {
                     HirType::Managed(ManagedType::Object(ty)) => self.layout_of(id, ty)?,
@@ -1420,6 +1438,9 @@ impl FuncBuilder<'_> {
             }
             Place::Closed { .. } => {
                 return Err(self.unsupported(id, "a keyed place written as one field"));
+            }
+            Place::OpenKey { at, object, index } => {
+                self.lower_open_key(at, object, index, Some(value))?;
             }
             Place::Checked { ref place, .. } => {
                 return self.write_place(id, place, value);
