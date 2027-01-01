@@ -367,6 +367,10 @@ impl FuncBuilder<'_> {
         })
     }
 
+    pub(super) fn has_closed_keys_at(&self, key: NodeId) -> bool {
+        self.closed_keys_at(key).is_some()
+    }
+
     /// The keyed access `at` is, where its receiver has a fixed layout and the
     /// key's type lists its names. A key with one name is that name's own access
     /// ([`Self::names_a_property`]).

@@ -485,6 +485,7 @@ impl FuncBuilder<'_> {
         } = inquiry;
         Ok(match asked {
             Asked::Text => Kinds::Listed(self.kinds_of_object(id, object, reach, *question)),
+            Asked::Read => unreachable!("a field access is lowered by the answer registry"),
             Asked::Symbol(symbol) => {
                 Kinds::Settled(self.kinds_by_symbol(id, object, reach, *question, *symbol))
             }
@@ -523,7 +524,7 @@ impl FuncBuilder<'_> {
         }
         let text = match &inquiry.asked {
             Asked::Name(name) => Some(self.text(id, name)),
-            Asked::Text | Asked::Symbol(_) => text,
+            Asked::Text | Asked::Read | Asked::Symbol(_) => text,
         };
         let otherwise = |builder: &mut Self| builder.of_no_known_kind(id, object, text, question);
         match kinds {
@@ -531,11 +532,11 @@ impl FuncBuilder<'_> {
                 let text = text.expect("a key only the run knows is given");
                 let each =
                     |builder: &mut Self, keys: &Keys| builder.look_up(id, object, text, keys);
-                self.over_kinds(id, object, kinds, each, otherwise)
+                self.over_kinds(id, object, HirType::Bool, kinds, each, otherwise)
             }
             Kinds::Settled(kinds) => {
                 let each = |builder: &mut Self, has: &Has| Ok(builder.said(id, object, *has));
-                self.over_kinds(id, object, kinds, each, otherwise)
+                self.over_kinds(id, object, HirType::Bool, kinds, each, otherwise)
             }
         }
     }
@@ -557,6 +558,7 @@ impl FuncBuilder<'_> {
         self.over_kinds(
             id,
             object,
+            HirType::Bool,
             kinds,
             |builder, has| Ok(builder.said(id, object, *has)),
             |builder| {
@@ -683,10 +685,11 @@ impl FuncBuilder<'_> {
 
     /// Test which kind of object `object` is, and answer `each` for it.
     /// `otherwise` answers for an object that is none of them, or stops.
-    fn over_kinds<T>(
+    pub(super) fn over_kinds<T>(
         &mut self,
         id: NodeId,
         object: ValueId,
+        result: HirType,
         kinds: Vec<Kind<T>>,
         mut each: impl FnMut(&mut Self, &T) -> Result<ValueId, Diagnostic>,
         otherwise: impl FnOnce(&mut Self) -> Result<Option<ValueId>, Diagnostic>,
@@ -718,12 +721,12 @@ impl FuncBuilder<'_> {
         if let Some(answer) = otherwise(self)? {
             self.answer_with(join, answer);
         }
-        let answer = self.push_block_param(join, HirType::Bool, origin);
+        let answer = self.push_block_param(join, result, origin);
         self.switch_to(join);
         Ok(answer)
     }
 
-    fn answer_with(&mut self, join: BlockId, answer: ValueId) {
+    pub(super) fn answer_with(&mut self, join: BlockId, answer: ValueId) {
         if !self.is_terminated() {
             self.terminate(Terminator::Jump {
                 target: join,
@@ -751,7 +754,7 @@ impl FuncBuilder<'_> {
         }
     }
 
-    fn presence_bit(&mut self, id: NodeId, object: ValueId, index: ValueId) -> ValueId {
+    pub(super) fn presence_bit(&mut self, id: NodeId, object: ValueId, index: ValueId) -> ValueId {
         let helper = if self.values[object.0 as usize].ty == HirType::Erased {
             "nts_presence_has_value"
         } else {
@@ -760,7 +763,7 @@ impl FuncBuilder<'_> {
         self.call_runtime(helper, vec![object, index], HirType::Bool, &self.origin(id))
     }
 
-    fn place_among(&mut self, id: NodeId, text: ValueId, names: Vec<&str>) -> ValueId {
+    pub(super) fn place_among(&mut self, id: NodeId, text: ValueId, names: Vec<&str>) -> ValueId {
         let names = Arc::new(KeyNames::new(names.into_iter().map(Into::into)));
         self.push(
             OpKind::KeyIndex { key: text, names },

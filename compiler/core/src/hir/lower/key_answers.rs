@@ -26,10 +26,25 @@ use super::{
 pub(super) enum Asked {
     /// A string only the run knows, which the answer is given.
     Text,
+    /// Read the stored field the text names.
+    Read,
     /// The name the source writes.
     Name(String),
     /// The one symbol the source names, or any.
     Symbol(Option<TypeId>),
+}
+
+impl Asked {
+    fn takes_text(&self) -> bool {
+        matches!(self, Self::Text | Self::Read)
+    }
+
+    fn result(&self) -> HirType {
+        match self {
+            Self::Read => HirType::Erased,
+            _ => HirType::Bool,
+        }
+    }
 }
 
 /// One question of one set of objects.
@@ -137,7 +152,7 @@ impl FuncBuilder<'_> {
                 args,
                 frame: None,
             },
-            HirType::Bool,
+            inquiry.asked.result(),
             self.origin(id),
         )
     }
@@ -190,7 +205,7 @@ fn write(builder: &mut FuncBuilder<'_>, answer: &Answer) -> Result<Func, Diagnos
     } = &answer.contract;
     let origin = builder.origin(answer.site);
     let mut declared = vec![("object", object.clone())];
-    if inquiry.asked == Asked::Text {
+    if inquiry.asked.takes_text() {
         declared.push(("key", HirType::Managed(ManagedType::String)));
     }
     let mut params = Vec::new();
@@ -206,10 +221,14 @@ fn write(builder: &mut FuncBuilder<'_>, answer: &Answer) -> Result<Func, Diagnos
             written: None,
         });
     }
-    builder.returns = HirType::Bool;
-    let has = builder.answer_here(answer.site, values[0], inquiry, values.get(1).copied())?;
+    let result = inquiry.asked.result();
+    builder.returns = result.clone();
+    let value = match inquiry.asked {
+        Asked::Read => builder.read_open_key(answer.site, values[0], values[1], &inquiry.reach)?,
+        _ => builder.answer_here(answer.site, values[0], inquiry, values.get(1).copied())?,
+    };
     if !builder.is_terminated() {
-        builder.terminate(Terminator::Return(Some(has)));
+        builder.terminate(Terminator::Return(Some(value)));
     }
-    Ok(builder.finish(answer.name.clone(), params, HirType::Bool, origin, false))
+    Ok(builder.finish(answer.name.clone(), params, result, origin, false))
 }

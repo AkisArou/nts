@@ -316,6 +316,9 @@ impl FuncBuilder<'_> {
             let read = property_keys::apply(self, id, array, key, property_keys::Action::Get)?;
             return claimed_reads::narrowed(self, id, read);
         }
+        if let Some(nodes) = self.open_key_nodes(id) {
+            return self.lower_open_key_read(id, nodes, array, index);
+        }
 
         // An array the checker proved and the representation did not. There is
         // no element type to read a width from, so the width comes from the
@@ -662,6 +665,7 @@ impl FuncBuilder<'_> {
                     | ManagedType::Table(_, _)
             ) | HirType::NativePointer(_)
         ) && !self.erased_but_proven_an_array(id, array_value)
+            && self.open_key_nodes(id).is_none()
         {
             if self.ambient_in_member_key(id) {
                 self.lower_expression(*index)?;

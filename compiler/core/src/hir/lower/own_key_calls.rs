@@ -155,6 +155,10 @@ pub(super) fn questioned_keys(probe: &FuncBuilder, keys: &mut FxHashSet<String>)
     let snapshot = probe.snapshot;
     let mut asked: Vec<NodeId> = Vec::new();
     for id in (0..snapshot.nodes.len()).filter_map(|at| u32::try_from(at).ok().map(NodeId)) {
+        if let Some((receiver, _)) = probe.open_key_nodes(id) {
+            asked.push(receiver);
+            continue;
+        }
         let Some((receiver, key)) = probe.key_question(id) else {
             continue;
         };
