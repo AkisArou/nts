@@ -2497,6 +2497,7 @@ fn storage(probe: &FuncBuilder<'_>, ty: TypeId) -> Option<HirType> {
             substitution: &Substitution::default(),
             sources: &crate::hir::generics::Sources::default(),
             cast_faces: &probe.hierarchy.cast_faces,
+            kept: None,
         },
     )
 }

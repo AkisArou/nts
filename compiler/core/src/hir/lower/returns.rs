@@ -425,28 +425,28 @@ impl FuncBuilder<'_> {
             .then_some(result)
     }
 
+    pub(super) fn checked_result_type(&self, id: NodeId) -> Option<TypeId> {
+        if self.kind_of(id) == Some(syntax::GET_ACCESSOR) {
+            return self.snapshot.node_types.get(&id).copied();
+        }
+        self.declared_result_type(id)
+    }
+
     pub(super) fn declared_return(&self, id: NodeId) -> Option<HirType> {
         if let Some(result) = self.contextual_view_result(id) {
             return Some(result);
         }
-        if self.returns_a_kept_tag(id) {
-            return Some(HirType::Erased);
-        }
-        // A getter's node type is the property it defines, including when
-        // that property type is inferred.
-        if self.kind_of(id) == Some(syntax::GET_ACCESSOR) {
-            return self
-                .snapshot
-                .node_types
-                .get(&id)
-                .copied()
-                .and_then(|ty| self.represent_result(ty));
+        if let Some(result) = self.kept_return(id) {
+            return Some(result);
         }
         if let Some(returned) = self
-            .declared_result_type(id)
+            .checked_result_type(id)
             .and_then(|returned| self.represent_result(returned))
         {
             return Some(returned);
+        }
+        if self.kind_of(id) == Some(syntax::GET_ACCESSOR) {
+            return None;
         }
         if let Some(returned) = self.contextual_return(id) {
             return Some(returned);

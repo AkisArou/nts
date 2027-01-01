@@ -70,7 +70,8 @@ pub(super) fn narrowed(
     let scalar = scalar(builder, at);
     if builder.values[read.0 as usize].ty == HirType::Erased
         && (keeps_which_absence(builder, at)
-            || builder.reads_a_nullable_entry(at) && keeps_an_absence(builder, at, None))
+            || (builder.reads_a_nullable_entry(at) || builder.missing_literal_entry(at))
+                && keeps_an_absence(builder, at, None))
     {
         return Ok(read);
     }

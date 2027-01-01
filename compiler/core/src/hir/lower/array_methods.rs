@@ -470,6 +470,9 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         let read = self.hole_read(id, array, read, &ty, &origin);
+        if self.kept_member(id).is_some() {
+            return self.take_answer(id, read);
+        }
         // A typed array's element is narrower than the `number` every
         // expression around it is typed in -- TypeScript says `Uint8Array[i]`
         // is a `number`, and it is. Converting here keeps the HIR well typed

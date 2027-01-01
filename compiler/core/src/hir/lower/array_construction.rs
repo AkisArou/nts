@@ -1527,7 +1527,8 @@ impl FuncBuilder<'_> {
         ty: &HirType,
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
-        let source = self.lower_expression(inner)?;
+        let source =
+            self.lower_iteration_source(inner, super::absent_callees::Iteration::ArrayFrom)?;
         self.array_copy_of(inner, source, ty, origin)
     }
 
@@ -1647,6 +1648,9 @@ impl FuncBuilder<'_> {
     /// since `JsonValue` and `JsonValue | null` are one pointer.
     pub(super) fn null_only_element(&self, array: TypeId) -> bool {
         self.parts_of(array).present.into_iter().any(|array| {
+            if let Some(answer) = self.kept_element(array) {
+                return answer.stored.is_managed() && answer.null && !answer.undefined;
+            }
             let Some(TypeKind::Array(element)) = self
                 .snapshot
                 .types

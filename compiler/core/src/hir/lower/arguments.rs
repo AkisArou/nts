@@ -222,7 +222,10 @@ impl FuncBuilder<'_> {
                 && let Some((operand, shape)) = self.argument_tuple_spread(argument.node)
             {
                 let positions = shape.elements.clone();
-                let array = self.lower_expression(operand)?;
+                let array = self.lower_iteration_source(
+                    operand,
+                    super::absent_callees::Iteration::CallSpread,
+                )?;
                 if !uniform && self.is_a_claimed_tuple(array, positions.len()) {
                     let spread = ClaimedSpread {
                         call,
@@ -563,7 +566,8 @@ impl FuncBuilder<'_> {
         let spread = match spread_nodes.as_slice() {
             [] => None,
             &[inner] => {
-                let value = self.lower_expression(inner)?;
+                let value = self
+                    .lower_iteration_source(inner, super::absent_callees::Iteration::CallSpread)?;
                 if self.values[value.0 as usize].ty != ty {
                     return Err(self.unsupported(
                         inner,
@@ -607,7 +611,8 @@ impl FuncBuilder<'_> {
         let packed = packed_arguments_type();
         let mut combined = self.new_rest_array(packed.clone(), zero, &origin);
         for (&source, absence) in sources.iter().zip(absences) {
-            let value = self.lower_expression(source)?;
+            let value =
+                self.lower_iteration_source(source, super::absent_callees::Iteration::CallSpread)?;
             if self.values[value.0 as usize].ty != *ty {
                 return Err(self.unsupported(
                     source,
@@ -825,7 +830,14 @@ impl FuncBuilder<'_> {
             self.array_helper(call, ArrayOp::Concat, element, "a spread into the rest of")?;
         for inner in sources {
             let inner = *inner;
-            let source = self.lower_expression(inner)?;
+            let source = if self
+                .syntactic_parent(inner)
+                .is_some_and(|parent| self.kind_of(parent) == Some(syntax::SPREAD_ELEMENT))
+            {
+                self.lower_iteration_source(inner, super::absent_callees::Iteration::CallSpread)?
+            } else {
+                self.lower_expression(inner)?
+            };
             // The spread's own element type has to be the parameter's, because
             // the result is read at the parameter's width. Two arrays of one
             // representation are one storage under two names, which

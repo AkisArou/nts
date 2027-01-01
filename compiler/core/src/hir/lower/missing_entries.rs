@@ -20,9 +20,9 @@
 //! ([`unset_fields`](super::unset_fields)), and its reads are claims like an
 //! entry's.
 //!
-//! **What a field or an element was given is not followed.** `box.cell =
-//! rec[k]` stores the null pointer, and `box.cell` is read as the `Cell` its
-//! type says.
+//! An entry given to a literal can determine the type of its slot through
+//! [`kept_falsy`](super::kept_falsy). A later assignment such as `box.cell =
+//! rec[k]` stores the pointer, and `box.cell` is read as the `Cell` its type says.
 //!
 //! Where the entry's own type admits `null`, one null pointer would mean both
 //! absences. [`claimed_reads`](super::claimed_reads) keeps such a read tagged where its consumer
@@ -406,6 +406,22 @@ fn given(snapshot: &SemanticSnapshot, holder: Holder) -> Vec<NodeId> {
 }
 
 impl FuncBuilder<'_> {
+    /// An unwritten record entry put straight into a literal. The literal's
+    /// slot must admit the lookup's undefined, even with unchecked indexing.
+    pub(super) fn missing_literal_entry(&self, node: NodeId) -> bool {
+        self.operand_parent(node).is_some_and(|parent| {
+            matches!(
+                self.kind_of(parent),
+                Some(syntax::PROPERTY_ASSIGNMENT | syntax::ARRAY_LITERAL_EXPRESSION)
+            )
+        }) && self.reads_an_entry(node)
+            && self
+                .snapshot
+                .node_types
+                .get(&node)
+                .is_some_and(|&ty| !self.parts_of(ty).undefined)
+    }
+
     /// Whether `node` reads, at a reference type that does not admit
     /// `undefined`, an entry of a string record -- `rec[k]`, or `rec.k` where
     /// the type declares no `k` -- or a field that can be unset.

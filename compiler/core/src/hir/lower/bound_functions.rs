@@ -918,10 +918,12 @@ impl FuncBuilder<'_> {
             MethodAccessor::Get,
         )? {
             let ty = self
-                .type_of(id)
+                .answered_type(id)
+                .or_else(|| self.type_of(id))
                 .ok_or_else(|| self.unrepresentable(id, "a getter"))?;
             let origin = self.origin(id);
-            return Ok(self.push_an_accessor_call(id, callee, vec![value], ty, origin));
+            let read = self.push_an_accessor_call(id, callee, vec![value], ty, origin);
+            return self.take_answer(id, read);
         }
         if literal_methods::supplies_method_value(
             self,

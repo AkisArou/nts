@@ -249,6 +249,7 @@ pub fn representation_with(
             substitution: subst,
             sources: &crate::hir::generics::Sources::default(),
             cast_faces: &rustc_hash::FxHashSet::default(),
+            kept: None,
         },
     )
 }
@@ -261,6 +262,7 @@ pub(super) struct Representation<'a> {
     /// not say: `string` and `string | undefined` are one pointer.
     pub(super) sources: &'a crate::hir::generics::Sources,
     pub(super) cast_faces: &'a rustc_hash::FxHashSet<TypeId>,
+    pub(super) kept: Option<&'a super::kept_falsy::Kept>,
 }
 
 impl Representation<'_> {
@@ -937,6 +939,20 @@ pub(super) fn union_representation(
     Some(HirType::Erased)
 }
 
+fn array_representation(
+    snapshot: &SemanticSnapshot,
+    array: TypeId,
+    element: TypeId,
+    path: &mut Vec<TypeId>,
+    subst: &Representation<'_>,
+) -> Option<HirType> {
+    let element = match subst.kept.and_then(|kept| kept.array_storage(array)) {
+        Some(held) => held,
+        None => slot_for(snapshot, element, path, subst)?,
+    };
+    Some(HirType::Managed(ManagedType::Array(Box::new(element))))
+}
+
 fn representation_of(
     snapshot: &SemanticSnapshot,
     ty: TypeId,
@@ -1037,10 +1053,7 @@ fn representation_of(
         // makes `[kRefed]` an ordinary field rather than a map lookup. This is
         // for a symbol used as a *value*.
         TypeKind::Symbol | TypeKind::UniqueSymbol => HirType::Managed(ManagedType::Symbol),
-        TypeKind::Array(element) => {
-            let element = slot_for(snapshot, *element, path, subst)?;
-            HirType::Managed(ManagedType::Array(Box::new(element)))
-        }
+        TypeKind::Array(element) => array_representation(snapshot, ty, *element, path, subst)?,
         // A function value is an object with one method, which is why it shares
         // this arm rather than getting one. That is not a trick to make it fit:
         // a closure *is* captured state plus code, which is what an object is,

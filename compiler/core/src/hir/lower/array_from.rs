@@ -473,7 +473,8 @@ impl FuncBuilder<'_> {
             return self.lower_array_copy(argument, &ty, &origin);
         }
         let (sequence, forced) = self.sequence_source(argument);
-        let sequence_value = self.lower_expression(sequence)?;
+        let sequence_value =
+            self.lower_iteration_source(sequence, super::absent_callees::Iteration::ArrayFrom)?;
         let walk = self.collection_walk(sequence, sequence_value, forced)?;
         let ty = self
             .type_of(id)

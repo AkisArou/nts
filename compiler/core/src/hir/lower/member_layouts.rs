@@ -721,7 +721,9 @@ impl FuncBuilder<'_> {
             if property.name.is_name("__c_copied") && property.optional && property.readonly {
                 continue;
             }
-            let held = if self.holds_only_absences(property.ty) {
+            let held = if let Some(answer) = self.kept_field(ty, property) {
+                answer.stored
+            } else if self.holds_only_absences(property.ty) {
                 HirType::Erased
             } else {
                 // `represent_passed`, which the contextual type of a value

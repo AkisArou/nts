@@ -153,7 +153,7 @@ impl FuncBuilder<'_> {
     /// One allocation-type decision for the member collector and allocation.
     /// Array and tuple contexts are recovered syntactically as well, before
     /// lowering has an `expecting` slot to supply them.
-    fn literal_context_type(&self, id: NodeId) -> Option<HirType> {
+    pub(super) fn literal_context_type(&self, id: NodeId) -> Option<HirType> {
         let object_or_table = |ty: &HirType| {
             matches!(
                 ty,

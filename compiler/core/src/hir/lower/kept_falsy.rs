@@ -71,6 +71,18 @@ pub(super) struct Flow {
 }
 
 impl Flow {
+    pub(super) const fn keeps_other_falsy(self, ty: &HirType) -> bool {
+        !self.falsy.outside(ty).is_none()
+    }
+
+    fn from_answer(answer: &Answer) -> Self {
+        Self {
+            null: answer.null,
+            undefined: answer.undefined,
+            falsy: answer.kept.unwrap_or_default().falsy,
+        }
+    }
+
     const fn and(self, other: Self) -> Self {
         Self {
             null: self.null || other.null,
@@ -90,6 +102,8 @@ impl Flow {
 enum Slot {
     Name(SymbolId),
     Result(NodeId),
+    Field(TypeId, NodeId),
+    Element(TypeId),
 }
 
 /// What each slot holds past its checker type, by the copy it is a slot of.
@@ -108,6 +122,11 @@ struct Held {
 }
 
 impl Kept {
+    pub(super) fn array_storage(&self, array: TypeId) -> Option<HirType> {
+        self.at(Slot::Element(array), "")
+            .map(|held| held.stored.clone())
+    }
+
     fn at(&self, slot: Slot, suffix: &str) -> Option<&Held> {
         self.slots
             .get(&slot)?
@@ -184,7 +203,9 @@ impl LoweringSnapshot<'_> {
                         ..Kept::default()
                     };
                     let build = |_: &Copy| FuncBuilder::probe(self);
-                    Settling::new(self, &contexts, kept, &build).run().1
+                    Settling::new(self, &contexts, kept, &build, &[], &[])
+                        .run()
+                        .1
                 })
                 .contains(&node)
     }
@@ -206,7 +227,8 @@ impl FuncBuilder<'_> {
     fn kept_flow(&self, node: NodeId) -> Option<Flow> {
         let kept = |at: NodeId| {
             self.copy_answer(at)
-                .and_then(|answer| answer.kept)
+                .as_ref()
+                .map(Flow::from_answer)
                 .unwrap_or_default()
         };
         if self.kind_of(node) == Some(syntax::CONDITIONAL_EXPRESSION) {
@@ -371,8 +393,21 @@ impl FuncBuilder<'_> {
             return None;
         }
         let (declaration, suffix) = self.copy_run_by(node)?;
-        let held = self.kept.at(Slot::Result(declaration), &suffix)?;
+        self.kept_result_at(node, declaration, &suffix)
+    }
+
+    pub(super) fn kept_result_at(
+        &self,
+        node: NodeId,
+        declaration: NodeId,
+        suffix: &str,
+    ) -> Option<Answer> {
+        let held = self.kept.at(Slot::Result(declaration), suffix)?;
         Some(self.answer_of(held, self.snapshot.node_types.get(&node).copied()))
+    }
+
+    pub(super) fn kept_has_results(&self) -> bool {
+        !self.kept.slots.is_empty()
     }
 
     /// Whether the value of `node` may be a falsy operand its checker type
@@ -390,10 +425,77 @@ impl FuncBuilder<'_> {
     }
 
     /// Whether this copy of `declaration` returns the tagged value.
-    pub(super) fn returns_a_kept_tag(&self, declaration: NodeId) -> bool {
+    pub(super) fn kept_return(&self, declaration: NodeId) -> Option<HirType> {
         self.kept
             .at(Slot::Result(declaration), &self.suffix)
-            .is_some_and(|held| held.stored == HirType::Erased)
+            .map(|held| held.stored.clone())
+    }
+
+    pub(super) fn kept_field(
+        &self,
+        owner: TypeId,
+        property: &nts_semantic_schema::PropertyRecord,
+    ) -> Option<Answer> {
+        if self.kept.slots.is_empty() {
+            return None;
+        }
+        let held = self
+            .kept
+            .at(self.inferred_field(owner, property.declaration?)?, "")?;
+        Some(self.answer_of(held, Some(property.ty)))
+    }
+
+    /// The fresh literal, its widened binding type and a property selection
+    /// can have different checker type IDs. Their field declaration is shared.
+    fn inferred_field(&self, owner: TypeId, field: NodeId) -> Option<Slot> {
+        let literal = self.syntactic_parent(field)?;
+        if self.kind_of(literal) != Some(syntax::OBJECT_LITERAL_EXPRESSION) {
+            return None;
+        }
+        let fresh = *self.snapshot.node_types.get(&literal)?;
+        let owner = if self
+            .hierarchy
+            .template_instances
+            .get(&fresh)
+            .is_some_and(|instances| instances.contains(&owner))
+        {
+            owner
+        } else {
+            self.substitution.instance_of(fresh).unwrap_or(fresh)
+        };
+        Some(Slot::Field(owner, field))
+    }
+
+    pub(super) fn kept_element(&self, array: TypeId) -> Option<Answer> {
+        let array = self.substitution.instance_of(array).unwrap_or(array);
+        let held = self.kept.at(Slot::Element(array), "")?;
+        Some(self.answer_of(held, self.array_element_schema(array)))
+    }
+
+    pub(super) fn kept_member(&self, at: NodeId) -> Option<Answer> {
+        if self.kept.slots.is_empty() {
+            return None;
+        }
+        let receiver = *self.children(at).first()?;
+        let schema = self.snapshot.node_types.get(&receiver).copied()?;
+        let base = self.present_part(schema).unwrap_or(schema);
+        let base = self.substitution.instance_of(base).unwrap_or(base);
+        if self.kind_of(at) == Some(syntax::ELEMENT_ACCESS_EXPRESSION)
+            && !self.names_a_property(at)
+            && let Some(answer) = self.kept_element(base)
+        {
+            return Some(answer);
+        }
+        let (_, key) = self.member_access_key(at)?;
+        let owner = self.class_behind(base);
+        self.kept_field(owner, self.member_property(owner, &key)?)
+    }
+
+    fn array_element_schema(&self, array: TypeId) -> Option<TypeId> {
+        match self.snapshot.types.get(array.0 as usize)?.kind {
+            TypeKind::Array(element) => Some(element),
+            _ => None,
+        }
     }
 
     /// Whether the call at `call` passes its argument `at` to a parameter that
@@ -469,16 +571,7 @@ impl FuncBuilder<'_> {
             return Taken::Read;
         };
         if let Some(site) = self.invocation(parent) {
-            let arguments = site.arguments(self);
-            let spread = arguments
-                .iter()
-                .any(|at| self.kind_of(*at) == Some(syntax::SPREAD_ELEMENT));
-            return arguments
-                .iter()
-                .position(|at| *at == node)
-                .filter(|_| !spread)
-                .and_then(|at| self.parameter_slot(parent, at))
-                .map_or(Taken::Read, |(slot, suffix)| Taken::Held(slot, suffix));
+            return self.argument_holder(node, parent, site);
         }
         let name = |at: NodeId| {
             (self.kind_of(at) == Some(syntax::IDENTIFIER))
@@ -539,8 +632,91 @@ impl FuncBuilder<'_> {
             Some(syntax::ARROW_FUNCTION) if self.children(parent).last() == Some(&node) => {
                 result(parent)
             }
+            Some(syntax::ARRAY_LITERAL_EXPRESSION) => self.literal_element_slot(parent),
+            Some(syntax::PROPERTY_ASSIGNMENT | syntax::SHORTHAND_PROPERTY_ASSIGNMENT)
+                if self.children(parent).last() == Some(&node) =>
+            {
+                self.literal_field_slot(parent)
+            }
             _ => Taken::Read,
         }
+    }
+
+    fn argument_holder(
+        &self,
+        node: NodeId,
+        call: NodeId,
+        site: super::call_site::CallSite,
+    ) -> Taken {
+        let arguments = site.arguments(self);
+        if arguments
+            .iter()
+            .any(|at| self.kind_of(*at) == Some(syntax::SPREAD_ELEMENT))
+        {
+            return Taken::Read;
+        }
+        let Some(at) = arguments.iter().position(|&argument| argument == node) else {
+            return Taken::Read;
+        };
+        if let Some(slot) = self.pushed_slot(site.callee) {
+            return Taken::Held(slot, String::new());
+        }
+        self.parameter_slot(call, at)
+            .map_or(Taken::Read, |(slot, suffix)| Taken::Held(slot, suffix))
+    }
+
+    fn literal_element_slot(&self, literal: NodeId) -> Taken {
+        let slot = (|| {
+            let parent = self.syntactic_parent(literal)?;
+            let binding = self.child_slots::<4>(parent).and_then(|slots| match slots {
+                [Some(name), _, _, Some(initializer)]
+                    if initializer == literal
+                        && self.kind_of(parent) == Some(syntax::VARIABLE_DECLARATION) =>
+                {
+                    self.snapshot.node_types.get(&name)
+                }
+                _ => None,
+            });
+            let array = *binding.or_else(|| self.snapshot.node_types.get(&literal))?;
+            let array = self.substitution.instance_of(array).unwrap_or(array);
+            self.array_element_schema(array)?;
+            Some(Slot::Element(array))
+        })();
+        slot.map_or(Taken::Read, |slot| Taken::Held(slot, String::new()))
+    }
+
+    fn pushed_slot(&self, callee: NodeId) -> Option<Slot> {
+        let (receiver, key) = self.member_access_key(callee)?;
+        if key.public_name() != Some("push") {
+            return None;
+        }
+        let literal = self.const_initializer_of(self.node(receiver).symbol?)?;
+        let literal = self.through_parentheses(literal);
+        if self.kind_of(literal) != Some(syntax::ARRAY_LITERAL_EXPRESSION) {
+            return None;
+        }
+        let array = *self.snapshot.node_types.get(&receiver)?;
+        let array = self.substitution.instance_of(array).unwrap_or(array);
+        self.array_element_schema(array)?;
+        Some(Slot::Element(array))
+    }
+
+    fn literal_field_slot(&self, property: NodeId) -> Taken {
+        let slot = (|| {
+            let literal = self.syntactic_parent(property)?;
+            let Some(HirType::Managed(ManagedType::Object(owner))) =
+                self.literal_context_type(literal)
+            else {
+                return None;
+            };
+            let key = self.property_name(property).ok()?;
+            let field = self.member_property(owner, &key)?;
+            if field.declaration != Some(property) {
+                return None;
+            }
+            self.inferred_field(owner, property)
+        })();
+        slot.map_or(Taken::Read, |slot| Taken::Held(slot, String::new()))
     }
 
     /// Whether the value of `node` goes on with its tag: to an operator that
@@ -643,6 +819,9 @@ struct Settling<'p, 'a, 'b> {
     kept: Rc<Kept>,
     functions: std::cell::OnceCell<Functions>,
     calls: std::cell::OnceCell<FxHashMap<NodeId, Vec<NodeId>>>,
+    members: std::cell::OnceCell<Vec<NodeId>>,
+    answers: &'p [NodeId],
+    entries: &'p [NodeId],
 }
 
 impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
@@ -651,6 +830,8 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
         contexts: &'p Contexts,
         kept: Kept,
         build: &'p dyn Fn(&Copy) -> FuncBuilder<'b>,
+        answers: &'p [NodeId],
+        entries: &'p [NodeId],
     ) -> Self {
         Self {
             snapshot,
@@ -659,6 +840,9 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
             kept: Rc::new(kept),
             functions: std::cell::OnceCell::new(),
             calls: std::cell::OnceCell::new(),
+            members: std::cell::OnceCell::new(),
+            answers,
+            entries,
         }
     }
 
@@ -676,6 +860,8 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
             .snapshot
             .ands_of_a_parameter()
             .iter()
+            .chain(self.answers)
+            .chain(self.entries)
             .flat_map(|&node| self.reading(node))
             .collect();
         while !pending.is_empty() {
@@ -683,17 +869,34 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
             pending.sort_unstable_by_key(|(context, node)| (*context, node.0));
             pending.dedup();
             let flows = self.flows(std::mem::take(&mut pending), &mut answered);
+            let mut members_changed = false;
             for (slot, suffix, held) in self.settled(flows) {
                 if Rc::make_mut(&mut self.kept).put(slot, suffix, held) {
                     let readers = match slot {
                         Slot::Name(symbol) => self.snapshot.mentions_of(symbol),
-                        Slot::Result(function) => self
-                            .calls_by_callee()
-                            .get(&function)
-                            .map_or(&[][..], Vec::as_slice),
+                        Slot::Result(function) => {
+                            if self.builder(WRITTEN).kind_of(function) == Some(syntax::GET_ACCESSOR)
+                            {
+                                members_changed = true;
+                            }
+                            self.calls_by_callee()
+                                .get(&function)
+                                .map_or(&[][..], Vec::as_slice)
+                        }
+                        Slot::Field(..) | Slot::Element(_) => {
+                            members_changed = true;
+                            &[]
+                        }
                     };
                     pending.extend(readers.iter().flat_map(|&at| self.reading(at)));
                 }
+            }
+            if members_changed {
+                pending.extend(
+                    self.member_reads()
+                        .iter()
+                        .flat_map(|&node| self.reading(node)),
+                );
             }
         }
         (self.kept, answered)
@@ -721,7 +924,10 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
             let Some((_, builder)) = &builder else {
                 continue;
             };
-            while let Some(flow) = builder.copy_answer(node).and_then(|answer| answer.kept) {
+            while let Some(flow) = Self::flow_at(builder, node) {
+                if flow.is_none() {
+                    break;
+                }
                 answered.insert(node);
                 match builder.taken_by(node) {
                     Taken::Passed(parent) => node = parent,
@@ -734,6 +940,19 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
             }
         }
         found
+    }
+
+    fn flow_at(builder: &FuncBuilder<'_>, node: NodeId) -> Option<Flow> {
+        builder
+            .copy_answer(node)
+            .as_ref()
+            .map(Flow::from_answer)
+            .or_else(|| {
+                builder.missing_literal_entry(node).then_some(Flow {
+                    undefined: true,
+                    ..Flow::default()
+                })
+            })
     }
 
     /// Each slot's answer with the flows that reached it, asked in the copy
@@ -771,6 +990,7 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
                 .declarations
                 .first()?,
             Slot::Result(function) => function,
+            Slot::Field(..) | Slot::Element(_) => return self.literal_slot_holding(slot, flow),
         };
         let context = self
             .contexts
@@ -795,8 +1015,9 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
             }
             Slot::Result(function) => (
                 builder.declared_return(function),
-                builder.declared_result_type(function),
+                builder.checked_result_type(function),
             ),
+            Slot::Field(..) | Slot::Element(_) => unreachable!(),
         };
         let held = builder.held(typed.clone(), claimed, flow)?;
         if held.stored != HirType::Erased
@@ -812,10 +1033,35 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
             .map(|stored| Held { stored, flow })
     }
 
+    fn literal_slot_holding(&self, slot: Slot, flow: Flow) -> Option<Held> {
+        let builder = self.builder(WRITTEN);
+        let ty = match slot {
+            Slot::Field(owner, declaration) => {
+                let key = builder.property_name(declaration).ok()?;
+                builder.member_property(owner, &key)?.ty
+            }
+            Slot::Element(array) => builder.array_element_schema(array)?,
+            _ => return None,
+        };
+        builder.held(builder.represent(ty), Some(ty), flow)
+    }
+
+    fn member_reads(&self) -> &[NodeId] {
+        self.members
+            .get_or_init(|| member_accesses(self.snapshot).collect())
+    }
+
     /// Whether every write and read of the slot is one this rule types.
     fn can_be_tagged(&self, builder: &FuncBuilder<'_>, slot: Slot, declaration: NodeId) -> bool {
         match slot {
-            Slot::Result(function) => self.functions(builder).is_only_called(builder, function),
+            Slot::Result(function) => {
+                let functions = self.functions(builder);
+                functions.is_only_called(builder, function)
+                    || !builder.annotated(function)
+                        && (functions.only_published(builder, function)
+                            || direct_member_result(builder, function))
+            }
+            Slot::Field(..) | Slot::Element(_) => true,
             Slot::Name(symbol) => {
                 let Some(record) = self.snapshot.symbols.get(symbol.0 as usize) else {
                     return false;
@@ -856,7 +1102,8 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
                 )
             });
         plain
-            && self.functions(builder).is_only_called(builder, function)
+            && (self.functions(builder).is_only_called(builder, function)
+                || directly_called_const_closure(builder, function))
             && self
                 .calls_by_callee()
                 .get(&function)
@@ -890,19 +1137,66 @@ impl<'p, 'a, 'b> Settling<'p, 'a, 'b> {
     }
 }
 
+/// A local immutable closure whose only readers call that closure directly.
+/// Its uniform entry can pass the tag through to the parameter it owns.
+fn directly_called_const_closure(builder: &FuncBuilder<'_>, function: NodeId) -> bool {
+    let binding = || {
+        let declaration = builder.syntactic_parent(builder.replay_outer_value(function))?;
+        if builder.is_module_scope(declaration) {
+            return None;
+        }
+        let name = builder.name_node(declaration)?;
+        let symbol = builder.node(name).symbol?;
+        let initializer = builder.through_parentheses(builder.const_initializer_of(symbol)?);
+        (initializer == function).then_some((name, symbol))
+    };
+    let Some((name, symbol)) = binding() else {
+        return false;
+    };
+    let mut reads = builder
+        .snapshot
+        .mentions_of(symbol)
+        .iter()
+        .copied()
+        .filter(|&read| read != name)
+        .peekable();
+    reads.peek().is_some()
+        && reads.all(|read| {
+            builder
+                .syntactic_parent(builder.replay_outer_value(read))
+                .and_then(|at| builder.call_site(at))
+                .is_some_and(|site| {
+                    builder.through_parentheses(site.callee) == read
+                        && site
+                            .arguments(builder)
+                            .into_iter()
+                            .all(|at| builder.kind_of(at) != Some(syntax::SPREAD_ELEMENT))
+                })
+        })
+}
+
 /// Settle what each slot of the program holds, once its copies are known, and
 /// give the module bindings that need a tag one.
 pub(super) fn settle(shared: &mut Shared, snapshot: &LoweringSnapshot<'_>) {
-    if snapshot.ands_of_a_parameter().is_empty() {
+    let answers = copy_reads(shared, snapshot);
+    let entries = literal_entries(snapshot);
+    if snapshot.ands_of_a_parameter().is_empty() && answers.is_empty() && entries.is_empty() {
         return;
     }
     let contexts = Contexts::of_the_program(shared);
     let kept = {
         let shared = &*shared;
         let build = |copy: &Copy| shared.builder(snapshot, super::no_foreign(), copy.clone());
-        Settling::new(snapshot, &contexts, Kept::default(), &build)
-            .run()
-            .0
+        Settling::new(
+            snapshot,
+            &contexts,
+            Kept::default(),
+            &build,
+            &answers,
+            &entries,
+        )
+        .run()
+        .0
     };
     for (slot, copies) in &kept.slots {
         let Slot::Name(symbol) = slot else {
@@ -918,4 +1212,87 @@ pub(super) fn settle(shared: &mut Shared, snapshot: &LoweringSnapshot<'_>) {
         }
     }
     shared.kept = kept;
+}
+
+fn copy_reads(shared: &Shared, snapshot: &LoweringSnapshot<'_>) -> Vec<NodeId> {
+    let mut answers: Vec<_> = shared
+        .generics
+        .at_call
+        .keys()
+        .chain(
+            shared
+                .generics
+                .at_call_in
+                .values()
+                .flat_map(|calls| calls.keys()),
+        )
+        .chain(
+            shared
+                .generics
+                .at_call_in_copy
+                .values()
+                .flat_map(|calls| calls.keys()),
+        )
+        .copied()
+        .collect();
+    if !shared.class_instances.is_empty() {
+        let probe = shared.builder(snapshot, super::no_foreign(), Copy::default());
+        answers.extend(snapshot.call_targets.iter().filter_map(|(&call, target)| {
+            let method = target.callee?;
+            (probe.kind_of(method) == Some(syntax::METHOD_DECLARATION)
+                && probe.class_instance_called_on(call, method).is_some())
+            .then_some(call)
+        }));
+        answers.extend(member_accesses(snapshot).filter(|&at| probe.getter_answer(at).is_some()));
+    }
+    answers
+}
+
+/// A member whose result is read only at its own entry. An override slot,
+/// interface accessor or method value has readers of a separate signature.
+fn direct_member_result(builder: &FuncBuilder<'_>, declaration: NodeId) -> bool {
+    let is_direct = || {
+        let class = builder.enclosing_class(declaration)?;
+        let owner = builder.declared_instance_type(class)?;
+        let key = super::member_dispatch_key(builder, declaration)?;
+        Some(
+            builder.hierarchy.root_declaring(owner, &key) == Some(owner)
+                && !builder.hierarchy.overridden(owner, &key)
+                && !builder.closures.iter().any(|info| info.node == declaration)
+                && !builder
+                    .hierarchy
+                    .access_families
+                    .licensed
+                    .iter()
+                    .flat_map(super::access_families::Family::accessor_records)
+                    .any(|accessor| accessor.declaration == declaration),
+        )
+    };
+    matches!(
+        builder.kind_of(declaration),
+        Some(syntax::METHOD_DECLARATION | syntax::GET_ACCESSOR)
+    ) && is_direct().unwrap_or(false)
+}
+
+fn literal_entries(snapshot: &LoweringSnapshot<'_>) -> Vec<NodeId> {
+    let probe = FuncBuilder::probe(snapshot);
+    member_accesses(snapshot)
+        .filter(|&at| probe.missing_literal_entry(at))
+        .collect()
+}
+
+fn member_accesses<'a>(snapshot: &'a LoweringSnapshot<'_>) -> impl Iterator<Item = NodeId> + 'a {
+    snapshot
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            matches!(
+                node.kind,
+                nts_semantic_schema::NodeKind::Syntax(
+                    syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION
+                )
+            )
+        })
+        .filter_map(|(at, _)| u32::try_from(at).ok().map(NodeId))
 }

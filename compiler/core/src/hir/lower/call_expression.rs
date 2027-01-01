@@ -788,6 +788,7 @@ impl FuncBuilder<'_> {
             substitution: &copy.substitution,
             sources: &copy.sources,
             cast_faces: &self.hierarchy.cast_faces,
+            kept: Some(&self.kept),
         };
         let stored = super::representations::representation_within(
             self.snapshot,

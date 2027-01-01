@@ -35,6 +35,7 @@
 ../../tests/programs/a-property-whose-name-is-empty/tsconfig.json
 ../../tests/programs/a-length-no-array-can-have/tsconfig.json
 ../../tests/programs/a-generic-result-nobody-wrote-keeps-its-absence/tsconfig.json
+../../tests/programs/an-inferred-place-keeps-a-generic-absence/tsconfig.json
 ../../tests/programs/an-optional-member-read-through-a-type-parameter/tsconfig.json
 ../../tests/programs/a-record-value-kept-at-the-record-s-layout/tsconfig.json
 ../../tests/programs/a-class-expression-outside-a-binding/tsconfig.json

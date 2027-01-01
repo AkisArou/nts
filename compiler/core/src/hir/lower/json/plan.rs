@@ -15,7 +15,7 @@ use super::{
     indent::{self, Gap},
     quoted, same_members, walk,
 };
-use crate::hir::lower::{self, FuncBuilder, copied_keys::Lister};
+use crate::hir::lower::{self, FuncBuilder, copied_keys::Lister, generic_results::Answer};
 use nts_semantic_schema::{MemberKind, NodeId, TupleElementKind, TypeId, TypeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -119,13 +119,15 @@ impl FuncBuilder<'_> {
     pub(super) fn json_plan(
         &mut self,
         at: NodeId,
+        argument: NodeId,
         have: &HirType,
         ty: TypeId,
         gap: &mut Gap,
     ) -> Result<Plan, String> {
+        let answer = self.copy_answer(argument);
         let mut direct = Planning::new(at, false, FxHashSet::default());
         let planned = self
-            .json_value(&mut direct, have, Some(ty))
+            .json_value_holding(&mut direct, have, Some(ty), answer.as_ref())
             .and_then(|plan| self.json_told_apart(&direct).map(|()| plan));
         match planned {
             Ok(plan) => {
@@ -147,7 +149,7 @@ impl FuncBuilder<'_> {
         }
         let mut walk = Planning::new(at, true, direct.walked);
         let planned = self
-            .json_value(&mut walk, have, Some(ty))
+            .json_value_holding(&mut walk, have, Some(ty), answer.as_ref())
             .and_then(|plan| self.json_told_apart(&walk).map(|()| plan));
         match planned {
             Ok(plan) => {
@@ -157,6 +159,39 @@ impl FuncBuilder<'_> {
             Err(Why::Refused(why)) => Err(why),
             Err(Why::Walks) => Err("a value whose parts are known only at run time".to_owned()),
         }
+    }
+
+    fn json_value_holding(
+        &mut self,
+        planning: &mut Planning,
+        have: &HirType,
+        ty: Option<TypeId>,
+        answer: Option<&Answer>,
+    ) -> Result<Plan, Why> {
+        let Some(answer) = answer else {
+            return self.json_value(planning, have, ty);
+        };
+        if *have == HirType::Erased
+            && let Some(flow) = answer.kept
+            && ty
+                .and_then(|ty| self.represent(ty))
+                .is_some_and(|checked| flow.keeps_other_falsy(&checked))
+        {
+            return planning.any(Absent::Impossible);
+        }
+        let mut plan = self.json_value(planning, have, ty)?;
+        match &mut plan.held {
+            Held::Erased { nullable, .. } => *nullable |= answer.null,
+            held if have.is_managed() => {
+                *held = match (answer.null, answer.undefined) {
+                    (true, false) => Held::OrNull,
+                    (false, true) => Held::OrUndefined,
+                    _ => return Ok(plan),
+                };
+            }
+            _ => {}
+        }
+        Ok(plan)
     }
 
     /// The writer of objects laid out as `owner`, for the walk of an erased
@@ -253,7 +288,9 @@ impl FuncBuilder<'_> {
             },
             ManagedType::Array(slot) => {
                 let element_ty = ty.and_then(|ty| self.json_element_type(ty));
-                let mut element = self.json_value(planning, slot, element_ty)?;
+                let answer = ty.and_then(|ty| self.kept_element(ty));
+                let mut element =
+                    self.json_value_holding(planning, slot, element_ty, answer.as_ref())?;
                 // An array writes either absence `null`.
                 if element.held == Held::OrEither {
                     element.held = Held::OrNull;
@@ -761,8 +798,9 @@ impl FuncBuilder<'_> {
             let field = &layout.fields[slot];
             let ty = field.ty.clone();
             let unset = self.starts_unset(property);
+            let answer = self.kept_field(object, property);
             let mut plan = self
-                .json_value(planning, &ty, Some(property_ty))
+                .json_value_holding(planning, &ty, Some(property_ty), answer.as_ref())
                 .map_err(|why| why.within(&format!("in the member `{name}`")))?;
             if unset && plan.held == Held::Present && ty.is_managed() {
                 plan.held = Held::OrUndefined;

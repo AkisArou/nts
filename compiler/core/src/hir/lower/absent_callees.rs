@@ -10,6 +10,13 @@ use super::{
     Branch, Diagnostic, FuncBuilder, HirType, NodeId, Terminator, ValueId, assertions, syntax,
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum Iteration {
+    Walk,
+    CallSpread,
+    ArrayFrom,
+}
+
 impl FuncBuilder<'_> {
     /// What the call's `TypeError` calls its callee, where the callee may be
     /// an absence its type leaves out. `None` for a callee that is always a
@@ -27,6 +34,14 @@ impl FuncBuilder<'_> {
     /// Lower what a walk or a spread steps through, throwing where it is an
     /// entry nobody wrote.
     pub(super) fn lower_iterated(&mut self, at: NodeId) -> Result<ValueId, Diagnostic> {
+        self.lower_iteration_source(at, Iteration::Walk)
+    }
+
+    pub(super) fn lower_iteration_source(
+        &mut self,
+        at: NodeId,
+        iteration: Iteration,
+    ) -> Result<ValueId, Diagnostic> {
         let value = self.lower_expression(at)?;
         if self.may_be_a_missing_entry(at)
             && let Some(absent) = self.absence_of(at, value)
@@ -40,7 +55,17 @@ impl FuncBuilder<'_> {
                 else_args: Vec::new(),
             });
             self.switch_to(throw);
-            let message = format!("{} is not iterable", printed(self, at));
+            let message = match iteration {
+                Iteration::Walk => format!("{} is not iterable", printed(self, at)),
+                Iteration::CallSpread => format!(
+                    "{} is not iterable (cannot read property undefined)",
+                    printed(self, at)
+                ),
+                Iteration::ArrayFrom => {
+                    "undefined is not iterable (cannot read property Symbol(Symbol.iterator))"
+                        .to_owned()
+                }
+            };
             self.throw_provided_error(at, "TypeError", &message)?;
             self.switch_to(present);
         }

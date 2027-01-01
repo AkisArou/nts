@@ -1074,7 +1074,9 @@ impl FuncBuilder<'_> {
         at: NodeId,
         read: ValueId,
     ) -> Result<ValueId, Diagnostic> {
-        if self.reads_an_unset_member(at) {
+        if self.kept_member(at).is_some() {
+            self.take_answer(at, read)
+        } else if self.reads_an_unset_member(at) {
             self.claimed_field(at, read)
         } else {
             self.narrowed(at, read)

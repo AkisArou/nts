@@ -152,6 +152,9 @@ impl FuncBuilder<'_> {
                 (called, kept) => called.or(kept),
             },
             syntax::BINARY_EXPRESSION | syntax::CONDITIONAL_EXPRESSION => self.kept_operator(node),
+            syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION => {
+                self.kept_member(node).or_else(|| self.getter_answer(node))
+            }
             syntax::IDENTIFIER => {
                 if let Some(kept) = self.kept_name(node) {
                     return Some(kept);
@@ -171,14 +174,25 @@ impl FuncBuilder<'_> {
     /// What the call at `node` hands back where its copy's declared result has
     /// an absence the checker's type for the call leaves out.
     fn call_answer(&self, node: NodeId) -> Option<Answer> {
-        let checked = *self.snapshot.node_types.get(&node)?;
         let (declaration, substitution, sources) = self.copy_called_at(node)?;
         let result = self.declared_result_type(declaration)?;
         let copy = Representation {
             substitution: &substitution,
             sources: &sources,
             cast_faces: &self.hierarchy.cast_faces,
+            kept: Some(&self.kept),
         };
+        self.answer_from_copy(node, declaration, result, &copy)
+    }
+
+    pub(super) fn answer_from_copy(
+        &self,
+        node: NodeId,
+        declaration: NodeId,
+        result: TypeId,
+        copy: &Representation<'_>,
+    ) -> Option<Answer> {
+        let checked = *self.snapshot.node_types.get(&node)?;
         let claimed = self.parts_of(checked);
         // Several `return`s of a shallow result leave a value that says for
         // itself what it is.
@@ -188,14 +202,14 @@ impl FuncBuilder<'_> {
             let (types, ends_without) = returned_types(self, declaration);
             given.undefined = ends_without;
             for ty in types {
-                let part = absence::parts_within(self.snapshot, ty, Some(&copy));
+                let part = absence::parts_within(self.snapshot, ty, Some(copy));
                 given.present.extend(part.present);
                 given.null |= part.null;
                 given.undefined |= part.undefined;
             }
             given
         } else {
-            absence::parts_within(self.snapshot, result, Some(&copy))
+            absence::parts_within(self.snapshot, result, Some(copy))
         };
         let leaves_out = given.null && !claimed.null || given.undefined && !claimed.undefined;
         let untagged = tagged.is_some() && self.represent(checked) != tagged;
@@ -204,7 +218,7 @@ impl FuncBuilder<'_> {
         }
         let stored = match tagged {
             Some(tagged) => tagged,
-            None => representation_within(self.snapshot, result, &mut Vec::new(), &copy)?,
+            None => representation_within(self.snapshot, result, &mut Vec::new(), copy)?,
         };
         // A native handle's null is its library's to describe.
         matches!(stored, HirType::Erased | HirType::Managed(_)).then_some(Answer {
@@ -324,7 +338,15 @@ impl FuncBuilder<'_> {
     ) -> Option<&crate::hir::generics::Instantiation> {
         let access = self.through_parentheses(*self.children(call).first()?);
         let (receiver, _) = self.member_access_key(access)?;
-        let class = self.syntactic_parent(method)?;
+        self.class_instance_of_member(receiver, method)
+    }
+
+    pub(super) fn class_instance_of_member(
+        &self,
+        receiver: NodeId,
+        member: NodeId,
+    ) -> Option<&crate::hir::generics::Instantiation> {
+        let class = self.syntactic_parent(member)?;
         let receiver = *self.snapshot.node_types.get(&receiver)?;
         let receiver = self.class_behind(self.present_part(receiver).unwrap_or(receiver));
         let mut at = self.substitution.instance_of(receiver).unwrap_or(receiver);

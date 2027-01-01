@@ -740,13 +740,13 @@ impl FuncBuilder<'_> {
     /// [`Self::absences_of`], as the checker's type and a field's storage
     /// state them.
     fn declared_absences_of(&self, node: NodeId) -> Option<Vec<u32>> {
-        if let Some(read) = self.actual_field_read(node) {
-            return read.absences(self);
-        }
         if let Some(answer) = self.copy_answer(node) {
             let undefined = answer.undefined.then_some(crate::hir::tags::UNDEFINED);
             let null = answer.null.then_some(crate::hir::tags::NULL);
             return Some(undefined.into_iter().chain(null).collect());
+        }
+        if let Some(read) = self.actual_field_read(node) {
+            return read.absences(self);
         }
         let ty = self.read_type(node)?;
         if self.hierarchy.cast_faces.contains(&ty) {

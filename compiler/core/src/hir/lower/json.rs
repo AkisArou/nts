@@ -511,14 +511,18 @@ impl FuncBuilder<'_> {
         if replacer.is_some_and(|replacer| !self.is_a_written_absence(replacer)) {
             return Err(self.unsupported(id, "`JSON.stringify` with a replacer"));
         }
-        let value = self.lower_expression(*argument)?;
+        let value = if self.answered_type(*argument) == Some(HirType::Erased) {
+            self.lower_preserving_absence(*argument, &HirType::Erased)?
+        } else {
+            self.lower_expression(*argument)?
+        };
         let mut gap = match space {
             Some(space) => self.json_gap(space)?,
             None => Gap::Compact,
         };
         let have = self.values[value.0 as usize].ty.clone();
         let plan = match self.snapshot.node_types.get(argument).copied() {
-            Some(ty) => self.json_plan(id, &have, ty, &mut gap),
+            Some(ty) => self.json_plan(id, *argument, &have, ty, &mut gap),
             None => Err("a value the checker gave no type".to_owned()),
         }
         .map_err(|why| self.unsupported(id, &format!("`JSON.stringify` of {why}")))?;

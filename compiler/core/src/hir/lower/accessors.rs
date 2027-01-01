@@ -14,6 +14,45 @@ struct SuperAccessor {
 }
 
 impl FuncBuilder<'_> {
+    /// What a getter's class copy returns where the access type is shorter.
+    pub(super) fn getter_answer(&self, at: NodeId) -> Option<super::generic_results::Answer> {
+        if self.class_instances.is_empty() && !self.kept_has_results() {
+            return None;
+        }
+        let (receiver, key) = self.member_access_key(at)?;
+        let checked = *self.snapshot.node_types.get(&receiver)?;
+        let owner = self.class_behind(self.present_part(checked).unwrap_or(checked));
+        let owner = self.substitution.instance_of(owner).unwrap_or(owner);
+        let key = MemberKey {
+            key,
+            accessor: MethodAccessor::Get,
+        };
+        let declaration = self.declaring_at(at, owner, &key)?;
+        let getter = self.member_declaration(declaration, &key.key)?;
+        let getter = if self.kind_of(getter) == Some(syntax::GET_ACCESSOR) {
+            getter
+        } else {
+            self.accessor_nodes(getter)
+                .into_iter()
+                .find(|&at| self.kind_of(at) == Some(syntax::GET_ACCESSOR))?
+        };
+        let Some(instance) = self.class_instance_of_member(receiver, getter) else {
+            return self.kept_result_at(at, getter, "");
+        };
+        let suffix = super::instantiation_suffix(self.snapshot, instance.ty);
+        if let Some(answer) = self.kept_result_at(at, getter, &suffix) {
+            return Some(answer);
+        }
+        let result = self.checked_result_type(getter)?;
+        let copy = super::Representation {
+            substitution: &instance.substitution,
+            sources: &instance.sources,
+            cast_faces: &self.hierarchy.cast_faces,
+            kept: Some(&self.kept),
+        };
+        self.answer_from_copy(at, getter, result, &copy)
+    }
+
     /// The emitted name of the class this identifier names, where it is
     /// qualified.
     ///

@@ -2514,6 +2514,7 @@ impl<'a> FuncBuilder<'a> {
             substitution: &self.substitution,
             sources: &self.sources,
             cast_faces: &self.hierarchy.cast_faces,
+            kept: Some(&self.kept),
         }
     }
 
