@@ -1348,12 +1348,11 @@
         "tooling/census/output-checkpoint.test.ts": 1,
         "tooling/census/output-oracle.ts": 1,
         "tooling/census/project.test.ts": 45,
-        "tooling/census/project.ts": 55,
+        "tooling/census/project.ts": 48,
         "tooling/census/rerun.ts": 37,
         "tooling/census/rows.ts": 42,
         "tooling/census/run262.ts": 7,
         "tooling/census/semantic-codes.ts": 34,
-        "tooling/census/suites/typescript.ts": 1,
         "tooling/census/test262.ts": 24,
         "tooling/census/typescript-build-failure.test.ts": 1,
         "tooling/census/typescript-oracles.test.ts": 2,
@@ -1493,7 +1492,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:7466e49089ebd211c3b513b6eda7c869c0c3dc4e9a080168a0eecc4e7446c416"
+      "source": "sha256:abf6570771984c081075fa88a58f6f8d6fa6a188308a2a9885fff60920699410"
     }
   }
 }
