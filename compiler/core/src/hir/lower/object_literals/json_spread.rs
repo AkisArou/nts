@@ -271,14 +271,15 @@ impl FuncBuilder<'_> {
             .expect("enumerable property of a plain object");
         let key = self.json_spread_key(name, origin);
         if let Some(field) = into.layout.index_of_key(property) {
-            let want = &into.layout.fields[field as usize].ty;
-            if self.values[value.0 as usize].ty == HirType::Erased && *want != HirType::Erased {
+            let target = &into.layout.fields[field as usize];
+            let want = &target.ty;
+            let value = if self.values[value.0 as usize].ty == HirType::Erased
+                && *want != HirType::Erased
+            {
                 // A wider runtime layout can supply a value whose storage the
-                // source type did not promise. Validate the winning write.
-                self.json_record_set(into.record, key, value, origin);
-                return Ok(());
-            }
-            let value = if self.declares(owner, property) == Declares::Optionally {
+                // source type did not promise. Check it at the typed store.
+                self.read_json_spread_extra(id, (into.owner, target), value, origin)?
+            } else if self.declares(owner, property) == Declares::Optionally {
                 self.copied_where_held(id, into.object, (property, want), value)?
             } else {
                 self.coerce(value, want, id)?
