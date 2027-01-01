@@ -52,3 +52,13 @@ export function circularControl(): number {
   console.log("<ref *1> Set(1) { { items: [Circular *1] } }");
   return 0;
 }
+
+export function empty(): number {
+  console.log(new Set());
+  return 0;
+}
+
+export function emptyControl(): number {
+  console.log("Set(0) {}");
+  return 0;
+}

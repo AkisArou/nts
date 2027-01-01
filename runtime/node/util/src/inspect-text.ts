@@ -208,6 +208,10 @@ export function inspectCollectionLabel(kind: string, size: number): string {
   return `${kind}(${size})`;
 }
 
+export function inspectEmptyCollection(kind: string): string {
+  return `${inspectCollectionLabel(kind, 0)} {}`;
+}
+
 export function inspectMapEntry(key: string, value: string): string {
   return `${key} => ${value}`;
 }

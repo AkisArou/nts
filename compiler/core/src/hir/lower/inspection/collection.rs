@@ -5,6 +5,29 @@ use super::{
 };
 
 impl FuncBuilder<'_> {
+    /// The new value has not reached a binding or another call, so there is
+    /// no child to describe even if the constructor's inferred type is any.
+    pub(super) fn fresh_empty_inspected_collection(
+        &self,
+        site: super::NodeId,
+        held: &HirType,
+    ) -> Option<&'static str> {
+        let kind = match held {
+            HirType::Managed(ManagedType::Map(..)) => "Map",
+            HirType::Managed(ManagedType::Set(_)) => "Set",
+            _ => return None,
+        };
+        let original =
+            nts_semantic_schema::walk::through_value_wrappers(self.snapshot, site).unwrap_or(site);
+        let call = self.invocation(original)?;
+        let global = self.checked_global_reference(call.callee)?;
+        (call.construct
+            && global.library == nts_semantic_schema::Library::Es
+            && global.name == kind
+            && call.arguments(self).is_empty())
+        .then_some(kind)
+    }
+
     pub(super) fn inspect_collection_types(&self, source: Option<TypeId>) -> [Option<TypeId>; 2] {
         let Some(source) = source else {
             return [None; 2];

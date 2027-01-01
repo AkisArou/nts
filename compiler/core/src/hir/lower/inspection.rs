@@ -271,6 +271,10 @@ impl FuncBuilder<'_> {
             return Some(Ok(self.inspect_text(word, site)));
         }
         self.inspect_entry("inspectCreate")?;
+        if let Some(kind) = self.fresh_empty_inspected_collection(site, &ty) {
+            let name = self.inspect_text(kind, site);
+            return Some(self.inspect_call(site, "inspectEmptyCollection", vec![name]));
+        }
         Some((|| {
             let state = self.inspect_call(site, "inspectCreate", vec![])?;
             let depth = self.inspect_number(0.0, site);

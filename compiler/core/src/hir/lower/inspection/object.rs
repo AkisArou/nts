@@ -18,6 +18,16 @@ impl FuncBuilder<'_> {
     pub(super) fn inspect_object_cases(&self, owners: &[TypeId]) -> Vec<TypeId> {
         let mut cases = owners.to_vec();
         for &owner in owners {
+            if self.hierarchy.provided_errors.get(&owner) == Some(&0) {
+                cases.extend(
+                    self.provided_errors_under(owner)
+                        .into_iter()
+                        .filter(|&child| {
+                            self.hierarchy.provided_errors.get(&child) != Some(&0)
+                                && self.is_the_type_of_some_node(child)
+                        }),
+                );
+            }
             cases.extend(
                 self.held_as(owner)
                     .into_iter()
@@ -40,6 +50,7 @@ impl FuncBuilder<'_> {
         cases.sort_by_cached_key(|&owner| {
             (
                 self.inspect_class_name(owner).is_none(),
+                self.hierarchy.provided_errors.get(&owner) == Some(&0),
                 std::cmp::Reverse(self.hierarchy.ancestors(owner).count()),
             )
         });

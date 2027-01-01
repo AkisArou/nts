@@ -37,7 +37,7 @@ import {
   type TypedArray,
 } from "./types.ts";
 import { reduceToSingleString } from "./inspect-layout.ts";
-import { formatBigInt, formatInspectedString, formatNumber, inspectCollectionLabel, inspectErrorHeader, inspectMapEntry, inspectRemaining, isBareInspectKey, quoteString, stylizeNoColor, type StyleType, type Stylize } from "./inspect-text.ts";
+import { formatBigInt, formatInspectedString, formatNumber, inspectCollectionLabel, inspectEmptyCollection, inspectErrorHeader, inspectMapEntry, inspectRemaining, isBareInspectKey, quoteString, stylizeNoColor, type StyleType, type Stylize } from "./inspect-text.ts";
 export { formatBigInt, formatNumber, quoteString, stylizeNoColor, type StyleType, type Stylize } from "./inspect-text.ts";
 
 import { isArrayIndexKey, isURLValue } from "./value-shape.ts";
@@ -544,7 +544,7 @@ function formatObject(ctx: Context, value: InspectableObject, recurseTimes: numb
     }
     const collection = isMap(value) ? "Map" : isSet(value) ? "Set" : "";
     if ((isMap(value) || isSet(value)) && value.size === 0 && Object.keys(value).length === 0) {
-      return `${inspectCollectionLabel(collection, 0)} {}`;
+      return inspectEmptyCollection(collection);
     }
     const name = collection || inspectConstructorName(value);
     if (collection === "" && name !== "" && Object.keys(value).length === 0) {

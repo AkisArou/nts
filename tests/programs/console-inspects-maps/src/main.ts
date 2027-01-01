@@ -59,3 +59,13 @@ export function mapDepthControl(): number {
   console.log("[ [ [ [Map] ] ], [ [ Map(0) {} ] ] ]");
   return 0;
 }
+
+export function empty(): number {
+  console.log(new Map());
+  return 0;
+}
+
+export function emptyControl(): number {
+  console.log("Map(0) {}");
+  return 0;
+}

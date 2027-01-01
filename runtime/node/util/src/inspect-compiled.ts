@@ -1,7 +1,7 @@
 // The compiler supplies the reads. The same spelling and layout functions
 // also serve the JavaScript-facing util.inspect entry.
 
-export { inspectCollectionLabel, inspectErrorHeader, inspectMapEntry, inspectRemaining } from "./inspect-text.ts";
+export { inspectCollectionLabel, inspectEmptyCollection, inspectErrorHeader, inspectMapEntry, inspectRemaining } from "./inspect-text.ts";
 
 import { reduceToSingleString } from "./inspect-layout.ts";
 import { formatInspectedString, isBareInspectKey, quoteString, stylizeNoColor } from "./inspect-text.ts";
