@@ -252,7 +252,6 @@ impl FuncBuilder<'_> {
         present: Vec<Option<ValueId>>,
     ) -> Result<(), Diagnostic> {
         let site = children.site;
-        let origin = self.origin(site);
         for (key, present) in keys.keys.iter().zip(present) {
             let include = present.map(|test| {
                 let (yes, join) = (self.new_block(), self.new_block());
@@ -260,30 +259,15 @@ impl FuncBuilder<'_> {
                 self.switch_to(yes);
                 join
             });
-            let Enumerated::Slot(slot) = key.from else {
-                return Err(self.unsupported(site, "an accessor or method in a console inspection"));
+            let value = match key.from {
+                Enumerated::Slot(slot) => self.inspect_field(children, object, keys, key, slot)?,
+                Enumerated::Getter => {
+                    self.inspect_accessor_label(children, keys.owner, &key.name)?
+                }
+                Enumerated::Method => {
+                    return Err(self.unsupported(site, "a method in a console inspection"));
+                }
             };
-            let field = &keys.layout.fields[slot];
-            let ty = field.ty.clone();
-            let source = self.inspect_property_type(keys.owner, &key.name);
-            let mut absent = source.map_or(Absent::Impossible, |ty_id| {
-                self.absence_of_type(ty_id, &ty, false)
-            });
-            if absent == Absent::Impossible
-                && key.bit.is_some()
-                && tags::payload_is_a_reference(&ty)
-            {
-                absent = Absent::Undefined;
-            }
-            let value = self.push(
-                OpKind::FieldGet {
-                    object,
-                    field: u32::try_from(slot).unwrap_or(u32::MAX),
-                },
-                ty,
-                origin.clone(),
-            );
-            let value = self.inspect_child(children, value, source, absent)?;
             let name = self.inspect_text(&key.name, site);
             let text = self.inspect_call(site, "inspectProperty", vec![name, value])?;
             self.inspect_append(site, output, text);
@@ -293,6 +277,57 @@ impl FuncBuilder<'_> {
             }
         }
         Ok(())
+    }
+
+    fn inspect_field(
+        &mut self,
+        children: Frame,
+        object: ValueId,
+        keys: &super::super::own_keys::OwnKeys,
+        key: &super::super::own_keys::OwnKey,
+        slot: usize,
+    ) -> Result<ValueId, Diagnostic> {
+        let field = &keys.layout.fields[slot];
+        let ty = field.ty.clone();
+        let source = self.inspect_property_type(keys.owner, &key.name);
+        let mut absent = source.map_or(Absent::Impossible, |ty_id| {
+            self.absence_of_type(ty_id, &ty, false)
+        });
+        if absent == Absent::Impossible && key.bit.is_some() && tags::payload_is_a_reference(&ty) {
+            absent = Absent::Undefined;
+        }
+        let value = self.push(
+            OpKind::FieldGet {
+                object,
+                field: u32::try_from(slot).unwrap_or(u32::MAX),
+            },
+            ty,
+            self.origin(children.site),
+        );
+        self.inspect_child(children, value, source, absent)
+    }
+
+    fn inspect_accessor_label(
+        &mut self,
+        frame: Frame,
+        owner: TypeId,
+        name: &str,
+    ) -> Result<ValueId, Diagnostic> {
+        use nts_semantic_schema::{Accessor, MemberKind};
+        let key = super::super::PropertyKey::Name(name.to_owned());
+        let property = super::super::interfaces::property(self.snapshot, owner, &key);
+        let label = match property.map(|property| property.kind) {
+            Some(MemberKind::Accessor(Accessor::Get)) => "[Getter]",
+            Some(MemberKind::Accessor(Accessor::Set)) => "[Setter]",
+            Some(MemberKind::Accessor(Accessor::GetSet)) => "[Getter/Setter]",
+            _ => {
+                return Err(self.unsupported(
+                    frame.site,
+                    "an inspection without the accessor's descriptor",
+                ));
+            }
+        };
+        Ok(self.inspect_text(label, frame.site))
     }
 
     fn inspect_error_header(

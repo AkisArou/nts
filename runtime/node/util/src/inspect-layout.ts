@@ -1,5 +1,7 @@
 // Shared line layout for inspected values, from Node's util.inspect.
 
+import { measureStringWidth } from "./width-columns.ts";
+
 export interface InspectLayout {
   indentationLvl: number;
   breakLength: number;
@@ -80,7 +82,7 @@ function groupArrayElements(
 
   for (; i < outputLength; i++) {
     const entry = output[i] ?? "";
-    const len = ctx.colors ? lengthWithoutInspectColors(entry) : entry.length;
+    const len = measureStringWidth(ctx.colors ? stripInspectColors(entry) : entry);
     dataLen[i] = len;
     totalLength += len + separatorSpace;
     if (maxLength < len) maxLength = len;
@@ -152,7 +154,7 @@ function isBelowBreakLength(ctx: InspectLayout, output: string[], start: number,
     if (entry.includes("\n")) {
       return false;
     }
-    total += ctx.colors ? lengthWithoutInspectColors(entry) : entry.length;
+    total += ctx.colors ? stripInspectColors(entry).length : entry.length;
     if (total > ctx.breakLength) {
       return false;
     }
@@ -160,9 +162,9 @@ function isBelowBreakLength(ctx: InspectLayout, output: string[], start: number,
   return base === "" || !base.includes("\n");
 }
 
-/** Visible length of text styled by this module's `ESC [ digits m` pairs. */
-function lengthWithoutInspectColors(value: string): number {
-  let length = 0;
+/** Remove this module's `ESC [ digits m` styling before measuring. */
+function stripInspectColors(value: string): string {
+  let plain = "";
   let index = 0;
   while (index < value.length) {
     if (value.charCodeAt(index) === 27 && value[index + 1] === "[") {
@@ -180,9 +182,9 @@ function lengthWithoutInspectColors(value: string): number {
       }
       if (index > end) continue;
     }
-    length += 1;
+    plain += value.charAt(index);
     index += 1;
   }
-  return length;
+  return plain;
 }
 

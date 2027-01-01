@@ -1,0 +1,118 @@
+use super::{BinOp, Diagnostic, Format, Frame, FuncBuilder, HirType, ManagedType, ValueId};
+use crate::hir::builtin::ElementKind;
+
+impl FuncBuilder<'_> {
+    pub(super) fn inspect_view(
+        &mut self,
+        frame: Frame,
+        view: ValueId,
+        kind: ElementKind,
+    ) -> Result<ValueId, Diagnostic> {
+        let site = frame.site;
+        let length = self.view_property(site, view, "length")?;
+        let name = self.inspect_text(kind.name(), site);
+        let prefix = self.inspect_call(site, "inspectCollectionLabel", vec![name, length])?;
+        let zero = self.inspect_number(0.0, site);
+        let empty = self.inspect_bin(site, BinOp::Eq, length, zero, HirType::Bool);
+        let identity = self.inspect_enter(frame, view, empty, Format::View { name, prefix })?;
+        let output = self.inspect_output(site);
+        let remaining = self.inspect_view_elements(frame, view, length, output, false)?;
+        self.inspect_call(
+            site,
+            "inspectViewLeave",
+            vec![
+                frame.state,
+                identity,
+                frame.depth,
+                output,
+                prefix,
+                remaining,
+            ],
+        )
+    }
+
+    pub(super) fn inspect_buffer(
+        &mut self,
+        frame: Frame,
+        buffer: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let site = frame.site;
+        let origin = self.origin(site);
+        let name = self.inspect_text("ArrayBuffer", site);
+        let no = self.inspect_bool(false, site);
+        let identity =
+            self.inspect_enter(frame, buffer, no, Format::Named { name, prefix: name })?;
+        let detached = self.buffer_property(site, buffer, "detached")?;
+        let (gone, attached) = (self.new_block(), self.new_block());
+        self.inspect_branch(detached, gone, attached);
+        self.switch_to(gone);
+        let text = self.inspect_call(
+            site,
+            "inspectDetachedBufferLeave",
+            vec![frame.state, identity, frame.depth, name],
+        )?;
+        self.terminate(super::Terminator::Return(Some(text)));
+        self.switch_to(attached);
+
+        let length = self.buffer_property(site, buffer, "byteLength")?;
+        let zero = self.inspect_number(0.0, site);
+        let kind = self.inspect_number(f64::from(ElementKind::Uint8), site);
+        let bytes = self.call_runtime(
+            "nts_view_new",
+            vec![buffer, zero, length, kind, no],
+            HirType::Managed(ManagedType::View(ElementKind::Uint8)),
+            &origin,
+        );
+        self.guard_allocated_view(site, bytes)?;
+        let hex = self.inspect_output(site);
+        let remaining = self.inspect_view_elements(frame, bytes, length, hex, true)?;
+        self.inspect_call(
+            site,
+            "inspectBufferLeave",
+            vec![
+                frame.state,
+                identity,
+                frame.depth,
+                hex,
+                length,
+                remaining,
+                name,
+            ],
+        )
+    }
+
+    fn inspect_view_elements(
+        &mut self,
+        frame: Frame,
+        view: ValueId,
+        length: ValueId,
+        output: ValueId,
+        hex: bool,
+    ) -> Result<ValueId, Diagnostic> {
+        let site = frame.site;
+        let origin = self.origin(site);
+        let (head, in_range, end) = (self.new_block(), self.new_block(), self.new_block());
+        let index = self.push_block_param(head, HirType::NUMBER, origin.clone());
+        let limit = self.inspect_call(site, "inspectArrayLimit", vec![])?;
+        let zero = self.inspect_number(0.0, site);
+        let one = self.inspect_number(1.0, site);
+        self.inspect_jump(head, vec![zero]);
+        self.switch_to(head);
+        let has_index = self.inspect_bin(site, BinOp::Lt, index, length, HirType::Bool);
+        let has_room = self.inspect_bin(site, BinOp::Lt, index, limit, HirType::Bool);
+        let next = self.inspect_bin(site, BinOp::BitAnd, has_index, has_room, HirType::Bool);
+        self.inspect_branch(next, in_range, end);
+        self.switch_to(in_range);
+        let element = self.view_read(view, index, &origin);
+        let text = if hex {
+            self.inspect_call(site, "inspectByte", vec![element])?
+        } else {
+            self.inspected(site, element)?
+        };
+        self.inspect_append(site, output, text);
+        let next = self.inspect_bin(site, BinOp::Add, index, one, HirType::NUMBER);
+        self.inspect_jump(head, vec![next]);
+        self.switch_to(end);
+        Ok(self.inspect_bin(site, BinOp::Sub, length, index, HirType::NUMBER))
+    }
+}

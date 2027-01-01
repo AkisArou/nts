@@ -52,6 +52,10 @@ const INSPECT_SOURCES: SourceClosure = &[
         "inspect-text.ts",
         include_str!("../../runtime/node/util/src/inspect-text.ts"),
     ),
+    (
+        "width-columns.ts",
+        include_str!("../../runtime/node/util/src/width-columns.ts"),
+    ),
 ];
 
 /// The entry module of the `Temporal` namespace and its import closure, which
@@ -526,8 +530,11 @@ fn inspects_aggregate(snapshot: &SemanticSnapshot, site: NodeId) -> bool {
 }
 
 fn inspect_shape(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
-    if matches!(
-        snapshot.provided_name(ty),
+    let provided = snapshot.provided_name(ty);
+    if provided.is_some_and(|name| {
+        name == "ArrayBuffer" || nts_core::hir::builtin::typed_array_kind(name).is_some()
+    }) || matches!(
+        provided,
         Some(
             "Map"
                 | "ReadonlyMap"

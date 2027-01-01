@@ -2,7 +2,7 @@
 // also serve the JavaScript-facing util.inspect entry.
 
 import { reduceToSingleString } from "./inspect-layout.ts";
-import { formatInspectedString, isBareInspectKey, quoteString, stylizeNoColor } from "./inspect-text.ts";
+import { formatInspectedString, inspectRemaining, isBareInspectKey, quoteString, stylizeNoColor } from "./inspect-text.ts";
 
 /**
  * A borrowed aggregate reference usable only for identity. Compiled walks
@@ -149,3 +149,71 @@ export function inspectErrorLeave(
 }
 
 export { inspectCollectionLabel, inspectEmptyCollection, inspectErrorHeader, inspectMapEntry, inspectRemaining } from "./inspect-text.ts";
+
+export function inspectViewEnter(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  name: string,
+  prefix: string,
+  empty: boolean,
+): string {
+  const early = inspectEnter(state, identity, depth, true, empty);
+  if (early === "[]") return prefix + " []";
+  if (early === "[Array]") return "[" + name + "]";
+  return early;
+}
+
+export function inspectViewLeave(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  output: string[],
+  prefix: string,
+  remaining: number,
+): string {
+  state.seen.pop();
+  if (remaining > 0) output.push(inspectRemaining(remaining));
+  return reduceToSingleString(
+    { indentationLvl: depth * 2, breakLength: 80, currentDepth: state.currentDepth, compact: 3, colors: false },
+    output,
+    "",
+    prefix + " [",
+    "]",
+    true,
+    depth,
+    true,
+    remaining > 0,
+  );
+}
+
+export function inspectByte(byte: number): string {
+  const hex = "0123456789abcdef";
+  return hex.charAt(byte >>> 4) + hex.charAt(byte & 15);
+}
+
+export function inspectBufferLeave(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  bytes: string[],
+  length: number,
+  remaining: number,
+  name: string,
+): string {
+  let contents = bytes.join(" ");
+  if (remaining > 0) contents += ` ... ${remaining} more byte${remaining === 1 ? "" : "s"}`;
+  return inspectNamedLeave(state, identity, depth, [
+    "[Uint8Contents]: <" + contents + ">",
+    "[byteLength]: " + length,
+  ], name);
+}
+
+export function inspectDetachedBufferLeave(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  name: string,
+): string {
+  return inspectNamedLeave(state, identity, depth, ["(detached)", "[byteLength]: 0"], name);
+}
