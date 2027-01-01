@@ -311,7 +311,7 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
         || probe
             .call_site(at)
             .is_some_and(|site| site.checked_optional_method(probe).is_some())
-        || probe.untyped_json_parse_can_raise(at)
+        || probe.json_parse_can_raise(at)
         || probe.view_method_can_raise(at)
         || an_operator_that_can_raise(probe, at)
         || super::primitive_conversion::conversion_can_raise(probe, at)
@@ -1099,7 +1099,7 @@ pub(super) fn a_copy_can_contain(
         || probe.builtin_constructor_can_raise(call)
         || probe.data_view_property_can_raise(call)
         || probe.calls_empty_callback(call)
-        || probe.untyped_json_parse_can_raise(call)
+        || probe.json_parse_can_raise(call)
         || super::string_lengths::a_call_can_exceed_length(probe, call)
         || !a_call_that_can_raise(snapshot, probe, throwing, call)
     {
@@ -1238,7 +1238,7 @@ pub(super) fn a_call_that_can_raise(
         || probe
             .call_site(call)
             .is_some_and(|site| site.checked_optional_method(probe).is_some())
-        || probe.untyped_json_parse_can_raise(call)
+        || probe.json_parse_can_raise(call)
         || super::string_lengths::a_call_can_exceed_length(probe, call)
         || !probe.implicit_iterator_callees(call).is_empty()
         || probe.iterators.close_can_raise(call)

@@ -52,7 +52,8 @@ fn array_helper_receiver(name: &str) -> Option<usize> {
         | "nts_json_string"
         | "nts_json_number"
         | "nts_json_mismatch"
-        | "nts_json_missing" => Some(1),
+        | "nts_json_missing"
+        | "nts_json_refused_key" => Some(1),
         _ if name.starts_with("nts_array_") => Some(0),
         _ => None,
     }
@@ -415,6 +416,7 @@ pub fn json_external(name: &str, grows: bool) -> Option<(&'static str, &'static 
         "nts_json_number" => ("number", format!("({STRING}{tape}D)D")),
         "nts_json_mismatch" => ("mismatch", format!("({STRING}{tape}D{STRING}){STRING}")),
         "nts_json_missing" => ("missing", format!("({STRING}{tape}D{STRING}){STRING}")),
+        "nts_json_refused_key" => ("refusedKey", format!("({STRING}{tape}DD{STRING}){STRING}")),
         _ => return None,
     };
     Some((types::JSON, member, signature))
@@ -786,6 +788,7 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
         "nts_is_map" => (types::VALUE, "isMap", "(Lnts/rt/NtsValue;)Z"),
         "nts_is_set" => (types::VALUE, "isSet", "(Lnts/rt/NtsValue;)Z"),
         "nts_is_table" => (types::VALUE, "isTable", "(Lnts/rt/NtsValue;)Z"),
+        "nts_is_tagged_array" => (types::VALUE, "isTaggedArray", "(Lnts/rt/NtsValue;)Z"),
         "nts_is_promise" => (types::VALUE, "isPromise", "(Lnts/rt/NtsValue;)Z"),
         "nts_view_join_bounded" => (
             types::VIEW_BASE,

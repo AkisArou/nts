@@ -19,6 +19,9 @@ mod erased_null_slots;
 #[path = "erasure.rs"]
 mod erasure;
 
+#[path = "json_trees.rs"]
+mod json_trees;
+
 #[path = "owned_view_kinds.rs"]
 mod owned_view_kinds;
 

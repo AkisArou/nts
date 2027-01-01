@@ -5036,8 +5036,8 @@ tests/typescript/json-routes/shapes-class-field-surrogate-string.ts	{"kind":"ref
 tests/typescript/json-routes/shapes-generic-envelope-instantiations.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/json-routes/shapes-generic-tuple-instantiations.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/json-routes/shapes-interface-array-records.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
-tests/typescript/json-routes/shapes-interface-booleans-null.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
-tests/typescript/json-routes/shapes-interface-nested-object.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
+tests/typescript/json-routes/shapes-interface-booleans-null.ts	{"kind":"wrong","errorClass":"TypeError","failure":{"exit":1,"signal":null,"output":"nts: uncaught TypeError: JSON.parse as JsonSwitches: $: the key \"left\" is out of the type's order, and the program lists this object's keys"}}
+tests/typescript/json-routes/shapes-interface-nested-object.ts	{"kind":"wrong","errorClass":"TypeError","failure":{"exit":1,"signal":null,"output":"nts: uncaught TypeError: JSON.parse as JsonEnvelope: $: the key \"id\" is out of the type's order, and the program lists this object's keys"}}
 tests/typescript/json-routes/shapes-interface-nested-tuple.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/json-routes/shapes-interface-optional-presence.ts	{"kind":"refused","diagnostics":[{"code":"NTS1003","where":"body"},{"code":"NTS1100","where":"body"}]}
 tests/typescript/json-routes/shapes-number-array.ts	{"kind":"refused","diagnostics":[{"code":"NTS1001","where":"body"},{"code":"NTS1005","where":"body"},{"code":"NTS1100","where":"body"}]}

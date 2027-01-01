@@ -1092,7 +1092,7 @@ fn a_json_tape_is_read_as_node_reads_its_text() {
         &[],
     );
     assert!(report.contains("json scan checks passed"), "{report}");
-    assert_eq!(checks(&report), 22, "{report}");
+    assert_eq!(checks(&report), 23, "{report}");
 }
 
 /// The appends that write a number, a unit or a slice into the string they

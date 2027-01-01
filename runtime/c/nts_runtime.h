@@ -3134,9 +3134,10 @@ NtsString *nts_json_indent(const NtsString *text, const NtsString *gap,
  *   `keys` is each key as one unit of its length and then its units; `hint`
  *   is the one to try first.
  * - `nts_json_string`, `nts_json_number`: the value at entry `at`.
- * - `nts_json_mismatch`, `nts_json_missing`: a `TypeError`'s message, the
- *   entry's JSON path and what was expected there, or the property its object
- *   lacks. Only a failing parse asks. */
+ * - `nts_json_mismatch`, `nts_json_missing`, `nts_json_refused_key`: a
+ *   `TypeError`'s message, the entry's JSON path and what was expected there,
+ *   the property its object lacks, or its key at the entry `key` and `why`
+ *   that is refused. Only a failing parse asks. */
 NTS_ALLOCATES NtsArray *nts_json_tape(const NtsString *text);
 NTS_ALLOCATES NtsString *nts_json_syntax_message(const NtsString *text,
                                                  const NtsArray *tape);
@@ -3153,6 +3154,9 @@ NTS_ALLOCATES NtsString *nts_json_mismatch(const NtsString *text,
 NTS_ALLOCATES NtsString *nts_json_missing(const NtsString *text,
                                           const NtsArray *tape, double at,
                                           const NtsString *key);
+NTS_ALLOCATES NtsString *nts_json_refused_key(const NtsString *text,
+                                              const NtsArray *tape, double at,
+                                              double key, const NtsString *why);
 
 /* Frame storage for a string of at most `units` code units.
  *
@@ -4599,6 +4603,16 @@ NTS_READS_ONLY bool nts_is_map(NtsValue value);
 NTS_READS_ONLY bool nts_is_set(NtsValue value);
 /* A dictionary: an object the program uses as a table, not one of a layout. */
 NTS_READS_ONLY bool nts_is_table(NtsValue value);
+
+/* Whether `value` is an array whose elements are held with their tags, as a
+ * `JSON.parse` holds what its type left open. Reading one as a `string[]`, a
+ * `P[]` or a tuple would take a tag for the element.
+ *
+ * The first element answers, not only the descriptor. A program's `any[]` that
+ * was empty and then filled as a `string[]` has the descriptor too and holds
+ * pointers, so it reads back right; and no pointer's low word is a tag. An
+ * empty array has no element to misread. */
+NTS_READS_ONLY bool nts_is_tagged_array(NtsValue value);
 
 /* `value instanceof Promise`.
  *

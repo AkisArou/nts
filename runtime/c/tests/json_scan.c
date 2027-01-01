@@ -1895,6 +1895,12 @@ static void the_reads_are_the_values(void) {
   NtsString *missing = nts_json_missing(source, tape, 13.0, key);
   check("a missing property names its object",
         same(missing, "$.rows[0]: missing the property \"tags\""));
+  NtsString *why = text("is not declared");
+  NtsString *refused = nts_json_refused_key(source, tape, 13.0, escaped, why);
+  check("a refused key is named as it decodes, in its object",
+        same(refused, "$.rows[0]: the key \"name\" is not declared"));
+  nts_release(refused);
+  nts_release(why);
   nts_release(key);
   nts_release(missing);
   nts_release(quoted);

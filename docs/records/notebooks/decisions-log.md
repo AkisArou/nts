@@ -7295,3 +7295,21 @@ those rows measure. It waits for a representation of an absent number that
 costs a number's own reads nothing.
 
 See [Types](../../language/types.md#decisions).
+### A parse's type is its place's (12-31)
+
+For #1972, agreed with the coordinator. Only `JSON.parse(text) as T` was read
+by a generated parser. An annotation, a result or an argument was refused, and
+a cast one step after the parse read the untyped tree's storage as the fields
+of `T`: garbage or a fault. The place a call is written into now gives it its
+type, before lowering, so every form is the one parser. This supersedes
+"[typed `JSON.parse` on C and LLVM](#typed-jsonparse-on-c-and-llvm-11-26)" in one
+point: a parse whose objects' keys the program lists was refused, and is now
+read with a check that the text has the type's own keys in its order. A text
+that has not is a `TypeError` the program can catch, because one request with
+an extra key must not end a server.
+
+A dictionary or an array of tagged values that a parse built, typed or not, is
+no object, tuple or `T[]`, so reading one as such stops by name. An empty array holds
+nothing of another kind and is not stopped.
+
+See [JSON](../../foundations/json.md#decisions).

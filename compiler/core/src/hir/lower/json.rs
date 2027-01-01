@@ -482,7 +482,10 @@ impl FuncBuilder<'_> {
         if self.is_json_stringify(callee) {
             Some(self.lower_json_stringify(id, arguments))
         } else if self.is_json_parse(callee) {
-            Some(self.lower_untyped_json_parse(id, arguments))
+            Some(match super::json_parse::typed_parse(self, id) {
+                Some(target) => self.lower_typed_json_parse(id, arguments, target),
+                None => self.lower_untyped_json_parse(id, arguments),
+            })
         } else {
             None
         }

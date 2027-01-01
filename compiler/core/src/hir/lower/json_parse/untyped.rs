@@ -7,11 +7,51 @@ use crate::hir::{
     BlockId,
     lower::{
         ArrayFill, BinOp, Callee, Diagnostic, Func, FuncBuilder, HirType, ManagedType, NodeId,
-        OpKind, Origin, Terminator, ValueId, syntax,
+        OpKind, Origin, Terminator, ValueId,
     },
 };
 
+/// The reader of the whole text, and the one of the value at an entry.
 const READ: &str = "JSON#readValue";
+const READ_INNER: &str = "JSON#readInnerValue";
+
+/// Whether `func` is a reader whose result can be taken for another layout:
+/// the untyped tree, a dictionary, or an array of tagged slots.
+pub(in crate::hir) fn reads_an_open_json(func: &Func) -> bool {
+    func.name == READ
+        || func.name == READ_INNER
+        || (func.name.ends_with(CONTAINER) && is_open_json(&func.return_type))
+}
+
+/// How the name of a reader of an array or a dictionary ends.
+pub(super) const CONTAINER: &str = ">#jsonRead";
+
+/// Whether a value held as `ty` is a dictionary or an array of tagged slots.
+pub(in crate::hir) fn is_open_json(ty: &HirType) -> bool {
+    match ty {
+        HirType::Managed(ManagedType::Table(..)) => true,
+        HirType::Managed(ManagedType::Array(slot)) => tagged(slot),
+        _ => false,
+    }
+}
+
+/// Whether a slot of type `ty` holds its value's tag too.
+fn tagged(ty: &HirType) -> bool {
+    matches!(ty, HirType::Erased | HirType::PossiblyUndefined(_))
+}
+
+/// The name of the reader of a `container` whose elements are read as `element`
+/// says, into slots of type `have`. Each way of reading has one type of slot
+/// that holds no tag, so only a tagged one is named beside it: a `boolean[]`
+/// and a `(boolean | undefined)[]` are read alike into two kinds of array.
+pub(super) fn container_reader(container: &str, element: &str, have: &HirType) -> String {
+    let slots = if tagged(have) {
+        format!(" as {have:?}")
+    } else {
+        String::new()
+    };
+    format!("{container}<{element}{slots}{CONTAINER}")
+}
 
 #[derive(Clone, Copy)]
 struct Scanned {
@@ -55,17 +95,11 @@ impl FuncBuilder<'_> {
             .is_some_and(|(global, member)| global.name == "JSON" && member == "parse")
     }
 
-    /// The untyped reader's conversion and validation can raise in this body.
-    pub(in crate::hir::lower) fn untyped_json_parse_can_raise(&self, at: NodeId) -> bool {
-        let Some(call) = self.call_site(at) else {
-            return false;
-        };
-        if !self.is_json_parse(call.callee) {
-            return false;
-        }
-        let assertion = std::iter::successors(self.node(at).parent, |&node| self.node(node).parent)
-            .find(|&node| self.kind_of(node) != Some(syntax::PARENTHESIZED_EXPRESSION));
-        assertion.is_none_or(|node| super::typed_parse(self, node).is_none())
+    /// Every parse can raise: on its text, on its conversion to a string, or
+    /// on what the text holds.
+    pub(in crate::hir::lower) fn json_parse_can_raise(&self, at: NodeId) -> bool {
+        self.call_site(at)
+            .is_some_and(|call| self.is_json_parse(call.callee))
     }
 
     pub(in crate::hir::lower) fn lower_untyped_json_parse(
@@ -73,18 +107,9 @@ impl FuncBuilder<'_> {
         id: NodeId,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        let text = match arguments {
-            [text] => *text,
-            [text, reviver] if self.is_a_written_absence(*reviver) => *text,
-            [_, _] => return Err(self.unsupported(id, "`JSON.parse` with a reviver")),
-            _ => {
-                return Err(self.unsupported(id, "`JSON.parse` of other than one or two arguments"));
-            }
-        };
-        let value = self.lower_expecting(text, &HirType::Erased)?;
-        let text = self.as_implicit_string_at(id, text, value)?;
+        let text = self.text_to_parse(id, arguments)?;
         let tape = self.json_scanned(id, text)?;
-        self.request_json_reader(READ.to_owned(), Shape::Untyped, id);
+        self.request_json_reader(READ.to_owned(), Shape::Untyped { inner: false }, id);
         Ok(self.push(
             OpKind::Call {
                 callee: Callee::Direct(READ.to_owned()),
@@ -96,21 +121,49 @@ impl FuncBuilder<'_> {
         ))
     }
 
-    pub(super) fn lower_untyped_reader(&mut self, reader: &Reader) -> Func {
+    /// Ask for the reader [`Self::read_untyped_at`] calls.
+    pub(super) fn request_inner_untyped(&mut self, site: NodeId) {
+        self.request_json_reader(READ_INNER.to_owned(), Shape::Untyped { inner: true }, site);
+    }
+
+    /// The value at the entry `at`, as the untyped tree.
+    pub(super) fn read_untyped_at(
+        &mut self,
+        (text, tape): (ValueId, ValueId),
+        at: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
+        self.push(
+            OpKind::Call {
+                callee: Callee::Direct(READ_INNER.to_owned()),
+                args: vec![text, tape, at],
+                frame: None,
+            },
+            HirType::Erased,
+            origin.clone(),
+        )
+    }
+
+    pub(super) fn lower_untyped_reader(&mut self, reader: &Reader, inner: bool) -> Func {
         let origin = self.origin(reader.site);
         let tape_ty = array_of(HirType::NUMBER);
-        let params = vec![
+        let mut params = vec![
             json_param("text", &STRING, &origin),
             json_param("tape", &tape_ty, &origin),
         ];
         let text = self.push(OpKind::Param(0), STRING, origin.clone());
         let tape = self.push(OpKind::Param(1), tape_ty, origin.clone());
-        self.read_untyped_body(Scanned { text, tape }, &origin);
+        let entry = if inner {
+            params.push(json_param("at", &HirType::NUMBER, &origin));
+            self.push(OpKind::Param(2), HirType::NUMBER, origin.clone())
+        } else {
+            self.read_number(HEAD, &origin)
+        };
+        self.read_untyped_body(Scanned { text, tape }, entry, &origin);
         self.finish(reader.name.clone(), params, HirType::Erased, origin, false)
     }
 
-    fn read_untyped_body(&mut self, from: Scanned, origin: &Origin) {
-        let entry = self.read_number(HEAD, origin);
+    fn read_untyped_body(&mut self, from: Scanned, entry: ValueId, origin: &Origin) {
         let kind = self.tape_entry(from.tape, entry, 0.0, origin);
         let root = self.untyped_value(from, entry, kind, origin);
         let container = self.untyped_is_container(kind, origin);
@@ -293,7 +346,7 @@ impl FuncBuilder<'_> {
             self.read_branch(is, reads, other);
             self.switch_to(reads);
             let value = match wanted {
-                Kind::Object => self.untyped_object(origin),
+                Kind::Object => self.new_json_table(dictionary(), origin),
                 Kind::Array => {
                     let count = self.tape_entry(from.tape, entry, 2.0, origin);
                     self.allocate_json_array(count, HirType::Erased, origin)
@@ -318,7 +371,8 @@ impl FuncBuilder<'_> {
         result
     }
 
-    fn untyped_object(&mut self, origin: &Origin) -> ValueId {
+    /// An empty dictionary of type `ty`, whose keys are strings.
+    pub(super) fn new_json_table(&mut self, ty: HirType, origin: &Origin) -> ValueId {
         let kind = self.read_number(f64::from(crate::hir::tables::STRING), origin);
         self.push(
             OpKind::Call {
@@ -326,7 +380,7 @@ impl FuncBuilder<'_> {
                 args: vec![kind],
                 frame: None,
             },
-            dictionary(),
+            ty,
             origin.clone(),
         )
     }

@@ -207,6 +207,77 @@ int main(void) {
     }
 }
 
+/// What a type wider than a plain object is mismatched by, and what a type
+/// whose keys the program lists is: the words the JVM's `execute.rs` expects.
+#[test]
+fn a_typed_json_parse_names_what_a_wider_type_mismatches() {
+    let harness = r"
+extern double report(double);
+int main(void) {
+    for (int n = 0; n < 21; n++) report(n);
+    return 0;
+}
+";
+    let expected = "parsed off\n\
+        TypeError: JSON.parse as Setting: $.mode: expected \"off\" or \"on\", found a string\n\
+        TypeError: JSON.parse as Setting: $.level: expected 1 or 2, found a number\n\
+        TypeError: JSON.parse as Setting: $.value[0]: expected a number, found a string\n\
+        TypeError: JSON.parse as Setting: $.value: expected a string, an array or null, found a boolean\n\
+        TypeError: JSON.parse as Setting: $.table[\"b c\"]: expected a number, found a string\n\
+        TypeError: JSON.parse as Setting: $.inner: expected an object or an array, found a number\n\
+        TypeError: JSON.parse as number: $: expected a number, found a string\n\
+        TypeError: JSON.parse as Point | null: $: missing the property \"y\"\n\
+        TypeError: JSON.parse as Point[]: $[1].y: expected a number, found null\n\
+        parsed a,b,c\n\
+        TypeError: JSON.parse as Listed: $: the key \"d\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as Listed: $: the key \"b\" is out of the type's order, and the program lists this object's keys\n\
+        TypeError: JSON.parse as Listed: $: missing the property \"c\"\n\
+        TypeError: JSON.parse as Listed: $: the key \"__proto__\" is not one the type declares, and the program lists this object's keys\n\
+        parsed corners1\n\
+        TypeError: JSON.parse as Shape: $: the key \"more\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as ByWider: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as ByStore: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as ByExport: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as ByCast: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n";
+    for provider in [hir::Memory::NoGc, hir::Memory::ReferenceCounting] {
+        let Some(output) = build_and_run_with(
+            "a-json-parse-names-what-a-wider-type-mismatches",
+            harness,
+            provider,
+        ) else {
+            return;
+        };
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+}
+
+/// A generic lists the keys of any type, so a nested type's are checked too.
+#[test]
+fn a_typed_json_parse_whose_keys_a_generic_lists_checks_every_type() {
+    let harness = r"
+extern double report(double);
+int main(void) {
+    for (int n = 0; n < 3; n++) report(n);
+    return 0;
+}
+";
+    let Some(output) = build_and_run_with(
+        "a-json-parse-whose-keys-a-generic-lists",
+        harness,
+        hir::Memory::ReferenceCounting,
+    ) else {
+        return;
+    };
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "parsed corners\n\
+        TypeError: JSON.parse as Shape: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as Shape: $.corners[0]: the key \"x\" is out of the type's order, and the program lists this object's keys\n"
+    );
+}
+
 fn counterfeit_closure_return(program: &mut hir::Program) {
     let slot = program.erased_call_slot.expect("uniform closure slot");
     let target = program

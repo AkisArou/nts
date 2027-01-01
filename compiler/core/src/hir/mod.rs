@@ -71,6 +71,7 @@ pub mod interface_access;
 pub mod interface_fields;
 mod interface_identities;
 pub mod interprocedural;
+mod json_trees;
 pub mod key_names;
 mod keyed_arms;
 pub mod layout;
@@ -10150,6 +10151,8 @@ fn prepare_early(
         dce::prune_unreachable_blocks(&mut program);
         pruned += reachable::prune(&mut program, options.roots);
     }
+    // Before a reader can be copied into its caller, which reads by its name.
+    let open_json = json_trees::builds_one(&program);
     // Before the first analysis of calls, to which the shared arms are a
     // function like any other.
     keyed_arms::share(&mut program);
@@ -10172,6 +10175,9 @@ fn prepare_early(
     // After the copies that give a call its class, so that only an access
     // through an interface whose class is lost is tested.
     interface_fields::guard(&mut program);
+    if open_json {
+        json_trees::guard(&mut program);
+    }
     // A field dispatch only a few classes move the field for, as a test for
     // each: after the guard, so it sees only the calls `materialize` made.
     small_dispatch::answer_by_class(&mut program);

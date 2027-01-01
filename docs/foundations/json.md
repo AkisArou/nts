@@ -60,18 +60,28 @@ object whose keys, or their order, its layout does not hold; and
 
 ## Reading: `JSON.parse`
 
-**`JSON.parse(text) as T`**, `T` a plain object type, is a parser the compiler
-generates for `T` (`compiler/core/src/hir/lower/json_parse.rs`). On C, LLVM
-and the JVM it is built; on Wasm it is declined by name until its kernels
+**`JSON.parse(text)` written into a place of type `T`** is a parser the
+compiler generates for `T` (`compiler/core/src/hir/lower/json_parse.rs`). On C,
+LLVM and the JVM it is built; on Wasm it is declined by name until its kernels
 exist.
 
-- **One boundary decision.** `typed_parse` says a node is this boundary: the
-  global `JSON`'s checked `parse` (a `JSON` the program declares is its own),
-  a text argument typed `string`, an omitted or explicitly absent reviver,
-  and an assertion (`as T`, `<T>`) to a plain object type. The cast-face
-  collector, assertion lowering and synchronous effects all read that one
-  answer, so this cast makes no face and `T` keeps its own layout elsewhere.
-  Any other cast of an erased value keeps its face and its field-family reads.
+- **The place gives the type.** The checker types the call `any`, and
+  `json_parse/places.rs` gives it the type of what it is written into, before
+  anything lowers: an assertion (`as T`), an annotated variable, a declared
+  result (an `async` function's too), an argument, a field, an element. The
+  value must go straight there, through nothing but parentheses, `satisfies`,
+  an assertion to `any` or `unknown`, or an arm of `?:`, `||` or `??`. A
+  `const` with no type of its own, each of whose uses is written into one same
+  object, array or dictionary type, is that type. A generic's
+  `return JSON.parse(text)` is typed in each copy, by what `T` is there.
+- **What gives no type:** `any`, `unknown`, `object`, `{}`, an operand, a
+  member read, a primitive parameter of a library function, a reviver, a `let`
+  or an exported name with no type of its own. Such a call builds the untyped
+  tree. The global `JSON`'s checked `parse` is meant throughout: a `JSON` the
+  program declares is its own.
+- **A typed place checks the text.** The annotation is a promise about it, as
+  `as T` is, and a text that breaks it is an error where it is parsed, not an
+  `undefined` met later.
 - **The whole text is checked first.** The runtime's scan
   (`runtime/c/nts_json.c`) validates the complete grammar before any of `T` is
   read, so invalid JSON is always a `SyntaxError`, with V8's message word for
@@ -82,31 +92,47 @@ exist.
   key's last value (a duplicate key takes the final value, and only that one
   is checked), skips an undeclared value in one step however deep it is, and
   reads the members in declaration order. An array reader allocates the
-  counted length. A number is read by the runtime's decimal kernel, a string
-  copied once, unescaped where it has an escape.
+  counted length, and a dictionary's reads each entry. A number is read by the
+  runtime's decimal kernel, a string copied once, unescaped where it has an
+  escape. A string of a set of literals is compared in the text, and the
+  program's own constant is the answer. A union of several JSON kinds is read
+  by the value's own kind, and an `any` or `unknown` member is the untyped tree
+  of its value.
 - **A mismatch is a `TypeError` naming the JSON path**:
   `JSON.parse as Row: $.rows[3].id: expected a number, found a string`, or
   `...: missing the property "id"`. Readers never raise: they answer null with
   the message in the parse's failure cell, and the boundary throws in the
   function the program wrote.
-- **Admitted members:** `number`, `string`, `boolean`, `null`, nested plain
-  objects, arrays of admitted types, `X | null` and optional members. Refused
-  by name: a class as `T`, methods and accessors, literal, enum and other
-  union types, tuples, `Map`, `Date`, `bigint`, a top-level array, and a
-  recursive type, whose depth the type does not bound.
-- **Key order and undeclared keys** are kept only where the program can
-  observe them. A reader keeps neither, so a parse whose results the program
-  can observe that way is refused by name. Observers are own-key reflection
-  (`Object.keys` and its family, `Reflect.ownKeys`, `hasOwnProperty`,
-  `for...in`, object spread, `in`, an object pattern's rest element) and what
-  can reach one unseen (`JSON.stringify`, `console`, a native call, an
-  export's value or result, a store into an `any` or `unknown` place). An
-  operand counts when its type is a produced type, one a produced object may be
-  assigned to (every member it requires, other than what every object
-  inherits, is one a produced type has), or one the type does not decide
-  (erased, generic, indexed). A `const` built of
-  literals that the program never lets go of is no parse's result and does not
-  count.
+- **Admitted types,** at the top and as members: `number`, `string`,
+  `boolean`, `null`, literals and enums, plain objects, arrays,
+  `Record<string, V>`, optional members, `any`, `unknown` and `object`, and a
+  union of these that a value's own kind tells apart. A type held as the
+  untyped tree holds it, however deep, is read as the tree. Refused by name,
+  but where the place holds any value (below): a class, methods and accessors,
+  tuples, a union of two object or two array types, `Map`, `Date`, `bigint`,
+  and a recursive type, whose depth the type does not bound.
+- **Key order and undeclared keys.** A layout keeps neither, and most programs
+  never ask. Where the program can list the keys of an object of some type,
+  that type's reader also checks that the text has the declared keys only, in
+  the order the layout lists them, and a text that has not is a mismatch:
+  `JSON.parse as Row: $.rows[3]: the key "extra" is not one the type declares,
+  and the program lists this object's keys`. So what is listed is what
+  JavaScript lists. An optional member may be left out, a repeated key keeps
+  the place it was first met in and its last value, and a name that is an array
+  index is listed first wherever it stands. The check is per type: a type
+  nothing lists is read without it.
+- **What lists keys** is own-key reflection (`Object.keys` and its family,
+  `Reflect.ownKeys`, `hasOwnProperty`, `for...in`, object spread, `in`, an
+  object pattern's rest element) and what can reach one unseen, all the way
+  down (`JSON.stringify`, `console`, a native call, an export's value or
+  result, a store into an `any` or `unknown` place). An operand counts when its
+  type is the parsed type, one a parsed object may be assigned to (every member
+  it requires, other than what every object inherits, is one the parsed type
+  has), or one the type does not decide (erased, generic). A
+  `Record<string, V>` keeps its own keys, so listing one's lists no parsed
+  object's, unless the program casts an object to one. A `const` built of
+  literals that the program never lets go of is no parse's result and
+  does not count.
 - **On native, simdjson's scanner** finds the structure of one-byte ASCII
   text (its C++ runtime linked statically, about +0.6 MB, only into programs
   that parse), and nts's own scan handles non-ASCII text. Today nts's scan
@@ -123,8 +149,16 @@ exist.
   tape (`hir/lower/json_parse/untyped.rs`): a dictionary for an object, an
   array of erased values for an array, and the scalars as themselves. A heap
   stack holds open containers, and the dictionary keeps JavaScript's key
-  order. The program narrows the answer as it does any `unknown`. A reviver
-  is refused by name.
+  order. The program narrows the answer as it does any `unknown`. A place whose
+  union no reader reads (`Point | Date`, two object types) takes the tree too,
+  since it holds any value with its tag. A dictionary is no other object type,
+  and an array of tagged values no `T[]` or tuple: one a parse built, typed or
+  not, stops the program by name where it is read as an interface, a class, a
+  tuple or an array of another element (`nts_is_table`, `nts_is_tagged_array`),
+  whether the program casts it, settles a `Promise<Point>` with it or hands it
+  to a `(p: Point) => void`. Preparation puts the test before each such read
+  (`hir/json_trees.rs`), in a program that can reach a parse building such a
+  value and in no other. A reviver is refused by name.
 
 `runtime/web-platform` holds a specification-exact JSON parser in TypeScript,
 which moves to `runtime/ecmascript` ([builtins](builtins.md#decisions)). A
@@ -136,11 +170,11 @@ generated parsers.
 - Parsing typed JSON, the errors, key order, a class as `T`, simdjson linked
   statically, nts's own non-ASCII scan, and no depth limit:
   [log](../records/notebooks/decisions-log.md#numbers-and-json-10-22).
-- Typed parsing is one boundary decision read by casts, assertions and
-  effects; the whole text is checked first; a parse whose objects' key order
-  or undeclared keys the program can observe is refused by name until those
-  are kept (#1037, 11-26,
-  [log](../records/notebooks/decisions-log.md#typed-jsonparse-on-c-and-llvm-11-26)).
+- Typed parsing is one decision, taken before lowering from the place a call is
+  written into; the whole text is checked first; a type whose keys the program
+  lists is read with a check of its keys and their order, and a text that fails
+  it is a `TypeError`; a dictionary cast to an interface stops by name (#1972,
+  12-31, [log](../records/notebooks/decisions-log.md#a-parses-type-is-its-places-12-31)).
 - An untyped `JSON.parse` is the compiler's own parser, and the TypeScript JSON
   parser is the test oracle (G9; 10-28,
   [log](../records/notebooks/decisions-log.md#builtins-and-globals-10-28)).

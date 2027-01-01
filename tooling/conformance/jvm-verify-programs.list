@@ -68,3 +68,6 @@
 ../../tests/programs/a-throwing-static-getter-inside-a-try/tsconfig.json
 ../../tests/programs/a-throw-inside-an-expression-before-a-finally/tsconfig.json
 ../../tests/programs/join-separator-copies/tsconfig.json
+../../tests/programs/a-json-parse-into-wider-types/tsconfig.json
+../../tests/programs/a-json-parse-whose-keys-the-program-lists/tsconfig.json
+../../tests/programs/a-json-parse-written-into-a-typed-place/tsconfig.json

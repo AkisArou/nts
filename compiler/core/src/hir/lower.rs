@@ -86,6 +86,7 @@ use self::iterable_walks::{
 use self::iteration_callbacks::{
     CallbackResult, CallbackReturn, Iteration, MethodsOf, iteration_method,
 };
+pub(super) use self::json_parse::{is_open_json, reads_an_open_json};
 pub use self::literals::parse_number;
 use self::literals::{
     VALUELESS_DECLARED_CONST, is_scalar, parse_bigint, parse_handle_constant, spelling_of,
@@ -1258,6 +1259,9 @@ pub fn lower_within(
     let cut = unreached::find(rebound.as_ref().unwrap_or(snapshot), entry);
     if !cut.is_empty() {
         unreached::remove(rebound.get_or_insert_with(|| snapshot.clone()), &cut);
+    }
+    if let Some(typed) = json_parse::places::typed(rebound.as_ref().unwrap_or(snapshot)) {
+        rebound = Some(typed);
     }
     let snapshot = rebound.as_ref().unwrap_or(snapshot);
     // The instantiations generic bodies make of other generics, written into

@@ -1646,6 +1646,12 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     (
+        "nts_is_tagged_array",
+        Some(&[None]),
+        Some(HirType::Bool),
+        Raising::NoRaise,
+    ),
+    (
         "nts_is_view_kind",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
         Some(HirType::Bool),
@@ -1694,6 +1700,18 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_json_quote", None, None, Raising::NoRaise),
+    (
+        "nts_json_refused_key",
+        Some(&[
+            None,
+            None,
+            Some(HirType::Float { bits: 64 }),
+            Some(HirType::Float { bits: 64 }),
+            None,
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
     (
         "nts_json_string",
         Some(&[None, None, Some(HirType::Float { bits: 64 })]),
@@ -4308,6 +4326,7 @@ fn returns_acyclic_string(name: &str) -> bool {
             | "nts_json_string"
             | "nts_json_mismatch"
             | "nts_json_missing"
+            | "nts_json_refused_key"
     )
 }
 
@@ -4488,6 +4507,7 @@ pub fn keeps(name: &str) -> Option<&'static [usize]> {
         | "nts_json_number"
         | "nts_json_mismatch"
         | "nts_json_missing"
+        | "nts_json_refused_key"
         | "nts_str_concat_at"
         | "nts_str_concat_char_at"
         | "nts_str_concat_char_code"
@@ -4676,6 +4696,7 @@ pub const READS_ONLY: &[&str] = &[
     "nts_is_promise",
     "nts_is_set",
     "nts_is_table",
+    "nts_is_tagged_array",
     "nts_is_view_kind",
     "nts_json_key_index",
     "nts_json_number",

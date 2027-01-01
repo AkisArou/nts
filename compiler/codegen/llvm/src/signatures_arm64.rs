@@ -1777,6 +1777,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &["nounwind", "willreturn", "memory(read)"],
     },
     Signature {
+        name: "nts_is_tagged_array",
+        returns: "zeroext i1",
+        params: &["[2 x i64]"],
+        attributes: &["nounwind", "willreturn", "memory(read)"],
+    },
+    Signature {
         name: "nts_is_view_kind",
         returns: "zeroext i1",
         params: &["[2 x i64]", "double"],
@@ -1822,6 +1828,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         name: "nts_json_quote",
         returns: "noalias nonnull ptr",
         params: &["ptr"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_json_refused_key",
+        returns: "noalias nonnull ptr",
+        params: &["ptr", "ptr", "double", "double", "ptr"],
         attributes: &[],
     },
     Signature {

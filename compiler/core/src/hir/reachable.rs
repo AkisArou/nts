@@ -410,6 +410,8 @@ fn called_by_the_runtime<'p>(
 /// invoking any of the receiver's compiled methods.
 const NO_CALLBACKS: &[&str] = &[
     "nts_function_name",
+    "nts_is_table",
+    "nts_is_tagged_array",
     "nts_presence_has_error_message",
     "nts_presence_set_error_message",
 ];

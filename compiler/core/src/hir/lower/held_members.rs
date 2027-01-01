@@ -73,9 +73,9 @@ impl HeldMembers {
                     self.made_at(probe, name);
                 }
             }
-            Some(syntax::AS_EXPRESSION | syntax::TYPE_ASSERTION_EXPRESSION) => {
-                if let Some(parse) = json_parse::typed_parse(probe, id) {
-                    self.read_at(probe.snapshot, parse.target);
+            Some(syntax::CALL_EXPRESSION) => {
+                if let Some(target) = json_parse::typed_parse(probe, id) {
+                    self.read_at(probe.snapshot, target);
                 }
             }
             _ => {}
@@ -113,9 +113,13 @@ impl HeldMembers {
                 Some(TypeKind::Object { properties }) if !self.at.contains(&ty) => {
                     self.at.push(ty);
                     pending.extend(properties.iter().map(|property| property.ty));
+                    let entries = snapshot.index_signatures.get(&ty);
+                    pending.extend(entries.into_iter().flatten().map(|entry| entry.value));
                 }
                 Some(TypeKind::Array(element)) => pending.push(*element),
                 Some(TypeKind::Union(members)) => pending.extend(members),
+                // Each call of a generic gives it a type of its own.
+                Some(TypeKind::TypeParameter { .. }) => self.at_any = true,
                 _ => {}
             }
         }

@@ -146,6 +146,7 @@ fn every_json_spelling_names_a_method_the_jar_has() {
         "nts_json_number",
         "nts_json_mismatch",
         "nts_json_missing",
+        "nts_json_refused_key",
     ];
     let mut missing = Vec::new();
     for name in names {

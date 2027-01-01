@@ -971,6 +971,25 @@ public final class NtsValue {
     }
 
     /**
+     * Whether a value is an array whose elements are held with their tags, as
+     * a {@code JSON.parse} holds what its type left open. A growable one is
+     * asked by its first element, as {@code runtime/c}'s
+     * {@code nts_is_tagged_array} is: a program's {@code any[]} filled as a
+     * {@code string[]} holds strings. A fixed one is its element's class, empty
+     * or not.
+     */
+    public static boolean isTaggedArray(NtsValue value) {
+        if (value == null) {
+            return false;
+        }
+        if (value.ref instanceof NtsArrayL) {
+            NtsArrayL array = (NtsArrayL) value.ref;
+            return array.values && array.length > 0 && array.items[0] instanceof NtsValue;
+        }
+        return value.ref instanceof NtsValue[];
+    }
+
+    /**
      * Record-key membership on an open receiver: -1 for another kind, otherwise
      * the existing dictionary lookup's 0 or 1. Presence includes an undefined
      * value, and never reads a possibly unboxed value column.

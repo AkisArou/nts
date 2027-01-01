@@ -38,7 +38,7 @@ type HeldAs = (TypeId, Result<OwnKeys, Diagnostic>);
 
 /// The keys of an array index, which come first and ascending whatever the
 /// order they were added in.
-fn is_array_index(name: &str) -> bool {
+pub(super) fn is_array_index(name: &str) -> bool {
     name.parse::<u32>()
         .is_ok_and(|index| index != u32::MAX && index.to_string() == name)
 }

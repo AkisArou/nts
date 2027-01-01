@@ -108,6 +108,20 @@ bool nts_is_table(NtsValue value) {
   return object && object->descriptor == &nts_desc_table;
 }
 
+bool nts_is_tagged_array(NtsValue value) {
+  if (!NTS_TAG_IS_MANAGED(nts_value_tag(value))) {
+    return false;
+  }
+  const NtsHeader *object = nts_value_reference(value);
+  if (!object || object->descriptor->kind != NTS_KIND_ARRAY ||
+      !object->descriptor->erased || !object->length) {
+    return false;
+  }
+  uint32_t tag;
+  memcpy(&tag, ((const NtsArray *)object)->elements, sizeof tag);
+  return tag != NTS_TAG_UNDEFINED && tag <= NTS_TAG_NULL;
+}
+
 bool nts_is_date(NtsValue value) {
   if (!NTS_TAG_IS_MANAGED(nts_value_tag(value))) {
     return false;

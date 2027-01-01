@@ -789,7 +789,7 @@ impl<'s> FuncBuilder<'s> {
         })
     }
 
-    fn destination_types(&self, id: NodeId, depth: u32) -> Option<Vec<TypeId>> {
+    pub(super) fn destination_types(&self, id: NodeId, depth: u32) -> Option<Vec<TypeId>> {
         if depth > DEPTH {
             return None;
         }

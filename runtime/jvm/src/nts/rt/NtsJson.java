@@ -868,4 +868,17 @@ public final class NtsJson {
     public static String missing(String text, NtsArrayD tape, double at, String key) {
         return missing(text, tape.items, at, key);
     }
+
+    /** A {@code TypeError}'s message: the object entry's JSON path, its key at the entry {@code key}, and why it is refused. */
+    public static String refusedKey(String text, double[] tape, double at, double key, String why) {
+        StringBuilder out = new StringBuilder();
+        path(out, text, tape, (int) at);
+        out.append(": the key ");
+        quote(out, string(text, tape, key));
+        return out.append(' ').append(why).toString();
+    }
+
+    public static String refusedKey(String text, NtsArrayD tape, double at, double key, String why) {
+        return refusedKey(text, tape.items, at, key, why);
+    }
 }

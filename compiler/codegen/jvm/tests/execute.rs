@@ -327,6 +327,63 @@ fn a_typed_json_parse_names_the_path_it_mismatches() {
     );
 }
 
+/// What a type wider than a plain object is mismatched by, and what a type
+/// whose keys the program lists is: the words the C lane's `execute.rs`
+/// expects.
+#[test]
+fn a_typed_json_parse_names_what_a_wider_type_mismatches() {
+    let Some((out, _)) = run_project(
+        &repository()
+            .join("compiler/core/tests/programs/a-json-parse-names-what-a-wider-type-mismatches"),
+        "a-json-parse-names-what-a-wider-type-mismatches",
+        "    for (int n = 0; n < 21; n++) nts.gen.Program.report(n);",
+    ) else {
+        return;
+    };
+    assert_eq!(
+        out,
+        "parsed off\n\
+        TypeError: JSON.parse as Setting: $.mode: expected \"off\" or \"on\", found a string\n\
+        TypeError: JSON.parse as Setting: $.level: expected 1 or 2, found a number\n\
+        TypeError: JSON.parse as Setting: $.value[0]: expected a number, found a string\n\
+        TypeError: JSON.parse as Setting: $.value: expected a string, an array or null, found a boolean\n\
+        TypeError: JSON.parse as Setting: $.table[\"b c\"]: expected a number, found a string\n\
+        TypeError: JSON.parse as Setting: $.inner: expected an object or an array, found a number\n\
+        TypeError: JSON.parse as number: $: expected a number, found a string\n\
+        TypeError: JSON.parse as Point | null: $: missing the property \"y\"\n\
+        TypeError: JSON.parse as Point[]: $[1].y: expected a number, found null\n\
+        parsed a,b,c\n\
+        TypeError: JSON.parse as Listed: $: the key \"d\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as Listed: $: the key \"b\" is out of the type's order, and the program lists this object's keys\n\
+        TypeError: JSON.parse as Listed: $: missing the property \"c\"\n\
+        TypeError: JSON.parse as Listed: $: the key \"__proto__\" is not one the type declares, and the program lists this object's keys\n\
+        parsed corners1\n\
+        TypeError: JSON.parse as Shape: $: the key \"more\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as ByWider: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as ByStore: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as ByExport: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as ByCast: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n"
+    );
+}
+
+/// A generic lists the keys of any type, so a nested type's are checked too.
+#[test]
+fn a_typed_json_parse_whose_keys_a_generic_lists_checks_every_type() {
+    let Some((out, _)) = run_project(
+        &repository().join("compiler/core/tests/programs/a-json-parse-whose-keys-a-generic-lists"),
+        "a-json-parse-whose-keys-a-generic-lists",
+        "    for (int n = 0; n < 3; n++) nts.gen.Program.report(n);",
+    ) else {
+        return;
+    };
+    assert_eq!(
+        out,
+        "parsed corners\n\
+        TypeError: JSON.parse as Shape: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as Shape: $.corners[0]: the key \"x\" is out of the type's order, and the program lists this object's keys\n"
+    );
+}
+
 /// Growth reaches the list of inputs. The parse tape remains a bare array
 /// while the parser reads an escaped key and reports a path into a string array.
 #[test]

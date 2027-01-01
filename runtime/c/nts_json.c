@@ -1064,4 +1064,22 @@ NtsString *nts_json_missing(const NtsString *source, const NtsArray *tape,
   return nts_json_finish(&out);
 }
 
+NtsString *nts_json_refused_key(const NtsString *source, const NtsArray *tape,
+                                double at, double key, const NtsString *why) {
+  NTS_NOT_REFUSED(source);
+  NTS_NOT_REFUSED(why);
+  const Text text = nts_json_text(source);
+  Units out = {NULL, 0, 0};
+  nts_json_put_path(&out, &text, tape, (uint32_t)at);
+  nts_json_put_ascii(&out, ": the key ");
+  NtsString *name = nts_json_string(source, tape, key);
+  NtsString *quoted = nts_json_quote(name);
+  nts_json_put_string(&out, quoted);
+  nts_json_put_ascii(&out, " ");
+  nts_json_put_string(&out, why);
+  nts_release((NtsHeader *)quoted);
+  nts_release((NtsHeader *)name);
+  return nts_json_finish(&out);
+}
+
 NTS_RUNTIME_SYMBOLS_END
