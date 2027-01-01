@@ -185,3 +185,8 @@
 ../../tests/outcomes/a-false-dictionary-guard-over-a-map/tsconfig.json
 ../../tests/programs/a-sync-generator-walk-rejects-an-async-function/tsconfig.json
 ../../tests/programs/a-field-with-one-stored-value/tsconfig.json
+../../tests/programs/console-inspects-accessors/tsconfig.json
+../../tests/programs/console-inspects-formats/tsconfig.json
+../../tests/programs/console-inspects-symbol-keys/tsconfig.json
+../../tests/programs/console-inspects-views/tsconfig.json
+../../tests/programs/console-inspects-wide-arrays/tsconfig.json

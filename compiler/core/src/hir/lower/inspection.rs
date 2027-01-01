@@ -210,8 +210,11 @@ impl FuncBuilder<'_> {
         site: NodeId,
         value: ValueId,
     ) -> Result<ValueId, Diagnostic> {
-        let depth = self.inspect_number(0.0, site);
-        self.inspect_call(site, "inspectString", vec![value, depth])
+        let absent = self.absence_at_excluding(site, &TEXT, false);
+        self.inspect_with_presence(site, value, absent, |builder| {
+            let depth = builder.inspect_number(0.0, site);
+            builder.inspect_call(site, "inspectString", vec![value, depth])
+        })
     }
 
     fn inspect_entry(&self, name: &str) -> Option<NodeId> {
@@ -381,12 +384,24 @@ impl FuncBuilder<'_> {
         source: Option<TypeId>,
         absent: Absent,
     ) -> Result<ValueId, Diagnostic> {
-        let origin = self.origin(frame.site);
+        self.inspect_with_presence(frame.site, value, absent, |builder| {
+            builder.inspect_present(frame, value, source)
+        })
+    }
+
+    fn inspect_with_presence(
+        &mut self,
+        site: NodeId,
+        value: ValueId,
+        absent: Absent,
+        inspect: impl FnOnce(&mut Self) -> Result<ValueId, Diagnostic>,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(site);
         let is_missing = (absent != Absent::Impossible)
-            .then(|| self.absence_of(frame.site, value))
+            .then(|| self.absence_of(site, value))
             .flatten();
         let Some(is_missing) = is_missing else {
-            return self.inspect_present(frame, value, source);
+            return inspect(self);
         };
         let (missing, present, join) = (self.new_block(), self.new_block(), self.new_block());
         self.inspect_branch(is_missing, missing, present);
@@ -399,7 +414,7 @@ impl FuncBuilder<'_> {
         let word = self.push(OpKind::ConstString(word.into()), TEXT, origin.clone());
         self.inspect_jump(join, vec![word]);
         self.switch_to(present);
-        let text = self.inspect_present(frame, value, source)?;
+        let text = inspect(self)?;
         self.inspect_jump(join, vec![text]);
         let result = self.push_block_param(join, TEXT, origin);
         self.switch_to(join);

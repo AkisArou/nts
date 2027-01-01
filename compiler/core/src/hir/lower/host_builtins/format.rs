@@ -315,7 +315,7 @@ impl FuncBuilder<'_> {
                 if !matches!(directive, Directive::String)
                     && self.values[value.0 as usize].ty == text
                     && !self.only_absences(argument)
-                    && self.absences_of(argument).is_none()
+                    && !matches!(self.values[value.0 as usize].kind, OpKind::ConstUndefined)
                 {
                     return self.inspect_quoted_argument(argument, value);
                 }

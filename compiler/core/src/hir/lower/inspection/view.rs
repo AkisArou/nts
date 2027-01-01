@@ -13,10 +13,37 @@ impl FuncBuilder<'_> {
         let name = self.inspect_text(kind.name(), site);
         let prefix = self.inspect_call(site, "inspectCollectionLabel", vec![name, length])?;
         let zero = self.inspect_number(0.0, site);
-        let empty = self.inspect_bin(site, BinOp::Eq, length, zero, HirType::Bool);
+        let empty = if frame.hidden {
+            self.inspect_bool(false, site)
+        } else {
+            self.inspect_bin(site, BinOp::Eq, length, zero, HirType::Bool)
+        };
         let identity = self.inspect_enter(frame, view, empty, Format::View { name, prefix })?;
         let output = self.inspect_output(site);
         let remaining = self.inspect_view_elements(frame, view, length, output, false)?;
+        if frame.hidden {
+            let width = self.view_property(site, view, "BYTES_PER_ELEMENT")?;
+            let byte_length = self.view_property(site, view, "byteLength")?;
+            let byte_offset = self.view_property(site, view, "byteOffset")?;
+            let buffer = self.view_property(site, view, "buffer")?;
+            let buffer_length = self.buffer_property(site, buffer, "byteLength")?;
+            return self.inspect_call(
+                site,
+                "inspectHiddenViewLeave",
+                vec![
+                    frame.state,
+                    frame.depth,
+                    output,
+                    prefix,
+                    remaining,
+                    width,
+                    length,
+                    byte_length,
+                    byte_offset,
+                    buffer_length,
+                ],
+            );
+        }
         self.inspect_call(
             site,
             "inspectViewLeave",

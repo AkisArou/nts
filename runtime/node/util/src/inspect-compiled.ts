@@ -174,6 +174,17 @@ export function inspectViewLeave(
 ): string {
   state.seen.pop();
   if (remaining > 0) output.push(inspectRemaining(remaining));
+  return inspectViewLayout(state, depth, output, prefix, true, remaining > 0);
+}
+
+function inspectViewLayout(
+  state: Inspection,
+  depth: number,
+  output: string[],
+  prefix: string,
+  padStart: boolean,
+  hasMore: boolean,
+): string {
   return reduceToSingleString(
     { indentationLvl: depth * 2, breakLength: 80, currentDepth: state.currentDepth, compact: 3, colors: false },
     output,
@@ -182,9 +193,33 @@ export function inspectViewLeave(
     "]",
     true,
     depth,
-    true,
-    remaining > 0,
+    padStart,
+    hasMore,
   );
+}
+
+export function inspectHiddenViewLeave(
+  state: Inspection,
+  depth: number,
+  output: string[],
+  prefix: string,
+  remaining: number,
+  width: number,
+  length: number,
+  byteLength: number,
+  byteOffset: number,
+  bufferLength: number,
+): string {
+  state.seen.pop();
+  if (remaining > 0) output.push(inspectRemaining(remaining));
+  output.push(
+    "[BYTES_PER_ELEMENT]: " + width,
+    "[length]: " + length,
+    "[byteLength]: " + byteLength,
+    "[byteOffset]: " + byteOffset,
+    "[buffer]: ArrayBuffer { [byteLength]: " + bufferLength + " }",
+  );
+  return inspectViewLayout(state, depth, output, prefix, false, remaining > 0);
 }
 
 export function inspectByte(byte: number): string {
