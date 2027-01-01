@@ -58,8 +58,9 @@ fn a_parse_nothing_reaches_adds_no_test_for_a_dictionary() {
     );
 }
 
-/// A parse typed as a dictionary builds one as the untyped parse does; a parse
-/// of an object and its `number[]` builds neither container.
+/// A dictionary parse builds a dictionary. An exported parsed object may keep
+/// undeclared values in open JSON containers. Reading its typed array alone
+/// keeps neither kind of open container.
 #[test]
 fn a_typed_parse_counts_by_what_it_builds() {
     assert_eq!(
@@ -68,6 +69,10 @@ fn a_typed_parse_counts_by_what_it_builds() {
     );
     assert_eq!(
         container_tests("a-dictionary-stop-with-a-typed-object-parse"),
+        2
+    );
+    assert_eq!(
+        container_tests("a-dictionary-stop-with-an-unobserved-typed-object-parse"),
         0
     );
 }
