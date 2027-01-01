@@ -526,6 +526,12 @@ fn inspects_aggregate(snapshot: &SemanticSnapshot, site: NodeId) -> bool {
 }
 
 fn inspect_shape(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
+    if matches!(
+        snapshot.provided_name(ty),
+        Some("Map" | "ReadonlyMap" | "Set" | "ReadonlySet")
+    ) {
+        return true;
+    }
     let record = &snapshot.types[ty.0 as usize];
     match &record.kind {
         TypeKind::Array(_) | TypeKind::Tuple(_) => true,

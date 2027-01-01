@@ -53,6 +53,20 @@ export function inspectLeave(
   padStart: boolean,
   hasMore: boolean,
 ): string {
+  return inspectFinish(state, identity, depth, output, array ? "[" : "{", array ? "]" : "}", array, padStart, hasMore);
+}
+
+function inspectFinish(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  output: string[],
+  open: string,
+  close: string,
+  array: boolean,
+  padStart: boolean,
+  hasMore: boolean,
+): string {
   state.seen.pop();
   const index = state.circular.indexOf(identity);
   const base = index < 0 ? "" : `<ref *${index + 1}>`;
@@ -60,8 +74,8 @@ export function inspectLeave(
     { indentationLvl: depth * 2, breakLength: 80, currentDepth: state.currentDepth, compact: 3, colors: false },
     output,
     base,
-    array ? "[" : "{",
-    array ? "]" : "}",
+    open,
+    close,
     array,
     depth,
     padStart,
@@ -87,4 +101,36 @@ export function inspectHole(count: number): string {
 
 export function inspectRemaining(count: number): string {
   return `... ${count} more item${count === 1 ? "" : "s"}`;
+}
+
+export function inspectNamedEnter(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  name: string,
+  prefix: string,
+  empty: boolean,
+): string {
+  const early = inspectEnter(state, identity, depth, false, empty);
+  if (early === "{}") return `${prefix} {}`;
+  if (early === "[Object]") return `[${name}]`;
+  return early;
+}
+
+export function inspectNamedLeave(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  output: string[],
+  prefix: string,
+): string {
+  return inspectFinish(state, identity, depth, output, `${prefix} {`, "}", false, false, false);
+}
+
+export function inspectCollectionLabel(kind: string, size: number): string {
+  return `${kind}(${size})`;
+}
+
+export function inspectMapEntry(key: string, value: string): string {
+  return `${key} => ${value}`;
 }

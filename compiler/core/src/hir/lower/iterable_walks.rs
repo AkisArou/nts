@@ -12,7 +12,7 @@ use super::{
 /// A table walk's cursor: `nts_map_next`'s `int32_t`, below `NTS_MAX_LENGTH`
 /// (`runtime::SIGNATURES` and the header beside the helper). Started, tested
 /// and stepped in its own type, so the walk converts nothing.
-const TABLE_CURSOR: HirType = HirType::Int {
+pub(super) const TABLE_CURSOR: HirType = HirType::Int {
     bits: 32,
     signed: true,
 };

@@ -2,6 +2,7 @@
 //! the rendering and receives typed reads from these layout-specific bodies.
 
 mod array;
+mod collection;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -75,6 +76,21 @@ pub(super) fn optional_keys(probe: &FuncBuilder<'_>, keys: &mut rustc_hash::FxHa
         if !visited.insert(ty) {
             continue;
         }
+        if matches!(
+            probe.snapshot.provided_name(ty),
+            Some("Map" | "ReadonlyMap" | "Set" | "ReadonlySet")
+        ) {
+            pending.extend(
+                probe
+                    .snapshot
+                    .type_arguments
+                    .get(&ty)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            );
+            continue;
+        }
         match &probe.snapshot.types[ty.0 as usize].kind {
             TypeKind::Object { properties } => {
                 for property in properties {
@@ -128,7 +144,7 @@ impl Entries {
 #[derive(Clone, PartialEq, Eq)]
 struct Shape {
     held: HirType,
-    element: Option<TypeId>,
+    children: [Option<TypeId>; 2],
 }
 
 #[derive(Clone)]
@@ -158,7 +174,9 @@ impl FuncBuilder<'_> {
                 std::iter::once(argument)
                     .chain(inner)
                     .any(|node| match self.type_of(node) {
-                        Some(HirType::Managed(ManagedType::Array(_))) => true,
+                        Some(HirType::Managed(
+                            ManagedType::Array(_) | ManagedType::Map(..) | ManagedType::Set(_),
+                        )) => true,
                         Some(HirType::Managed(ManagedType::Object(owner))) => {
                             self.inspects_plain(owner)
                         }
@@ -229,7 +247,9 @@ impl FuncBuilder<'_> {
         };
         let ty = self.values[value.0 as usize].ty.clone();
         match &ty {
-            HirType::Managed(ManagedType::Array(_)) => {}
+            HirType::Managed(
+                ManagedType::Array(_) | ManagedType::Map(..) | ManagedType::Set(_),
+            ) => {}
             HirType::Managed(ManagedType::Object(owner)) if self.inspects_plain(*owner) => {}
             _ => return None,
         }
@@ -332,7 +352,18 @@ impl FuncBuilder<'_> {
             HirType::Erased => self.inspect_erased(frame, value, source),
             HirType::Managed(ManagedType::Array(_)) => {
                 let element = source.and_then(|ty| self.inspect_element_type(ty));
-                Ok(self.inspect_walk(frame, value, Shape { held, element }))
+                Ok(self.inspect_walk(
+                    frame,
+                    value,
+                    Shape {
+                        held,
+                        children: [element, None],
+                    },
+                ))
+            }
+            HirType::Managed(ManagedType::Map(..) | ManagedType::Set(_)) => {
+                let children = self.inspect_collection_types(source);
+                Ok(self.inspect_walk(frame, value, Shape { held, children }))
             }
             HirType::Managed(ManagedType::Object(owner)) if self.inspects_plain(owner) => Ok(self
                 .inspect_walk(
@@ -340,7 +371,7 @@ impl FuncBuilder<'_> {
                     value,
                     Shape {
                         held,
-                        element: None,
+                        children: [None; 2],
                     },
                 )),
             _ => Err(self.unsupported(
@@ -444,7 +475,7 @@ impl FuncBuilder<'_> {
                 object,
                 Shape {
                     held,
-                    element: None,
+                    children: [None; 2],
                 },
             );
             self.inspect_jump(join, vec![rendered]);
@@ -524,6 +555,7 @@ impl FuncBuilder<'_> {
         frame: Frame,
         value: ValueId,
         empty: ValueId,
+        label: Option<(ValueId, ValueId)>,
         array: bool,
     ) -> Result<ValueId, Diagnostic> {
         let site = frame.site;
@@ -532,12 +564,20 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Identity),
             self.origin(site),
         );
-        let array = self.inspect_bool(array, site);
-        let early = self.inspect_call(
-            site,
-            "inspectEnter",
-            vec![frame.state, identity, frame.depth, array, empty],
-        )?;
+        let early = if let Some((name, prefix)) = label {
+            self.inspect_call(
+                site,
+                "inspectNamedEnter",
+                vec![frame.state, identity, frame.depth, name, prefix, empty],
+            )?
+        } else {
+            let array = self.inspect_bool(array, site);
+            self.inspect_call(
+                site,
+                "inspectEnter",
+                vec![frame.state, identity, frame.depth, array, empty],
+            )?
+        };
         let length = self.push(OpKind::Length(early), HirType::NUMBER, self.origin(site));
         let zero = self.inspect_number(0.0, site);
         let complete = self.inspect_bin(site, BinOp::Ne, length, zero, HirType::Bool);
@@ -578,7 +618,7 @@ impl FuncBuilder<'_> {
         let count = self.count_present_keys(&present, &origin);
         let zero = self.inspect_number(0.0, site);
         let empty = self.inspect_bin(site, BinOp::Eq, count, zero, HirType::Bool);
-        let identity = self.inspect_enter(frame, object, empty, false)?;
+        let identity = self.inspect_enter(frame, object, empty, None, false)?;
         let output = self.inspect_output(site);
         let children = self.inspect_deeper(frame);
         for (key, present) in own.keys.iter().zip(present) {
@@ -778,7 +818,10 @@ fn write(builder: &mut FuncBuilder<'_>, walk: &Walk) -> Result<Func, Diagnostic>
     builder.returns = TEXT;
     let answer = match &walk.shape.held {
         HirType::Managed(ManagedType::Array(element)) => {
-            builder.inspect_array(frame, values[0], element, walk.shape.element)?
+            builder.inspect_array(frame, values[0], element, walk.shape.children[0])?
+        }
+        HirType::Managed(ManagedType::Map(..) | ManagedType::Set(_)) => {
+            builder.inspect_collection(frame, values[0], &walk.shape)?
         }
         _ => builder.inspect_object(frame, values[0])?,
     };

@@ -29,7 +29,7 @@ impl FuncBuilder<'_> {
         let length = self.push(OpKind::Length(array), HirType::NUMBER, origin.clone());
         let zero = self.inspect_number(0.0, site);
         let empty = self.inspect_bin(site, BinOp::Eq, length, zero, HirType::Bool);
-        let identity = self.inspect_enter(frame, array, empty, true)?;
+        let identity = self.inspect_enter(frame, array, empty, None, true)?;
         let output = self.inspect_output(site);
         let children = self.inspect_deeper(frame);
         let scan =
