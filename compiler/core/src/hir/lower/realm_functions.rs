@@ -405,6 +405,49 @@ impl FuncBuilder<'_> {
             .or_else(|| self.intrinsic_binding(callback))
     }
 
+    /// A property initialized with an extracted builtin has the checker's
+    /// builtin signature but dispatches through the stored callable value.
+    pub(super) fn raising_realm_property(&self, property: NodeId) -> bool {
+        let source = match self.kind_of(property) {
+            Some(syntax::PROPERTY_ASSIGNMENT) => {
+                nts_semantic_schema::walk::child(self.snapshot, property, "initializer")
+            }
+            Some(syntax::SHORTHAND_PROPERTY_ASSIGNMENT) => self.name_node(property),
+            _ => None,
+        };
+        source.is_some_and(|source| self.raising_realm_supply(source))
+    }
+
+    fn raising_realm_supply(&self, source: NodeId) -> bool {
+        let mut pending = vec![source];
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(source) = pending.pop() {
+            let source = self.through_assertions(source);
+            if !seen.insert(source) {
+                continue;
+            }
+            if self
+                .intrinsic_callback(source)
+                .or_else(|| self.bound_intrinsic(source))
+                .is_some_and(|intrinsic| entry(intrinsic).indexed_call_can_raise())
+            {
+                return true;
+            }
+            // Only a value reaching the property contributes its call effect.
+            let arm = self.decided_arm(source);
+            if arm != source {
+                pending.push(arm);
+            } else if self.kind_of(source) == Some(syntax::CONDITIONAL_EXPRESSION)
+                && let Some([_, _, left, _, right]) = self.child_slots::<5>(source)
+            {
+                pending.extend(left.into_iter().chain(right));
+            } else if let Some(reference) = self.referenced_value(source) {
+                pending.extend(self.const_initializer_of(reference.symbol));
+            }
+        }
+        false
+    }
+
     pub(super) fn is_intrinsic_receiver_argument(&self, call: NodeId, at: NodeId) -> bool {
         self.through_call_or_apply(call)
             .and_then(|callee| self.intrinsic_callback(callee))

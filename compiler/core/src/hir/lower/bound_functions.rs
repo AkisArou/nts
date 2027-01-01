@@ -207,7 +207,11 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn bound_intrinsic(&self, site: NodeId) -> Option<IntrinsicId> {
-        let receiver = self.call_site(site)?.member(self)?.receiver;
+        let callee = self.call_site(site)?.callee;
+        let (receiver, name) = self.member_access(callee)?;
+        if name != "bind" {
+            return None;
+        }
         self.intrinsic_callback(receiver)
             .filter(|&intrinsic| realm_functions::supported_string_entry(intrinsic))
     }

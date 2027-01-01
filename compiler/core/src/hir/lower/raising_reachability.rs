@@ -1420,6 +1420,7 @@ pub(super) fn a_value_held_callee(
     snapshot.symbols.get(symbol as usize).is_some_and(|record| {
         record.declarations.iter().any(|at| {
             probe.closures.taken_as_a_closure(*at)
+                || probe.raising_realm_property(*at)
                 || matches!(
                     probe.kind_of(*at),
                     Some(

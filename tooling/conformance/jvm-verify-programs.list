@@ -102,3 +102,5 @@
 ../../tests/programs/an-async-method-an-object-literal-writes-control/tsconfig.json
 ../../tests/programs/a-field-read-by-an-open-string-key/tsconfig.json
 ../../tests/programs/a-field-read-by-an-open-string-key-control/tsconfig.json
+../../tests/programs/an-extracted-string-method-reaches-its-handler/tsconfig.json
+../../tests/programs/an-extracted-string-method-reaches-its-handler-control/tsconfig.json

@@ -133,6 +133,22 @@ pub(crate) enum RealmEntry {
     Unsupported,
 }
 
+impl RealmEntry {
+    /// Extracted indexed methods perform their receiver checks and coercions
+    /// inside the callable entry. Coercion can run user code.
+    pub(crate) const fn indexed_call_can_raise(self) -> bool {
+        match self {
+            Self::ArrayAt
+            | Self::StringIdentity
+            | Self::StringIndex(_)
+            | Self::StringSearch { .. }
+            | Self::StringRepeat
+            | Self::StringHelper { .. } => true,
+            Self::Number | Self::Unsupported => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StringIndex {
     Relative,
