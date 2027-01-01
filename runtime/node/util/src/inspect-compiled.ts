@@ -1,8 +1,6 @@
 // The compiler supplies the reads. The same spelling and layout functions
 // also serve the JavaScript-facing util.inspect entry.
 
-export { inspectCollectionLabel, inspectEmptyCollection, inspectErrorHeader, inspectMapEntry, inspectRemaining } from "./inspect-text.ts";
-
 import { reduceToSingleString } from "./inspect-layout.ts";
 import { formatInspectedString, isBareInspectKey, quoteString, stylizeNoColor } from "./inspect-text.ts";
 
@@ -55,31 +53,15 @@ export function inspectLeave(
   padStart: boolean,
   hasMore: boolean,
 ): string {
-  return inspectFinish(state, identity, depth, output, "", array ? "[" : "{", array ? "]" : "}", array, padStart, hasMore);
-}
-
-function inspectFinish(
-  state: Inspection,
-  identity: InspectIdentity,
-  depth: number,
-  output: string[],
-  label: string,
-  open: string,
-  close: string,
-  array: boolean,
-  padStart: boolean,
-  hasMore: boolean,
-): string {
   state.seen.pop();
   const index = state.circular.indexOf(identity);
-  const reference = index < 0 ? "" : `<ref *${index + 1}>`;
-  const base = reference === "" ? label : label === "" ? reference : `${reference} ${label}`;
+  const base = index < 0 ? "" : `<ref *${index + 1}>`;
   const result = reduceToSingleString(
     { indentationLvl: depth * 2, breakLength: 80, currentDepth: state.currentDepth, compact: 3, colors: false },
     output,
     base,
-    open,
-    close,
+    array ? "[" : "{",
+    array ? "]" : "}",
     array,
     depth,
     padStart,
@@ -103,6 +85,35 @@ export function inspectHole(count: number): string {
   return `<${count} empty item${count === 1 ? "" : "s"}>`;
 }
 
+function inspectLabelledFinish(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  output: string[],
+  label: string,
+  open: string,
+): string {
+  state.seen.pop();
+  const index = state.circular.indexOf(identity);
+  const reference = index < 0 ? "" : `<ref *${index + 1}>`;
+  const base = reference === "" ? label : label === "" ? reference : `${reference} ${label}`;
+  const result = reduceToSingleString(
+    { indentationLvl: depth * 2, breakLength: 80, currentDepth: state.currentDepth, compact: 3, colors: false },
+    output,
+    base,
+    open,
+    "}",
+    false,
+    depth,
+    false,
+    false,
+  );
+  const budget = (state.budget[depth] ?? 0) + result.length;
+  state.budget[depth] = budget;
+  if (budget > 2 ** 27) state.depth = -1;
+  return result;
+}
+
 export function inspectNamedEnter(
   state: Inspection,
   identity: InspectIdentity,
@@ -124,7 +135,7 @@ export function inspectNamedLeave(
   output: string[],
   prefix: string,
 ): string {
-  return inspectFinish(state, identity, depth, output, "", `${prefix} {`, "}", false, false, false);
+  return inspectLabelledFinish(state, identity, depth, output, "", `${prefix} {`);
 }
 
 export function inspectErrorLeave(
@@ -134,5 +145,7 @@ export function inspectErrorLeave(
   output: string[],
   header: string,
 ): string {
-  return inspectFinish(state, identity, depth, output, header, "{", "}", false, false, false);
+  return inspectLabelledFinish(state, identity, depth, output, header, "{");
 }
+
+export { inspectCollectionLabel, inspectEmptyCollection, inspectErrorHeader, inspectMapEntry, inspectRemaining } from "./inspect-text.ts";
