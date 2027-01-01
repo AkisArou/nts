@@ -3050,6 +3050,7 @@ mod object_assign;
 mod object_builtins;
 mod object_layouts;
 mod object_literals;
+mod object_rest;
 mod open_key_access;
 mod operators;
 mod optional_chains;

@@ -148,3 +148,6 @@
 ../../tests/programs/a-finally-in-a-loop-sees-the-value-from-each-exit-control/tsconfig.json
 ../../tests/programs/a-finally-await-after-a-catch-keeps-its-string/tsconfig.json
 ../../tests/programs/a-finally-await-after-a-catch-keeps-its-string-control/tsconfig.json
+../../tests/programs/an-object-rest-in-a-declaration/tsconfig.json
+../../tests/programs/an-object-rest-in-a-parameter/tsconfig.json
+../../tests/programs/an-object-rest-in-a-nested-pattern/tsconfig.json

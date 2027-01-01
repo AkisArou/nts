@@ -318,6 +318,23 @@ impl FuncBuilder<'_> {
         (from, name): (Enumerated, &str),
         (what, element): (&str, &HirType),
     ) -> Result<ValueId, Diagnostic> {
+        self.own_member_value(
+            id,
+            object,
+            (owner, layout),
+            (from, &PropertyKey::Name(name.to_owned())),
+            (what, element),
+        )
+    }
+
+    pub(super) fn own_member_value(
+        &mut self,
+        id: NodeId,
+        object: ValueId,
+        (owner, layout): (TypeId, &Layout),
+        (from, name): (Enumerated, &PropertyKey),
+        (what, element): (&str, &HirType),
+    ) -> Result<ValueId, Diagnostic> {
         match from {
             // Its value is a function object. `bound_method` builds one and
             // wants a property-access node to read the member off, which
@@ -333,8 +350,7 @@ impl FuncBuilder<'_> {
             Enumerated::Slot(slot) => {
                 // TypeScript types the values without the `undefined` an
                 // optional property may be written with.
-                if self.declares(owner, &PropertyKey::Name(name.to_owned()))
-                    == Declares::Optionally
+                if self.declares(owner, name) == Declares::Optionally
                     && !self.holds_undefined(element)
                 {
                     return Err(self.unsupported(
@@ -367,11 +383,10 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         object: ValueId,
-        (owner, name): (TypeId, &str),
+        (owner, key): (TypeId, &PropertyKey),
         (what, element): (&str, &HirType),
     ) -> Result<ValueId, Diagnostic> {
-        let key = PropertyKey::Name(name.to_owned());
-        let Some(callee) = self.accessor_callee(id, owner, &key, MethodAccessor::Get)? else {
+        let Some(callee) = self.accessor_callee(id, owner, key, MethodAccessor::Get)? else {
             // Set-only. The name is enumerable and its value is `undefined`,
             // which this array's element has no width for -- so it is refused by
             // name rather than answered with a zero, which is the thing this
@@ -379,12 +394,12 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(
                 id,
                 &format!(
-                    "`{name}`, a set-only property, in {what} -- it enumerates and its value is `undefined`"
+                    "`{key}`, a set-only property, in {what} -- it enumerates and its value is `undefined`"
                 ),
             ));
         };
         let returns = self
-            .declared_type_of(owner, &key)
+            .declared_type_of(owner, key)
             .and_then(|declared| self.represent(declared))
             .unwrap_or_else(|| element.clone());
         let origin = self.origin(id);
@@ -661,18 +676,27 @@ impl FuncBuilder<'_> {
         ty: TypeId,
         layout: &Layout,
     ) -> Vec<(Enumerated, String)> {
+        self.enumerable_members(ty, layout, |key| key.public_name().is_some())
+            .into_iter()
+            .filter_map(|(from, key)| Some((from, key.public_name()?.to_owned())))
+            .collect()
+    }
+
+    pub(super) fn enumerable_members(
+        &self,
+        ty: TypeId,
+        layout: &Layout,
+        includes: impl Fn(&PropertyKey) -> bool,
+    ) -> Vec<(Enumerated, PropertyKey)> {
         let properties = match self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind) {
             Some(TypeKind::Object { properties }) => properties.clone(),
             _ => Vec::new(),
         };
         let keeps = |key: &PropertyKey| {
-            let Some(name) = key.public_name() else {
+            if !includes(key) {
                 return false;
-            };
-            let mut named = properties
-                .iter()
-                .filter(|p| p.name.is_name(name.as_ref()))
-                .peekable();
+            }
+            let mut named = properties.iter().filter(|p| p.name == *key).peekable();
             if named.peek().is_none() {
                 return true;
             }
@@ -723,16 +747,11 @@ impl FuncBuilder<'_> {
                 .iter()
                 .enumerate()
                 .filter(|(_, field)| keeps(&field.name))
-                .filter_map(|(at, field)| {
-                    field
-                        .name
-                        .public_name()
-                        .map(|name| (Enumerated::Slot(at), name.to_owned()))
-                })
+                .map(|(at, field)| (Enumerated::Slot(at), field.name.clone()))
                 .collect();
         }
 
-        let mut out: Vec<(Enumerated, String)> = Vec::new();
+        let mut out = Vec::new();
         // **Walking the type, not the layout.**
         //
         // A getter is a call and a `Layout` holds storage, so it has no entry
@@ -748,23 +767,9 @@ impl FuncBuilder<'_> {
                 continue;
             }
             if let Some(at) = layout.index_of_key(&property.name) {
-                out.push((
-                    Enumerated::Slot(at as usize),
-                    property
-                        .name
-                        .public_name()
-                        .expect("keeps selected a public name")
-                        .to_owned(),
-                ));
+                out.push((Enumerated::Slot(at as usize), property.name.clone()));
             } else if let Some(kind) = without_storage(property) {
-                out.push((
-                    kind,
-                    property
-                        .name
-                        .public_name()
-                        .expect("keeps selected a public name")
-                        .to_owned(),
-                ));
+                out.push((kind, property.name.clone()));
             }
         }
         // **A field the type has no property for is kept**, which is the case
@@ -773,18 +778,11 @@ impl FuncBuilder<'_> {
         // paths that have already decided they are enumerable, and a type with
         // no properties at all leaves the walk above empty.
         for (at, field) in layout.fields.iter().enumerate() {
-            if out.iter().any(|(_, name)| field.name.is_name(name)) {
+            if out.iter().any(|(_, key)| field.name == *key) {
                 continue;
             }
             if keeps(&field.name) {
-                out.push((
-                    Enumerated::Slot(at),
-                    field
-                        .name
-                        .public_name()
-                        .expect("keeps selected a public name")
-                        .to_owned(),
-                ));
+                out.push((Enumerated::Slot(at), field.name.clone()));
             }
         }
         out

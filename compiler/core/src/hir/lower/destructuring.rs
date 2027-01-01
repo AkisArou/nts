@@ -1322,21 +1322,38 @@ impl FuncBuilder<'_> {
         if !object && self.bind_by_stepping(pattern, value, scope, steps)? {
             return Ok(());
         }
+        let mut excluded = Vec::new();
+        let has_object_rest = object
+            && self.children(pattern).last().is_some_and(|&last| {
+                self.child_slots::<4>(last)
+                    .is_some_and(|parts| parts[0].is_some())
+            });
         for (position, element) in self.children(pattern).into_iter().enumerate() {
             if self.kind_of(element) != Some(syntax::BINDING_ELEMENT) {
                 return Err(self.unsupported(element, "a binding of unexpected shape"));
             }
             let parts = self.children(element);
-            // `[a, ...tail]`: everything from here on, as a new array. An
-            // object rest -- `{ a, ...others }` -- would have to *build* an
-            // object out of the fields nobody named, which is a different
-            // thing, and is refused.
+            // Both rests allocate a fresh value from what the pattern leaves.
             if parts
                 .iter()
                 .any(|part| self.kind_of(*part) == Some(syntax::DOT_DOT_DOT_TOKEN))
             {
                 if object {
-                    return Err(self.unsupported(element, "a rest element in an object pattern"));
+                    let binding = self.rest_target(element).ok_or_else(|| {
+                        self.unsupported(element, "an object rest with no binding")
+                    })?;
+                    let symbol = self.node(binding).symbol.ok_or_else(|| {
+                        self.unsupported(binding, "an unresolved object rest binding")
+                    })?;
+                    let rest = self.copy_object_rest(
+                        element,
+                        binding,
+                        self.object_binding_source(pattern),
+                        value,
+                        &excluded,
+                    )?;
+                    self.bind_pattern_value(binding, symbol.0, rest, scope)?;
+                    continue;
                 }
                 self.bind_rest(element, value, position, scope)?;
                 continue;
@@ -1373,6 +1390,11 @@ impl FuncBuilder<'_> {
                 None => return Err(self.unsupported(element, "a binding of unexpected shape")),
             };
             let symbol = self.binding_element_symbol(element, binding)?;
+            if has_object_rest {
+                excluded.push(self.property_key(property).ok_or_else(|| {
+                    self.unsupported(property, "a computed exclusion in an object rest pattern")
+                })?);
+            }
             // `{ w: { x } = undefined }`: the default leaves an absent value
             // absent, and the nested pattern throws for one by itself.
             let default = default.filter(|default| {
