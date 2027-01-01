@@ -332,11 +332,15 @@ fn a_typed_json_parse_names_the_path_it_mismatches() {
 /// expects.
 #[test]
 fn a_typed_json_parse_names_what_a_wider_type_mismatches() {
+    let body = format!(
+        "    nts.gen.Program.{}();\n    for (int n = 0; n < 29; n++) nts.gen.Program.report(n);",
+        nts_codegen_jvm::module_init_method()
+    );
     let Some((out, _)) = run_project(
         &repository()
             .join("compiler/core/tests/programs/a-json-parse-names-what-a-wider-type-mismatches"),
         "a-json-parse-names-what-a-wider-type-mismatches",
-        "    for (int n = 0; n < 29; n++) nts.gen.Program.report(n);",
+        &body,
     ) else {
         return;
     };

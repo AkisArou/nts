@@ -213,7 +213,9 @@ int main(void) {
 fn a_typed_json_parse_names_what_a_wider_type_mismatches() {
     let harness = r"
 extern double report(double);
+extern void module__init(void);
 int main(void) {
+    module__init();
     for (int n = 0; n < 29; n++) report(n);
     return 0;
 }
