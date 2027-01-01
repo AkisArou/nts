@@ -1,7 +1,7 @@
 // node --test tooling/full-check/schedule.test.ts
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, NIGHTLY_IDLE_WAIT_MS, STEADY_CADENCE, SPRINT_CADENCE, coreGapWait, nightlyMayStart, type Schedule } from "./schedule.ts";
+import { dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, NIGHTLY_IDLE_WAIT_MS, STEADY_CADENCE, SPRINT_CADENCE, coreGapWait, type Schedule } from "./schedule.ts";
 
 const schedule: Schedule = { nightly: "03:00", cadence: STEADY_CADENCE };
 const at = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute);
@@ -133,12 +133,11 @@ test("the core cadence spaces core starts and opens the nightly lead window", ()
   assert.deepEqual(coreGapWait(sprint, at(7, 1, 30), at(7, 2)), at(7, 7, 30));
 });
 
-test("the sprint starts a nightly benchmark within three hours of its slot, the steady cadence at any hour", () => {
+test("the sprint keeps an unanswered benchmark slot due until the next slot", () => {
   const sprint: Schedule = { nightly: "03:00", cadence: SPRINT_CADENCE };
-  for (const [now, may] of [[at(7, 2, 59), false], [at(7, 3), true], [at(7, 5, 59), true], [at(7, 6), false], [at(7, 14), false]] as const) {
-    assert.equal(nightlyMayStart(sprint, now), may, now.toISOString());
-    assert.equal(nightlyMayStart(schedule, now), true);
-  }
-  assert.equal(SPRINT_CADENCE.wideOff, true);
-  assert.deepEqual(Object.keys(STEADY_CADENCE), ["coreMinGapMs", "staleVerifiedMs"], "ending the sprint ends both");
+  const previous = at(6, 3);
+  assert.equal(dueNightly(sprint, previous, at(7, 2, 59)), null);
+  assert.deepEqual(dueNightly(sprint, previous, at(7, 13)), at(7, 3));
+  assert.deepEqual(dueNightly(sprint, previous, at(8, 2, 59)), at(7, 3));
+  assert.deepEqual(dueNightly(sprint, previous, at(8, 3)), at(8, 3));
 });

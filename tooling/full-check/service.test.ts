@@ -29,7 +29,7 @@ import {interopLog} from "./culprit-history-fixture.ts";
 import {repository} from "./repository-observations-fixture.ts";
 import {partsReceipt} from "./landing-verdict.ts";
 import type { ObservedCommand } from "./filesystem-observations-fixture.ts";
-import { CADENCE, STEADY_CADENCE, SPRINT_CADENCE } from "./schedule.ts";
+import { CADENCE, nextNightly, STEADY_CADENCE, SPRINT_CADENCE } from "./schedule.ts";
 const observedGit=(tree:string)=>new Git(tree,{});
 const stubBench=(options?:Parameters<typeof fixtureBench>[0])=>fixtureBench(options,observedGit);
 const publishEveryRun:Publisher=(tree,record,log)=>publishFixtureRun(tree,record,log,observedGit);
@@ -7154,35 +7154,62 @@ test("a nightly slot the controller first reaches hours later still makes the be
   assert.equal(bench.calls.length, 1);
 });
 
-test("under the sprint cadence a missed or overdue night is not made up in the daytime, and the next slot measures", async t => {
-  for (const saved of ["missed", "due"]) {
-    const repo = repository(t), gate = fakeGate(repo), bench = stubBench(), at = machine(repo, gate, { bench });
-    const schedule = { nightly: "03:00", cadence: SPRINT_CADENCE };
-    const first = repo.commit({ "a.txt": "1\n" }, "verified one");
-    assert.equal(await cycle(at(BEFORE, { schedule })), "core");
-    if (saved === "due") {
-      // A service stopped in the night leaves its night due, and overdue.
-      const state = readState(repo.layout.state);
-      state.nightly = NIGHT.toISOString();
-      state.benchmarks_due = { since: state.nightly, until: NEXT_NIGHT.toISOString() };
-      state.benchmarks_overdue = true;
-      writeState(repo.layout.state, state);
-    }
-    const day = at(new Date(2026, 10, 7, 10, 0), { schedule });
-    for (let i = 0; i < 3; i++) assert.equal(await cycle(day), "idle", saved);
-    assert.equal(day.units.specs.length, 0, "no benchmark in the daytime");
-    const passed = readState(repo.layout.state);
-    assert.equal(passed.benchmarks_due, undefined);
-    assert.equal(day.lines.filter(line => /not made up in the daytime|the hours they may start in/.test(line)).length, 1, "said once");
-    const night = at(NEXT_NIGHT, { schedule });
-    assert.equal(await cycle(night), "benchmarks", saved);
-    assert.equal(night.units.specs.length, 1);
-    assert.equal(readState(repo.layout.state).benchmarks_due?.measuring?.commit, first);
-  }
+test("under the sprint cadence a night starts on the core that turns green ten hours after the slot", async t => {
+  const repo = repository(t), gate = fakeGate(repo), bench = stubBench(), at = machine(repo, gate, { bench });
+  const schedule = { nightly: "03:00", cadence: SPRINT_CADENCE };
+  const first = repo.commit({ "a.txt": "1\n" }, "verified one");
+  assert.equal(await cycle(at(new Date(2026, 10, 6, 20, 0), { schedule })), "core");
+  assert.equal(verified(repo), first);
+  const second = repo.commit({ "a.txt": "2\n" }, "core crosses the slot");
+  const coreStart = new Date(2026, 10, 7, 2, 0), coreEnd = new Date(2026, 10, 7, 13, 0);
+  const crossing = at(coreStart, { schedule });
+  let now = coreStart;
+  crossing.now = () => now;
+  const run = gate.run;
+  gate.run = (...args) => {
+    const result = run(...args);
+    if (args[2] === "core") now = coreEnd;
+    return result;
+  };
+  assert.equal(await cycle(crossing), "core");
+  assert.equal(verified(repo), second);
+  assert.equal(crossing.units.specs.length, 0, "the benchmark never uses the earlier verified");
+  const afternoon = at(coreEnd, { schedule });
+  afternoon.memoryWaiter = () => "agent job waits in the machine's line";
+  assert.equal(await cycle(afternoon), "benchmarks");
+  assert.equal(readState(repo.layout.state).benchmarks_due?.measuring?.commit, second);
+  measureIn(afternoon);
+  assert.equal(await cycle(afternoon), "benchmarks");
+  assert.equal(readState(repo.layout.state).bench?.commit, second);
+  assert.equal(bench.calls.length, 1);
 });
 
-test("under the sprint cadence a stopped benchmark is started once more in the night, past a saved requested search, and given up in the daytime", async t => {
-  for (const [hour, again] of [[4, true], [10, false]] as const) {
+test("under the sprint cadence a night still waiting for a green core is answered once at the next slot", async t => {
+  const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate, { bench: stubBench() });
+  const schedule = { nightly: "03:00", cadence: SPRINT_CADENCE };
+  repo.commit({ "HELD/tests": "" }, "core stays held");
+  for (const now of [BEFORE, NIGHT, new Date(2026, 10, 7, 13, 0)]) {
+    const fx = at(now, { schedule });
+    assert.equal(await cycle(fx), "core");
+    const state = readState(repo.layout.state);
+    assert.equal(state.core.last_run?.verdict, "held");
+    assert.equal(state.bench, undefined, "the night has no answer before its next slot");
+    assert.equal(fx.units.specs.length, 0);
+  }
+  assert.equal(readState(repo.layout.state).benchmarks_due?.until, SLOT_END.toISOString());
+  const next = at(SLOT_END, { schedule });
+  assert.equal(await cycle(next), "core");
+  const replaced = readState(repo.layout.state);
+  assert.equal(replaced.bench?.outcome, "not-run");
+  assert.equal(replaced.bench?.at, SLOT_END.toISOString());
+  assert.equal(replaced.benchmarks_due?.until, nextNightly(schedule, SLOT_END).toISOString());
+  assert.equal(await cycle(next), "idle");
+  assert.deepEqual(readState(repo.layout.state).bench, replaced.bench);
+  assert.equal(next.lines.filter(line => line.includes("replaced the night")).length, 1);
+});
+
+test("under the sprint cadence a stopped benchmark is started once more even in the daytime", async t => {
+  for (const hour of [4, 13]) {
     const repo = repository(t), gate = fakeGate(repo), at = machine(repo, gate, { bench: stubBench() });
     const schedule = { nightly: "03:00", cadence: SPRINT_CADENCE };
     repo.commit({ "a.txt": "1\n" }, "verified one");
@@ -7194,13 +7221,9 @@ test("under the sprint cadence a stopped benchmark is started once more in the n
     const later = at(new Date(2026, 10, 7, hour, 0), { schedule });
     later.units.stop(BENCH_UNIT);
     await cycle(later);
-    assert.equal(later.units.specs.length, again ? 2 : 1);
+    assert.equal(later.units.specs.length, 2);
     const after = readState(repo.layout.state);
-    if (again) assert.equal(after.benchmarks_due?.measuring?.job?.starts, 2);
-    else {
-      assert.equal(after.benchmarks_due, undefined);
-      assert.equal(after.bench?.outcome, "interrupted");
-    }
+    assert.equal(after.benchmarks_due?.measuring?.job?.starts, 2);
   }
 });
 
