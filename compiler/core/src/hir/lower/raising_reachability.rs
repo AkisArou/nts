@@ -351,14 +351,12 @@ fn an_immutable_store(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
         .any(|symbol| probe.immutable_binding(symbol))
 }
 
-pub(super) fn walk_one_declaration(
+fn walk_one_declaration(
     snapshot: &SemanticSnapshot,
     probe: &FuncBuilder,
     declaration: NodeId,
-    symbol: u32,
-    throws: &mut rustc_hash::FxHashSet<u32>,
     reached: &mut Vec<Reached>,
-) {
+) -> bool {
     // Follow the value of the extends operand. An alias can carry a construct
     // signature while an authored constructor and its effects live further up.
     let base = probe
@@ -409,12 +407,9 @@ pub(super) fn walk_one_declaration(
     // TypeError reaches `nts_uncaught` while `assert.throws`' handler watches nothing --
     // and an abort erases every observation in its program, so that is the worse of the
     // two. The same shape as the class-with-a-throwing-field-initialiser arm above.
-    if parameters_of(probe, declaration)
+    let mut throws = parameters_of(probe, declaration)
         .iter()
-        .any(|parameter| a_parameter_pattern_can_throw(probe, *parameter))
-    {
-        throws.insert(symbol);
-    }
+        .any(|parameter| a_parameter_pattern_can_throw(probe, *parameter));
     // **And a construction whose `this` is never bound always throws**, from no
     // `throw` the source wrote -- `extends null`, or a derived constructor that
     // calls `super()` nowhere ([`FuncBuilder::never_binds_this`]): it throws a
@@ -444,9 +439,7 @@ pub(super) fn walk_one_declaration(
         }
         _ => None,
     };
-    if class.is_some_and(|class| probe.never_binds_this(class)) {
-        throws.insert(symbol);
-    }
+    throws |= class.is_some_and(|class| probe.never_binds_this(class));
     let own = parameters_of(probe, declaration).into_iter().collect();
     let mut pending: Vec<NodeId> = children_in_the_body_of(probe, declaration);
     while let Some(at) = pending.pop() {
@@ -454,9 +447,7 @@ pub(super) fn walk_one_declaration(
         if names_a_body(kind) {
             continue;
         }
-        if kind == Some(syntax::THROW_STATEMENT) || a_synthesized_throw(probe, at) {
-            throws.insert(symbol);
-        }
+        throws |= kind == Some(syntax::THROW_STATEMENT) || a_synthesized_throw(probe, at);
         reached.extend(probe.potential_implicit_calls(at));
         // **An accessor access is a call to its body**, which this walk did
         // not see either -- the same omission as `calls_in_the_body_of`, in
@@ -588,6 +579,7 @@ pub(super) fn walk_one_declaration(
         }
         pending.extend(children_that_run(probe, at));
     }
+    throws
 }
 
 /// Add the actual supplies of a generic receiver without inventing an edge for
@@ -640,17 +632,17 @@ impl FuncBuilder<'_> {
         if self.snapshot.symbols[symbol as usize].declarations.len() == 1 {
             return true;
         }
-        let mut throws = rustc_hash::FxHashSet::default();
+        self.a_body_can_raise(declaration, throwing)
+    }
+
+    /// Ask about one body, including a generator expression without a symbol.
+    pub(super) fn a_body_can_raise(
+        &self,
+        declaration: NodeId,
+        throwing: &rustc_hash::FxHashSet<u32>,
+    ) -> bool {
         let mut reached = Vec::new();
-        walk_one_declaration(
-            self.snapshot,
-            self,
-            declaration,
-            symbol,
-            &mut throws,
-            &mut reached,
-        );
-        !throws.is_empty()
+        walk_one_declaration(self.snapshot, self, declaration, &mut reached)
             || reached
                 .into_iter()
                 .any(|edge| edge.body().is_none_or(|body| throwing.contains(&body)))
@@ -734,29 +726,16 @@ fn what_each_symbol_writes(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> 
                 }
                 // Its calls, for the stack: what it would throw is a rejection,
                 // so the throws it finds are dropped.
-                let mut rejected = rustc_hash::FxHashSet::default();
                 let mut reached = Vec::new();
-                walk_one_declaration(
-                    snapshot,
-                    probe,
-                    *declaration,
-                    symbol,
-                    &mut rejected,
-                    &mut reached,
-                );
+                walk_one_declaration(snapshot, probe, *declaration, &mut reached);
                 if !reached.is_empty() {
                     asynchronous.entry(symbol).or_default().extend(reached);
                 }
                 continue;
             }
-            walk_one_declaration(
-                snapshot,
-                probe,
-                *declaration,
-                symbol,
-                &mut throws,
-                &mut reached,
-            );
+            if walk_one_declaration(snapshot, probe, *declaration, &mut reached) {
+                throws.insert(symbol);
+            }
         }
         if !reached.is_empty() {
             calls.insert(symbol, reached);
@@ -1535,15 +1514,12 @@ pub(super) fn calls_guarded_by_a_try(
             // `tests/programs/a-runtime-promise-job-catches-a-named-callback`.
             guarded_a_call = true;
             continue;
-        } else if probe.iterators.generator_request(id) && in_an_ordinary_async_body(probe, id) {
-            let callees = probe.implicit_iterator_callees(id);
-            if !callees.is_empty() {
+        } else {
+            if let Some(callees) = generator_resumptions_that_can_reject(probe, id) {
                 called.extend(callees);
                 guarded_calls.insert(id);
                 guarded_a_call = true;
             }
-            continue;
-        } else {
             let rejecting = super::async_generators::rejecting_regions(probe, id);
             // A for-await rejection guard already covers the iterator and its body.
             if rejecting.is_empty() && probe.iterators.generator_close_guard(id) {
@@ -1574,6 +1550,19 @@ pub(super) fn calls_guarded_by_a_try(
         }
     }
     (called, guarded_a_call, guarded_calls)
+}
+
+/// An ordinary async function owns the exception that escapes a synchronous
+/// generator's step. A walk can have a separate guard over its body as well.
+fn generator_resumptions_that_can_reject(
+    probe: &FuncBuilder<'_>,
+    at: NodeId,
+) -> Option<Vec<NodeId>> {
+    if !probe.iterators.steps_a_generator(probe, at) || !in_an_ordinary_async_body(probe, at) {
+        return None;
+    }
+    let callees = probe.implicit_iterator_callees(at);
+    (!callees.is_empty() || probe.iterators.steps_an_anonymous_generator(at)).then_some(callees)
 }
 
 fn in_an_ordinary_async_body(probe: &FuncBuilder<'_>, at: NodeId) -> bool {

@@ -271,14 +271,9 @@ impl FuncBuilder<'_> {
         raises: bool,
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
-        let direct = matches!(resume, Callee::Direct(_));
         let done = self.call_generator_resume(frame, resume, origin);
         if raises {
-            if direct && !self.iterators.generator_request(at) {
-                self.emit_the_raise_test(origin);
-            } else {
-                self.implicit_raise_test(at, origin)?;
-            }
+            self.implicit_raise_test(at, origin)?;
         }
         Ok(done)
     }
@@ -377,14 +372,14 @@ impl FuncBuilder<'_> {
                 || self.a_try_in_this_function_would_catch()
                 || self.a_walk_closed_from_here_runs_code()
                 || self.async_body.is_some()
-                || (!walking && self.async_result.is_some()));
+                || self.async_result.is_some());
         let (resume, raises) = if let Some(name) = made_here {
             self.direct_generator_resumption(
                 sequence,
                 frame,
                 &name,
-                !walking && !asynchronous,
                 carries,
+                walking || asynchronous,
             )?
         } else {
             let raises = carries && self.generator_family_raises(sequence, declared)?;
@@ -433,16 +428,14 @@ impl FuncBuilder<'_> {
         at: NodeId,
         frame: TypeId,
         name: &str,
-        written: bool,
         carries: bool,
+        follows_factory: bool,
     ) -> Result<(Callee, bool), Diagnostic> {
         let (ordinary, suffix) = without_the_raising_suffix(name);
-        let raises = if written {
-            // The call that made the frame may have had a different handler.
-            carries && (!suffix.is_empty() || self.direct_generator_raises(at, frame)?)
-        } else {
-            !suffix.is_empty()
-        };
+        // The call that made the frame may have had a different handler.
+        let raises = (carries
+            && (!suffix.is_empty() || self.direct_generator_raises(at, frame)?))
+            || (follows_factory && !suffix.is_empty());
         let body = if raises && suffix.is_empty() {
             format!("{ordinary}{}", super::RAISING_SUFFIX)
         } else if raises {
@@ -464,13 +457,10 @@ impl FuncBuilder<'_> {
         else {
             return Ok(false);
         };
-        let Some(symbol) = self
-            .name_node(declaration)
-            .and_then(|name| self.node(name).symbol)
-        else {
+        let Some(symbol) = self.member_symbol(declaration) else {
             return Ok(false);
         };
-        self.generator_body_raises(at, declaration, symbol.0)
+        self.generator_body_raises(at, declaration, symbol)
     }
 
     fn generator_family_raises(&self, at: NodeId, declared: TypeId) -> Result<bool, Diagnostic> {
@@ -481,7 +471,7 @@ impl FuncBuilder<'_> {
         // A closure's raising body exists where the program's closures carry a
         // raise; elsewhere a `throw` in one ends the program.
         let mut raises = false;
-        if self.iterators.an_anonymous_generator_makes(declared) {
+        if self.iterators.an_anonymous_generator_raises(declared) {
             raises = self.hierarchy.closures_carry && self.hierarchy.raising_call_slot.is_some();
             if !raises {
                 self.check_untracked_generator_step(at)?;

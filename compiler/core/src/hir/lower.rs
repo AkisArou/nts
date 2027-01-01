@@ -839,6 +839,7 @@ fn naming(
     };
     let throwing = throwing_symbols(snapshot, &probe);
     probe.throwing = &throwing.any;
+    probe.iterators.classify_generator_expressions(&probe);
     let raising = raising_copies(snapshot, &probe, &throwing);
     naming.raising = raising.copies;
     naming.copyable = raising.eligible;

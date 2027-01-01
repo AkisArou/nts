@@ -5,6 +5,7 @@
 
 use nts_semantic_schema::{NodeId, TypeId, TypeKind};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 use super::{
@@ -263,6 +264,9 @@ type Closes = FxHashMap<TypeId, Option<Rc<super::iterator_close::Selection>>>;
 
 #[derive(Default)]
 struct GeneratorFamily {
+    /// An abstract Generator type always carries a frame. Iterator types may
+    /// also carry objects with their own iterator protocol.
+    frame_only: bool,
     named: Vec<Target>,
     /// The `function*` expressions that make one: closures, which no symbol
     /// names. Their raising bodies are built with every other closure's.
@@ -272,12 +276,23 @@ struct GeneratorFamily {
     has_untracked_body: bool,
 }
 
+enum GeneratorSource {
+    Named(Target),
+    Expression(NodeId),
+    Family(TypeId),
+}
+
+struct GeneratorStep {
+    source: GeneratorSource,
+    request: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
     sites: FxHashMap<NodeId, Site>,
     generator_families: FxHashMap<TypeId, GeneratorFamily>,
-    generator_steps: FxHashMap<NodeId, TypeId>,
-    generator_requests: FxHashMap<NodeId, (TypeId, Option<NodeId>)>,
+    generator_steps: FxHashMap<NodeId, GeneratorStep>,
+    raising_generator_expressions: OnceCell<FxHashSet<NodeId>>,
     generator_throws: FxHashSet<NodeId>,
     injected_families: FxHashSet<TypeId>,
     generator_close_guards: FxHashSet<NodeId>,
@@ -311,9 +326,7 @@ impl Plan {
                 plan.generator_close_guards.insert(at);
                 continue;
             }
-            if !plan.generator_families.is_empty()
-                && plan.record_generator_step(probe, generators, at)
-            {
+            if !generators.is_empty() && plan.record_generator_step(probe, generators, at) {
                 continue;
             }
             let conversions = plan.conversion_methods(probe, at);
@@ -461,21 +474,23 @@ impl Plan {
         generators: &FxHashMap<NodeId, usize>,
     ) {
         for &declaration in generators.keys() {
+            if probe
+                .node(declaration)
+                .modifiers
+                .contains(nts_semantic_schema::DeclarationModifiers::ASYNC)
+            {
+                continue;
+            }
             let Some(ty) = probe.declared_result_type(declaration) else {
                 continue;
             };
             let ty = probe.generator_in_context(declaration, ty);
-            if abstract_generator_kind(probe.snapshot, ty) != Some(super::GeneratorKind::Sync) {
-                continue;
-            }
             let family = self.generator_families.entry(ty).or_default();
+            family.frame_only =
+                abstract_generator_kind(probe.snapshot, ty) == Some(super::GeneratorKind::Sync);
             if probe.kind_of(declaration) == Some(syntax::FUNCTION_EXPRESSION) {
                 family.anonymous.push(declaration);
-            } else if let Some(symbol) = probe
-                .name_node(declaration)
-                .and_then(|name| probe.node(name).symbol)
-                .map(|symbol| symbol.0)
-            {
+            } else if let Some(symbol) = probe.member_symbol(declaration) {
                 family.named.push(Target {
                     declaration,
                     symbol,
@@ -489,6 +504,8 @@ impl Plan {
         }
     }
 
+    /// Record the generator bodies this site might resume. Where a walk's
+    /// type can also carry a written iterator, its protocol is planned too.
     fn record_generator_step(
         &mut self,
         probe: &FuncBuilder<'_>,
@@ -506,53 +523,97 @@ impl Plan {
         let Some(HirType::Managed(ManagedType::Object(ty))) = probe.type_of(input) else {
             return false;
         };
-        if forced.is_some() || !self.generator_families.contains_key(&ty) {
+        let frame_only = self
+            .generator_families
+            .get(&ty)
+            .is_some_and(|family| family.frame_only);
+        if forced.is_some() || (request.is_some() && !frame_only) {
             return false;
         }
-        let constructor = probe
-            .snapshot
-            .call_targets
-            .get(&input)
-            .and_then(|target| target.callee)
-            .filter(|callee| generators.contains_key(callee));
-        if let Some((_, injects)) = request {
-            self.generator_requests.insert(at, (ty, constructor));
-            if injects {
-                self.generator_throws.insert(at);
-                self.injected_families.insert(ty);
-            }
-            return true;
-        }
-        let Some(targets) = self.generator_targets(ty) else {
-            return true;
+        let Some(source) = self.generator_source(probe, generators, input, ty) else {
+            return false;
         };
-        let anonymous = &self.generator_families[&ty].anonymous;
-        if targets
-            .iter()
-            .map(|target| target.declaration)
-            .chain(anonymous.iter().copied())
-            .any(|body| super::generator_iteration::generator_close_runs_code(probe.snapshot, body))
-        {
+        let closes = request.is_none() && self.generator_close_may_run(probe, ty, &source);
+        // The constructor call and the later resumption have different
+        // exception boundaries, even when the frame is made at the walk.
+        self.generator_steps.insert(
+            at,
+            GeneratorStep {
+                source,
+                request: request.is_some(),
+            },
+        );
+        if request.is_some_and(|(_, injects)| injects) {
+            self.generator_throws.insert(at);
+            self.injected_families.insert(ty);
+        }
+        if closes {
             self.generator_close_guards.insert(at);
         }
-        // A generator constructor written here already has a source call edge
-        // to the precise body. A step through any other value uses its family.
-        if probe
+        frame_only
+    }
+
+    fn generator_source(
+        &self,
+        probe: &FuncBuilder<'_>,
+        generators: &FxHashMap<NodeId, usize>,
+        input: NodeId,
+        ty: TypeId,
+    ) -> Option<GeneratorSource> {
+        // A constructor can make a frame even where its signature or the
+        // constant holding it declares Iterable rather than Generator.
+        let input = probe.through_parentheses(input);
+        let constructor = probe
+            .const_initializer(input)
+            .map_or(input, |(_, initializer)| {
+                probe.through_parentheses(initializer)
+            });
+        if let Some(body) = probe
             .snapshot
             .call_targets
-            .get(&input)
-            .is_none_or(|target| {
-                target.callee.is_none_or(|callee| {
-                    !probe
-                        .node(callee)
-                        .modifiers
-                        .contains(nts_semantic_schema::DeclarationModifiers::GENERATOR)
-                })
-            })
+            .get(&constructor)
+            .and_then(|target| target.callee)
+            && generators.contains_key(&body)
+            && !probe
+                .node(body)
+                .modifiers
+                .contains(nts_semantic_schema::DeclarationModifiers::ASYNC)
         {
-            self.generator_steps.insert(at, ty);
+            if probe.kind_of(body) == Some(syntax::FUNCTION_EXPRESSION) {
+                return Some(GeneratorSource::Expression(body));
+            }
+            if let Some(symbol) = probe.member_symbol(body) {
+                return Some(GeneratorSource::Named(Target {
+                    declaration: body,
+                    symbol,
+                }));
+            }
         }
-        true
+        self.generator_families
+            .contains_key(&ty)
+            .then_some(GeneratorSource::Family(ty))
+    }
+
+    fn generator_close_may_run(
+        &self,
+        probe: &FuncBuilder<'_>,
+        ty: TypeId,
+        source: &GeneratorSource,
+    ) -> bool {
+        let runs =
+            |body| super::generator_iteration::generator_close_runs_code(probe.snapshot, body);
+        if let Some(targets) = self.generator_targets(ty) {
+            return targets
+                .iter()
+                .map(|target| target.declaration)
+                .chain(self.generator_families[&ty].anonymous.iter().copied())
+                .any(runs);
+        }
+        match source {
+            GeneratorSource::Named(target) => runs(target.declaration),
+            GeneratorSource::Expression(body) => runs(*body),
+            GeneratorSource::Family(_) => false,
+        }
     }
 
     pub(super) fn generator_close_guard(&self, at: NodeId) -> bool {
@@ -560,7 +621,24 @@ impl Plan {
     }
 
     pub(super) fn generator_request(&self, at: NodeId) -> bool {
-        self.generator_requests.contains_key(&at)
+        self.generator_steps
+            .get(&at)
+            .is_some_and(|step| step.request)
+    }
+
+    pub(super) fn steps_a_generator(&self, probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+        self.generator_steps.contains_key(&at)
+            || self.sites.get(&at).is_some_and(|site| {
+                site.steps
+                    .iter()
+                    .flat_map(|method| &method.targets)
+                    .any(|target| {
+                        probe
+                            .node(target.declaration)
+                            .modifiers
+                            .contains(nts_semantic_schema::DeclarationModifiers::GENERATOR)
+                    })
+            })
     }
 
     pub(super) fn generator_throw_request(&self, at: NodeId) -> bool {
@@ -620,53 +698,77 @@ impl Plan {
         (!family.has_untracked_body).then_some(family.named.as_slice())
     }
 
-    /// Whether a `function*` expression makes a generator of this type.
-    pub(super) fn an_anonymous_generator_makes(&self, ty: TypeId) -> bool {
-        self.generator_families
-            .get(&ty)
-            .is_some_and(|family| !family.anonymous.is_empty())
+    /// Classify expressions with the same body walk and callee effects as
+    /// declarations. Before those effects are available, the call graph treats
+    /// an expression's resumption like any other call through a stored value.
+    pub(super) fn classify_generator_expressions(&self, probe: &FuncBuilder<'_>) {
+        self.raising_generator_expressions.get_or_init(|| {
+            self.generator_families
+                .values()
+                .flat_map(|family| family.anonymous.iter().copied())
+                .chain(
+                    self.generator_steps
+                        .values()
+                        .filter_map(|step| match step.source {
+                            GeneratorSource::Expression(body) => Some(body),
+                            _ => None,
+                        }),
+                )
+                .collect::<FxHashSet<_>>()
+                .into_iter()
+                .filter(|&body| probe.a_body_can_raise(body, probe.throwing))
+                .collect()
+        });
+    }
+
+    fn generator_expression_raises(&self, body: NodeId) -> bool {
+        self.raising_generator_expressions
+            .get()
+            .is_none_or(|raising| raising.contains(&body))
+    }
+
+    pub(super) fn an_anonymous_generator_raises(&self, ty: TypeId) -> bool {
+        self.generator_families.get(&ty).is_some_and(|family| {
+            family
+                .anonymous
+                .iter()
+                .any(|&body| self.generator_expression_raises(body))
+        })
     }
 
     /// Whether the step at `at` may resume a `function*` expression's body.
     pub(super) fn steps_an_anonymous_generator(&self, at: NodeId) -> bool {
         if let Some(arrival) = self.arrivals.get(&at) {
             return arrival.steps_a_generator()
-                && self
-                    .generator_families
-                    .values()
-                    .any(|family| !family.anonymous.is_empty());
+                && self.generator_families.values().any(|family| {
+                    family.frame_only
+                        && family
+                            .anonymous
+                            .iter()
+                            .any(|&body| self.generator_expression_raises(body))
+                });
         }
-        let family = match self.generator_requests.get(&at) {
-            Some((_, Some(_))) => None,
-            Some((ty, None)) => Some(ty),
-            None => self.generator_steps.get(&at),
-        };
-        family.is_some_and(|ty| self.an_anonymous_generator_makes(*ty))
+        self.generator_steps
+            .get(&at)
+            .is_some_and(|step| match step.source {
+                GeneratorSource::Expression(body) => self.generator_expression_raises(body),
+                GeneratorSource::Family(ty) => self.an_anonymous_generator_raises(ty),
+                GeneratorSource::Named(_) => false,
+            })
     }
 
     fn generator_targets_at(&self, at: NodeId) -> impl Iterator<Item = &Target> {
-        let (targets, constructor) =
-            if let Some(&(ty, constructor)) = self.generator_requests.get(&at) {
-                let targets = if constructor.is_some() {
-                    self.generator_families
-                        .get(&ty)
-                        .map(|family| family.named.as_slice())
-                } else {
-                    self.generator_targets(ty)
-                };
-                (targets, constructor)
-            } else {
-                (
-                    self.generator_steps
-                        .get(&at)
-                        .and_then(|&ty| self.generator_targets(ty)),
-                    None,
-                )
-            };
+        let targets = self
+            .generator_steps
+            .get(&at)
+            .and_then(|step| match &step.source {
+                GeneratorSource::Named(target) => Some(std::slice::from_ref(target)),
+                GeneratorSource::Family(ty) => self.generator_targets(*ty),
+                GeneratorSource::Expression(_) => None,
+            });
         targets
             .unwrap_or_default()
             .iter()
-            .filter(move |target| constructor.is_none_or(|node| node == target.declaration))
             .chain(self.arriving_targets(at))
     }
 
@@ -676,7 +778,12 @@ impl Plan {
             .arrivals
             .get(&at)
             .filter(|arrival| arrival.steps_a_generator())
-            .map(|_| self.generator_families.keys().copied().collect())
+            .map(|_| {
+                self.generator_families
+                    .iter()
+                    .filter_map(|(&ty, family)| family.frame_only.then_some(ty))
+                    .collect()
+            })
             .unwrap_or_default();
         families.sort_unstable_by_key(|ty| ty.0);
         families
