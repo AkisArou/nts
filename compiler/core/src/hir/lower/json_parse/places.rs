@@ -13,8 +13,8 @@
 //! same type. Anything else keeps the untyped tree.
 
 use nts_semantic_schema::{
-    MemberKind, NodeId, SemanticSnapshot, SymbolId, TypeId, TypeKind, TypeRecord, VariableKind,
-    syntax, walk,
+    DeclarationModifiers, MemberKind, NodeId, SemanticSnapshot, SignatureId, SymbolId, TypeId,
+    TypeKind, TypeRecord, VariableKind, syntax, walk,
 };
 
 use super::super::{Absence, FuncBuilder, LoweringSnapshot, absence_of_member, snapshot_queries};
@@ -35,6 +35,7 @@ struct Place {
 /// Where the walk out from an expression ends.
 enum End {
     Place(Place),
+    Arrow(Place, ArrowResult),
     /// The declaration of a name with no type of its own, and what the value
     /// passes through unchanged on the way.
     Name(NodeId, Vec<(NodeId, bool)>),
@@ -46,6 +47,14 @@ struct Typed {
     place: Place,
     /// A `const`'s declaration, name and uses, where one holds it.
     held: Vec<NodeId>,
+    arrow: Option<ArrowResult>,
+}
+
+/// An inferred arrow signature and, for an array map, the result allocation
+/// whose representation depends on it.
+struct ArrowResult {
+    callable: NodeId,
+    map: Option<(NodeId, TypeId)>,
 }
 
 /// `snapshot` with every `JSON.parse` call's place written as its type, or
@@ -84,6 +93,13 @@ fn of_a_call(probe: &FuncBuilder<'_>, call: NodeId) -> Option<Typed> {
             call,
             place,
             held: Vec::new(),
+            arrow: None,
+        }),
+        End::Arrow(place, arrow) => Some(Typed {
+            call,
+            place,
+            held: Vec::new(),
+            arrow: Some(arrow),
         }),
         End::Name(declaration, through) => {
             let mut held = of_a_name(probe, call, declaration)?;
@@ -135,7 +151,12 @@ fn of_a_name(probe: &FuncBuilder<'_>, call: NodeId, declaration: NodeId) -> Opti
     }
     let place = agreed?;
     // A name for a primitive is read as one wherever it is used already.
-    holds_containers(probe.snapshot, place.ty).then_some(Typed { call, place, held })
+    holds_containers(probe.snapshot, place.ty).then_some(Typed {
+        call,
+        place,
+        held,
+        arrow: None,
+    })
 }
 
 /// Out from `from` to what its value is written into.
@@ -179,6 +200,9 @@ fn walk_out(probe: &FuncBuilder<'_>, from: NodeId) -> Option<End> {
                 };
             }
             _ => {
+                if let Some((ty, result)) = arrow_result(probe, from, at, parent) {
+                    return Some(End::Arrow(Place { ty, null, through }, result));
+                }
                 let ty = written(probe, at)?;
                 if probe.invocation(parent).is_some()
                     && a_library_call(probe, parent)
@@ -193,6 +217,81 @@ fn walk_out(probe: &FuncBuilder<'_>, from: NodeId) -> Option<End> {
         at = parent;
     }
     None
+}
+
+fn arrow_result(
+    probe: &FuncBuilder<'_>,
+    from: NodeId,
+    at: NodeId,
+    parent: NodeId,
+) -> Option<(TypeId, ArrowResult)> {
+    let callable = match probe.kind_of(parent)? {
+        syntax::RETURN_STATEMENT => probe.enclosing_callable(parent)?,
+        syntax::ARROW_FUNCTION => parent,
+        _ => return None,
+    };
+    if probe.kind_of(callable) != Some(syntax::ARROW_FUNCTION)
+        || walk::child(probe.snapshot, callable, "type").is_some()
+        || probe
+            .node(callable)
+            .modifiers
+            .contains(DeclarationModifiers::ASYNC)
+        || !matches!(
+            probe
+                .snapshot
+                .types
+                .get(probe.declared_result_type(callable)?.0 as usize)?
+                .kind,
+            TypeKind::Any
+        )
+    {
+        return None;
+    }
+    if let Some(ty) = probe.contextual_return_type(callable)
+        && says_a_type(probe.snapshot, ty)
+    {
+        return Some((
+            ty,
+            ArrowResult {
+                callable,
+                map: None,
+            },
+        ));
+    }
+    // When an `any` body wins inference of Array.map's result, the checked
+    // parameter also returns `any`. A parse that is the whole mapping result
+    // can instead read directly into the element slot of the written array.
+    if callable != parent || probe.through_parentheses(at) != from {
+        return None;
+    }
+    let map = probe.operand_parent(callable)?;
+    let site = probe.invocation(map)?;
+    let (receiver, member) = probe.member_access_key(site.callee)?;
+    if member.public_name() != Some("map")
+        || !a_library_call(probe, map)
+        || !matches!(
+            probe
+                .snapshot
+                .types
+                .get(probe.snapshot.node_types.get(&receiver)?.0 as usize)?
+                .kind,
+            TypeKind::Array(_)
+        )
+        || site.arguments(probe).first() != Some(&callable)
+    {
+        return None;
+    }
+    let array = written(probe, map)?;
+    let TypeKind::Array(element) = probe.snapshot.types.get(array.0 as usize)?.kind else {
+        return None;
+    };
+    says_a_type(probe.snapshot, element).then_some((
+        element,
+        ArrowResult {
+            callable,
+            map: Some((map, array)),
+        },
+    ))
 }
 
 /// The one type the position `at` is written in states.
@@ -294,7 +393,13 @@ fn exported(snapshot: &SemanticSnapshot, symbol: SymbolId) -> bool {
 
 fn write(snapshot: &mut SemanticSnapshot, found: Vec<Typed>) {
     let mut through = Vec::new();
-    for Typed { call, place, held } in found {
+    for Typed {
+        call,
+        place,
+        held,
+        arrow,
+    } in found
+    {
         let ty = if place.null {
             or_null(snapshot, place.ty)
         } else {
@@ -303,6 +408,9 @@ fn write(snapshot: &mut SemanticSnapshot, found: Vec<Typed>) {
         snapshot.node_types.insert(call, ty);
         for node in held {
             snapshot.node_types.insert(node, ty);
+        }
+        if let Some(arrow) = arrow {
+            write_arrow_result(snapshot, &arrow, place.ty);
         }
         through.extend(place.through.into_iter().map(|(node, null)| {
             let ty = if null { ty } else { place.ty };
@@ -324,6 +432,29 @@ fn write(snapshot: &mut SemanticSnapshot, found: Vec<Typed>) {
         if through.len() == before {
             return;
         }
+    }
+}
+
+fn write_arrow_result(snapshot: &mut SemanticSnapshot, arrow: &ArrowResult, result: TypeId) {
+    let Some(&ty) = snapshot.node_types.get(&arrow.callable) else {
+        return;
+    };
+    let TypeKind::Function(signature) = snapshot.types[ty.0 as usize].kind else {
+        return;
+    };
+    let mut signature = snapshot.signatures[signature.0 as usize].clone();
+    if signature.return_type != result {
+        signature.return_type = result;
+        let id = SignatureId(u32::try_from(snapshot.signatures.len()).unwrap_or(u32::MAX));
+        snapshot.signatures.push(signature);
+        let ty = record(snapshot, TypeKind::Function(id));
+        snapshot.node_types.insert(arrow.callable, ty);
+        if let Some(declared) = snapshot.declared_signatures.get_mut(&arrow.callable) {
+            *declared = id;
+        }
+    }
+    if let Some((call, array)) = arrow.map {
+        snapshot.node_types.insert(call, array);
     }
 }
 

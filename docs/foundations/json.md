@@ -68,7 +68,10 @@ exist.
 - **The place gives the type.** The checker types the call `any`, and
   `json_parse/places.rs` gives it the type of what it is written into, before
   anything lowers: an assertion (`as T`), an annotated variable, a declared
-  result (an `async` function's too), an argument, a field, an element. The
+  result (an `async` function's too), an argument, a field, an element. An
+  unannotated arrow may take its result type from a function annotation. An
+  arrow that returns a parse directly to `Array.map` may take it from the
+  element type of the array the map is written into. The
   value must go straight there, through nothing but parentheses, `satisfies`,
   an assertion to `any` or `unknown`, or an arm of `?:`, `||` or `??`. A
   `const` with no type of its own, each of whose uses is written into one same

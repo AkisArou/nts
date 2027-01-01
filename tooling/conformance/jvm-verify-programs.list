@@ -143,3 +143,4 @@
 ../../tests/programs/console-inspects-objects/tsconfig.json
 ../../tests/programs/uint8-clamped-array/tsconfig.json
 ../../tests/programs/uint8-clamped-array-control/tsconfig.json
+../../tests/programs/a-json-parse-in-a-contextual-arrow/tsconfig.json
