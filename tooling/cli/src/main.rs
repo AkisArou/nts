@@ -3948,7 +3948,7 @@ fn render_erasure(index: usize, ty: &str, kind: &OpKind, value: nts_core::hir::V
         OpKind::TagOf { .. } => "tag.of",
         // Raw HIR only: preparation resolves every claim (`hir::claims`).
         OpKind::Unerase {
-            licence: nts_core::hir::Licence::RepresentationClaim,
+            licence: nts_core::hir::Licence::RepresentationClaim { .. },
             ..
         } => "unerase.claim",
         _ => "unerase",

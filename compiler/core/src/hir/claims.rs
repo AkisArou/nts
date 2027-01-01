@@ -32,7 +32,8 @@
 //!     primitive's text;
 //!   - every other use needs the narrow representation, and its tag is
 //!     tested just before that use, so a value nothing narrow uses never
-//!     stops. A store into a slot is such a use, and stays one where
+//!     stops. A nullable pointer's claim also accepts the tag of its
+//!     declared absence. A store into a slot is such a use, and stays one where
 //!     `scalarize` made the slot a value ([`Licence::StoredClaim`]).
 //!
 //!   Any other tag stops by name, where it is used.
@@ -45,8 +46,8 @@
 //! every `Unerase` a backend sees is licensed.
 
 use super::{
-    BinOp, Block, BlockId, Callee, Func, HirType, Licence, ManagedType, Op, OpKind, Program,
-    Terminator, UnOp, ValueId, contents::Tags, memory::Contents, tags, verify,
+    Absent, BinOp, Block, BlockId, Callee, Func, HirType, Licence, ManagedType, Op, OpKind,
+    Program, Terminator, UnOp, ValueId, contents::Tags, memory::Contents, tags, verify,
 };
 
 /// What a claimed read's consumer does with it. One rule for the claims
@@ -150,7 +151,7 @@ pub(crate) fn claimed_read(func: &Func, value: ValueId) -> Option<ValueId> {
     match func.value(value).kind {
         OpKind::Unerase {
             value: read,
-            licence: Licence::RepresentationClaim | Licence::StoredClaim,
+            licence: Licence::RepresentationClaim { .. } | Licence::StoredClaim { .. },
             ..
         } => Some(read),
         _ => None,
@@ -163,7 +164,7 @@ pub(crate) const fn is_claim(op: &OpKind) -> bool {
     matches!(
         op,
         OpKind::Unerase {
-            licence: Licence::RepresentationClaim | Licence::StoredClaim,
+            licence: Licence::RepresentationClaim { .. } | Licence::StoredClaim { .. },
             ..
         }
     )
@@ -611,9 +612,13 @@ fn unproved(func: &mut Func, claim: ValueId) {
     };
     let ty = func.value(claim).ty.clone();
     let tag = claimed_tag(&ty).expect("lowering claims only a tagged representation");
-    if licence == Licence::StoredClaim {
+    let absent = match licence {
+        Licence::RepresentationClaim { absent } | Licence::StoredClaim { absent } => absent,
+        Licence::Proved => unreachable!("a resolved claim"),
+    };
+    if matches!(licence, Licence::StoredClaim { .. }) {
         if let Some(at) = position_of(func, claim) {
-            let (projected, _) = project(func, read, &ty, tag, Use::Other, at);
+            let (projected, _) = project(func, read, &ty, (tag, absent), Use::Other, at);
             replace_uses(func, claim, projected);
         }
         return;
@@ -657,7 +662,7 @@ fn unproved(func: &mut Func, claim: ValueId) {
             }
             continue;
         }
-        let (projected, rest) = project(func, read, &ty, tag, use_, (block, position));
+        let (projected, rest) = project(func, read, &ty, (tag, absent), use_, (block, position));
         let replace = |value| if value == claim { projected } else { value };
         // Every use of this kind left in the block takes the one projection.
         let ops = func.blocks[rest.0 as usize].ops.clone();
@@ -800,8 +805,9 @@ fn require_a_primitive(
 }
 
 /// `read`'s payload as `use_` takes it, tested at `at` (a block and the
-/// position of the use there): the payload where the tag is `tag`, the
-/// absences `use_` gives a number, and a stop by name for anything else.
+/// position of the use there): the payload where the tag is `tag` or the
+/// pointer's declared absence, the absences `use_` gives a number, and a
+/// stop by name for anything else.
 /// Splits the block there; answers the projection and the block that now
 /// holds the use and everything after it.
 ///
@@ -814,7 +820,7 @@ fn project(
     func: &mut Func,
     read: ValueId,
     ty: &HirType,
-    tag: u32,
+    (tag, absent): (u32, Absent),
     use_: Use,
     (block, position): (BlockId, usize),
 ) -> (ValueId, BlockId) {
@@ -847,23 +853,7 @@ fn project(
     );
     build.split(block, position, rest);
     let held = build.push(block, OpKind::TagOf { value: read }, TAG);
-    let mut carries = None;
-    for &accepts in accepted(tag) {
-        let this = build.compare(block, held, accepts);
-        carries = Some(match carries {
-            None => this,
-            Some(either) => build.push(
-                block,
-                OpKind::Binary {
-                    op: BinOp::BitOr,
-                    lhs: either,
-                    rhs: this,
-                },
-                HirType::Bool,
-            ),
-        });
-    }
-    let carries = carries.expect("a claimed tag accepts itself");
+    let carries = build.accepts(block, held, tag, absent);
     build.end(block, branch(carries, present, other));
 
     build.stop(stop, declined(tag));
@@ -1001,6 +991,29 @@ impl Build<'_> {
             },
             HirType::Bool,
         )
+    }
+
+    fn accepts(&mut self, block: BlockId, held: ValueId, tag: u32, absent: Absent) -> ValueId {
+        let absence = match absent {
+            Absent::Impossible => None,
+            Absent::Null => Some(tags::NULL),
+            Absent::Undefined => Some(tags::UNDEFINED),
+        };
+        let mut allowed = accepted(tag).iter().copied().chain(absence);
+        let first = allowed.next().expect("a claimed tag accepts itself");
+        let first = self.compare(block, held, first);
+        allowed.fold(first, |either, tag| {
+            let this = self.compare(block, held, tag);
+            self.push(
+                block,
+                OpKind::Binary {
+                    op: BinOp::BitOr,
+                    lhs: either,
+                    rhs: this,
+                },
+                HirType::Bool,
+            )
+        })
     }
 
     pub(super) fn end(&mut self, block: BlockId, terminator: Terminator) {

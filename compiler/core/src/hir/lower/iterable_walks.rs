@@ -2,8 +2,8 @@
 
 use super::for_await::FromSync;
 use super::{
-    BinOp, Callee, Diagnostic, Exit, FuncBuilder, HirType, ManagedType, MemberKey, NodeId, OpKind,
-    Origin, PatternScope, PropertyKey, Step, SymbolId, TypeId, TypeKind, UnOp, ValueId,
+    Absent, BinOp, Callee, Diagnostic, Exit, FuncBuilder, HirType, ManagedType, MemberKey, NodeId,
+    OpKind, Origin, PatternScope, PropertyKey, Step, SymbolId, TypeId, TypeKind, UnOp, ValueId,
     abstract_generator_kind, describe, syntax,
 };
 
@@ -174,6 +174,7 @@ pub(super) enum Walk {
         /// as keys, so iterating one and iterating `keys()` are the same read.
         read: &'static str,
         element: HirType,
+        absent: Absent,
     },
     /// The entries of a `Map`, bound through `[key, value]`.
     ///
@@ -184,6 +185,7 @@ pub(super) enum Walk {
     Entries {
         key: HirType,
         value: HirType,
+        value_absent: Absent,
         /// `nts_map_value_at` for a `Map`. A `Set` stores no values at all, and
         /// its `entries()` yields `[v, v]` -- node agrees it is the same value
         /// twice -- so the second read is the key again.
@@ -648,6 +650,7 @@ impl FuncBuilder<'_> {
                 Some(Walk::Entries {
                     key: (**key).clone(),
                     value: (**value).clone(),
+                    value_absent: Absent::Impossible,
                     value_read: "nts_map_value_at",
                 })
             }
@@ -655,6 +658,7 @@ impl FuncBuilder<'_> {
                 Some(Walk::Entries {
                     key: (**element).clone(),
                     value: (**element).clone(),
+                    value_absent: Absent::Impossible,
                     value_read: "nts_map_key_at",
                 })
             }
@@ -670,6 +674,25 @@ impl FuncBuilder<'_> {
         }
     }
 
+    pub(super) fn pair_walk_at(
+        &self,
+        sequence: NodeId,
+        ty: &HirType,
+        forced: Option<&'static str>,
+    ) -> Option<Walk> {
+        let mut walk = Self::pair_walk(ty, forced)?;
+        if let Walk::Entries {
+            value,
+            value_absent,
+            value_read: "nts_map_value_at",
+            ..
+        } = &mut walk
+        {
+            *value_absent = self.map_value_absence(sequence, value);
+        }
+        Some(walk)
+    }
+
     /// Which walk a lowered sequence supports, or why it supports none.
     pub(super) fn walk_of(
         &mut self,
@@ -680,7 +703,7 @@ impl FuncBuilder<'_> {
     ) -> Result<Walk, Diagnostic> {
         let ty = self.values[value.0 as usize].ty.clone();
         if binds == 2
-            && let Some(walk) = Self::pair_walk(&ty, forced)
+            && let Some(walk) = self.pair_walk_at(sequence, &ty, forced)
         {
             return Ok(walk);
         }
@@ -723,15 +746,18 @@ impl FuncBuilder<'_> {
                 Ok(Walk::Table {
                     read: "nts_map_key_at",
                     element: (**element).clone(),
+                    absent: Absent::Impossible,
                 })
             }
             (HirType::Managed(ManagedType::Map(key, _)), Some("keys")) => Ok(Walk::Table {
                 read: "nts_map_key_at",
                 element: (**key).clone(),
+                absent: Absent::Impossible,
             }),
             (HirType::Managed(ManagedType::Map(_, value)), Some("values")) => Ok(Walk::Table {
                 read: "nts_map_value_at",
                 element: (**value).clone(),
+                absent: self.map_value_absence(sequence, value),
             }),
             // Iterating a `Map` itself yields a `[key, value]` pair, which is a
             // walk of two values (`pair_walk`): a caller that wants one builds
@@ -1134,11 +1160,15 @@ impl FuncBuilder<'_> {
         // claim: the view's element type licenses nothing, since a wider
         // alias may have stored anything, and preparation resolves it from
         // the contents proof (`hir::claims`).
-        let unerased = |lower: &mut Self, slot: ValueId, want: &HirType| {
+        let unerased = |lower: &mut Self, slot: ValueId, want: &HirType, absent| {
             if *want == HirType::Erased {
                 slot
             } else if crate::hir::claims::claimed_tag(want).is_some() {
-                lower.push(OpKind::claimed_unerase(slot), want.clone(), origin.clone())
+                lower.push(
+                    OpKind::claimed_unerase_or_absent(slot, absent),
+                    want.clone(),
+                    origin.clone(),
+                )
             } else {
                 // A counted handle is its family's tag, which `Unerase` checks.
                 lower.push(OpKind::unerase(slot), want.clone(), origin.clone())
@@ -1192,6 +1222,7 @@ impl FuncBuilder<'_> {
         if let Walk::Entries {
             key,
             value,
+            value_absent,
             value_read,
         } = walk
         {
@@ -1201,9 +1232,9 @@ impl FuncBuilder<'_> {
                 HirType::Erased,
                 origin,
             );
-            let k = unerased(self, k, key);
+            let k = unerased(self, k, key, Absent::Impossible);
             let v = self.call_runtime(value_read, vec![sequence, at], HirType::Erased, origin);
-            let v = unerased(self, v, value);
+            let v = unerased(self, v, value, *value_absent);
             return Ok(vec![k, v]);
         }
         Ok(vec![match walk {
@@ -1211,9 +1242,13 @@ impl FuncBuilder<'_> {
             Walk::Counted { .. } | Walk::Native(_) => {
                 unreachable!("a counted walk answered already")
             }
-            Walk::Table { read, element } => {
+            Walk::Table {
+                read,
+                element,
+                absent,
+            } => {
                 let slot = self.call_runtime(read, vec![sequence, at], HirType::Erased, origin);
-                unerased(self, slot, element)
+                unerased(self, slot, element, *absent)
             }
             Walk::Text => {
                 let width = self.call_runtime(

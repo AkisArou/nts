@@ -620,14 +620,13 @@ impl Taking<'_> {
     /// stored ([`super::Licence::StoredClaim`]).
     fn held(func: &mut Func, kept: &mut Vec<ValueId>, value: ValueId) -> ValueId {
         let mut op = func.values[value.0 as usize].clone();
-        let OpKind::Unerase {
-            licence: licence @ super::Licence::RepresentationClaim,
-            ..
-        } = &mut op.kind
-        else {
+        let OpKind::Unerase { licence, .. } = &mut op.kind else {
             return value;
         };
-        *licence = super::Licence::StoredClaim;
+        let super::Licence::RepresentationClaim { absent } = *licence else {
+            return value;
+        };
+        *licence = super::Licence::StoredClaim { absent };
         let id = push_value(func, op);
         kept.push(id);
         id

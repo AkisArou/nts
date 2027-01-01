@@ -171,7 +171,7 @@ fn lowering_claims_a_cursor_read_at_its_view_type() {
             matches!(
                 op.kind,
                 OpKind::Unerase {
-                    licence: Licence::RepresentationClaim,
+                    licence: Licence::RepresentationClaim { .. },
                     ..
                 }
             )
@@ -238,7 +238,7 @@ fn a_proved_claim_reads_its_payload_unchecked() {
         assert!(live(&probe).all(|kind| !matches!(
             kind,
             OpKind::Unerase {
-                licence: Licence::RepresentationClaim,
+                licence: Licence::RepresentationClaim { .. },
                 ..
             }
         )));

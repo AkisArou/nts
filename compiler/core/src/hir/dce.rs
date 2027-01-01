@@ -162,7 +162,7 @@ pub(super) fn has_effects(op: &Op) -> bool {
         // value and produce another. Dead ones go, like any other computation.
         // A stored claim's test may stop the program, whoever reads the value.
         OpKind::Unerase {
-            licence: super::Licence::StoredClaim,
+            licence: super::Licence::StoredClaim { .. },
             ..
         } => true,
         OpKind::Erase { .. } | OpKind::TagOf { .. } | OpKind::Unerase { .. } => false,

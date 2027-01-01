@@ -448,7 +448,7 @@ impl FuncBuilder<'_> {
     fn lower_table_for_each(
         &mut self,
         id: NodeId,
-        receiver: ValueId,
+        (receiver_node, receiver): (NodeId, ValueId),
         table: &HirType,
         callback: NodeId,
     ) -> Result<ValueId, Diagnostic> {
@@ -487,21 +487,11 @@ impl FuncBuilder<'_> {
             .ok_or_else(|| self.unsupported(callback, "a `forEach` callback with no body"))?;
 
         // Entries for a `Map`, and the same read twice for a `Set`.
-        let walk = match table {
-            HirType::Managed(ManagedType::Map(key, value)) => Walk::Entries {
-                key: (**key).clone(),
-                value: (**value).clone(),
-                value_read: "nts_map_value_at",
-            },
-            HirType::Managed(ManagedType::Set(element)) => Walk::Entries {
-                key: (**element).clone(),
-                value: (**element).clone(),
-                value_read: "nts_map_key_at",
-            },
-            _ => {
-                return Err(self.unsupported(id, "a `forEach` over something that is not a table"));
-            }
-        };
+        let walk = self
+            .pair_walk_at(receiver_node, table, Some("entries"))
+            .ok_or_else(|| {
+                self.unsupported(id, "a `forEach` over something that is not a table")
+            })?;
 
         let origin = self.origin(id);
         let walked = receiver;
@@ -1004,7 +994,7 @@ impl FuncBuilder<'_> {
     pub(super) fn lower_table_method(
         &mut self,
         id: NodeId,
-        receiver: ValueId,
+        (receiver_node, receiver): (NodeId, ValueId),
         table: &HirType,
         member: NodeId,
         arguments: &[NodeId],
@@ -1019,7 +1009,7 @@ impl FuncBuilder<'_> {
             && let [callback] = arguments
             && self.inlines_as_a_callback(*callback)
         {
-            return self.lower_table_for_each(id, receiver, table, *callback);
+            return self.lower_table_for_each(id, (receiver_node, receiver), table, *callback);
         }
         if matches!(name.as_str(), "keys" | "values" | "entries" | "forEach") {
             return Err(self.unsupported(

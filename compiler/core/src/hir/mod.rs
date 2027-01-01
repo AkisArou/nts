@@ -1192,10 +1192,16 @@ impl OpKind {
     /// the contents proof or checks the tag at uses that need a native value.
     #[must_use]
     pub const fn claimed_unerase(value: ValueId) -> Self {
+        Self::claimed_unerase_or_absent(value, Absent::Impossible)
+    }
+
+    /// A payload claim whose pointer can also represent one absence.
+    #[must_use]
+    pub const fn claimed_unerase_or_absent(value: ValueId, absent: Absent) -> Self {
         Self::Unerase {
             value,
             failure: None,
-            licence: Licence::RepresentationClaim,
+            licence: Licence::RepresentationClaim { absent },
         }
     }
 }
@@ -1210,10 +1216,10 @@ pub enum Licence {
     /// collection may have wider aliases, and a numeric step may yield a
     /// `BigInt` through an erased operand. Raw HIR only. Preparation resolves
     /// every claim before a backend sees the program.
-    RepresentationClaim,
+    RepresentationClaim { absent: Absent },
     /// A claim stored into a field scalarization made a value. The slot's
     /// own representation is checked at the store, before its typed reads.
-    StoredClaim,
+    StoredClaim { absent: Absent },
 }
 
 /// A parameter a bridge receives as a boxed record's pointer: its index among

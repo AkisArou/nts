@@ -428,6 +428,7 @@ impl FuncBuilder<'_> {
         let walk = Walk::Table {
             read: "nts_map_key_at",
             element: keys.key.clone(),
+            absent: super::Absent::Impossible,
         };
         let (table, cursor, _) = self.walk_start(&walk, keys.table, site.origin)?;
         let cursor =

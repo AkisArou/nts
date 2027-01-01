@@ -583,15 +583,26 @@ impl FuncBuilder<'_> {
     /// stay two keys (`table_key_within`), and this is the representation it
     /// has everywhere else. A `Set`'s two halves are both its members.
     pub(super) fn table_payloads(&self, table: NodeId) -> [Option<HirType>; 2] {
-        let of = |at: usize| {
-            let ty = self.stated(*self.snapshot.node_types.get(&table)?);
-            self.represent(*self.snapshot.type_arguments.get(&ty)?.get(at)?)
-        };
+        let of = |at| self.represent(self.table_argument(table, at)?);
         match self.type_of(table) {
             Some(HirType::Managed(ManagedType::Set(_))) => [of(0), of(0)],
             Some(HirType::Managed(ManagedType::Map(..))) => [of(0), of(1)],
             _ => [None, None],
         }
+    }
+
+    fn table_argument(&self, table: NodeId, at: usize) -> Option<TypeId> {
+        let ty = self.stated(*self.snapshot.node_types.get(&table)?);
+        self.snapshot.type_arguments.get(&ty)?.get(at).copied()
+    }
+
+    /// A Map's tagged value can be projected to a nullable pointer when
+    /// its declared value type permits that pointer's absence.
+    pub(super) fn map_value_absence(&self, table: NodeId, payload: &HirType) -> Absent {
+        self.table_argument(table, 1)
+            .map_or(Absent::Impossible, |ty| {
+                self.absence_of_type(ty, payload, false)
+            })
     }
 
     /// `value`, read out of a table that the program says holds `payload`s, for

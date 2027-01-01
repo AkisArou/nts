@@ -496,7 +496,7 @@ impl FuncBuilder<'_> {
         value: ValueId,
         forced: Option<&'static str>,
     ) -> Result<Walk, Diagnostic> {
-        match Self::pair_walk(&self.values[value.0 as usize].ty, forced) {
+        match self.pair_walk_at(sequence, &self.values[value.0 as usize].ty, forced) {
             Some(walk) => Ok(walk),
             None => self.walk_of(sequence, value, forced, 1),
         }

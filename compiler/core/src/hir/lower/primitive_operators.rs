@@ -39,7 +39,7 @@ impl FuncBuilder<'_> {
         if let OpKind::Erase { value: narrow, .. } = self.values[value.0 as usize].kind
             && let OpKind::Unerase {
                 value: original,
-                licence: crate::hir::Licence::RepresentationClaim,
+                licence: crate::hir::Licence::RepresentationClaim { .. },
                 ..
             } = self.values[narrow.0 as usize].kind
         {

@@ -345,7 +345,13 @@ impl FuncBuilder<'_> {
         if let table @ HirType::Managed(ManagedType::Map(_, _) | ManagedType::Set(_)) =
             self.values[receiver.0 as usize].ty.clone()
         {
-            return self.lower_table_method(id, receiver, &table, member, arguments);
+            return self.lower_table_method(
+                id,
+                (receiver_node, receiver),
+                &table,
+                member,
+                arguments,
+            );
         }
 
         if let Some(binding) = self.snapshot.source_builtin_calls.get(&id)
