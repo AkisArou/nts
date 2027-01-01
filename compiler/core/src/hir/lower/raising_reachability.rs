@@ -319,6 +319,8 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
         || super::string_lengths::an_operator_can_exceed_length(probe, at)
         || super::string_lengths::a_call_can_exceed_length(probe, at)
         || probe.iterators.close_can_raise(at)
+        || probe.iterators.generator_throw_request(at)
+        || probe.iterators.injected_yield(probe, at)
         || an_immutable_store(probe, at)
         || super::elision_patterns::a_nameless_pattern_can_throw(probe, at)
         || super::pattern_stepping::steps_an_arrival(probe, at)

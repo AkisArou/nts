@@ -1067,6 +1067,13 @@ impl FuncBuilder<'_> {
         {
             return self.generator_return(id, receiver, member, arguments);
         }
+        if member_name == "throw"
+            && self
+                .generator_element_of(&self.values[receiver.0 as usize].ty)
+                .is_some()
+        {
+            return self.generator_throw(id, receiver, member, arguments);
+        }
 
         if member_name == "toString"
             && self.hierarchy.is_an_error(type_id)

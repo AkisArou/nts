@@ -124,6 +124,8 @@ pub(super) struct Plan {
     generator_families: FxHashMap<TypeId, GeneratorFamily>,
     generator_steps: FxHashMap<NodeId, TypeId>,
     generator_requests: FxHashMap<NodeId, (TypeId, Option<NodeId>)>,
+    generator_throws: FxHashSet<NodeId>,
+    injected_families: FxHashSet<TypeId>,
     generator_close_guards: FxHashSet<NodeId>,
     /// Array patterns over a value of no known type, which step whichever
     /// generator arrives ([`super::pattern_stepping`]).
@@ -266,7 +268,10 @@ impl Plan {
             return true;
         }
         let request = generator_request_receiver(probe, at);
-        let Some(input) = request.or_else(|| input_of(probe, at)) else {
+        let Some(input) = request
+            .map(|(receiver, _)| receiver)
+            .or_else(|| input_of(probe, at))
+        else {
             return false;
         };
         let (input, forced) = probe.sequence_source(input);
@@ -282,8 +287,12 @@ impl Plan {
             .get(&input)
             .and_then(|target| target.callee)
             .filter(|callee| generators.contains_key(callee));
-        if request.is_some() {
+        if let Some((_, injects)) = request {
             self.generator_requests.insert(at, (ty, constructor));
+            if injects {
+                self.generator_throws.insert(at);
+                self.injected_families.insert(ty);
+            }
             return true;
         }
         let Some(targets) = self.generator_targets(ty) else {
@@ -324,6 +333,57 @@ impl Plan {
 
     pub(super) fn generator_request(&self, at: NodeId) -> bool {
         self.generator_requests.contains_key(&at)
+    }
+
+    pub(super) fn generator_throw_request(&self, at: NodeId) -> bool {
+        self.generator_throws.contains(&at)
+    }
+
+    pub(super) fn receives_generator_throw(&self, declared: TypeId) -> bool {
+        self.injected_families.contains(&declared)
+    }
+
+    pub(super) fn injected_yield(&self, probe: &FuncBuilder<'_>, at: NodeId) -> bool {
+        if self.injected_families.is_empty() || probe.kind_of(at) != Some(syntax::YIELD_EXPRESSION)
+        {
+            return false;
+        }
+        let mut child = at;
+        while let Some(parent) = probe.node(child).parent {
+            let kind = probe.kind_of(parent);
+            if super::names_a_body(kind) {
+                break;
+            }
+            if matches!(kind, Some(syntax::TRY_STATEMENT | syntax::FOR_OF_STATEMENT)) {
+                return probe
+                    .enclosing_callable(parent)
+                    .and_then(|body| {
+                        Some(probe.generator_in_context(body, probe.declared_result_type(body)?))
+                    })
+                    .is_some_and(|ty| self.receives_generator_throw(ty));
+            }
+            child = parent;
+        }
+        false
+    }
+
+    /// Delegation has its own throw protocol. Until a synchronous delegation
+    /// can forward the request, refuse the newly supported caller of it.
+    pub(super) fn throw_can_reach_delegation(
+        &self,
+        probe: &FuncBuilder<'_>,
+        declared: TypeId,
+    ) -> bool {
+        self.generator_families
+            .get(&declared)
+            .is_some_and(|family| {
+                family
+                    .named
+                    .iter()
+                    .map(|target| target.declaration)
+                    .chain(family.anonymous.iter().copied())
+                    .any(|body| delegates(probe, body))
+            })
     }
 
     /// An untracked body may raise, so its family cannot certify a raising dispatch.
@@ -509,9 +569,29 @@ impl Plan {
     }
 }
 
-fn generator_request_receiver(probe: &FuncBuilder<'_>, at: NodeId) -> Option<NodeId> {
+fn generator_request_receiver(probe: &FuncBuilder<'_>, at: NodeId) -> Option<(NodeId, bool)> {
     let (receiver, key) = probe.member_access_key(probe.call_site(at)?.callee)?;
-    (key.is_name("next") || key.is_name("return")).then_some(receiver)
+    let injects = key.is_name("throw");
+    (key.is_name("next") || key.is_name("return") || injects).then_some((receiver, injects))
+}
+
+fn delegates(probe: &FuncBuilder<'_>, body: NodeId) -> bool {
+    let mut pending = probe.children(body);
+    while let Some(at) = pending.pop() {
+        let kind = probe.kind_of(at);
+        if kind == Some(syntax::YIELD_EXPRESSION)
+            && probe
+                .children(at)
+                .iter()
+                .any(|child| probe.kind_of(*child) == Some(syntax::ASTERISK_TOKEN))
+        {
+            return true;
+        }
+        if !super::names_a_body(kind) {
+            pending.extend(probe.children(at));
+        }
+    }
+    false
 }
 
 fn awaits_result(probe: &FuncBuilder<'_>, at: NodeId) -> bool {

@@ -912,6 +912,8 @@ pub struct GeneratorFrame {
     /// the class `declared` names, so every frame extending it agrees
     /// (`lower::queued_generators`).
     pub queued: bool,
+    /// A written synchronous `throw()` may resume this family's frames.
+    pub receives_throw: bool,
     /// What `yield` produces, at the representation the field holds.
     pub yields: HirType,
     /// The checker's own id for the declared `Generator<T, TReturn, TNext>`.
@@ -2266,8 +2268,8 @@ pub enum OpKind {
     /// another element. So there is no subscription and no promise, and the
     /// suspension is an ordinary `return`.
     ///
-    /// Typed `Bool` where the body reads how it was resumed: whether a close
-    /// resumed it to return. Otherwise it produces nothing.
+    /// Typed `Bool` where the body asks if it was resumed to return, or as the
+    /// frame's state integer where a throw can also resume it. Else it is void.
     ///
     /// Without a value it only stops: an `async function*` has delivered its
     /// element to whoever asked before it gets here

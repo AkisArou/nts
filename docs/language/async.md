@@ -65,21 +65,25 @@ live in a frame object, so nothing is held on a suspended native stack:
 
 ## Generators
 
-`function*`, `yield` and `yield*` (as a statement), generator methods (including
-`*[Symbol.iterator]()`) and a generator read through `Generator<T>` compile,
-and so do stepping one by hand with `next()` and closing it with `return()`. A
+`function*` declarations and expressions, `yield` and `yield*` (as statements),
+generator methods (including `*[Symbol.iterator]()`) and a generator read through
+`Generator<T>` compile, as do the `next()`, `return()` and `throw()` methods. A
 `for...of` over a generator allocates nothing per element, and one left early
 closes the generator, which runs every `finally` around the `yield` it stopped
 at. A throw that escapes a resumption completes the generator and reaches
-the handler of the walk, the written `next()` or `return()` call, or a caller.
+the handler of the walk or the resumption call, or a caller.
 A subsequent `next()` answers done. If a throw already left a walk's body,
 it takes precedence over a throw from closing the generator.
+
+`it.throw(reason)` raises the reason at the suspended `yield`. The generator's
+catch and finally blocks run as they would for a throw written there. For an
+unstarted or completed generator the reason goes straight to the requester.
 
 Refused, by name:
 
 - the value of a `yield` (`const v = yield x`, a two-way generator, and the
   `next(v)` that sends it) and the value of a `yield*`;
-- calling a generator's `throw()` by hand.
+- `throw()` on a synchronous generator that may delegate with `yield*`.
 
 ## Async generators and `for await`
 

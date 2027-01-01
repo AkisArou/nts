@@ -78,6 +78,16 @@ use super::{
 /// with nothing to run on the way out reads no value, and its state falls to
 /// the finished block.
 pub const FIELD_STATE: u32 = 0;
+/// A synchronous `throw()` resumes state `k` as `THROW_STATE + k` with its
+/// reason in the raise slot. Only yields with a handler or cleanup recognize
+/// this range. The default exit leaves the reason for the requester to take.
+pub(super) const THROW_STATE: i32 = 1 << 30;
+/// A frame reachable from `throw()` holds this state while authored code runs.
+pub(super) const EXECUTING_STATE: i32 = i32::MIN;
+pub(super) const STATE_TYPE: HirType = HirType::Int {
+    bits: 32,
+    signed: true,
+};
 const FIELD_RESULT: u32 = 1;
 const FIELD_AWAITED: u32 = 2;
 const FIXED_FIELDS: u32 = 3;
@@ -1809,8 +1819,15 @@ fn resume_function(
     let (base, starts) = segment_layout(func, points, shared_exit, settled);
     let mut body: Vec<super::Block> = Vec::new();
     let mut resume_at: Vec<super::BlockId> = vec![super::BlockId(starts[0])];
+    let tracks_execution = func
+        .frame
+        .as_ref()
+        .is_some_and(|frame| frame.receives_throw);
 
     for (index, block) in func.blocks.iter().enumerate() {
+        if index == 0 && tracks_execution {
+            mark_executing(&mut build, frame);
+        }
         let mut params: Vec<ValueId> = block.params.iter().map(|value| shift(*value)).collect();
         // A block parameter that has to survive a suspension is stored the
         // moment the block is entered: it has no defining operation to put a
@@ -1877,10 +1894,9 @@ fn resume_function(
             });
             let landing = base + u32::try_from(body.len()).unwrap_or(0);
             resume_at.push(super::BlockId(landing));
-            // A `yield` lands straight back in the body. The rejection test
-            // below exists because a promise can settle either way; nothing
-            // resumes a *yield* with a failure, because whoever resumes it is
-            // not settling anything.
+            // A `yield`'s continuation handles its own return or throw request.
+            // An `await` needs the rejection edge below, before reading a value
+            // out of the promise.
             //
             // **Asked of the suspension rather than of the mode**, which is the
             // difference an async generator makes: it has both kinds in one
@@ -1888,7 +1904,10 @@ fn resume_function(
             // a property of the function the moment `await` and `yield` could
             // appear in the same body.
             if matches!(build.values[awaited.0 as usize].kind, OpKind::Yield { .. }) {
-                read_returning(&mut build, frame, awaited, slot_of);
+                read_yield_state(&mut build, frame, awaited, slot_of);
+                if tracks_execution {
+                    mark_executing(&mut build, frame);
+                }
                 from = op + 1;
                 continue;
             }
@@ -1949,8 +1968,8 @@ fn resume_function(
         }
     }
 
-    let returning = returning_states(func, points);
-    let mut blocks = dispatch_chain(&mut build, frame, &resume_at, &returning, mode);
+    let abrupt = abrupt_states(func, points);
+    let mut blocks = dispatch_chain(&mut build, frame, &resume_at, &abrupt, mode);
     if shared_exit {
         blocks.push(rejection_exit(&mut build, frame, mode));
     }
@@ -2234,8 +2253,8 @@ fn segment_layout(
         OpKind::Await { rejects_to, .. } => 2 + usize::from(rejects_to.is_some()),
         _ => 1,
     };
-    let returning = returning_states(func, points).len();
-    let base = u32::try_from(points.len() + 2 + returning + usize::from(shared_exit)).unwrap_or(0);
+    let abrupt = abrupt_states(func, points).len();
+    let base = u32::try_from(points.len() + 2 + abrupt + usize::from(shared_exit)).unwrap_or(0);
     let mut starts = Vec::new();
     let mut count = 0u32;
     for index in 0..func.blocks.len() {
@@ -2532,47 +2551,57 @@ fn read_by_unerasing(payload: &HirType) -> bool {
 
 /// The landing of an `await` of a value in hand: the `await` becomes that
 /// value, read back out of the frame slot its definition was stored in.
-/// The states a closed generator resumes into: each `yield` whose value -- was
-/// it resumed to return? -- the body reads. Numbered as the dispatch numbers
-/// them, the first suspension being state 1.
-fn returning_states(func: &Func, points: &[(usize, usize, ValueId)]) -> Vec<usize> {
-    points
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, _, value))| {
-            let op = &func.values[value.0 as usize];
-            matches!(op.kind, OpKind::Yield { .. }) && op.ty == HirType::Bool
-        })
-        .map(|(at, _)| at + 1)
-        .collect()
+/// Additional dispatch states for yields that run code on an abrupt resume.
+fn abrupt_states(func: &Func, points: &[(usize, usize, ValueId)]) -> Vec<(i64, usize)> {
+    let mut states = Vec::new();
+    for (at, (_, _, value)) in points.iter().enumerate() {
+        let op = &func.values[value.0 as usize];
+        if !matches!(op.kind, OpKind::Yield { .. }) {
+            continue;
+        }
+        let index = at + 1;
+        let marker = i64::try_from(index).expect("suspension index fits in a state");
+        if matches!(op.ty, HirType::Bool | STATE_TYPE) {
+            states.push((-1 - marker, index));
+        }
+        if op.ty == STATE_TYPE {
+            assert!(marker < i64::from(THROW_STATE));
+            states.push((i64::from(THROW_STATE) + marker, index));
+        }
+    }
+    states
 }
 
-/// A `yield`'s value where it lands: whether this resumption closes the
-/// generator, which a negative `state` says (see [`FIELD_STATE`]). Nothing is
-/// written where the body does not read it.
-fn read_returning(
+fn mark_executing(build: &mut Build, frame: ValueId) {
+    let executing = build.constant(i64::from(EXECUTING_STATE));
+    build.set(frame, FIELD_STATE, executing);
+}
+
+/// A close-only yield reads whether the state is negative. A yield that can
+/// also be resumed by `throw()` reads the whole state to tell the two apart.
+fn read_yield_state(
     build: &mut Build,
     frame: ValueId,
     landed: ValueId,
     slot_of: &rustc_hash::FxHashMap<ValueId, u32>,
 ) {
-    if build.values[landed.0 as usize].ty != HirType::Bool {
-        return;
-    }
-    let state = build.get(
-        frame,
-        FIELD_STATE,
-        HirType::Int {
-            bits: 32,
-            signed: true,
+    let kind = match build.values[landed.0 as usize].ty {
+        STATE_TYPE => OpKind::FieldGet {
+            object: frame,
+            field: FIELD_STATE,
         },
-    );
-    let zero = build.constant(0);
-    build.values[landed.0 as usize].kind = OpKind::Binary {
-        op: super::BinOp::Lt,
-        lhs: state,
-        rhs: zero,
+        HirType::Bool => {
+            let state = build.get(frame, FIELD_STATE, STATE_TYPE);
+            let zero = build.constant(0);
+            OpKind::Binary {
+                op: super::BinOp::Lt,
+                lhs: state,
+                rhs: zero,
+            }
+        }
+        _ => return,
     };
+    build.values[landed.0 as usize].kind = kind;
     build.ops.push(landed);
     if let Some(slot) = slot_of.get(&landed).copied() {
         build.set(frame, slot, landed);
@@ -2766,7 +2795,7 @@ fn dispatch_chain(
     build: &mut Build,
     frame: ValueId,
     resume_at: &[super::BlockId],
-    returning: &[usize],
+    abrupt: &[(i64, usize)],
     mode: Mode,
 ) -> Vec<super::Block> {
     let state = build.get(
@@ -2777,16 +2806,15 @@ fn dispatch_chain(
             signed: true,
         },
     );
-    // Each state's own test, then a closed one's (`-(k + 1)`) for each `yield` that
-    // reads whether it was resumed to return: both land in one place.
+    // Each state's own test, then ways to enter a yield with a completion.
     let tests = resume_at
         .iter()
         .enumerate()
         .map(|(which, target)| (i64::try_from(which).unwrap_or(0), *target))
         .chain(
-            returning
+            abrupt
                 .iter()
-                .map(|which| (-1 - i64::try_from(*which).unwrap_or(0), resume_at[*which])),
+                .map(|&(marker, which)| (marker, resume_at[which])),
         );
     let mut blocks = Vec::new();
     for (which, (marker, target)) in tests.enumerate() {

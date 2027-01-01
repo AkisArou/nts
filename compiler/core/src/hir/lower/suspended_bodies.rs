@@ -294,6 +294,7 @@ impl FuncBuilder<'_> {
             ty: crate::hir::generator_frame(index),
             kind,
             queued: self.queued_generators.contains_key(&declared),
+            receives_throw: self.iterators.receives_generator_throw(declared),
             yields,
             declared,
         };
@@ -464,7 +465,7 @@ impl FuncBuilder<'_> {
             // where it has one, and a null pointer in a slot of references.
             let origin = self.origin(id);
             let nothing = self.push(crate::hir::zero_of(&yields), yields, origin.clone());
-            return self.suspend_at_yield(nothing, &origin);
+            return self.suspend_at_yield(id, nothing, &origin);
         };
         let value = self.lower_expression(operand)?;
         // At the frame's representation, exactly as a `return` is at the
@@ -472,7 +473,7 @@ impl FuncBuilder<'_> {
         // coercing at one end only is how they come to disagree.
         let value = self.coerce(value, &yields, operand)?;
         let origin = self.origin(id);
-        self.suspend_at_yield(value, &origin)
+        self.suspend_at_yield(id, value, &origin)
     }
 
     /// Stop at a `yield`, and leave through the way out from here when the walk
@@ -488,16 +489,41 @@ impl FuncBuilder<'_> {
     ///
     /// An `async function*` answers and stops elsewhere
     /// ([`Self::answer_with_an_element`]).
-    fn suspend_at_yield(&mut self, value: ValueId, origin: &Origin) -> Result<ValueId, Diagnostic> {
+    fn suspend_at_yield(
+        &mut self,
+        id: NodeId,
+        value: ValueId,
+        origin: &Origin,
+    ) -> Result<ValueId, Diagnostic> {
+        use crate::hir::suspend::STATE_TYPE;
+
         let value = Some(value);
         let runs_on_the_way_out = self
             .exits
             .iter()
             .any(|exit| !matches!(exit, Exit::Handler(_)));
-        if !runs_on_the_way_out {
-            return Ok(self.push(OpKind::Yield { value }, HirType::Void, origin.clone()));
-        }
-        let closed = self.push(OpKind::Yield { value }, HirType::Bool, origin.clone());
+        let receives_throw = !self.exits.is_empty()
+            && self
+                .generator
+                .as_ref()
+                .is_some_and(|frame| frame.receives_throw);
+        let ty = if receives_throw {
+            STATE_TYPE
+        } else if runs_on_the_way_out {
+            HirType::Bool
+        } else {
+            HirType::Void
+        };
+        let yielded = self.push(OpKind::Yield { value }, ty, origin.clone());
+        let closed = if receives_throw {
+            self.receive_generator_throw(id, yielded, origin)?;
+            let zero = self.small(0, origin);
+            self.compare(super::BinOp::Lt, yielded, zero, origin)
+        } else if runs_on_the_way_out {
+            yielded
+        } else {
+            return Ok(yielded);
+        };
         let leaving = self.new_block();
         let stepped = self.new_block();
         self.terminate(Terminator::Branch {
@@ -517,6 +543,29 @@ impl FuncBuilder<'_> {
         })?;
         self.switch_to(stepped);
         Ok(closed)
+    }
+
+    fn receive_generator_throw(
+        &mut self,
+        id: NodeId,
+        state: ValueId,
+        origin: &Origin,
+    ) -> Result<(), Diagnostic> {
+        let first = self.small(crate::hir::suspend::THROW_STATE, origin);
+        let injecting = self.compare(super::BinOp::Ge, state, first, origin);
+        let (thrown, stepped) = self.split_on(injecting);
+        self.switch_to(thrown);
+        self.lower_arm(|this| {
+            let reason = this.runtime_call(
+                "nts_raise_take",
+                Vec::new(),
+                HirType::Erased,
+                origin.clone(),
+            );
+            this.throw_erased(id, reason)
+        })?;
+        self.switch_to(stepped);
+        Ok(())
     }
 
     /// `yield* e`: delegate to another iterable.
@@ -595,10 +644,10 @@ impl FuncBuilder<'_> {
         // Closing this generator at the `yield` closes the one it delegates to.
         if let Some(close) = Self::generator_close_of(&walk, id) {
             self.lower_generator_body(close, record.depth, |this| {
-                this.suspend_at_yield(element, &origin).map(drop)
+                this.suspend_at_yield(id, element, &origin).map(drop)
             })?;
         } else {
-            self.suspend_at_yield(element, &origin)?;
+            self.suspend_at_yield(id, element, &origin)?;
         }
 
         let step = match index {

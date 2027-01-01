@@ -16,8 +16,8 @@ exceptions. Promise rejections are also in [async.md](async.md).
   `throw` inside it replaces the completion that was leaving;
 - a `throw` in an `async` function rejects the promise it returns, and a
   rejection reaches a `catch` around the `await` that receives it;
-- a `throw` in a generator reaches a `catch` around the call that resumed it,
-  where that call is in the function that made the generator.
+- a `throw` that escapes a generator reaches the caller that resumed it. A
+  synchronous `it.throw(reason)` raises the reason at the suspended yield.
 
 The provided error classes are `Error`, `TypeError`, `RangeError`,
 `SyntaxError`, `ReferenceError`, `EvalError`, `URIError` and `AggregateError`,

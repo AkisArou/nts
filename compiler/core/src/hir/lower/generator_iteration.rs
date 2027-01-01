@@ -272,15 +272,7 @@ impl FuncBuilder<'_> {
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
         let direct = matches!(resume, Callee::Direct(_));
-        let done = self.push(
-            OpKind::Call {
-                callee: resume,
-                args: vec![frame],
-                frame: None,
-            },
-            HirType::Bool,
-            origin.clone(),
-        );
+        let done = self.call_generator_resume(frame, resume, origin);
         if raises {
             if direct && !self.iterators.generator_request(at) {
                 self.emit_the_raise_test(origin);
@@ -289,6 +281,23 @@ impl FuncBuilder<'_> {
             }
         }
         Ok(done)
+    }
+
+    fn call_generator_resume(
+        &mut self,
+        frame: ValueId,
+        resume: Callee,
+        origin: &Origin,
+    ) -> ValueId {
+        self.push(
+            OpKind::Call {
+                callee: resume,
+                args: vec![frame],
+                frame: None,
+            },
+            HirType::Bool,
+            origin.clone(),
+        )
     }
 
     /// Whether a type is a generator frame, and what it yields.
@@ -639,19 +648,7 @@ impl FuncBuilder<'_> {
                  to answer with",
             ));
         }
-        let yielded = self.push(
-            OpKind::FieldGet {
-                object: frame,
-                field: crate::hir::suspend::FIELD_YIELDED,
-            },
-            element,
-            origin.clone(),
-        );
-        let object = self.allocate(HirType::Managed(ManagedType::Object(result)), &origin);
-        self.field_set(object, 0, done, &origin);
-        let value = self.coerce(yielded, &layout.fields[1].ty.clone(), member)?;
-        self.field_set(object, 1, value, &origin);
-        Ok(object)
+        self.generator_answer(frame, done, element, result, &layout, member)
     }
 
     /// `IteratorClose` of a generator: what leaving a walk of one early, an
@@ -880,6 +877,131 @@ impl FuncBuilder<'_> {
         }
         let origin = self.origin(member);
         let done = self.close_generator(&close, &origin)?;
+        self.generator_answer(frame, done, element, result, &layout, member)
+    }
+
+    /// Resume at the suspended yield with an abrupt completion. With no
+    /// applicable handler the dispatcher returns without taking the reason.
+    pub(super) fn generator_throw(
+        &mut self,
+        id: NodeId,
+        frame: ValueId,
+        member: NodeId,
+        arguments: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let HirType::Managed(ManagedType::Object(ty)) = self.values[frame.0 as usize].ty else {
+            unreachable!("the receiver is a generator");
+        };
+        let declared = self.generator_declared(ty).unwrap_or(ty);
+        if !self.iterators.receives_generator_throw(declared)
+            || self.iterators.generator_targets(declared).is_none()
+        {
+            return Err(self.unsupported(id, "a `throw()` on a generator of an untracked family"));
+        }
+        if self.iterators.throw_can_reach_delegation(self, declared) {
+            return Err(self.unsupported(
+                id,
+                "a synchronous generator `throw()` that may reach a `yield*`",
+            ));
+        }
+        let Walk::Generator {
+            resume, element, ..
+        } = self.generator_resumption(id, frame, false)?
+        else {
+            unreachable!("a generator resumption uses a frame");
+        };
+        let Some(HirType::Managed(ManagedType::Object(result))) = self.type_of(id) else {
+            return Err(self.unrepresentable(id, "a `throw()` result"));
+        };
+        let layout = self.layout_of(id, result)?;
+        if !self.is_a_provided_iterator_result(&layout) {
+            return Err(self.unsupported(id, "a `throw()` whose result is not an `IteratorResult`"));
+        }
+
+        let origin = self.origin(member);
+        let reason = match arguments {
+            [] => self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone()),
+            [value] => {
+                let reason = self.lower_expecting(*value, &HirType::Erased)?;
+                self.coerce(reason, &HirType::Erased, *value)?
+            }
+            _ => return Err(self.unsupported(id, "a `throw()` with more than one argument")),
+        };
+        let done = self.inject_generator_throw(id, frame, resume, reason, &origin)?;
+        self.generator_answer(frame, done, element, result, &layout, member)
+    }
+
+    fn inject_generator_throw(
+        &mut self,
+        id: NodeId,
+        frame: ValueId,
+        resume: Callee,
+        reason: ValueId,
+        origin: &Origin,
+    ) -> Result<ValueId, Diagnostic> {
+        use crate::hir::suspend::{EXECUTING_STATE, FIELD_STATE, STATE_TYPE, THROW_STATE};
+
+        let state = self.push(
+            OpKind::FieldGet {
+                object: frame,
+                field: FIELD_STATE,
+            },
+            STATE_TYPE,
+            origin.clone(),
+        );
+        let executing = self.small(EXECUTING_STATE, origin);
+        let busy = self.compare(BinOp::Eq, state, executing, origin);
+        let (reentered, inactive) = self.split_on(busy);
+        self.switch_to(reentered);
+        self.lower_arm(|this| {
+            this.throw_provided_error(id, "TypeError", "Generator is already running")
+        })?;
+        self.switch_to(inactive);
+        let offset = self.small(THROW_STATE, origin);
+        let injecting = self.push(
+            OpKind::Binary {
+                op: BinOp::Add,
+                lhs: state,
+                rhs: offset,
+            },
+            STATE_TYPE,
+            origin.clone(),
+        );
+        self.field_set(frame, FIELD_STATE, injecting, origin);
+        // The reason belongs to the resumption until it takes it at the
+        // landing. All other states return with the reason still in flight.
+        self.runtime_call("nts_raise", vec![reason], HirType::Void, origin.clone());
+        let done = self.call_generator_resume(frame, resume, origin);
+        let flag = self.runtime_call("nts_raising", Vec::new(), STATE_TYPE, origin.clone());
+        let zero = self.small(0, origin);
+        let pending = self.compare(BinOp::Ne, flag, zero, origin);
+        let (thrown, answered) = self.split_on(pending);
+        self.switch_to(thrown);
+        self.lower_arm(|this| {
+            let completed = this.small(-1, origin);
+            this.field_set(frame, FIELD_STATE, completed, origin);
+            let reason = this.runtime_call(
+                "nts_raise_take",
+                Vec::new(),
+                HirType::Erased,
+                origin.clone(),
+            );
+            this.throw_erased(id, reason)
+        })?;
+        self.switch_to(answered);
+        Ok(done)
+    }
+
+    fn generator_answer(
+        &mut self,
+        frame: ValueId,
+        done: ValueId,
+        element: HirType,
+        result: TypeId,
+        layout: &Layout,
+        member: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(member);
         let yielded = self.push(
             OpKind::FieldGet {
                 object: frame,
