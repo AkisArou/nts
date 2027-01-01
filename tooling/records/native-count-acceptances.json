@@ -160,15 +160,15 @@
     {
       "path": "benchmarks/cases/json-parse-typed",
       "backend": "c",
-      "instructions": 173713291,
+      "instructions": 173746264,
       "reps": 2,
       "source": "f651b007f4e024c4ea9280b41452b260121a3dd62d8b131233387aebffca818d",
       "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
-      "commit": "799d520ffa113223b84c72671a606ecf4b21341a",
-      "evidence": "~/.cache/nts-scratch/1886/1886-799d520ffa11-count-acceptance.tsv",
-      "sha256": "5913605d921efb8af85d100528a1ea0d8eb5bd38ca4a1bdf47fa7566c47344a8",
-      "decision": "Coordinator acceptance in Signalbox #520 for #1886. Generated source is unchanged and Clang inlines the runtime differently.",
-      "issue": 1886
+      "commit": "d0e840d46a82d449466a825c371a13a0f4cbcc59",
+      "evidence": "~/.cache/nts-scratch/1981/1981-json-parse-typed-c.tsv",
+      "sha256": "e9f5b45848c58c79d520619f6e6c649582d473f0fbb51088914b03c41ba11ed7",
+      "decision": "Coordinator acceptance in #1981. For checksum's explicit document.note === null comparison, #1965 loads and tests the stored tag on each document, so the result follows the value even when the declared type claims null.",
+      "issue": 1981
     },
     {
       "path": "benchmarks/cases/json-parse-typed",
