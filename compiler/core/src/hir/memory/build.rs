@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
 
 use super::super::array_helpers::{self, ArrayOp, Slots};
 use super::super::contents::{CollectionSlot, Tags, Unknown, ValueFact, presence::Presence};
@@ -18,7 +21,8 @@ use super::roots;
 use super::summary::Summary;
 use super::{
     ArrayGrowth, ArrayGrowthFacts, ContentsAllocation, ContentsProjection, ContentsWriter, Home,
-    Limits, Multiplicity, Reason, SiteId, Storage, ValueSite,
+    Limits, Multiplicity, Reason, SiteId, Storage, ValueSite, WriterEvidence, WriterGroup,
+    WriterGroups,
 };
 
 #[cfg(test)]
@@ -1516,6 +1520,112 @@ mod tests {
             ],
             ..Program::default()
         }
+    }
+
+    fn collection_projection_work(width: u32) -> usize {
+        let collection = HirType::Managed(ManagedType::Table(
+            Box::new(HirType::Managed(ManagedType::String)),
+            Box::new(HirType::Erased),
+        ));
+        let mut root = function(
+            "projection#init".to_owned(),
+            (0..=width)
+                .map(|_| OpKind::Call {
+                    callee: Callee::External("nts_table_new".to_owned()),
+                    args: Vec::new(),
+                    frame: None,
+                })
+                .chain((0..=width).map(|_| OpKind::Convert(ValueId(0))))
+                .collect(),
+        );
+        for op in &mut root.values {
+            op.ty = collection.clone();
+        }
+        let program = Program {
+            funcs: vec![root],
+            ..Program::default()
+        };
+        let mut build = solved(&program, Limits::default(), Purpose::Contents);
+        let context = build.contexts_of[0][0];
+        let join = build.graph.node();
+        for site in 1..=width {
+            let node = build.value(context, ValueId(site));
+            build.graph.copy(node, join);
+        }
+        let payload = build.graph.node();
+        build.graph.payload(payload, ValueFact::undefined());
+        build.graph.event = Some(super::super::events::Origin {
+            context,
+            value: ValueId(0),
+        });
+        let first = build.value(context, ValueId(0));
+        build.graph.store(first, Slot::Values, payload);
+        let first_alias = width + 1;
+        let ambiguous_alias = 2 * width + 1;
+        for alias in first_alias..=ambiguous_alias {
+            let node = build.graph.node();
+            build.graph.copy(join, node);
+            build.contexts[context].values.insert(ValueId(alias), node);
+            build.graph.event = Some(super::super::events::Origin {
+                context,
+                value: ValueId(alias),
+            });
+            build.graph.store(node, Slot::Values, payload);
+        }
+        build.graph.event = None;
+        let ambiguous = build.value(context, ValueId(ambiguous_alias));
+        build.graph.insert(ambiguous, OUTSIDE);
+        build.graph.solve();
+        let representative = *build.graph.values[join]
+            .objects
+            .first()
+            .expect("the joined values have an allocation class");
+        let sites: BTreeSet<_> = build
+            .graph
+            .class_members(representative)
+            .iter()
+            .filter_map(|&object| build.collection_site(object))
+            .collect();
+        assert_eq!(sites.len(), width as usize);
+
+        let before = build.graph.work;
+        let facts = build.project_contents().expect("collection facts");
+        assert_eq!(facts.allocations.len(), width as usize + 1);
+        let writers = |site: usize| {
+            facts.allocations[site]
+                .writers(CollectionSlot::Value)
+                .into_iter()
+                .map(|writer| (writer.operation, writer.fact))
+                .collect::<Vec<_>>()
+        };
+        let common: Vec<_> = (first_alias..=ambiguous_alias)
+            .map(|value| (ValueId(value), ValueFact::undefined()))
+            .collect();
+        assert_eq!(writers(1), common);
+        assert_eq!(writers(0), [(ValueId(0), ValueFact::undefined())]);
+        for alias in first_alias..ambiguous_alias {
+            assert_eq!(
+                facts.slots[&(0, ValueId(alias), CollectionSlot::Value)],
+                ValueFact::undefined()
+            );
+            assert!(facts.raw.contains(&(0, ValueId(alias))));
+        }
+        assert_eq!(
+            facts.slots[&(0, ValueId(ambiguous_alias), CollectionSlot::Value)],
+            ValueFact::Unknown(Unknown::AmbiguousIdentity)
+        );
+        assert!(!facts.raw.contains(&(0, ValueId(ambiguous_alias))));
+        build.graph.work - before
+    }
+
+    #[test]
+    fn collection_projection_shares_the_widened_sites_between_values() {
+        let small = collection_projection_work(128);
+        let large = collection_projection_work(256);
+        assert!(
+            large <= 2 * small + 32,
+            "projection work: {small} → {large}"
+        );
     }
 
     #[test]
@@ -3484,10 +3594,107 @@ fn collection_slot(slot: CollectionSlot) -> Slot {
 
 const COLLECTION_SLOTS: [CollectionSlot; 2] = [CollectionSlot::Key, CollectionSlot::Value];
 
-#[derive(Default)]
+/// Most receivers have one allocation site. Wide aliases name one shared,
+/// sorted set, even when many values carry the same widened class.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CollectionSites {
+    #[default]
+    Empty,
+    Single(ValueSite),
+    Shared(usize),
+}
+
+#[derive(Clone, Copy, Default)]
 struct CollectionAliases {
-    sites: BTreeSet<ValueSite>,
+    sites: CollectionSites,
     unknown: bool,
+}
+
+#[derive(Default)]
+struct CollectionSets {
+    shared: Vec<Rc<[ValueSite]>>,
+    by_contents: FxHashMap<Rc<[ValueSite]>, CollectionSites>,
+    unions: FxHashMap<(CollectionSites, CollectionSites), CollectionSites>,
+}
+
+impl CollectionSets {
+    fn sites<'a>(&'a self, set: &'a CollectionSites) -> &'a [ValueSite] {
+        match set {
+            CollectionSites::Empty => &[],
+            CollectionSites::Single(site) => std::slice::from_ref(site),
+            CollectionSites::Shared(index) => &self.shared[*index],
+        }
+    }
+
+    fn intern(&mut self, sites: Vec<ValueSite>) -> CollectionSites {
+        match sites.as_slice() {
+            [] => return CollectionSites::Empty,
+            [site] => return CollectionSites::Single(*site),
+            _ => {}
+        }
+        if let Some(&known) = self.by_contents.get(sites.as_slice()) {
+            return known;
+        }
+        let sites: Rc<[ValueSite]> = sites.into();
+        let answer = CollectionSites::Shared(self.shared.len());
+        self.shared.push(Rc::clone(&sites));
+        self.by_contents.insert(sites, answer);
+        answer
+    }
+
+    fn union(
+        &mut self,
+        graph: &mut Graph,
+        left: CollectionSites,
+        right: CollectionSites,
+    ) -> Option<CollectionSites> {
+        if left == right || right == CollectionSites::Empty {
+            return Some(left);
+        }
+        if left == CollectionSites::Empty {
+            return Some(right);
+        }
+        let key = (left.min(right), left.max(right));
+        if let Some(&known) = self.unions.get(&key) {
+            return Some(known);
+        }
+        let left = self.sites(&key.0);
+        let right = self.sites(&key.1);
+        // A precise arrival into an already widened class can name one of
+        // that class's sites. Membership needs no copy or traversal.
+        if let [site] = left
+            && right.binary_search(site).is_ok()
+        {
+            return Some(key.1);
+        }
+        if !graph.charge_many(left.len().saturating_add(right.len())) {
+            return None;
+        }
+        let joined = merge_collection_sites(left, right);
+        let answer = self.intern(joined);
+        self.unions.insert(key, answer);
+        Some(answer)
+    }
+}
+
+fn merge_collection_sites(left: &[ValueSite], right: &[ValueSite]) -> Vec<ValueSite> {
+    let mut joined = Vec::with_capacity(left.len().saturating_add(right.len()));
+    let mut left = left.iter().copied().peekable();
+    for &site in right {
+        while let Some(other) = left.next_if(|&other| other < site) {
+            joined.push(other);
+        }
+        left.next_if_eq(&site);
+        joined.push(site);
+    }
+    joined.extend(left);
+    joined
+}
+
+#[derive(Clone, Copy)]
+struct ProjectedCollection {
+    slots: [ValueFact; 2],
+    raw: bool,
 }
 
 /// Allocation sites joined by the raw receivers they share.
@@ -3513,7 +3720,7 @@ impl RawGroups {
         site
     }
 
-    fn join(&mut self, sites: &BTreeSet<ValueSite>) {
+    fn join(&mut self, sites: &[ValueSite]) {
         let mut sites = sites.iter().copied();
         let Some(first) = sites.next() else {
             return;
@@ -3550,6 +3757,7 @@ type CollectionSlotSite = (ValueSite, CollectionSlot);
 type OpenCollections = BTreeMap<ValueSite, &'static str>;
 type CollectionValues = BTreeMap<CollectionSlotSite, ValueFact>;
 type CollectionMembers = BTreeMap<Object, WeakCollections>;
+type InternedCollectionMembers = FxHashMap<Object, CollectionAliases>;
 
 /// The collection sites a weak alias class absorbed, and whether it also
 /// absorbed an object that is not one of them.
@@ -3559,7 +3767,7 @@ struct WeakCollections {
     mixed: bool,
 }
 
-type WriterFacts = BTreeMap<CollectionSlotSite, BTreeMap<ValueSite, ValueFact>>;
+type WriterFacts = BTreeMap<(CollectionSites, CollectionSlot), BTreeMap<ValueSite, WriterEvidence>>;
 
 impl Builder<'_> {
     fn collection_site(&self, object: Object) -> Option<ValueSite> {
@@ -3573,10 +3781,36 @@ impl Builder<'_> {
             .then_some(site)
     }
 
+    fn intern_collection_members(
+        &mut self,
+        members: CollectionMembers,
+        sets: &mut CollectionSets,
+    ) -> Option<InternedCollectionMembers> {
+        let mut interned =
+            FxHashMap::with_capacity_and_hasher(members.len(), rustc_hash::FxBuildHasher);
+        for (class, members) in members {
+            if !self
+                .graph
+                .charge_many(members.sites.len().saturating_add(1))
+            {
+                return None;
+            }
+            interned.insert(
+                class,
+                CollectionAliases {
+                    sites: sets.intern(members.sites.into_iter().collect()),
+                    unknown: members.mixed,
+                },
+            );
+        }
+        Some(interned)
+    }
+
     fn collection_aliases(
         &mut self,
         node: Node,
-        members: &CollectionMembers,
+        members: &InternedCollectionMembers,
+        sets: &mut CollectionSets,
         into: &mut CollectionAliases,
     ) -> Option<()> {
         if !self
@@ -3585,29 +3819,20 @@ impl Builder<'_> {
         {
             return None;
         }
-        if self.graph.values[node].objects.is_empty() {
-            into.unknown = true;
-        }
-        let objects: Vec<_> = self.graph.values[node].objects.iter().copied().collect();
-        for object in objects {
-            if self.graph.is_widened(object) {
-                // A weak class stands for each of its members. Collection
-                // members name their sites; any other member leaves the
-                // identity unknown. The sites one receiver holds form one raw
-                // group, so a class that mixes another representation vetoes
-                // the raw ABI for all of them.
-                match members.get(&self.graph.representative(object)) {
-                    Some(class) => {
-                        if !self.graph.charge_many(class.sites.len()) {
-                            return None;
-                        }
-                        into.unknown |= class.mixed;
-                        into.sites.extend(class.sites.iter().copied());
-                    }
-                    None => into.unknown = true,
-                }
-            } else if let Some(site) = self.collection_site(object) {
-                into.sites.insert(site);
+        let objects = self.graph.values[node].objects.clone();
+        into.unknown |= objects.is_empty();
+        for &object in &objects {
+            let alias = if self.graph.is_widened(object) {
+                members.get(&self.graph.representative(object)).copied()
+            } else {
+                self.collection_site(object).map(|site| CollectionAliases {
+                    sites: CollectionSites::Single(site),
+                    unknown: false,
+                })
+            };
+            if let Some(alias) = alias {
+                into.unknown |= alias.unknown;
+                into.sites = sets.union(&mut self.graph, into.sites, alias.sites)?;
             } else {
                 into.unknown = true;
             }
@@ -3615,7 +3840,11 @@ impl Builder<'_> {
         Some(())
     }
 
-    fn collection_writers(&mut self, members: &CollectionMembers) -> Option<WriterFacts> {
+    fn collection_writers(
+        &mut self,
+        members: &InternedCollectionMembers,
+        sets: &mut CollectionSets,
+    ) -> Option<WriterFacts> {
         let mut writers = WriterFacts::new();
         for at in 0..self.graph.stores.len() {
             if !self.graph.charge() {
@@ -3636,20 +3865,74 @@ impl Builder<'_> {
                 .payload_fact(store.version)
                 .unwrap_or(ValueFact::Unknown(Unknown::RecursiveValue));
             let mut targets = CollectionAliases::default();
-            self.collection_aliases(store.base, members, &mut targets)?;
-            for site in targets.sites {
-                if !self.graph.charge() {
-                    return None;
-                }
-                writers
-                    .entry((site, slot))
-                    .or_default()
-                    .entry(writer)
-                    .and_modify(|previous| *previous = previous.join(fact))
-                    .or_insert(fact);
+            self.collection_aliases(store.base, members, sets, &mut targets)?;
+            if targets.sites == CollectionSites::Empty {
+                continue;
             }
+            let witness = WriterEvidence {
+                writer: ContentsWriter {
+                    function: writer.0,
+                    operation: writer.1,
+                    fact,
+                },
+                unresolved_at: matches!(fact, ValueFact::Unknown(_)).then_some(at),
+            };
+            writers
+                .entry((targets.sites, slot))
+                .or_default()
+                .entry(writer)
+                .and_modify(|previous| *previous = previous.join(witness))
+                .or_insert(witness);
         }
         Some(writers)
+    }
+
+    fn project_writer_groups(
+        &mut self,
+        writers: WriterFacts,
+        sets: &CollectionSets,
+        slots: &mut CollectionValues,
+    ) -> Option<BTreeMap<CollectionSlotSite, WriterGroups>> {
+        let mut witnesses = BTreeMap::<_, WriterGroups>::new();
+        let mut unresolved = BTreeMap::<_, WriterEvidence>::new();
+        for ((set, slot), records) in writers {
+            let sites = sets.sites(&set);
+            if !self
+                .graph
+                .charge_many(sites.len().saturating_add(records.len()))
+            {
+                return None;
+            }
+            // An unresolved producer revokes the slot's proof. When several
+            // groups name the same site, keep the first unresolved writer and
+            // its earliest unresolved store just as in the witness list.
+            let unknown = records
+                .values()
+                .find(|record| record.unresolved_at.is_some())
+                .copied();
+            let group: WriterGroup = records.into_values().collect();
+            for &site in sites {
+                witnesses.entry((site, slot)).or_default().push(&group);
+                if let Some(record) = unknown {
+                    unresolved
+                        .entry((site, slot))
+                        .and_modify(|previous| {
+                            if (record.identity(), record.unresolved_at)
+                                < (previous.identity(), previous.unresolved_at)
+                            {
+                                *previous = record;
+                            }
+                        })
+                        .or_insert(record);
+                }
+            }
+        }
+        slots.extend(
+            unresolved
+                .into_iter()
+                .map(|(slot, record)| (slot, record.writer.fact)),
+        );
+        Some(witnesses)
     }
 
     fn collection_slots(
@@ -3751,36 +4034,60 @@ impl Builder<'_> {
     fn raw_blocked_sites(
         &mut self,
         aliases: &BTreeMap<ValueSite, CollectionAliases>,
-        members: &CollectionMembers,
+        members: &InternedCollectionMembers,
+        sets: &mut CollectionSets,
         numeric: &BTreeSet<ValueSite>,
     ) -> Option<BTreeSet<ValueSite>> {
-        let mut blocked = BTreeSet::new();
+        let mut escaped_sets = BTreeSet::new();
         for node in std::mem::take(&mut self.raw_escapes) {
             let mut escaped = CollectionAliases::default();
-            self.collection_aliases(node, members, &mut escaped)?;
-            blocked.extend(escaped.sites);
+            self.collection_aliases(node, members, sets, &mut escaped)?;
+            escaped_sets.insert(escaped.sites);
         }
-        let mut groups = RawGroups::default();
+        let mut blocked = BTreeSet::new();
+        for set in escaped_sets {
+            let sites = sets.sites(&set);
+            if !self.graph.charge_many(sites.len()) {
+                return None;
+            }
+            blocked.extend(sites.iter().copied());
+        }
+
+        let mut receivers = BTreeMap::new();
         for &(function, id) in &self.raw_receivers {
             let Some(alias) = aliases.get(&(function, id)) else {
                 continue;
             };
-            if !self.graph.charge_many(alias.sites.len().saturating_add(1)) {
+            if !self.graph.charge() {
                 return None;
             }
-            let ty = &self.program.funcs[function].value(id).ty;
-            if alias.unknown
-                || alias
-                    .sites
+            let ty = (!alias.unknown).then_some(&self.program.funcs[function].value(id).ty);
+            receivers
+                .entry(alias.sites)
+                .and_modify(|previous| {
+                    if *previous != ty {
+                        *previous = None;
+                    }
+                })
+                .or_insert(ty);
+        }
+        let mut groups = RawGroups::default();
+        for (set, ty) in receivers {
+            let sites = sets.sites(&set);
+            if !self.graph.charge_many(sites.len().saturating_add(1)) {
+                return None;
+            }
+            if ty.is_none_or(|ty| {
+                sites
                     .iter()
                     .any(|site| self.collection_allocations[site] != ty)
-            {
-                blocked.extend(alias.sites.iter().copied());
-            } else if alias.sites.len() > 1 {
-                if alias.sites.iter().any(|site| !numeric.contains(site)) {
-                    blocked.extend(alias.sites.iter().copied());
+            }) {
+                blocked.extend(sites.iter().copied());
+            } else if sites.len() > 1 {
+                if sites.iter().any(|site| !numeric.contains(site)) {
+                    blocked.extend(sites.iter().copied());
                 }
-                groups.join(&alias.sites);
+                groups.join(sites);
             }
         }
         if !self.graph.charge_many(groups.len().saturating_mul(2)) {
@@ -3791,7 +4098,8 @@ impl Builder<'_> {
 
     fn aliases_by_value(
         &mut self,
-        members: &CollectionMembers,
+        members: &InternedCollectionMembers,
+        sets: &mut CollectionSets,
     ) -> Option<BTreeMap<ValueSite, CollectionAliases>> {
         let mut aliases = BTreeMap::new();
         for function in 0..self.contexts_of.len() {
@@ -3804,13 +4112,13 @@ impl Builder<'_> {
             // site, so a known arrival cannot stand in for every caller.
             for (id, node) in std::mem::take(&mut self.contexts[first].values) {
                 let mut alias = CollectionAliases::default();
-                self.collection_aliases(node, members, &mut alias)?;
+                self.collection_aliases(node, members, sets, &mut alias)?;
                 for position in 1..count {
                     let context = self.contexts_of[function][position];
                     let node = self.value(context, id);
-                    self.collection_aliases(node, members, &mut alias)?;
+                    self.collection_aliases(node, members, sets, &mut alias)?;
                 }
-                if !alias.sites.is_empty() {
+                if alias.sites != CollectionSites::Empty {
                     aliases.insert((function, id), alias);
                 }
             }
@@ -3821,26 +4129,74 @@ impl Builder<'_> {
         Some(aliases)
     }
 
+    fn project_collection_values(
+        &mut self,
+        aliases: BTreeMap<ValueSite, CollectionAliases>,
+        sets: &CollectionSets,
+        raw_blocked: &BTreeSet<ValueSite>,
+        fact_at: impl Fn(ValueSite, CollectionSlot) -> ValueFact,
+    ) -> Option<ContentsProjection> {
+        let mut output = ContentsProjection::default();
+        let mut shared = vec![None; sets.shared.len()];
+        for ((function, value), alias) in aliases {
+            if !self.graph.charge() {
+                return None;
+            }
+            let answer = if alias.unknown {
+                ProjectedCollection {
+                    slots: [ValueFact::Unknown(Unknown::AmbiguousIdentity); 2],
+                    raw: false,
+                }
+            } else {
+                match alias.sites {
+                    CollectionSites::Empty => unreachable!("an alias must name a collection site"),
+                    CollectionSites::Single(site) => ProjectedCollection {
+                        slots: COLLECTION_SLOTS.map(|slot| fact_at(site, slot)),
+                        raw: !raw_blocked.contains(&site),
+                    },
+                    CollectionSites::Shared(index) => {
+                        if let Some(answer) = shared[index] {
+                            answer
+                        } else {
+                            let sites = sets.sites(&alias.sites);
+                            if !self.graph.charge_many(sites.len().saturating_mul(3)) {
+                                return None;
+                            }
+                            let answer = ProjectedCollection {
+                                slots: COLLECTION_SLOTS.map(|slot| {
+                                    sites.iter().fold(ValueFact::empty(), |fact, &site| {
+                                        fact.join(fact_at(site, slot))
+                                    })
+                                }),
+                                raw: sites.iter().all(|site| !raw_blocked.contains(site)),
+                            };
+                            shared[index] = Some(answer);
+                            answer
+                        }
+                    }
+                }
+            };
+            for (slot, fact) in COLLECTION_SLOTS.into_iter().zip(answer.slots) {
+                output.slots.insert((function, value, slot), fact);
+            }
+            if answer.raw {
+                output.raw.insert((function, value));
+            }
+        }
+        Some(output)
+    }
+
     fn project_contents(&mut self) -> Option<ContentsProjection> {
         if self.graph.failure.is_some() {
             return None;
         }
         let (open, mut slots, members) = self.collection_slots()?;
-        let mut writers = self.collection_writers(&members)?;
-        // A graph bottom from an unresolved producer is different from a
-        // slot with no stores. If other writers arrived, keep their witnesses
-        // but revoke the entire slot proof.
-        for (&slot, stores) in &writers {
-            if !self.graph.charge_many(stores.len().saturating_add(1)) {
-                return None;
-            }
-            if let Some(unknown) = stores.values().find(|f| matches!(f, ValueFact::Unknown(_))) {
-                slots.insert(slot, *unknown);
-            }
-        }
+        let mut sets = CollectionSets::default();
+        let members = self.intern_collection_members(members, &mut sets)?;
+        let writers = self.collection_writers(&members, &mut sets)?;
+        let mut witnesses = self.project_writer_groups(writers, &sets, &mut slots)?;
 
-        let mut output = ContentsProjection::default();
-        let aliases = self.aliases_by_value(&members)?;
+        let aliases = self.aliases_by_value(&members, &mut sets)?;
         let fact_at = |site, slot| {
             if open.contains_key(&site) {
                 ValueFact::Unknown(Unknown::OpenWriterSet)
@@ -3866,45 +4222,14 @@ impl Builder<'_> {
                 numeric.insert(site);
             }
         }
-        let raw_blocked = self.raw_blocked_sites(&aliases, &members, &numeric)?;
-        for ((function, value), alias) in aliases {
-            if !self
-                .graph
-                .charge_many(alias.sites.len().saturating_mul(2).saturating_add(1))
-            {
-                return None;
-            }
-            for slot in COLLECTION_SLOTS {
-                let fact = if alias.unknown {
-                    ValueFact::Unknown(Unknown::AmbiguousIdentity)
-                } else {
-                    alias.sites.iter().fold(ValueFact::empty(), |fact, &site| {
-                        fact.join(fact_at(site, slot))
-                    })
-                };
-                output.slots.insert((function, value, slot), fact);
-            }
-            if !alias.unknown && alias.sites.iter().all(|site| !raw_blocked.contains(site)) {
-                output.raw.insert((function, value));
-            }
-        }
+        let raw_blocked = self.raw_blocked_sites(&aliases, &members, &mut sets, &numeric)?;
+        let mut output = self.project_collection_values(aliases, &sets, &raw_blocked, fact_at)?;
         for &(function, value) in self.collection_allocations.keys() {
             if !self.graph.charge() {
                 return None;
             }
             let site = (function, value);
-            let mut take_writers = |slot| {
-                writers
-                    .remove(&(site, slot))
-                    .into_iter()
-                    .flatten()
-                    .map(|((function, operation), fact)| ContentsWriter {
-                        function,
-                        operation,
-                        fact,
-                    })
-                    .collect()
-            };
+            let mut take_writers = |slot| witnesses.remove(&(site, slot)).unwrap_or_default();
             output.allocations.push(ContentsAllocation {
                 function,
                 value,

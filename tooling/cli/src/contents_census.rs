@@ -1,7 +1,7 @@
 //! Observation of production content proofs, not a typed-storage selector.
 
 use anyhow::{Result, bail};
-use nts_core::hir::contents::{Tags, Unknown, ValueFact};
+use nts_core::hir::contents::{CollectionSlot, Tags, Unknown, ValueFact};
 use nts_core::hir::memory::{ContentsAllocation, ContentsWriter, SolveRevision};
 use nts_core::hir::{self, Callee, OpKind};
 use serde_json::{Value, json};
@@ -96,8 +96,8 @@ fn allocation(program: &hir::Program, row: &ContentsAllocation) -> Value {
         "value_eligibility": value, "reason": reason, "fact": fact_json(row.value_slot),
         "key_eligibility": key, "key_reason": key_reason, "key_fact": fact_json(row.key),
         "open_route": row.open_route,
-        "key_writers": row.key_writers.iter().map(|w| writer(program, w)).collect::<Vec<_>>(),
-        "value_writers": row.value_writers.iter().map(|w| writer(program, w)).collect::<Vec<_>>(),
+        "key_writers": row.writers(CollectionSlot::Key).iter().map(|w| writer(program, w)).collect::<Vec<_>>(),
+        "value_writers": row.writers(CollectionSlot::Value).iter().map(|w| writer(program, w)).collect::<Vec<_>>(),
     })
 }
 

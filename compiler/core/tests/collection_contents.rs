@@ -2,7 +2,9 @@
 #![allow(clippy::expect_used)]
 
 use camino::Utf8Path;
-use nts_core::hir::{self, Callee, Memory, OpKind, backend::Backend, memory::SolveRevision};
+use nts_core::hir::{
+    self, Callee, Memory, OpKind, backend::Backend, contents::CollectionSlot, memory::SolveRevision,
+};
 use nts_frontend_ts::Frontend;
 
 use crate::scratch::ScratchDir;
@@ -75,7 +77,8 @@ fn removing_elements_after_the_push_loop_keeps_the_absence_fact() {
             .allocations
             .iter()
             .find(|row| {
-                prepared.program.funcs[row.function].name == "read" && !row.key_writers.is_empty()
+                prepared.program.funcs[row.function].name == "read"
+                    && !row.writers(CollectionSlot::Key).is_empty()
             })
             .expect("read writes keys to its Map");
         assert!(
@@ -431,7 +434,7 @@ fn only_lowered_collection_writers_can_enter_the_proof() {
     assert!(prepared.contents.allocations.iter().any(|row| {
         prepared.program.funcs[row.function].name == "arraySet"
             && row.key.numeric().is_some()
-            && row.key_writers.len() == 1
+            && row.writers(CollectionSlot::Key).len() == 1
     }));
     for unavailable in ["reflective", "bound", "subclass", "cloned", "grouped"] {
         assert!(

@@ -548,7 +548,8 @@ mod tests {
             let [row] = contents.allocations() else {
                 panic!("one Map allocation")
             };
-            for writers in [&row.key_writers, &row.value_writers] {
+            for slot in [CollectionSlot::Key, CollectionSlot::Value] {
+                let writers = row.writers(slot);
                 let sites: Vec<_> = writers.iter().map(|w| (w.function, w.operation)).collect();
                 assert_eq!(sites, [(0, ValueId(8)), (1, ValueId(6))]);
             }
@@ -588,7 +589,8 @@ mod tests {
             };
             assert_eq!(row.open_route, None);
             assert_eq!(row.value_slot, ValueFact::number(Facts::constant(4.0)));
-            for writers in [&row.key_writers, &row.value_writers] {
+            for slot in [CollectionSlot::Key, CollectionSlot::Value] {
+                let writers = row.writers(slot);
                 assert!(matches!(writers.as_slice(), [writer] if writer.operation == ValueId(8)));
             }
             assert_eq!(
@@ -634,7 +636,7 @@ mod tests {
             panic!("one Map allocation");
         };
         assert!(row.value_slot.numeric().is_some());
-        assert_eq!(row.value_writers.len(), 2);
+        assert_eq!(row.writers(CollectionSlot::Value).len(), 2);
         assert_eq!(
             contents.slot(1, ValueId(0), CollectionSlot::Value),
             ValueFact::Unknown(Unknown::AmbiguousIdentity),
@@ -736,7 +738,7 @@ mod tests {
             Some("foreign or unresolved operation")
         );
         assert_eq!(row.value_slot, ValueFact::Unknown(Unknown::OpenWriterSet));
-        assert_eq!(row.value_writers.len(), 2);
+        assert_eq!(row.writers(CollectionSlot::Value).len(), 2);
         let bounded = Contents::observe_with_limits(
             &program,
             Limits {

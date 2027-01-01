@@ -11,6 +11,7 @@
 //! In particular, a singleton *site* is never treated as a singleton instance.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::{
     Callee, Func, HirType, ManagedType, Memory, OpKind, Program, ValueId, accumulators,
@@ -83,11 +84,77 @@ pub struct Solve {
 
 /// One writer in prepared HIR. A copy is a writer whose payload comes from
 /// the source collection's slot.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContentsWriter {
     pub function: usize,
     pub operation: ValueId,
     pub fact: ValueFact,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WriterEvidence {
+    writer: ContentsWriter,
+    // Known payloads commute. An unresolved writer keeps the reason from its
+    // first unresolved store, in the graph's store order.
+    unresolved_at: Option<usize>,
+}
+
+impl WriterEvidence {
+    fn identity(self) -> ValueSite {
+        (self.writer.function, self.writer.operation)
+    }
+
+    fn join(self, next: Self) -> Self {
+        let earlier = match (self.unresolved_at, next.unresolved_at) {
+            (Some(left), Some(right)) => left <= right,
+            (None, Some(_)) => false,
+            _ => true,
+        };
+        let (first, last) = if earlier { (self, next) } else { (next, self) };
+        Self {
+            writer: ContentsWriter {
+                fact: first.writer.fact.join(last.writer.fact),
+                ..first.writer
+            },
+            unresolved_at: first.unresolved_at,
+        }
+    }
+}
+
+type WriterGroup = Arc<[WriterEvidence]>;
+
+#[derive(Debug, Default, Clone)]
+enum WriterGroups {
+    #[default]
+    Empty,
+    One(WriterGroup),
+    Several(Vec<WriterGroup>),
+}
+
+impl WriterGroups {
+    fn push(&mut self, group: &WriterGroup) {
+        match self {
+            Self::Empty => *self = Self::One(Arc::clone(group)),
+            Self::One(first) => *self = Self::Several(vec![Arc::clone(first), Arc::clone(group)]),
+            Self::Several(groups) => groups.push(Arc::clone(group)),
+        }
+    }
+
+    fn writers(&self) -> Vec<ContentsWriter> {
+        let groups = match self {
+            Self::Empty => return Vec::new(),
+            Self::One(group) => return group.iter().map(|record| record.writer).collect(),
+            Self::Several(groups) => groups,
+        };
+        let mut merged = BTreeMap::<_, WriterEvidence>::new();
+        for &record in groups.iter().flat_map(|group| group.iter()) {
+            merged
+                .entry(record.identity())
+                .and_modify(|previous| *previous = previous.join(record))
+                .or_insert(record);
+        }
+        merged.into_values().map(|record| record.writer).collect()
+    }
 }
 
 /// The two independently proved slots of an allocation and their witnesses.
@@ -97,9 +164,20 @@ pub struct ContentsAllocation {
     pub value: ValueId,
     pub key: ValueFact,
     pub value_slot: ValueFact,
-    pub key_writers: Vec<ContentsWriter>,
-    pub value_writers: Vec<ContentsWriter>,
+    key_writers: WriterGroups,
+    value_writers: WriterGroups,
     pub open_route: Option<String>,
+}
+
+impl ContentsAllocation {
+    /// Expand source-ordered writer witnesses only for the requested slot.
+    #[must_use]
+    pub fn writers(&self, slot: CollectionSlot) -> Vec<ContentsWriter> {
+        match slot {
+            CollectionSlot::Key => self.key_writers.writers(),
+            CollectionSlot::Value => self.value_writers.writers(),
+        }
+    }
 }
 
 #[derive(Default, Debug)]
