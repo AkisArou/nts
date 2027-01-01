@@ -1,11 +1,14 @@
-use super::super::{Layout, NodeId, PropertyKey, interfaces, own_keys::OwnKeys, syntax};
-use super::{Absent, Diagnostic, Enumerated, Frame, FuncBuilder, OpKind, TEXT, TypeId, ValueId};
+use super::super::{Declares, Layout, NodeId, PropertyKey, own_keys::OwnKeys, syntax};
+use super::{
+    Absent, Diagnostic, Enumerated, Frame, FuncBuilder, OpKind, Origin, TEXT, TypeId, ValueId, tags,
+};
 use nts_semantic_schema::{JsText, WellKnownSymbol, walk};
 
 pub(super) struct SymbolEntry {
     key: PropertyKey,
     from: Enumerated,
     spelling: JsText,
+    bit: Option<u32>,
 }
 
 impl FuncBuilder<'_> {
@@ -15,20 +18,25 @@ impl FuncBuilder<'_> {
         owner: TypeId,
         layout: &Layout,
     ) -> Result<Vec<SymbolEntry>, Diagnostic> {
-        self.enumerable_members(owner, layout, |key| matches!(key, PropertyKey::Symbol(_)))
-            .into_iter()
+        let keys =
+            self.enumerable_members(owner, layout, |key| matches!(key, PropertyKey::Symbol(_)));
+        let only_symbol = keys.len() == 1;
+        keys.into_iter()
             .map(|(from, key)| {
                 let PropertyKey::Symbol(symbol) = *key else {
                     unreachable!()
                 };
-                if interfaces::property(self.snapshot, owner, key)
-                    .is_some_and(|property| property.optional)
-                {
-                    return Err(self.unsupported(
-                        site,
-                        "a symbol key with an unsettled own-key position in console inspection",
-                    ));
-                }
+                let bit = if self.declares(owner, key) == Declares::Optionally {
+                    if !only_symbol {
+                        return Err(self.unsupported(
+                            site,
+                            "a symbol key with an unsettled own-key position in console inspection",
+                        ));
+                    }
+                    Some(self.enumerated_bit(site, owner, key)?)
+                } else {
+                    None
+                };
                 let description = self.inspected_symbol_description(symbol).ok_or_else(|| {
                     self.unsupported(
                         site,
@@ -42,6 +50,7 @@ impl FuncBuilder<'_> {
                     key: key.clone(),
                     from,
                     spelling,
+                    bit,
                 })
             })
             .collect()
@@ -69,7 +78,7 @@ impl FuncBuilder<'_> {
                 WellKnownSymbol::Unscopables => "unscopables",
                 WellKnownSymbol::Dispose => "dispose",
                 WellKnownSymbol::AsyncDispose => "asyncDispose",
-                WellKnownSymbol::ToStringTag => return None,
+                WellKnownSymbol::ToStringTag => "toStringTag",
             };
             return Some(format!("Symbol.{member}").into());
         }
@@ -106,6 +115,18 @@ impl FuncBuilder<'_> {
         }
     }
 
+    pub(super) fn inspect_symbol_presence(
+        &mut self,
+        object: ValueId,
+        symbols: &[SymbolEntry],
+        origin: &Origin,
+    ) -> Vec<Option<ValueId>> {
+        symbols
+            .iter()
+            .map(|symbol| symbol.bit.map(|bit| self.has_bit(object, bit, origin)))
+            .collect()
+    }
+
     pub(super) fn inspect_symbol_entries(
         &mut self,
         children: Frame,
@@ -113,17 +134,30 @@ impl FuncBuilder<'_> {
         output: ValueId,
         own: &OwnKeys,
         symbols: Vec<SymbolEntry>,
+        presence: Vec<Option<ValueId>>,
     ) -> Result<(), Diagnostic> {
         let site = children.site;
         let origin = self.origin(site);
-        for entry in symbols {
+        for (entry, present) in symbols.into_iter().zip(presence) {
+            let include = present.map(|test| {
+                let (yes, join) = (self.new_block(), self.new_block());
+                self.inspect_branch(test, yes, join);
+                self.switch_to(yes);
+                join
+            });
             let value = match entry.from {
                 Enumerated::Slot(slot) => {
                     let ty = own.layout.fields[slot].ty.clone();
                     let source = self.inspect_property_source(own.owner, &entry.key);
-                    let absent = source.map_or(Absent::Impossible, |ty_id| {
+                    let mut absent = source.map_or(Absent::Impossible, |ty_id| {
                         self.absence_of_type(ty_id, &ty, false)
                     });
+                    if absent == Absent::Impossible
+                        && entry.bit.is_some()
+                        && tags::payload_is_a_reference(&ty)
+                    {
+                        absent = Absent::Undefined;
+                    }
                     let value = self.push(
                         OpKind::FieldGet {
                             object,
@@ -144,6 +178,10 @@ impl FuncBuilder<'_> {
             let name = self.push(OpKind::ConstString(entry.spelling), TEXT, origin.clone());
             let text = self.inspect_call(site, "inspectSymbolProperty", vec![name, value])?;
             self.inspect_append(site, output, text);
+            if let Some(join) = include {
+                self.inspect_jump(join, vec![]);
+                self.switch_to(join);
+            }
         }
         Ok(())
     }

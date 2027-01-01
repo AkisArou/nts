@@ -303,7 +303,8 @@ pub(super) fn presence_keys(
     // written, which answers false for a property that is there and says
     // nothing while doing it.
     enumerated_optional_keys(probe, &mut keys);
-    let symbols = super::object_rest::optional_rest_keys(probe, &mut keys);
+    let mut symbols = super::object_rest::optional_rest_keys(probe, &mut keys);
+    super::inspection::optional_keys(probe, &mut keys, &mut symbols);
     keys_a_spread_may_leave(probe, &mut keys);
     for index in 0..snapshot.nodes.len() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));

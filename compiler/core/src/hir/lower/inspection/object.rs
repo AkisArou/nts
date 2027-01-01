@@ -189,13 +189,11 @@ impl FuncBuilder<'_> {
                 .retain(|key| key.name != "name" && key.name != "message");
         }
         let present = self.own_key_presence(object, &own.keys, &origin);
-        let empty = if symbols.is_empty() {
-            let count = self.count_present_keys(&present, &origin);
-            let zero = self.inspect_number(0.0, site);
-            self.inspect_bin(site, BinOp::Eq, count, zero, HirType::Bool)
-        } else {
-            self.inspect_bool(false, site)
-        };
+        let symbol_presence = self.inspect_symbol_presence(object, &symbols, &origin);
+        let all_presence = [present.as_slice(), symbol_presence.as_slice()].concat();
+        let count = self.count_present_keys(&all_presence, &origin);
+        let zero = self.inspect_number(0.0, site);
+        let empty = self.inspect_bin(site, BinOp::Eq, count, zero, HirType::Bool);
         let name = name.as_deref().map(|name| self.inspect_text(name, site));
         let header = if error {
             let name = name
@@ -219,7 +217,7 @@ impl FuncBuilder<'_> {
         let output = self.inspect_output(site);
         let children = self.inspect_deeper(frame);
         self.inspect_object_entries(children, object, output, &own, present)?;
-        self.inspect_symbol_entries(children, object, output, &own, symbols)?;
+        self.inspect_symbol_entries(children, object, output, &own, symbols, symbol_presence)?;
         if let Some(header) = header {
             return self.inspect_call(
                 site,

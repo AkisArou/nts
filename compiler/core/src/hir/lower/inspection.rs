@@ -56,7 +56,11 @@ pub(super) fn identity_type(snapshot: &SemanticSnapshot, symbol: SymbolId) -> bo
 
 /// Keep the same bits as the other own-key consumers, including the fields
 /// of nested layouts that the compiler can visit without a source access.
-pub(super) fn optional_keys(probe: &FuncBuilder<'_>, keys: &mut rustc_hash::FxHashSet<String>) {
+pub(super) fn optional_keys(
+    probe: &FuncBuilder<'_>,
+    keys: &mut rustc_hash::FxHashSet<String>,
+    symbols: &mut rustc_hash::FxHashSet<TypeId>,
+) {
     if probe.inspect_entry("inspectCreate").is_none() {
         return;
     }
@@ -99,12 +103,20 @@ pub(super) fn optional_keys(probe: &FuncBuilder<'_>, keys: &mut rustc_hash::FxHa
         match &probe.snapshot.types[ty.0 as usize].kind {
             TypeKind::Object { properties } => {
                 for property in properties {
-                    if let Some(name) = property.name.public_name() {
-                        if property.optional {
-                            keys.insert(name.to_owned());
+                    match &property.name {
+                        super::PropertyKey::Symbol(symbol) => {
+                            if property.optional {
+                                symbols.insert(*symbol);
+                            }
                         }
-                        pending.push(property.ty);
+                        key if property.optional => {
+                            if let Some(name) = key.public_name() {
+                                keys.insert(name.to_owned());
+                            }
+                        }
+                        _ => {}
                     }
+                    pending.push(property.ty);
                 }
             }
             TypeKind::Array(element) => pending.push(*element),

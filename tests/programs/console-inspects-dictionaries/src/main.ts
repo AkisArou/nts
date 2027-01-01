@@ -6,7 +6,8 @@ export function dictionaries(n: number): number {
   values["2"] = value + 2;
   console.log(values);
   console.log({ values });
-  console.log(Object.create(null) as Record<string, number>);
+  const empty = Object.create(null) as Record<string, number>;
+  console.log(empty);
   return n;
 }
 
