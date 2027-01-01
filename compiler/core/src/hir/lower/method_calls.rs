@@ -694,7 +694,8 @@ impl FuncBuilder<'_> {
             .into_iter()
             .chain(self.lower_arguments(id, arguments)?)
             .collect();
-        let rebound = self.snapshot.rebound_static_calls.contains(&id);
+        let overridden = self.binds_an_override(id);
+        let rebound = !overridden && self.snapshot.rebound_static_calls.contains(&id);
         let expected = self.call_result_type(id).ok_or_else(|| {
             if rebound {
                 self.unsupported_computed_static(self.call_site(id).map_or(id, |site| site.callee))
@@ -711,6 +712,8 @@ impl FuncBuilder<'_> {
                         self.call_site(id).map_or(id, |site| site.callee),
                     )
                 })?
+        } else if overridden {
+            self.override_result(id).unwrap_or(expected)
         } else {
             self.answered_type(id).unwrap_or(expected)
         };
@@ -760,6 +763,9 @@ impl FuncBuilder<'_> {
         if rebound {
             let access = self.call_site(id).map_or(id, |site| site.callee);
             return self.computed_static_result(id, access, value, member);
+        }
+        if overridden {
+            return self.take_override(id, value, member);
         }
         self.take_answer(id, value)
     }

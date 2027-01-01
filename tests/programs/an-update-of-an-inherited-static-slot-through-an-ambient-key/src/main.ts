@@ -1,4 +1,6 @@
-// expect: a computed static member whose binding `Child`
+// `++Child[key]`, with the key an ambient `declare const`, updates the slot of
+// `Child` and leaves the inherited one of `Base`. It was refused while a class
+// had no slot for a field it only inherits. The control reads the base's.
 class Base { static marker = 7; }
 class Child extends Base {}
 const key = "marker";

@@ -233,6 +233,12 @@ impl FuncBuilder<'_> {
         key: Key,
         question: Question,
     ) -> Result<ValueId, Diagnostic> {
+        if let Key::Name(name) = &key
+            && question == Question::Own
+            && let Some(own) = self.class_has_own(id, subject.node, subject.value, name)
+        {
+            return own;
+        }
         if !matches!(key, Key::Symbol(_) | Key::AnySymbol) {
             let cases = self.json_record_cases(id, subject.value, subject.node);
             if !cases.is_empty() {

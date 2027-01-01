@@ -1,10 +1,5 @@
-// expect: NTS1001 `super` in a static member is not supported by this lowering yet
-//
 // `super.make(...)` in an arrow in a static method runs the base's static
-// method with the class as its receiver. `super` uses the receiver as `this`
-// does, and an arrow in a static method does not carry that receiver for
-// either (#1771), so it is refused as `() => this.seed` is, in the words of
-// the keyword written.
+// method with the class around the arrow as its receiver.
 
 class Maker {
   static seed = 7;

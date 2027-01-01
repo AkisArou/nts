@@ -75,6 +75,8 @@ pub(super) enum NotAPrefix {
     /// The source holds no field of this name and type anywhere, at a count
     /// that does not make it a widening.
     Missing { name: String },
+    /// The source is a class, whose statics are no fields of its value.
+    Class { name: String },
     /// Every target field is in the source and the order is wrong -- and this
     /// is the only one of the three a layout convention could answer.
     Disagrees {
@@ -120,6 +122,10 @@ impl NotAPrefix {
                 "{from} where {to} is wanted -- {to} holds `{name}` and {from} \
                  has no field of that name and type, so a pointer cast leaves the read with \
                  nothing to land on"
+            ),
+            Self::Class { name } => format!(
+                "a class where {to} is wanted -- {to} holds `{name}`, and a class held in a \
+                 value has its statics in the module rather than as fields of that value"
             ),
             Self::Disagrees { at, wanted, held } => format!(
                 "{from} where {to} is wanted, which is a pointer cast between two \
@@ -830,6 +836,13 @@ impl FuncBuilder<'_> {
         //
         // A checking predicate with a side effect on the program it is checking
         // is the kind of thing that is obvious once it has cost twenty minutes.
+        // A class is the one of them whose members a program declares, and it
+        // holds none of them as fields.
+        if !self.is_a_signature(to)
+            && let Some(name) = self.field_no_class_holds(from, to)
+        {
+            return Some(NotAPrefix::Class { name });
+        }
         if crate::hir::is_closure_type(from)
             || crate::hir::is_closure_type(to)
             || self.is_a_signature(from)
@@ -1228,19 +1241,20 @@ impl FuncBuilder<'_> {
             || self.asking_of_layouts(|asked| asked.laid_out_as_a_prefix(id, owner, face))
     }
 
+    /// The object types whose fields the program reads.
+    pub(super) fn field_reads(&self) -> &super::table_reads::TableReads {
+        let snapshot = self.snapshot;
+        snapshot.table_reads.get_or_init(|| {
+            super::table_reads::TableReads::collect(&FuncBuilder::probe(snapshot), self.hierarchy)
+        })
+    }
+
     /// Whether some read of an entry kept at `face` takes a field of it by its
     /// position in a type `owner` is not laid out as.
     fn read_as_another_layout(&mut self, id: NodeId, owner: TypeId, face: TypeId) -> bool {
-        let snapshot = self.snapshot;
-        let read = snapshot
-            .table_reads
-            .get_or_init(|| {
-                super::table_reads::TableReads::collect(
-                    &FuncBuilder::probe(snapshot),
-                    self.hierarchy,
-                )
-            })
-            .of(&FuncBuilder::probe(snapshot), face);
+        let read = self
+            .field_reads()
+            .of(&FuncBuilder::probe(self.snapshot), face);
         read.is_none_or(|read| {
             read.into_iter()
                 .any(|at| at != owner && self.not_a_prefix(id, owner, at).is_some())

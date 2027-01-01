@@ -1269,6 +1269,13 @@ pub fn lower_within(
     if let Some(typed) = json_parse::places::typed(rebound.as_ref().unwrap_or(snapshot)) {
         rebound = Some(typed);
     }
+    // After the parses: a copy takes the type its original was given.
+    // Before the generics are instantiated: a copy is one more generic member.
+    let mut receivers = static_receivers::StaticReceivers::default();
+    if let Some((bound, plan)) = static_receivers::bind(rebound.as_ref().unwrap_or(snapshot)) {
+        rebound = Some(bound);
+        receivers = plan;
+    }
     let snapshot = rebound.as_ref().unwrap_or(snapshot);
     // The instantiations generic bodies make of other generics, written into
     // the snapshot first, so every pass below meets them as the checker's
@@ -1287,6 +1294,7 @@ pub fn lower_within(
     indexed.unreached = cut;
     indexed.linked_files = library_classes::constants::files(&indexed);
     indexed.linked_arities = linked_arities;
+    indexed.static_receivers = receivers;
     loop {
         let lowered = lower_indexed(&indexed, original_types, foreign);
         if !indexed.json_array_writers.observe(&lowered) {
@@ -2076,6 +2084,13 @@ struct FuncBuilder<'a> {
     /// `o.f?.()` needs after lowering `o.f` as a value.
     read_from: rustc_hash::FxHashMap<NodeId, ValueId>,
     indexed_observations: rustc_hash::FxHashMap<NodeId, ValueId>,
+    /// The value each name in `StaticReceivers::shared` stands for.
+    shared_receivers: rustc_hash::FxHashMap<NodeId, ValueId>,
+    /// The class before a dot being lowered, by `lower_class_receiver`.
+    class_receiver: Option<NodeId>,
+    /// What a class before the dot of a place has to pass once the place is
+    /// read or stored to, by `class_place`.
+    class_guards: rustc_hash::FxHashMap<NodeId, (access::Guard, access::Key)>,
     /// While a `super.m()` to an Objective-C superclass is lowered, the
     /// program's class it is written in: the message it builds goes to the
     /// superclass's implementation (`native::Send::super_of`).
@@ -2386,6 +2401,9 @@ impl<'a> FuncBuilder<'a> {
             pending_parameter_properties: Vec::new(),
             read_from: rustc_hash::FxHashMap::default(),
             indexed_observations: rustc_hash::FxHashMap::default(),
+            shared_receivers: rustc_hash::FxHashMap::default(),
+            class_receiver: None,
+            class_guards: rustc_hash::FxHashMap::default(),
             super_send: None,
             forced_slot: None,
         }
@@ -3054,6 +3072,7 @@ mod source_builtins;
 mod stack_checks;
 mod statement_branches;
 mod static_builtins;
+mod static_receivers;
 mod stopped_rows;
 mod string_builtins;
 mod string_lengths;

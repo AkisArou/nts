@@ -306,6 +306,8 @@ fn a_synthesized_throw(probe: &FuncBuilder<'_>, at: NodeId) -> bool {
     probe.initialization.can_raise_at(at)
         || probe.calls_symbol_constructor(at)
         || probe.brands.check_at(at).is_some()
+        || probe.snapshot.static_receivers.fails_a_brand_check(at)
+        || probe.asks_an_absent_class(at)
         || probe.builtin_constructor_can_raise(at)
         || probe.array_length_write_can_raise(at)
         || probe.data_view_property_can_raise(at)

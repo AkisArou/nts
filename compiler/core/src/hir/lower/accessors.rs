@@ -89,28 +89,33 @@ impl FuncBuilder<'_> {
             Ok(receiver) => receiver,
             Err(error) => return Some(Err(error)),
         };
-        let owner = if receiver.is_some()
-            || self.ambient_member_kind(id) == Some(nts_semantic_schema::AmbientMemberKind::Static)
-            || self.checked_computed_static_member(id).is_some()
-        {
-            self.declaring_class_name(declaration)?
-        } else {
-            self.qualified_class_name(object)
-                .or_else(|| self.declaring_class_name(declaration))?
-        };
+        // The class that declares the getter, which the class before the dot
+        // may only inherit it from.
+        let owner = self.declaring_class_name(declaration)?;
         let name = MemberKey::get(self.member_key(declaration)?).emitted_name();
-        let Some(ty) = self.type_of(id) else {
+        let overridden = self.binds_an_override(id);
+        let ty = if overridden {
+            self.declared_return(declaration)
+        } else {
+            self.type_of(id)
+        };
+        let Some(ty) = ty else {
             return Some(Err(self.unrepresentable(id, "a static accessor")));
         };
         let origin = self.origin(id);
         let suffix = self.raising_suffix_of(id);
-        Some(Ok(self.push_an_accessor_call(
+        let value = self.push_an_accessor_call(
             id,
             Callee::Direct(format!("{owner}.{name}{suffix}")),
             receiver.into_iter().collect(),
             ty,
             origin,
-        )))
+        );
+        Some(if overridden {
+            self.take_override(id, value, declaration)
+        } else {
+            Ok(value)
+        })
     }
 
     /// The property signatures a binding declares for the member at `member`
@@ -1182,16 +1187,7 @@ impl FuncBuilder<'_> {
             Ok(receiver) => receiver,
             Err(error) => return Some(Err(error)),
         };
-        let owner = if receiver.is_some()
-            || self.ambient_member_kind(access)
-                == Some(nts_semantic_schema::AmbientMemberKind::Static)
-            || self.checked_computed_static_member(access).is_some()
-        {
-            self.declaring_class_name(declaration)?
-        } else {
-            self.qualified_class_name(object)
-                .or_else(|| self.declaring_class_name(declaration))?
-        };
+        let owner = self.declaring_class_name(declaration)?;
         let key = self.member_key(declaration)?;
         let setter = MemberKey::set(key.clone()).emitted_name();
         let getter = MemberKey::get(key).emitted_name();

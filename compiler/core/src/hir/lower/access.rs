@@ -104,7 +104,8 @@ fn source(probe: &FuncBuilder<'_>, mut node: NodeId) -> NodeId {
     node
 }
 
-fn nullable(probe: &FuncBuilder<'_>, receiver: NodeId) -> bool {
+/// Whether a member of `receiver` may be asked of `null` or `undefined`.
+pub(super) fn nullable(probe: &FuncBuilder<'_>, receiver: NodeId) -> bool {
     let receiver = source(probe, receiver);
     if probe
         .read_type(receiver)
@@ -509,9 +510,14 @@ impl FuncBuilder<'_> {
             }));
         }
         if let Some(global) = self.module.variables.get(&symbol.0).copied() {
-            let origin = self.origin(id);
-            let ty = self.module.types[global as usize].clone();
-            let read = self.push(OpKind::GlobalGet(global), ty, origin);
+            let read = match self.read_static_slot(id, global) {
+                Ok(read) => read,
+                Err(refused) => return Some(Err(refused)),
+            };
+            if self.binds_an_override(id) {
+                let source = self.snapshot.symbols[symbol.0 as usize].declarations[0];
+                return Some(self.take_override(id, read, source));
+            }
             if rebound {
                 let source = self.snapshot.symbols[symbol.0 as usize].declarations[0];
                 return Some(self.computed_static_result(id, id, read, source));

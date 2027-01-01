@@ -377,7 +377,10 @@ impl FuncBuilder<'_> {
         target: NodeId,
         member: NodeId,
     ) -> Option<Result<Place, Diagnostic>> {
-        if let Err(diagnostic) = self.check_class_binding(target) {
+        if let Err(diagnostic) = self
+            .check_static_receiver(target)
+            .and_then(|()| self.check_class_binding(target))
+        {
             return Some(Err(diagnostic));
         }
         if let Some(symbol) = self.access_member_symbol(target, member)
@@ -717,6 +720,12 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn place_of(&mut self, target: NodeId) -> Result<Place, Diagnostic> {
+        self.class_place(target)
+            .unwrap_or_else(|| self.written_place(target))
+    }
+
+    /// The place `target` spells, whatever class a value before its dot holds.
+    pub(super) fn written_place(&mut self, target: NodeId) -> Result<Place, Diagnostic> {
         self.check_ambient_value_root(target)?;
         self.refuse_realm_member_write(target)?;
         // **Parentheses around a target change nothing about where it writes.**
@@ -1196,8 +1205,7 @@ impl FuncBuilder<'_> {
                 // `string | undefined` compiled because a nullable pointer is
                 // not erased and had nothing to unerase.
                 self.check_initialized_place(id, global)?;
-                let ty = self.module.types[global as usize].clone();
-                let read = self.push(OpKind::GlobalGet(global), ty, origin);
+                let read = self.read_static_slot(id, global)?;
                 match self.unassigned_read(self.through_parentheses(id)) {
                     Some(unassigned) => self.unassigned_value(id, unassigned, read)?,
                     None => self.narrowed(id, read)?,
@@ -1550,6 +1558,7 @@ impl FuncBuilder<'_> {
             Place::Global(global) => {
                 self.push(OpKind::GlobalSet { global, value }, HirType::Void, origin);
                 self.mark_assigned(id, global);
+                self.mark_static_slot_defined(id, global);
             }
             Place::Binding { at, symbol, .. } => {
                 let shared = self.cell_of(symbol).and_then(|_| self.type_of(at));

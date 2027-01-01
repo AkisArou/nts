@@ -78,6 +78,7 @@ pub const AMPERSAND_AMPERSAND_TOKEN: u16 = 55;
 pub const QUESTION_QUESTION_TOKEN: u16 = 60;
 pub const BAR_BAR_TOKEN: u16 = 56;
 pub const QUESTION_TOKEN: u16 = 57;
+pub const COLON_TOKEN: u16 = 58;
 /// The `?.` of `a?.b`, `a?.[i]` and `a?.()`.
 ///
 /// A real token node between the receiver and the member, which is why an

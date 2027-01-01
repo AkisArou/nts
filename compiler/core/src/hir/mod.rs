@@ -3220,6 +3220,12 @@ pub fn class_token(index: usize) -> TypeId {
     TypeId(id)
 }
 
+/// Whether a type id is the token of a class this program declares.
+#[must_use]
+pub const fn is_class_token(ty: TypeId) -> bool {
+    ty.0 >= SYNTHETIC_CLASS_TOKENS && ty.0 < PROVIDED_ERRORS
+}
+
 /// The upper half of the frames' space, for a **generator**'s frame.
 ///
 /// Split from the lower half because the two are numbered by different things
@@ -7946,6 +7952,37 @@ fn relate_tokens_to_the_slot_they_reach(program: &mut Program) {
     if !is_token.iter().any(|token| *token) {
         return;
     }
+    // Decided before anything is written, so nothing reads a layout while one
+    // is changed.
+    let decided: Vec<(usize, TypeId)> = slots_tokens_reach(program, &is_token)
+        .into_iter()
+        .filter_map(|(token, slots)| {
+            // Exactly one, and not the token's own layout -- a token stored
+            // into a slot declared as itself needs no relation, and giving it
+            // one would be a layout that is its own base.
+            let [only] = slots.as_slice() else {
+                return None;
+            };
+            let slot = program
+                .layouts
+                .iter()
+                .position(|layout| layout.types.contains(only));
+            // A token has no fields, so it is a prefix of no layout that does.
+            let related =
+                slot.is_none_or(|slot| slot != token && program.layouts[slot].fields.is_empty());
+            related.then_some((token, *only))
+        })
+        .collect();
+    for (token, base) in decided {
+        program.layouts[token].base = Some(base);
+    }
+}
+
+/// Every declared slot a token value reaches, by the token's layout.
+fn slots_tokens_reach(
+    program: &Program,
+    is_token: &[bool],
+) -> rustc_hash::FxHashMap<usize, Vec<TypeId>> {
     // Which layout a type names, for the types tokens carry.
     let layout_of = |ty: &HirType| -> Option<usize> {
         let HirType::Managed(ManagedType::Object(id)) = ty else {
@@ -7959,7 +7996,6 @@ fn relate_tokens_to_the_slot_they_reach(program: &mut Program) {
         .map(|func| (func.name.as_str(), func.params.as_slice()))
         .collect();
 
-    // Every declared slot a token value reaches, by the token's layout.
     let mut reaches: rustc_hash::FxHashMap<usize, Vec<TypeId>> = rustc_hash::FxHashMap::default();
     let note =
         |token: usize, declared: &HirType, into: &mut rustc_hash::FxHashMap<usize, Vec<TypeId>>| {
@@ -8032,25 +8068,7 @@ fn relate_tokens_to_the_slot_they_reach(program: &mut Program) {
         }
     }
 
-    // Decided before anything is written, so the closure reading `layouts` is
-    // done borrowing by the time one is changed.
-    let decided: Vec<(usize, TypeId)> = reaches
-        .into_iter()
-        .filter_map(|(token, slots)| {
-            // Exactly one, and not the token's own layout -- a token stored
-            // into a slot declared as itself needs no relation, and giving it
-            // one would be a layout that is its own base.
-            let [only] = slots.as_slice() else {
-                return None;
-            };
-            let names_itself =
-                layout_of(&HirType::Managed(ManagedType::Object(*only))) == Some(token);
-            (!names_itself).then_some((token, *only))
-        })
-        .collect();
-    for (token, base) in decided {
-        program.layouts[token].base = Some(base);
-    }
+    reaches
 }
 
 /// What a never-free program cannot hold: a handle a host's collector keeps

@@ -56,6 +56,9 @@ pub(super) struct LoweringSnapshot<'a> {
     pub(super) linked_files: FxHashSet<nts_diagnostics::SourceId>,
     /// How many arguments an application may give each provider body.
     pub(super) linked_arities: super::library_classes::Arities,
+    /// What static members run with a class other than their own
+    /// (`static_receivers`).
+    pub(super) static_receivers: super::static_receivers::StaticReceivers,
     /// JSON array writers whose storage class was settled to tagged slots.
     pub(super) json_array_writers: super::json::ArrayWriters,
     /// What the program reads of the objects its tables keep, asked only where
@@ -99,6 +102,7 @@ impl<'a> LoweringSnapshot<'a> {
             linked_arities: super::library_classes::Arities::default(),
             entry_files: Vec::new(),
             unreached: FxHashSet::default(),
+            static_receivers: super::static_receivers::StaticReceivers::default(),
             json_array_writers: super::json::ArrayWriters::default(),
             table_reads: std::cell::OnceCell::new(),
             tuple_claims: std::cell::OnceCell::new(),

@@ -421,7 +421,7 @@ impl FuncBuilder<'_> {
         None
     }
 
-    fn static_member_installed(&self, member: NodeId) -> Option<bool> {
+    pub(super) fn static_member_installed(&self, member: NodeId) -> Option<bool> {
         if !self
             .node(member)
             .modifiers
@@ -849,13 +849,13 @@ impl FuncBuilder<'_> {
         None
     }
 
-    fn static_base_class(&self, class: NodeId) -> Option<NodeId> {
+    pub(super) fn static_base_class(&self, class: NodeId) -> Option<NodeId> {
         let instance = instance_type_of(self.snapshot, class)?;
         let base = *self.snapshot.base_types.get(&instance)?.first()?;
         self.referenced_declaration(SymbolId(class_symbol(self.snapshot, base)?))
     }
 
-    fn proven_static_base_class(&self, class: NodeId) -> Option<NodeId> {
+    pub(super) fn proven_static_base_class(&self, class: NodeId) -> Option<NodeId> {
         let (actual, _) = self.static_class_reference(self.extends_operand(class)?)?;
         let checked = self.static_base_class(class)?;
         (actual == checked).then_some(actual)

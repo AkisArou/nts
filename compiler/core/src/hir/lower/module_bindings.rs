@@ -64,6 +64,9 @@ pub(super) struct ModuleScope {
     /// A module binding some read can find before anything stored it, by its
     /// global: how such a read tells the `undefined` it holds apart.
     pub(super) unassigned: rustc_hash::FxHashMap<u32, Unassigned>,
+    /// A static field that reads as its base's until its class has its own,
+    /// by its global (`static_receivers`).
+    pub(super) inherited: rustc_hash::FxHashMap<u32, super::static_receivers::Inherited>,
     /// Bindings holding what a generic copy answered, tagged because the
     /// checker's type leaves an absence out
     /// ([`settle_globals`](super::generic_results::settle_globals)).
@@ -165,6 +168,28 @@ pub(super) struct ModuleScope {
 }
 
 impl ModuleScope {
+    /// Storage beside the declared static fields, zero until written.
+    pub(super) fn add_static_slot(
+        &mut self,
+        name: &str,
+        ty: HirType,
+        origin: &super::Origin,
+    ) -> u32 {
+        let global = u32::try_from(self.globals.len()).unwrap_or(u32::MAX);
+        self.globals.push(crate::hir::Global {
+            name: unshared_name(&self.globals, Some(name.to_owned()), global),
+            ty: ty.clone(),
+            initial: 0.0,
+            exported: false,
+            deferred: false,
+            origin: origin.clone(),
+            written: None,
+            constant: false,
+        });
+        self.types.push(ty);
+        global
+    }
+
     fn record_initializer(
         &mut self,
         declaration: NodeId,
@@ -532,6 +557,7 @@ pub(super) fn collect_module_scope(
     }
     scope.class_records = super::class_evaluation::records(&probe, closures);
     collect_static_fields(snapshot, &mut probe, &mut scope);
+    super::static_receivers::collect_slots(snapshot, &mut scope);
     add_initialized_flags(&probe, &mut scope);
     // What materializing the globals' types produced. Nothing else collects
     // from this walk, which is why they were missing.
@@ -1276,7 +1302,11 @@ fn plan_static_field(
     // A block or another field can read the property between definitions.
     // Each definition must write its value at its own position, even a literal.
     let constant = match initializer {
-        Some(initializer) if !erased && declared_once(probe, name_node) => {
+        Some(initializer)
+            if !erased
+                && declared_once(probe, name_node)
+                && !probe.snapshot.static_receivers.defines_in_place(id) =>
+        {
             probe.constant_value(initializer, &scope.constants)
         }
         _ => None,

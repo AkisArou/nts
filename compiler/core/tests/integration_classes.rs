@@ -30,3 +30,6 @@ mod record_member_keys;
 
 #[path = "record_parents.rs"]
 mod record_parents;
+
+#[path = "static_receivers.rs"]
+mod static_receivers;

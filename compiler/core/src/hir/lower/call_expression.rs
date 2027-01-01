@@ -467,6 +467,18 @@ impl FuncBuilder<'_> {
         if let Some(member) = site.member(self)
             && self.kind_of(member.receiver) == Some(syntax::SUPER_KEYWORD)
         {
+            // A static `super` has no receiver to pass: the base's method is
+            // called as one named by its class is.
+            if let Some(callee) = target.callee
+                && self.kind_of(callee) == Some(syntax::METHOD_DECLARATION)
+                && super::is_static_member(self.snapshot, callee)
+                && let Some(class) = self.enclosing_class(callee)
+                && !self.repeated_class(class)
+                && let Some(class_name) = self.class_name(class)
+            {
+                self.evaluate_selected_member_key(member.access)?;
+                return self.lower_static_call(id, &class_name, callee, &arguments);
+            }
             let key = self.required_access_key(member.access, "")?;
             let name = key.public_name().ok_or_else(|| {
                 self.unsupported(member.key, "a `super` method with a non-string key")

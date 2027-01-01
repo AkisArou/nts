@@ -759,7 +759,7 @@ impl<'s> FuncBuilder<'s> {
     }
 
     /// The type `call` takes `argument` at.
-    fn taken_by_the_call(&self, call: NodeId, argument: NodeId) -> Option<TypeId> {
+    pub(super) fn taken_by_the_call(&self, call: NodeId, argument: NodeId) -> Option<TypeId> {
         let site = self.invocation(call)?;
         // `Object`'s statics read what they are given at its own type:
         // `Object.entries` declares a table or an array-like, and walks the

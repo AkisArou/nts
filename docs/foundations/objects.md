@@ -173,6 +173,57 @@ operations are emitted only where a reachable class evaluation needs them.
 Direct construction uses the shared body and descriptor when the compiler
 proves that the evaluation's state and identities are unobservable.
 
+### Static members and the class they are reached through
+
+A static method runs with `this` being the class before the dot, so `B.m()`
+runs the `m` that `A` declares with `B`. The class is known at almost every such
+place, and there the compiler writes the answer into the program before it
+lowers anything (`hir/lower/static_receivers.rs`). Nothing is looked up at run
+time.
+
+- **A copy per receiving class, only where the classes answer differently.** A
+  static method or accessor is compiled again for a subclass when some use of
+  its receiver (`this.x`, `this.n()`, `super.x`, `new this()`, `this` as a
+  value) reaches something else through that subclass. One that never uses its
+  receiver, or whose uses all reach the same members, keeps one body. The copy
+  is an ordinary static member, so calls to it are direct.
+- **An inherited static field is the base's storage** until something writes it
+  through the subclass, which in JavaScript makes a property of the subclass's
+  own. A field the program writes so has a slot for that subclass and one bit
+  saying that it is defined; a read takes the subclass's slot or the base's by
+  the bit. The same holds for a subclass's own field that code can read before
+  its definition runs. Every other static field has one slot and no bit.
+- **A class held in a value** (`T: typeof A`) is compared with the classes that
+  can be there, where the member differs between them: `T === B ? B.m() :
+  A.m()`, each arm bound as above. The value is evaluated once. The classes that
+  can be there fit the type, and the program puts them somewhere declared
+  another type than their own (`static_receivers/candidates.rs`); a parameter
+  declared `T extends typeof A` is declared at `A`, whatever the call gives.
+  Where they all reach one member, the access names it and nothing is compared.
+  No name stands for a class evaluated more than once, so it is not compared
+  with: it is what is left when the value is none of the others.
+  The value is evaluated even so, and asked to be there with the check any
+  member's receiver has, unless it is a name whose type has no absence. A store
+  asks after its value, as the place of any store does. Behind a `?.` the value
+  is compared with `null` first, and an absent one skips the whole chain.
+  A union of classes (`typeof A | typeof C`) is compared the same way.
+- **A private static** belongs to the class declaring it. Reaching it through a
+  subclass is JavaScript's `TypeError`.
+- **A class value holds no fields.** Its statics are the module's storage and
+  functions, so `Object.hasOwn(B, "x")` is answered from the body of `B`, or by
+  the bit of a slot a write gives it.
+
+Refused by name: a copy of a body that declares a class or an object with
+methods; a class held in a value where two classes it may be are evaluated more
+than once and reach different members, or one runs a copy made for it, or where
+the base of one is not known; such a class
+asserted to be there inside an optional chain (`c!?.m()`, `o?.c!.m()`); a static
+field of it as the target of a destructuring or a loop, where the member
+differs; a member of a union of a class and an
+object; a class where an interface declares a field that the program
+reads; and `Object.hasOwn` of a class held in a value, unless no class declares
+the name.
+
 ## Interfaces satisfied by shape
 
 A class satisfies an interface by having its members; `implements` is optional.
@@ -333,6 +384,8 @@ spellings, and `k in o`. All of them are one question with one lowering
 | through a function value or an overridden method, where the whole program proves the receiver is one of at most two classes | a test per class, then a direct call each (`hir::class_sets`) | a compare and a predictable branch per class; the bodies can inline, and arguments can stay borrowed across the call |
 | a function handed a closure | cloned per closure class it is handed, up to ten clones (`hir::monomorphize`) | inside the clone the call is direct |
 | a generic function | one copy per instantiation | no erased fallback exists (L9) |
+| a static method, through the class that declares it or a subclass | direct, to one body or to the subclass's copy ([static members](#static-members-and-the-class-they-are-reached-through)) | a call the C compiler can inline |
+| a static method of a class held in a value | a comparison per class that answers differently, then a direct call each | a compare and a branch per class |
 
 Where nothing is overridden and no interface slot is read, a class's
 descriptor has no method table and its methods are plain functions. Where a

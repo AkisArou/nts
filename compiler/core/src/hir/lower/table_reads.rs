@@ -46,6 +46,14 @@ impl TableReads {
         }
     }
 
+    /// Whether some code reads a field of an object held at `ty`, there or at
+    /// another type with its fields.
+    pub(super) fn any_of(&self, probe: &FuncBuilder<'_>, ty: TypeId) -> bool {
+        self.read
+            .iter()
+            .any(|&at| !is_opaque(probe, at) && may_be_one_table(probe, ty, at))
+    }
+
     /// The types a field of an object kept in a table at `entry` may be read
     /// at. `None` where no table in the source names the entry type, whose uses
     /// are then not known.
