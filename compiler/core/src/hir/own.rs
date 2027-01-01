@@ -5030,6 +5030,8 @@ const RUNTIME_HANDS_BACK: &[&str] = &[
     // The same for a tagged element, whose mark is an `undefined`.
     "nts_array_hole_read_value",
     "nts_array_with_slots",
+    // FamilySlots only checks the receiver. There is no fill or copy mode.
+    "nts_array_with_family_slots",
     "nts_array_fill",
     "nts_array_fill_bool",
     "nts_array_fill_ref",

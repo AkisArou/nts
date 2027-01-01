@@ -16,12 +16,34 @@ use nts_diagnostics::Diagnostic;
 use super::runtime_call::{self, Operand, Site};
 use super::{Emission, Platform, tbaa};
 
+const WITH_FAMILY: &str = "nts_array_with_family_slots";
+
 /// `out = ` the array at `reference`, which has `slots` or stops the program.
-pub(super) fn read(out: &str, reference: &str, slots: Slots) -> String {
-    format!(
+pub(super) fn read(
+    site: Site<'_>,
+    platform: Platform,
+    out: &str,
+    reference: &str,
+    slots: Slots,
+) -> Result<String, Diagnostic> {
+    if slots.recorded_family {
+        let call = runtime_call::call(
+            site,
+            platform,
+            WITH_FAMILY,
+            &[
+                Operand::new("ptr", reference),
+                Operand::new("i32", slots.element.to_string()),
+                Operand::new("i32", slots.size.to_string()),
+                Operand::new("i32", slots.holds.to_string()),
+            ],
+        )?;
+        return Ok(format!("{out} = {call}"));
+    }
+    Ok(format!(
         "{out} = call ptr @__nts_array_read_as(ptr {reference}, i32 {}, i32 {}, i32 {})",
         slots.element, slots.size, slots.holds
-    )
+    ))
 }
 
 /// Define the check, for a program with a read that asks for it.
@@ -30,12 +52,24 @@ pub(super) fn emit(
     program: &Emission<'_>,
     platform: Platform,
 ) -> Result<(), Diagnostic> {
-    let asked = program.native_funcs().any(|func| {
+    let (mut ordinary, mut recorded) = (false, false);
+    for slots in program.native_funcs().flat_map(|func| {
         func.values
             .iter()
-            .any(|op| checked_slots(&op.kind, &op.ty).is_some())
-    });
-    if !asked {
+            .filter_map(|op| checked_slots(&op.kind, &op.ty))
+    }) {
+        recorded |= slots.recorded_family;
+        ordinary |= !slots.recorded_family;
+    }
+    if recorded {
+        let declare = super::declaration(WITH_FAMILY, platform, program.census.is_some())
+            .ok_or_else(|| {
+                Site::synthetic(program, "an array read out of an erased value")
+                    .refuse("the array family check has no declared runtime signature")
+            })?;
+        let _ = writeln!(out, "{declare}");
+    }
+    if !ordinary {
         return Ok(());
     }
     let helper = runtime_call::call(

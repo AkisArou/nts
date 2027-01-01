@@ -616,6 +616,7 @@ fn unproved(func: &mut Func, claim: ValueId) {
         Licence::RepresentationClaim { absent } | Licence::StoredClaim { absent } => absent,
         Licence::Proved
         | Licence::Slots
+        | Licence::FamilySlots
         | Licence::Fills
         | Licence::Copies
         | Licence::Class

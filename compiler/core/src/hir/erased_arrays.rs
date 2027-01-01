@@ -771,12 +771,13 @@ pub(super) fn decide(program: &mut Program) {
         return;
     }
     let jvm = program.backend == Some(Backend::Jvm);
+    let mut flow = Flow::of(program);
     let Unchecked {
         unproved,
         rows,
         needs,
-        ..
-    } = Flow::of(program).unchecked(program);
+        arrivals,
+    } = flow.unchecked(program);
     let Some(needs) = needs else {
         return;
     };
@@ -784,11 +785,70 @@ pub(super) fn decide(program: &mut Program) {
         if !unproved.is_empty() {
             check(func, unproved, &needs, jvm);
         }
-        if !rows.is_empty() {
+    }
+    let families = flow.questioned_families(program, &arrivals);
+    if !rows.is_empty() {
+        for func in &mut program.funcs {
             check_rows(func, &rows, &needs, jvm);
         }
     }
     super::widened_arrays::unset::settle(program);
+    super::widened_arrays::reference_families(program, &families);
+}
+
+#[derive(Default)]
+pub(super) struct QuestionedFamilies {
+    /// Typed names whose families can differ from a checked reader's.
+    pub arrays: Vec<(usize, ValueId)>,
+    pub checks: Vec<(usize, ValueId)>,
+}
+
+impl Flow {
+    fn questioned_families(&mut self, program: &Program, arrivals: &[Set]) -> QuestionedFamilies {
+        let mut questioned = QuestionedFamilies::default();
+        let mut readers = vec![0; self.places()];
+        for (index, func) in program.funcs.iter().enumerate() {
+            for (id, op) in super::widened_arrays::live(func) {
+                let OpKind::Unerase {
+                    value,
+                    licence: Licence::Slots,
+                    ..
+                } = op.kind
+                else {
+                    continue;
+                };
+                let Some(HirType::Managed(wanted)) = array_element(&op.ty) else {
+                    continue;
+                };
+                let from = self.value(index, value);
+                let (arriving, known) = self.kinds.of(arrivals[from]);
+                let wanted = family(wanted);
+                if !known
+                    || arriving.iter().any(
+                        |ty| matches!(ty, HirType::Managed(actual) if family(actual) != wanted),
+                    )
+                {
+                    readers[from] |= 1 << wanted;
+                    questioned.checks.push((index, id));
+                }
+            }
+        }
+        if questioned.checks.is_empty() {
+            return questioned;
+        }
+        self.grow(&mut readers, true);
+        for (index, func) in program.funcs.iter().enumerate() {
+            for (id, op) in super::widened_arrays::live(func) {
+                if let OpKind::Erase { value, .. } = op.kind
+                    && let Some(HirType::Managed(element)) = array_element(&func.value(value).ty)
+                    && readers[self.value(index, id)] & !(1 << family(element)) != 0
+                {
+                    questioned.arrays.push((index, value));
+                }
+            }
+        }
+        questioned
+    }
 }
 
 /// The arrays function `index` reads out of an erased value that may be of

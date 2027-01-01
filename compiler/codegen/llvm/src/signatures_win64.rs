@@ -532,6 +532,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_mark_family",
+        returns: "void",
+        params: &["ptr", "i32"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_mark_null_slots",
         returns: "void",
         params: &["ptr"],
@@ -883,6 +889,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_array_unshift_value",
         returns: "double",
         params: &["ptr", "ptr align 8 dead_on_return"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_with_family_slots",
+        returns: "ptr",
+        params: &["ptr", "i32", "i32", "i32"],
         attributes: &[],
     },
     Signature {

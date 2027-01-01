@@ -106,6 +106,8 @@ pub struct Slots {
     /// reference. What becomes of an array of no kind yet is here too
     /// ([`FILLS`], [`COPIES`]).
     pub holds: u32,
+    /// Ask the header for a family even when no element has been written.
+    pub recorded_family: bool,
 }
 
 /// `NTS_HOLDS_NULLS`.
@@ -127,13 +129,14 @@ pub fn checked_slots(kind: &OpKind, ty: &HirType) -> Option<Slots> {
         return None;
     };
     let unset = match licence {
-        Licence::Slots => 0,
+        Licence::Slots | Licence::FamilySlots => 0,
         Licence::Fills => FILLS,
         Licence::Copies => COPIES,
         _ => return None,
     };
     let mut checked = slots_of(ty, *slots)?;
     checked.holds |= unset;
+    checked.recorded_family = *licence == Licence::FamilySlots;
     Some(checked)
 }
 
@@ -154,6 +157,7 @@ fn slots_of(ty: &HirType, null: Absent) -> Option<Slots> {
         element: array_element(element),
         size,
         holds,
+        recorded_family: false,
     })
 }
 

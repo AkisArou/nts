@@ -94,7 +94,10 @@ fn cost_of(run: &str) -> Cost {
                 matches!(
                     op.kind,
                     OpKind::Unerase {
-                        licence: Licence::Slots | Licence::Fills | Licence::Copies,
+                        licence: Licence::Slots
+                            | Licence::FamilySlots
+                            | Licence::Fills
+                            | Licence::Copies,
                         ..
                     }
                 )

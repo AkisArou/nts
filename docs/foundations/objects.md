@@ -675,11 +675,13 @@ that share an array take all of theirs alike, so rebuilding one array never
 stops the read of another. So do two that share one made of no kind: where one joins or
 sorts it, both keep plain numbers in it.
 
-The check asks the array's descriptor, which is one for every array of
-references; whether they are strings, symbols or anything else is asked of the
-first element there is, where more than one of the three can arrive. A row of a
-nested array is checked as it is read. Two object types are not told apart. The
-three backends ask one table (`counting::checked_slots`) what to check.
+The check asks the array's descriptor for its slot layout. References share
+that layout. A reference array whose construction can reach a checked read
+under a different reference family carries its family in the array header,
+including when it is empty. The checked read uses that family where present
+and can otherwise ask the first element there is. A row of a nested array is
+checked as it is read. Two object types share a family. The three backends ask
+one table (`counting::checked_slots`) what to check.
 
 **A read that uses no slot is no claim about one**, and is not checked: a row of
 a `string[][]` read as an `unknown[][]` for its `length`, its `join` or an

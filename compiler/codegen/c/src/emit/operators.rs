@@ -381,30 +381,38 @@ pub(super) fn erased_conversion(
                     let ty = c_type_of(context.program, &op.ty, &op.origin)?;
                     format!("({ty})nts_value_handle({}, {tag})", value_name(*value))
                 }
-                "reference" => {
-                    let ty = c_type_of(context.program, &op.ty, &op.origin)?;
-                    let mut reference = format!("nts_value_reference({})", value_name(*value));
-                    if let Some(slots) =
-                        nts_codegen_common::counting::checked_slots(&op.kind, &op.ty)
-                    {
-                        reference = format!(
-                            "nts_array_read_as((NtsArray *){reference}, {}u, {}u, {}u)",
-                            slots.element, slots.size, slots.holds
-                        );
-                    }
-                    if context.templates && matches!(op.ty, HirType::Managed(ManagedType::Array(_)))
-                    {
-                        format!("({ty})nts_array_writable((NtsArray *){reference})")
-                    } else {
-                        format!("({ty}){reference}")
-                    }
-                }
+                "reference" => read_erased_reference(context, op, *value)?,
                 "boolean" => format!("nts_value_boolean({})", value_name(*value)),
                 _ => format!("nts_value_number({})", value_name(*value)),
             };
             Ok(format!("{name} = {read};"))
         }
         _ => unreachable!("only the two conversions reach here"),
+    }
+}
+
+fn read_erased_reference(
+    context: &Context<'_>,
+    op: &nts_core::hir::Op,
+    value: ValueId,
+) -> Result<String, Diagnostic> {
+    let ty = c_type_of(context.program, &op.ty, &op.origin)?;
+    let mut reference = format!("nts_value_reference({})", value_name(value));
+    if let Some(slots) = nts_codegen_common::counting::checked_slots(&op.kind, &op.ty) {
+        let helper = if slots.recorded_family {
+            "nts_array_with_family_slots"
+        } else {
+            "nts_array_read_as"
+        };
+        reference = format!(
+            "{helper}((NtsArray *){reference}, {}u, {}u, {}u)",
+            slots.element, slots.size, slots.holds
+        );
+    }
+    if context.templates && matches!(op.ty, HirType::Managed(ManagedType::Array(_))) {
+        Ok(format!("({ty})nts_array_writable((NtsArray *){reference})"))
+    } else {
+        Ok(format!("({ty}){reference}"))
     }
 }
 

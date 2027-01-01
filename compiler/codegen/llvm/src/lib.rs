@@ -7482,7 +7482,13 @@ fn tagging(
                     let _ = write!(
                         text,
                         "\n  {}",
-                        array_slots::read(&checked, &reference, slots)
+                        array_slots::read(
+                            Site::function(func),
+                            platform,
+                            &checked,
+                            &reference,
+                            slots,
+                        )?
                     );
                     reference = checked;
                 }

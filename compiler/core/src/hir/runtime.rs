@@ -487,6 +487,18 @@ static SIGNATURES: &[Declared] = &[
         }),
         Raising::NoRaise,
     ),
+    (
+        "nts_array_mark_family",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_array_mark_null_slots", None, None, Raising::NoRaise),
     (
         "nts_array_new",
@@ -849,6 +861,26 @@ static SIGNATURES: &[Declared] = &[
         "nts_array_unshift_value",
         Some(&[None, None]),
         Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_with_family_slots",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+        ]),
+        None,
         Raising::NoRaise,
     ),
     (
@@ -4336,6 +4368,7 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         "nts_array_sort_str"
         | "nts_array_read_as"
         | "nts_array_with_slots"
+        | "nts_array_with_family_slots"
         | "nts_array_writable"
         | "nts_region_detach" => FirstArgument,
         // The array itself, or a new one of its kind.
@@ -4697,7 +4730,8 @@ pub fn keeps(name: &str) -> Option<&'static [usize]> {
         // reference it makes, and keeps nothing of the caller's storage.
         // `nts_hresult_clear` writes the output storage but never retains its
         // address. It is deliberately not reads-only or stores-nothing.
-        "nts_hresult_clear"
+        "nts_array_mark_family"
+        | "nts_hresult_clear"
         | "nts_com_take"
         | "nts_com_query"
         | "nts_com_query_array"

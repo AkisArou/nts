@@ -197,6 +197,15 @@ void nts_array_mark_null_slots(NtsArray *array) {
   }
 }
 
+void nts_array_mark_family(NtsArray *array, uint32_t family) {
+  if (array && array->header.descriptor->kind == NTS_KIND_ARRAY &&
+      array->header.descriptor->element == NTS_ARRAY_REFERENCE &&
+      !(array->header.flags & NTS_ARRAY_KINDLESS)) {
+    array->header.flags = (array->header.flags & ~NTS_ARRAY_FAMILY_MASK) |
+                          (family << NTS_ARRAY_FAMILY_SHIFT);
+  }
+}
+
 /* A view needs a dynamic length only on the path for an erased view read. */
 static NTS_NOINLINE __attribute__((cold)) NtsValue
 nts_array_element_non_array(NtsValue array, double index) {

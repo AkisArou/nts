@@ -207,3 +207,5 @@
 ../../tests/programs/console-inspects-dictionaries/tsconfig.json
 ../../tests/programs/console-inspects-optional-symbol/tsconfig.json
 ../../tests/programs/console-inspects-typed-array-subclasses/tsconfig.json
+../../tests/outcomes/an-empty-string-array-read-as-objects/tsconfig.json
+../../tests/outcomes/an-empty-string-array-read-as-objects-control/tsconfig.json

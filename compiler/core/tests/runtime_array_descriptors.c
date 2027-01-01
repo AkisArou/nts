@@ -209,6 +209,9 @@ int main(int argc, NtsCommandLineChar **argv) {
   COPY(nts_array_with_slots, erased, NTS_ARRAY_VALUE, sizeof(NtsValue), 0);
   COPY(nts_array_with_slots, strings, NTS_ARRAY_REFERENCE, sizeof(NtsHeader *),
        NTS_TAG_STRING);
+  nts_array_mark_family(strings, NTS_TAG_STRING);
+  COPY(nts_array_with_family_slots, strings, NTS_ARRAY_REFERENCE,
+       sizeof(NtsHeader *), NTS_TAG_STRING);
   COPY(nts_array_splice, numbers, 0, 0);
   COPY(nts_array_concat, numbers, numbers);
   COPY(nts_array_concat_ref, strings, cyclic);

@@ -55,6 +55,8 @@ public final class NtsArrayL {
     boolean kindless;
     /** Whether a null slot is {@code null}. C's {@code NTS_NULL_SLOTS}. */
     boolean nulls;
+    /** The reference family recorded at construction for a checked reader. */
+    byte referenceFamily;
 
     private NtsArrayL(Object[] items, int length) { this.items = items; this.length = length; }
 
@@ -82,6 +84,16 @@ public final class NtsArrayL {
         return new NtsArrayL(count == 0 ? EMPTY : new Object[count], count);
     }
     public static NtsArrayL empty() { return new NtsArrayL(EMPTY, 0); }
+
+    /** Fixed arrays already carry their element class in their JVM type. */
+    public static void markFamily(Object array, int family) {
+        if (array instanceof NtsArrayL) {
+            NtsArrayL refs = (NtsArrayL) array;
+            if (!refs.kindless && !refs.unset && !refs.values) {
+                refs.referenceFamily = (byte) family;
+            }
+        }
+    }
 
     /** {@link #of(long)} for an {@code unknown[]}; see {@link #values}. */
     public static NtsArrayL ofValues(long n) { return holdingValues(of(n)); }

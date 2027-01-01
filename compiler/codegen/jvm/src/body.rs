@@ -229,7 +229,7 @@ fn checked_rows(
         let slots = nts_codegen_common::counting::checked_class(&op.kind, &op.ty)?;
         let OpKind::Unerase {
             value,
-            licence: Licence::Slots | Licence::Class,
+            licence: Licence::Slots | Licence::FamilySlots | Licence::Class,
             ..
         } = op.kind
         else {

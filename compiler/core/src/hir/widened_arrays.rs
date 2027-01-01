@@ -45,6 +45,8 @@ use nts_diagnostics::Location;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 mod claimed;
+mod reference_families;
+pub(super) use reference_families::settle as reference_families;
 mod gaps;
 mod host;
 pub(super) mod unset;

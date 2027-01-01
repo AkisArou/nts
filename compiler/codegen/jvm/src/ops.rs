@@ -701,6 +701,7 @@ fn string_limit_arguments(name: &str) -> Option<usize> {
 /// `NtsValue` in, or `NtsValue` out, or both.
 fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match name {
+        "nts_array_mark_family" => ("nts/rt/NtsArrayL", "markFamily", "(Ljava/lang/Object;I)V"),
         "nts_template_reflection" => (types::VALUE, "templateReflection", "(Lnts/rt/NtsValue;)V"),
         "nts_array_writable" => (
             types::VALUE,
@@ -10486,7 +10487,11 @@ fn with_slots(
             origin,
             pool,
             types::VALUE,
-            "arrayWithSlots",
+            if slots.recorded_family {
+                "arrayWithFamilySlots"
+            } else {
+                "arrayWithSlots"
+            },
             "(Ljava/lang/Object;III)Ljava/lang/Object;",
         );
     }

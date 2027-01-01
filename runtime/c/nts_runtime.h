@@ -1663,6 +1663,11 @@ NtsArray *nts_array_writable(NtsArray *array);
 #define NTS_SLOTS_COPY 0x800u
 NtsArray *nts_array_with_slots(NtsArray *array, uint32_t element, uint32_t size,
                                uint32_t holds);
+/* Record the kind known at a reference array's construction, when a checked
+ * reader may name another. Untouched arrays keep these header bits clear. */
+void nts_array_mark_family(NtsArray *array, uint32_t family);
+NtsArray *nts_array_with_family_slots(NtsArray *array, uint32_t element,
+                                      uint32_t size, uint32_t holds);
 void nts_template_reflection(NtsValue value);
 
 /* The smallest capacity a grown string takes, in code units. See
@@ -1896,6 +1901,8 @@ _Static_assert((NTS_ARRAY_HOLEY & (NTS_ARRAY_IMMUTABLE | NTS_NULL_SLOTS |
  * kind and never cleared. What it holds is all that says its kind, so once it
  * is empty the next write may give it another (`nts_array_with_slots`). */
 #define NTS_ARRAY_KINDLESS (1u << (NTS_PRESENCE_SHIFT + 3u))
+#define NTS_ARRAY_FAMILY_SHIFT (NTS_PRESENCE_SHIFT + 4u)
+#define NTS_ARRAY_FAMILY_MASK (7u << NTS_ARRAY_FAMILY_SHIFT)
 _Static_assert((NTS_ARRAY_KINDLESS &
                 (NTS_ARRAY_IMMUTABLE | NTS_NULL_SLOTS | NTS_ARRAY_HOLEY |
                  ((1u << NTS_PRESENCE_SHIFT) - 1u))) == 0u,

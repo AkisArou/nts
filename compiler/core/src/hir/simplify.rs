@@ -413,7 +413,11 @@ fn identity(func: &Func, value: ValueId) -> Option<ValueId> {
             };
             let checks = matches!(
                 licence,
-                Licence::Slots | Licence::Fills | Licence::Copies | Licence::Class
+                Licence::Slots
+                    | Licence::FamilySlots
+                    | Licence::Fills
+                    | Licence::Copies
+                    | Licence::Class
             );
             if checks && !known {
                 return None;

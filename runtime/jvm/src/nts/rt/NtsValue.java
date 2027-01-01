@@ -601,6 +601,21 @@ public final class NtsValue {
             "an array read as " + claim + ", which this compiler holds as another kind of element");
     }
 
+    public static Object arrayWithFamilySlots(Object ref, int element, int size, int holds) {
+        if (ref instanceof NtsArrayL && ((NtsArrayL) ref).referenceFamily != 0) {
+            int family = holds & 0xff;
+            if (((NtsArrayL) ref).referenceFamily == family) {
+                return ref;
+            }
+            String claim = family == STRING ? "`string[]` whose elements are not held as strings"
+                : family == SYMBOL ? "`symbol[]` whose elements are not held as symbols"
+                : "one of objects whose elements are not held as objects";
+            throw NtsRefusal.missing(
+                "an array read as " + claim + ", which this compiler holds as another kind of element");
+        }
+        return arrayWithSlots(ref, element, size, holds);
+    }
+
     private static boolean hasSlots(Object ref, int element, int size, int holds) {
         switch (element) {
             case 2:

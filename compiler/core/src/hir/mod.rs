@@ -1243,6 +1243,8 @@ pub enum Licence {
     /// backend tests the one that arrived and stops by name
     /// ([`erased_arrays`]).
     Slots,
+    /// A slot check that can reach a reference family recorded at construction.
+    FamilySlots,
     /// The same before a write, which gives an array of no kind yet this one.
     /// [`Self::Slots`] leaves it with none (`widened_arrays::unset`).
     Fills,
@@ -11337,7 +11339,10 @@ mod tests {
         "nts_array_unlend",
         // Checks the immutable flag and returns the same array.
         "nts_array_writable",
-        // Checks what the slots hold and returns the same array.
+        // Records a family in the header without touching the extent.
+        "nts_array_mark_family",
+        // Slot checks preserve the receiver's length.
+        "nts_array_with_family_slots",
         "nts_array_with_slots",
         "nts_array_read_as",
         // An array made from C's, for a callback: the result is new.

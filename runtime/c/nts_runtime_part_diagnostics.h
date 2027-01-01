@@ -299,6 +299,35 @@ NtsArray *nts_array_with_slots(NtsArray *array, uint32_t element, uint32_t size,
   abort();
 }
 
+NtsArray *nts_array_with_family_slots(NtsArray *array, uint32_t element,
+                                      uint32_t size, uint32_t holds) {
+  if (array && array->header.descriptor->kind == NTS_KIND_ARRAY &&
+      array->header.descriptor->element == NTS_ARRAY_REFERENCE) {
+    const uint32_t recorded =
+        (array->header.flags & NTS_ARRAY_FAMILY_MASK) >> NTS_ARRAY_FAMILY_SHIFT;
+    const uint32_t family = holds & NTS_HOLDS_FAMILY;
+    if (recorded && family) {
+      if (recorded == family) {
+        return array;
+      }
+      const char *claim =
+          family == NTS_TAG_STRING
+              ? "`string[]` whose elements are not held as strings"
+          : family == NTS_TAG_SYMBOL
+              ? "`symbol[]` whose elements are not held as symbols"
+              : "one of objects whose elements are not held as objects";
+      fflush(stdout);
+      fprintf(
+          stderr,
+          "nts: refused at run time: an array read as %s, which this compiler "
+          "holds as another kind of element\n",
+          claim);
+      abort();
+    }
+  }
+  return nts_array_with_slots(array, element, size, holds);
+}
+
 bool nts_is_array(NtsValue value) {
   if (!NTS_TAG_IS_MANAGED(nts_value_tag(value))) {
     return false;

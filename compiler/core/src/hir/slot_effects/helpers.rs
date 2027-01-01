@@ -104,10 +104,12 @@ array_contracts! {
     ],
 
     // Reverse swaps slots and returns the same array borrowed. Fills
-    // here write scalars or holes. The flags affect how a slot reads.
+    // here write scalars or holes. The header flags affect how a slot
+    // reads or which slot kinds a read may claim.
     // String sort only compares units and releases its own temporary.
     // A check of what an array holds returns the same array, or stops. It
-    // gives an empty one of no kind yet its descriptor and null flag.
+    // gives an empty one of no kind yet its descriptor and null flag in
+    // fill mode. The check for a recorded family can fall back to it.
     Elements => [
         "nts_array_reverse",
         "nts_array_reverse_bool",
@@ -121,7 +123,9 @@ array_contracts! {
         "nts_array_holes_filled_value",
         "nts_array_hole_put_value",
         "nts_array_holes_made_value",
+        "nts_array_mark_family",
         "nts_array_mark_null_slots",
+        "nts_array_with_family_slots",
         "nts_array_with_slots",
         "nts_array_read_as",
         "nts_array_sort_str",
