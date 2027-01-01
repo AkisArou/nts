@@ -1007,6 +1007,11 @@ impl FuncBuilder<'_> {
         }
         let element = HirType::Managed(ManagedType::String);
         let ty = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
+        if self.values[table.0 as usize].ty == HirType::Erased
+            && let Some(answer) = self.json_union_keys(id, argument, table, &ty)?
+        {
+            return Ok(answer);
+        }
         if let Some(held) = self.indexed_elements(table) {
             return self.array_own_column(id, (table, &held), Column::Keys, &ty);
         }
@@ -1075,6 +1080,79 @@ impl FuncBuilder<'_> {
         let keys = self.push_block_param(done, ty, origin);
         self.switch_to(done);
         Ok(keys)
+    }
+
+    /// The producer of a discriminated JSON union chooses the concrete
+    /// object layout. List the chosen arm's keys through its ordinary observer.
+    fn json_union_keys(
+        &mut self,
+        id: NodeId,
+        argument: NodeId,
+        object: ValueId,
+        ty: &HirType,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        let Some(TypeKind::Union(arms)) = self
+            .snapshot
+            .node_types
+            .get(&argument)
+            .and_then(|ty| self.snapshot.types.get(ty.0 as usize))
+            .map(|record| &record.kind)
+        else {
+            return Ok(None);
+        };
+        let owners = arms
+            .iter()
+            .map(|arm| match self.represent(*arm) {
+                Some(HirType::Managed(ManagedType::Object(ty))) => Some(ty),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(owners) = owners else {
+            return Ok(None);
+        };
+        if !owners
+            .iter()
+            .any(|owner| !self.json_record_owners(*owner).is_empty())
+        {
+            return Ok(None);
+        }
+        let origin = self.origin(id);
+        let done = self.new_block();
+        let answer = self.push_block_param(done, ty.clone(), origin.clone());
+        for owner in owners {
+            let reaches = self.push(
+                OpKind::InstanceOf {
+                    value: object,
+                    classes: vec![owner],
+                    test: crate::hir::ClassTest::Layout,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            let (own, next) = (self.new_block(), self.new_block());
+            self.terminate(Terminator::Branch {
+                cond: reaches,
+                then_target: own,
+                then_args: Vec::new(),
+                else_target: next,
+                else_args: Vec::new(),
+            });
+            self.switch_to(own);
+            let held = self.push(
+                OpKind::unerase(object),
+                HirType::Managed(ManagedType::Object(owner)),
+                origin.clone(),
+            );
+            let keys = self.object_keys_value(id, argument, held)?;
+            self.terminate(Terminator::Jump {
+                target: done,
+                args: vec![keys],
+            });
+            self.switch_to(next);
+        }
+        self.stop_by_name("`Object.keys` of a value outside its object union", &origin);
+        self.switch_to(done);
+        Ok(Some(answer))
     }
 
     /// `Object.assign(target, ...sources)`, where all of them are dictionaries.

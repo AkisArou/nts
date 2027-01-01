@@ -658,8 +658,12 @@ impl FuncBuilder<'_> {
         } else {
             self.json_members(planning, owner, &layout)?
         };
-        // Objects none of whose members needs the walk take no part in one.
-        let named = named(members.iter().any(|member| member.plan.walks()));
+        // A text with undeclared keys can contain any JSON value in them.
+        let recorded = !tuple && !self.json_record_owners(owner).is_empty();
+        if recorded {
+            planning.any(Absent::Impossible)?;
+        }
+        let named = named(recorded || members.iter().any(|member| member.plan.walks()));
         if named.walks {
             planning.request_walk();
         }

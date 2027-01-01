@@ -326,6 +326,13 @@ impl FuncBuilder<'_> {
         self.a_copy_fits_its_type(id, type_id)?;
         let layout = self.layout_of(id, type_id)?;
         let origin = self.origin(id);
+        if let Some(copy) = self.single_json_spread(id, type_id, &layout, &origin)? {
+            return Ok(if erase_afterwards {
+                self.erased(copy, super::Absent::Impossible, &origin)
+            } else {
+                copy
+            });
+        }
         let object = self.allocate(ty, &origin);
 
         // Source order, since an initializer may have effects and they happen
@@ -624,6 +631,59 @@ impl FuncBuilder<'_> {
             )
         })?;
         let value = self.lower_expression(source)?;
+        self.spread_value((property, source), object, value, into, origin)
+    }
+
+    fn single_json_spread(
+        &mut self,
+        literal: NodeId,
+        owner: TypeId,
+        into: &Layout,
+        origin: &Origin,
+    ) -> Result<Option<ValueId>, Diagnostic> {
+        let children = self.children(literal);
+        let [spread] = children.as_slice() else {
+            return Ok(None);
+        };
+        if self.kind_of(*spread) != Some(syntax::SPREAD_ASSIGNMENT) {
+            return Ok(None);
+        }
+        let Some(source) = self.children(*spread).first().copied() else {
+            return Ok(None);
+        };
+        let Some(HirType::Managed(ManagedType::Object(face))) = self.type_of(source) else {
+            return Ok(None);
+        };
+        if self.json_record_owners(face).is_empty() {
+            return Ok(None);
+        }
+        let from = self.layout_of(source, face)?;
+        let same_keys = from.fields.len() == into.fields.len()
+            && from
+                .fields
+                .iter()
+                .all(|field| into.index_of_key(&field.name).is_some());
+        if !same_keys {
+            return Ok(None);
+        }
+        let value = self.lower_expression(source)?;
+        let object = if let Some(record) = self.json_record(literal, value, origin) {
+            self.allocate_json_copy(owner, record, origin)
+        } else {
+            self.allocate(HirType::Managed(ManagedType::Object(owner)), origin)
+        };
+        self.spread_value((*spread, source), object, value, into, origin)?;
+        Ok(Some(object))
+    }
+
+    fn spread_value(
+        &mut self,
+        (property, source): (NodeId, NodeId),
+        object: ValueId,
+        value: ValueId,
+        into: &Layout,
+        origin: &Origin,
+    ) -> Result<(), Diagnostic> {
         let HirType::Managed(ManagedType::Object(from)) = self.values[value.0 as usize].ty.clone()
         else {
             return Err(self.unsupported(

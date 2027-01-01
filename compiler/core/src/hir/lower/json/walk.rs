@@ -89,7 +89,7 @@ pub(super) fn any() -> Named {
     walking(ANY)
 }
 
-const fn any_plan() -> Plan {
+pub(super) const fn any_plan() -> Plan {
     Plan::present(Value::Any {
         absent: Absent::Impossible,
     })
@@ -677,6 +677,25 @@ impl FuncBuilder<'_> {
         element: &Plan,
         cx: &Cx,
     ) -> ValueId {
+        self.json_keyed_body(out, entries, element, cx, |lower, key| {
+            lower.keyed_call(
+                "nts_map_get",
+                &table(),
+                vec![entries, key],
+                HirType::Erased,
+                cx.origin.clone(),
+            )
+        })
+    }
+
+    pub(super) fn json_keyed_body(
+        &mut self,
+        out: ValueId,
+        entries: ValueId,
+        element: &Plan,
+        cx: &Cx,
+        read: impl FnOnce(&mut Self, ValueId) -> ValueId,
+    ) -> ValueId {
         let opened = self.json_text(out, "{", cx);
         let keys = self.runtime_call(
             "nts_map_keys_str",
@@ -709,13 +728,7 @@ impl FuncBuilder<'_> {
             cx.origin.clone(),
         );
         let erased_key = self.json_erase(key, Absent::Impossible, cx);
-        let value = self.keyed_call(
-            "nts_map_get",
-            &table(),
-            vec![entries, erased_key],
-            HirType::Erased,
-            cx.origin.clone(),
-        );
+        let value = read(self, erased_key);
         let next = self.json_add(at, 1.0, cx);
         self.json_sort_an_entry(
             value,

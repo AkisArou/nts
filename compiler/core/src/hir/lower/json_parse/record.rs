@@ -61,7 +61,12 @@ impl FuncBuilder<'_> {
         (joined, positions, zero)
     }
 
-    fn object_with_json_record(&mut self, ty: TypeId, record: ValueId, origin: &Origin) -> ValueId {
+    pub(in crate::hir::lower) fn object_with_json_record(
+        &mut self,
+        ty: TypeId,
+        record: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
         let base = self
             .layouts
             .iter()
@@ -104,6 +109,45 @@ impl FuncBuilder<'_> {
 }
 
 impl FuncBuilder<'_> {
+    pub(in crate::hir::lower) fn json_record_owners(&self, face: TypeId) -> Vec<TypeId> {
+        let snapshot = self.snapshot;
+        let observers = self
+            .json_observers
+            .get_or_init(|| super::observers::observers(snapshot, &FuncBuilder::probe(snapshot)));
+        observers
+            .parsed
+            .iter()
+            .copied()
+            .filter(|&ty| {
+                super::may_be_held_as(snapshot, face, &[ty]) && observers.lists(snapshot, ty)
+            })
+            .collect()
+    }
+
+    /// Allocate the extended layout only for a spread whose source has a record.
+    pub(in crate::hir::lower) fn allocate_json_copy(
+        &mut self,
+        owner: TypeId,
+        record: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
+        let missing = self.read_is_null(record, origin);
+        let (ordinary, extended, done) = (self.new_block(), self.new_block(), self.new_block());
+        let ty = HirType::Managed(ManagedType::Object(owner));
+        let answer = self.push_block_param(done, ty.clone(), origin.clone());
+        self.read_branch(missing, ordinary, extended);
+        self.switch_to(ordinary);
+        let object = self.allocate(ty, origin);
+        self.read_jump(done, vec![object]);
+        self.switch_to(extended);
+        // The record is immutable. Its markers read the receiving object's
+        // slots, and its extra values are copied by reference as spread does.
+        let object = self.object_with_json_record(owner, record, origin);
+        self.read_jump(done, vec![object]);
+        self.switch_to(done);
+        answer
+    }
+
     /// Read the ordered record only for objects that can come from an observed
     /// parse. A null record leaves the observer on its ordinary layout path.
     pub(in crate::hir::lower) fn json_record(
@@ -120,18 +164,7 @@ impl FuncBuilder<'_> {
         if self.known_allocation(object).is_some() {
             return None;
         }
-        let snapshot = self.snapshot;
-        let observers = self
-            .json_observers
-            .get_or_init(|| super::observers::observers(snapshot, &FuncBuilder::probe(snapshot)));
-        let owners = observers
-            .parsed
-            .iter()
-            .copied()
-            .filter(|&ty| {
-                super::may_be_held_as(snapshot, face, &[ty]) && observers.lists(snapshot, ty)
-            })
-            .collect::<Vec<_>>();
+        let owners = self.json_record_owners(face);
         let mut layouts = Vec::new();
         for ty in owners {
             if let Ok(base) = self.layout_of(site, ty) {

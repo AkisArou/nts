@@ -5,7 +5,7 @@ use nts_semantic_schema::{
     NodeId, NodeKind, PropertyKey, SemanticSnapshot, SymbolId, TypeId, TypeKind, syntax,
 };
 
-use crate::hir::lower::FuncBuilder;
+use crate::hir::lower::{FuncBuilder, HirType, ManagedType};
 
 /// Where the program can see an object's own keys: each site's operand type,
 /// and whether what it reads is the object's own keys only or everything it
@@ -147,6 +147,35 @@ fn parsed_objects(snapshot: &SemanticSnapshot, probe: &FuncBuilder<'_>) -> Vec<T
             TypeKind::Tuple(tuple) => pending.extend(&tuple.elements),
             TypeKind::Union(members) => pending.extend(members),
             _ => {}
+        }
+    }
+    let mut copies = Vec::new();
+    if !objects.is_empty() {
+        for literal in super::super::copied_keys::copies(probe) {
+            let parts = probe.children(literal);
+            let [spread] = parts.as_slice() else { continue };
+            let spread = *spread;
+            if probe.kind_of(spread) != Some(syntax::SPREAD_ASSIGNMENT) {
+                continue;
+            }
+            let source = probe.children(spread).first().copied();
+            let from = source.and_then(|source| snapshot.node_types.get(&source).copied());
+            let Some(from) = from else { continue };
+            if let Some(HirType::Managed(ManagedType::Object(into))) =
+                probe.literal_context_type(literal)
+            {
+                copies.push((from, into));
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(from, into) in &copies {
+                if !objects.contains(&into) && may_be_held_as(snapshot, from, &objects) {
+                    objects.push(into);
+                    changed = true;
+                }
+            }
         }
     }
     objects.sort_unstable();

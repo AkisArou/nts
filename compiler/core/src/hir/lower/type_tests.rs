@@ -22,6 +22,15 @@ use super::{
 /// (`tests/programs/a-function-that-reads-its-own-this`).
 pub(super) fn expand_layout_tests(program: &mut Program) {
     let index = crate::hir::fields::LayoutIndex::build(program);
+    let mut json_records = rustc_hash::FxHashMap::<_, Vec<_>>::default();
+    for layout in &program.layouts {
+        if let [ty] = layout.types.as_slice()
+            && crate::hir::is_json_record(*ty)
+            && let Some(base) = layout.base.and_then(|base| index.of_class(base))
+        {
+            json_records.entry(base).or_default().push(*ty);
+        }
+    }
     let mut widened = rustc_hash::FxHashMap::default();
     let identities = std::cell::OnceCell::new();
     for op in program.funcs.iter().flat_map(|func| &func.values) {
