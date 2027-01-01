@@ -164,3 +164,5 @@
 ../../tests/programs/a-record-in-its-slot-holds-what-an-any-array-held/tsconfig.json
 ../../tests/programs/an-array-of-no-kind-answered-or-none/tsconfig.json
 ../../tests/programs/an-array-of-no-kind-given-a-length-under-any-name/tsconfig.json
+../../tests/programs/a-for-await-of-null-and-promises/tsconfig.json
+../../tests/programs/a-for-await-of-records-without-done/tsconfig.json

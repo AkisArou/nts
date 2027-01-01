@@ -53,7 +53,18 @@ impl FuncBuilder<'_> {
         want: Option<&HirType>,
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
-        let element = self.walk_element_into(walk, Some(sequence), turn, want, origin)?;
+        let (source, at, stepped) = turn;
+        let element = self.walk_element(walk, source, at, stepped, origin)?;
+        let have = &self.values[element.0 as usize].ty;
+        let absent = self.absence_in_a_walk(walk, Some(sequence), have);
+        // A nullable promise is still a pointer in a sequence's storage.
+        // Preserve the absence before choosing what to await, even when the
+        // head can store the result in a single typed slot.
+        let operand = match have {
+            HirType::Managed(ManagedType::Promise(_)) => Some(&HirType::Erased),
+            _ => want,
+        };
+        let element = self.element_for(element, absent, operand, origin);
         let element = self.await_an_element(from, element, want, origin)?;
         self.await_nothing(origin);
         let settles = &self.values[element.0 as usize].ty;

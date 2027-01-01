@@ -383,6 +383,11 @@ impl FuncBuilder<'_> {
     ) -> Result<ValueId, Diagnostic> {
         let mut exits = vec![Exit::Tick(from.at)];
         exits.extend(from.closes.as_ref().map(SyncClose::exit));
+        // A written iterator can omit `done` on its yielding records. The
+        // checker can then infer `undefined` for the head from only the
+        // finishing record. Neither absence nor an unreachable type gives
+        // an erased result a representation to read back as.
+        let want = want.filter(|ty| !matches!(ty, HirType::Void | HirType::Never));
         let payload = want.cloned().unwrap_or(HirType::Erased);
         let awaited = self.across(exits, |this| this.await_operand(from.at, element, &payload))?;
         let awaits = &self.values[awaited.0 as usize].ty;

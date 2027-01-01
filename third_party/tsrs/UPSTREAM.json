@@ -50,6 +50,14 @@
       "sha256": "a227c52aba8ca3bfada96492894a83f1dfad5156fc52f43970ec9f2e1313ab22",
       "rationale": "Expose the checker's own late binding of the members assignments declare on a symbol: upstream types an empty JavaScript object literal from the early-bound ones alone, so `x[Symbol.iterator] = f` is bound and then dropped.",
       "remove_when": "Upstream types an expando object literal with its late-bound members, or exposes get_exports_of_symbol. Review and re-hash at each change."
+    },
+    {
+      "id": "async-from-sync-optional-iteration-types",
+      "base": "86de03ae428a956686af29177b50f0fdf4aee059",
+      "path": "patches/async-from-sync-optional-iteration-types.patch",
+      "sha256": "53602d0898ed8f942d7880bd0d7095cbbed7615852f1f167c3a57355e102c7a9",
+      "rationale": "Await only the yield and return types that iterator result inference found. A completion-only IteratorResult has no yield type, and a yield-only IteratorResult need not have a return type.",
+      "remove_when": "Upstream preserves missing iteration types through async-from-sync wrapping and the written-iterator for-await fixture passes."
     }
   ]
 }

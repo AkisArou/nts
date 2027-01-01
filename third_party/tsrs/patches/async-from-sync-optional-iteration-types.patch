@@ -1,0 +1,26 @@
+--- a/crates/tsrs_checker/src/checker_04.rs
++++ b/crates/tsrs_checker/src/checker_04.rs
+@@ -172,15 +172,15 @@
+         if error_node.is_some() {
+             self.get_global_awaited_symbol();
+         }
+-        let yield_type = self
+-            .get_awaited_type_ex(iteration_types.yield_type.unwrap(), error_node, None, &[])
+-            .unwrap_or(self.any_type);
+-        let return_type = self
+-            .get_awaited_type_ex(iteration_types.return_type.unwrap(), error_node, None, &[])
+-            .unwrap_or(self.any_type);
++        let yield_type = iteration_types.yield_type.map(|ty| {
++            self.get_awaited_type_ex(ty, error_node, None, &[]).unwrap_or(self.any_type)
++        });
++        let return_type = iteration_types.return_type.map(|ty| {
++            self.get_awaited_type_ex(ty, error_node, None, &[]).unwrap_or(self.any_type)
++        });
+         IterationTypes {
+-            yield_type: Some(yield_type),
+-            return_type: Some(return_type),
++            yield_type,
++            return_type,
+             next_type: iteration_types.next_type,
+         }
+     }

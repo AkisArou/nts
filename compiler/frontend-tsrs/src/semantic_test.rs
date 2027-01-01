@@ -83,6 +83,33 @@ fn named_global_bindings(file: File<'_>, name: &str) -> Vec<GlobalBindings> {
 }
 
 #[test]
+fn async_from_sync_iteration_accepts_a_missing_done_and_a_literal_completion() {
+    run(options(1), |session| {
+        let checked = session
+            .open(spec(
+                "
+                class Sequence {
+                    [Symbol.iterator]() {
+                        let count = 0;
+                        return { next() {
+                            if (++count < 3) return { value: Promise.resolve(count) };
+                            return { value: undefined, done: true as const };
+                        } };
+                    }
+                }
+                async function consume() {
+                    for await (const value of new Sequence()) {
+                        const observed: unknown = value;
+                    }
+                }
+                ",
+            ))
+            .expect("async-from-sync fixture");
+        assert_eq!(checked.diagnose_fixture_files().finish().diagnostics(), []);
+    });
+}
+
+#[test]
 fn global_binding_meanings_are_independent_and_shadowing_keeps_its_own_identity() {
     for count in [1, 4] {
         run(options(count), |session| {
