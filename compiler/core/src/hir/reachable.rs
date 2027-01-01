@@ -522,6 +522,9 @@ pub fn callback_names(program: &Program) -> Vec<&str> {
     };
     for func in &program.funcs {
         for op in &func.values {
+            if let Some(reaction) = shared_reaction(&op.kind) {
+                add(reaction);
+            }
             let handed = called_back(&op.kind);
             if handed.is_empty() {
                 continue;
@@ -866,6 +869,17 @@ struct Reached<'p> {
     printed: FxHashSet<usize>,
 }
 
+fn shared_reaction(kind: &OpKind) -> Option<&str> {
+    match kind {
+        OpKind::Suspend {
+            resume,
+            shared: true,
+            ..
+        } => Some(resume),
+        _ => None,
+    }
+}
+
 /// Edges where the operation names a function definition. Indirect dispatch
 /// rows and their defaults are supplied separately by the walk's projection.
 pub fn symbol_edges<'p>(kind: &'p OpKind, mut follow: impl FnMut(&'p str, bool)) {
@@ -879,7 +893,11 @@ pub fn symbol_edges<'p>(kind: &'p OpKind, mut follow: impl FnMut(&'p str, bool))
                 follow(&converted.function, false);
             }
         }
-        _ => {}
+        _ => {
+            if let Some(reaction) = shared_reaction(kind) {
+                follow(reaction, false);
+            }
+        }
     }
 }
 
@@ -1137,23 +1155,9 @@ pub(super) fn called_signatures(program: &Program) -> Vec<&str> {
     // A prepared body is eligible for emission even if a subsequent rewrite
     // removed its last caller. Check its explicit symbol references as well.
     for op in program.funcs.iter().flat_map(Func::placed) {
-        match &op.kind {
-            OpKind::Call {
-                callee: Callee::Direct(name),
-                ..
-            } => {
-                names.insert(name);
-            }
-            OpKind::NativeBridge { bridging, .. } => {
-                names.extend(
-                    bridging
-                        .converted
-                        .iter()
-                        .map(|converted| converted.function.as_str()),
-                );
-            }
-            _ => {}
-        }
+        symbol_edges(&op.kind, |name, _| {
+            names.insert(name);
+        });
     }
     names
         .into_iter()
@@ -1180,18 +1184,16 @@ fn dropped_references<'p>(
         .filter(|func| keep.contains(&func.name) && !signatures.contains(&func.name))
         .flat_map(|func| {
             func.placed().flat_map(|op| -> Vec<&str> {
-                match &op.kind {
-                    OpKind::Call {
-                        callee: Callee::Direct(name) | Callee::Virtual { declared: name, .. },
-                        ..
-                    } => vec![name.as_str()],
-                    OpKind::NativeBridge { bridging, .. } => bridging
-                        .converted
-                        .iter()
-                        .map(|converted| converted.function.as_str())
-                        .collect(),
-                    _ => Vec::new(),
+                let mut names = Vec::new();
+                symbol_edges(&op.kind, |name, _| names.push(name));
+                if let OpKind::Call {
+                    callee: Callee::Virtual { declared, .. },
+                    ..
+                } = &op.kind
+                {
+                    names.push(declared);
                 }
+                names
             })
         });
     let defined: FxHashSet<&str> = program
