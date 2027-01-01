@@ -638,16 +638,200 @@ static NtsPromise *nts_combinator_new(NtsArray *promises, NtsArray *values) {
   return result;
 }
 
+typedef struct NtsAllState NtsAllState;
+
+/* Each reaction names a slot in the same allocation. The slot's backlink
+ * borrows the owner, and the reaction holds the owner's counted reference. */
+typedef struct NtsAllSlot {
+  NtsAllState *owner;
+  NtsPromise *source;
+} NtsAllSlot;
+
+struct NtsAllState {
+  NtsHeader header;
+  NtsPromise *result;
+  NtsArray *values;
+  uint32_t remaining;
+  NtsAllSlot slots[];
+};
+
+static void nts_all_release_fields(NtsHeader *object) {
+  NtsAllState *all = (NtsAllState *)object;
+  nts_release((NtsHeader *)all->result);
+  nts_release((NtsHeader *)all->values);
+  for (uint32_t i = 0; i < object->length; i++) {
+    nts_release((NtsHeader *)all->slots[i].source);
+  }
+}
+
+static void nts_all_trace_fields(NtsHeader *object,
+                                 void (*visit)(NtsHeader *)) {
+  NtsAllState *all = (NtsAllState *)object;
+  visit((NtsHeader *)all->result);
+  visit((NtsHeader *)all->values);
+  for (uint32_t i = 0; i < object->length; i++) {
+    if (all->slots[i].source) {
+      visit((NtsHeader *)all->slots[i].source);
+    }
+  }
+}
+
+static const NtsDescriptor nts_desc_all = {
+    .kind = NTS_KIND_OBJECT,
+    .size = (uint32_t)sizeof(NtsAllState),
+    .cyclic = 1u,
+    .name = "Promise.all state",
+    .release_fields = nts_all_release_fields,
+    .trace_fields = nts_all_trace_fields,
+};
+
+static void nts_all_reaction_release_fields(NtsHeader *object) {
+  NtsReaction *reaction = (NtsReaction *)object;
+  NtsAllSlot *slot = (NtsAllSlot *)reaction->state;
+  if (slot) {
+    nts_release((NtsHeader *)slot->owner);
+  }
+  nts_release((NtsHeader *)reaction->next);
+}
+
+static void nts_all_reaction_trace_fields(NtsHeader *object,
+                                          void (*visit)(NtsHeader *)) {
+  NtsReaction *reaction = (NtsReaction *)object;
+  const NtsAllSlot *slot = (const NtsAllSlot *)reaction->state;
+  if (slot) {
+    visit((NtsHeader *)slot->owner);
+  }
+  if (reaction->next) {
+    visit((NtsHeader *)reaction->next);
+  }
+}
+
+/* A pending reaction stores the slot address until settlement transfers it
+ * to the queue. The collector follows that address to the counted owner. */
+static const NtsDescriptor nts_desc_all_reaction = {
+    .kind = NTS_KIND_OBJECT,
+    .size = (uint32_t)sizeof(NtsReaction),
+    .cyclic = 1u,
+    .name = "Promise.all reaction",
+    .release_fields = nts_all_reaction_release_fields,
+    .trace_fields = nts_all_reaction_trace_fields,
+};
+
+/* Store a fulfilled element at its input position, using the result's
+ * element descriptor. Erased arrays hold whole tagged values. */
+static void nts_all_store(NtsArray *values, uint32_t index,
+                          const NtsPromise *source) {
+  if (source->native) {
+    /* The lowerer rules out handle payloads, which have no array slots. */
+    fprintf(stderr, "nts: a C handle settled a promise in `Promise.all`\n");
+    abort();
+  }
+  NtsValue settled = nts_value_load(&source->value);
+  const NtsDescriptor *laid = values->header.descriptor;
+  if (laid->element == NTS_ARRAY_VALUE) {
+    settled = nts_promise_said(source);
+    nts_value_retain(settled);
+    NTS_ITEMS(values, NtsValue)[index] = settled;
+  } else if (laid->element == NTS_ARRAY_REFERENCE) {
+    NtsHeader *value = nts_value_reference(settled);
+    nts_retain(value);
+    NTS_ITEMS(values, NtsHeader *)[index] = value;
+  } else if (laid->element == NTS_ARRAY_BOOL) {
+    NTS_ITEMS(values, bool)[index] = nts_value_boolean(settled);
+  } else if (laid->element == NTS_ARRAY_FLOAT && laid->size == sizeof(double)) {
+    NTS_ITEMS(values, double)[index] = nts_value_number(settled);
+  } else {
+    fprintf(stderr,
+            "nts: `Promise.all` given a result array of element kind %u, "
+            "which it cannot store into\n",
+            laid->element);
+    abort();
+  }
+}
+
+static void nts_all_settled(void *state) {
+  NtsAllSlot *slot = (NtsAllSlot *)state;
+  NtsAllState *all = slot->owner;
+  NtsPromise *source = slot->source;
+  /* Take the slot's reference. An outstanding source keeps only its own
+   * promise alive once earlier jobs have run. */
+  slot->source = 0;
+  if (source->state == NTS_PROMISE_REJECTED) {
+    nts_promise_reject_value(all->result, nts_value_load(&source->value));
+  } else {
+    nts_all_store(all->values, (uint32_t)(slot - all->slots), source);
+    if (--all->remaining == 0) {
+      nts_promise_fulfill_reference(all->result, (NtsHeader *)all->values);
+    }
+  }
+  nts_release((NtsHeader *)source);
+  nts_release((NtsHeader *)all);
+}
+
+static void nts_all_drop(void *state) {
+  nts_release((NtsHeader *)((NtsAllSlot *)state)->owner);
+}
+
+static void nts_all_subscribe(NtsAllSlot *slot) {
+  NtsPromise *source = slot->source;
+  nts_retain((NtsHeader *)slot->owner);
+  source->handled = true;
+  if (source->state != NTS_PROMISE_PENDING) {
+    nts_enqueue_microtask((NtsTask){nts_all_settled, nts_all_drop, slot});
+    return;
+  }
+  NtsReaction *entry = (NtsReaction *)nts_object_new(&nts_desc_all_reaction);
+  entry->run = nts_all_settled;
+  entry->drop = nts_all_drop;
+  entry->state = (NtsHeader *)slot;
+  entry->next = source->reactions;
+  source->reactions = entry;
+}
+
 NtsPromise *nts_promise_all(NtsArray *promises, NtsArray *values) {
-  if (values->header.length != promises->header.length) {
-    /* The compiler allocates `values` with the length of `promises`, so a
-     * mismatch is a compiler bug and the next line would write past the end
-     * of the array. Cheaper to say so than to debug the corruption. */
+  nts_promise_require_owner("Promise.all");
+  uint32_t length = promises->header.length;
+  if (values->header.length != length) {
     fprintf(stderr,
             "nts: `Promise.all` given a result array of the wrong size\n");
     abort();
   }
-  return nts_combinator_new(promises, values);
+  NtsPromise *result = nts_promise_new();
+  if (length == 0) {
+    nts_promise_fulfill_reference(result, (NtsHeader *)values);
+    return result;
+  }
+
+  if ((uint64_t)length * sizeof(NtsAllSlot) > SIZE_MAX - sizeof(NtsAllState)) {
+    fprintf(stderr, "nts: `Promise.all` state is too large\n");
+    abort();
+  }
+  size_t bytes = sizeof(NtsAllState) + (size_t)length * sizeof(NtsAllSlot);
+  NtsAllState *all = (NtsAllState *)nts_alloc(bytes);
+  all->header = (NtsHeader){
+      .descriptor = &nts_desc_all,
+      .reserved = nts_fresh_count(),
+      .length = length,
+  };
+  nts_note_allocation();
+  all->result = result;
+  all->values = values;
+  all->remaining = length;
+  nts_retain((NtsHeader *)result);
+  nts_retain((NtsHeader *)values);
+
+  /* Fill the traced fields, then subscribe in input order. Subscribing is
+   * synchronous even when a source has already settled. */
+  for (uint32_t i = 0; i < length; i++) {
+    NtsPromise *source = NTS_ITEMS(promises, NtsPromise *)[i];
+    nts_retain((NtsHeader *)source);
+    all->slots[i] = (NtsAllSlot){.owner = all, .source = source};
+  }
+  for (uint32_t i = 0; i < length; i++) {
+    nts_all_subscribe(&all->slots[i]);
+  }
+  nts_release((NtsHeader *)all);
+  return result;
 }
 
 NtsPromise *nts_promise_race(NtsArray *promises) {

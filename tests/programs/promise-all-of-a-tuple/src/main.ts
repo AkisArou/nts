@@ -69,6 +69,49 @@ export async function order(n: number): Promise<string> {
   return log.join();
 }
 
+export async function aSharedSourceSettlesOnce(n: number): Promise<string> {
+  const { promise, resolve, reject } = Promise.withResolvers<number>();
+  const log: string[] = [];
+  const tuple = Promise.all([promise, "plain", promise]).then(([a, label, b]) => {
+    log.push(`${label} ${a} ${b}`);
+  });
+  const control = Promise.all([promise, Promise.resolve("plain"), promise]).then(([a, label, b]) => {
+    log.push(`control ${label} ${a} ${b}`);
+  });
+  const input: (number | Promise<number>)[] = [promise, n + 1, promise];
+  const array = Promise.all(input).then(values => {
+    log.push(values.join());
+  });
+  promise.then(() => { log.push("source"); });
+  resolve(n);
+  reject(new RangeError("second settlement"));
+  resolve(n + 10);
+  queueMicrotask(() => { log.push("microtask"); });
+  await tuple;
+  await control;
+  await array;
+  return log.join("|");
+}
+
+export async function rejectionJobs(n: number): Promise<string> {
+  const log: string[] = [];
+  const late = fails("later " + n, 3);
+  const early = Promise.reject(new TypeError("first " + n));
+  const tuple = Promise.all([late, "plain", early, late]).catch(error => {
+    log.push(error instanceof TypeError ? error.message : "other tuple rejection");
+  });
+  const sources: Promise<number>[] = [late, early, late];
+  const array = Promise.all(sources).catch(error => {
+    log.push(error instanceof TypeError ? error.message : "other array rejection");
+  });
+  early.catch(() => { log.push("source"); });
+  queueMicrotask(() => { log.push("microtask"); });
+  await tuple;
+  await array;
+  await late.catch(() => {});
+  return log.join("|");
+}
+
 export async function valuesOfOneKind(n: number): Promise<string> {
   const numbers = [n, n + 1, 3];
   const all = await Promise.all(numbers);

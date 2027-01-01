@@ -47,6 +47,9 @@ for every backend, enforced by shared ordering fixtures, is decided
   rejecting job rejects the result, and the final fulfilling job reads each
   source at its payload type and builds the result tuple. A repeated promise
   still registers one job per input position.
+- In the native array path, the element jobs share one state allocation with
+  a slot per input position. The result array's layout determines how the job
+  writes its fulfilled value.
 - `new Promise(executor)` compiles where the executor is an arrow written at
   the call: it runs synchronously, and `resolve(v)` settles the promise. A
   `resolve` or `reject` stored, captured or passed on is one function object
