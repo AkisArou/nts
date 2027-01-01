@@ -1,0 +1,9 @@
+ideal 25
+allocated 12
+candidates 6
+answer 1
+because Both calls keep an unresolved source. The source's two reactions
+because hold their respective states, and those states hold the source.
+because The leak check requires both states and reactions to be reclaimed.
+because The six candidates and the operation and allocation counts are
+because measured on both native backends.
