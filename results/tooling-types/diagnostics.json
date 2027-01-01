@@ -6,7 +6,7 @@
         "compiler/codegen/jvm/generate-members.ts"
       ],
       "counts": {},
-      "source": "sha256:faf90d330eec469c81f7c47d916ff6f32e9091ea907c05c2bc4fc20a0388893c"
+      "source": "sha256:580acc5f1d715b2d6672627c8a8337cdc1dd97af51176f0bac4a13d3b9e0e720"
     },
     "runtime/node/tsconfig.bindings.json": {
       "modules": [
@@ -503,7 +503,6 @@
         "tooling/conformance/jvm-verifier-driver.test.ts",
         "tooling/conformance/jvm-verifier-driver.ts",
         "tooling/conformance/jvm-verifies.ts",
-        "tooling/conformance/jvm-verify-programs.ts",
         "tooling/conformance/native-case-result.ts",
         "tooling/conformance/native-link.ts",
         "tooling/conformance/node-deps.mjs",
@@ -1399,7 +1398,7 @@
         "tooling/conformance/hijackstdio.mjs": 10,
         "tooling/conformance/honours-addon-out.mjs": 4,
         "tooling/conformance/instance-shape-diff.mjs": 5,
-        "tooling/conformance/integrity.ts": 155,
+        "tooling/conformance/integrity.ts": 151,
         "tooling/conformance/jvm-failure-retention.test.ts": 1,
         "tooling/conformance/jvm-verifies.ts": 79,
         "tooling/conformance/native-case-result.ts": 1,
@@ -1492,7 +1491,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:cabdbb84ff44cfaad0beea7fa5d5aa0b1ba79a711846bd4d2fd1647e9625c189"
+      "source": "sha256:e873958e46043c0a9a18f060c883ebdd27a89651378b6a30b6fc2aa8c31333f2"
     }
   }
 }
