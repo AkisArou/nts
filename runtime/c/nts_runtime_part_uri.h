@@ -50,13 +50,19 @@ static int nts_uri_hex(uint16_t unit) {
  * difference between the pairs. */
 static const char NTS_URI_RESERVED[] = ";/?:@&=+$,#";
 
+/* Whether `point` is one of the ASCII characters `set` names. `strchr` answers
+ * the terminator for a NUL, which is in no set. */
+static int nts_uri_among(const char *set, uint32_t point) {
+  return point != 0u && point < 0x80u && strchr(set, (int)point) != NULL;
+}
+
 /* `uriUnescaped`: the alphanumerics and `uriMark`. */
 static int nts_uri_unescaped(uint32_t point) {
   if ((point >= 'A' && point <= 'Z') || (point >= 'a' && point <= 'z') ||
       (point >= '0' && point <= '9')) {
     return 1;
   }
-  return point < 0x80u && strchr("-_.!~*'()", (int)point) != NULL;
+  return nts_uri_among("-_.!~*'()", point);
 }
 
 /* A string of UTF-16 units, narrow where every one of them fits in a byte.
@@ -130,8 +136,7 @@ NtsString *nts_decode_uri(const NtsString *s, double component) {
     uint32_t byte = (uint32_t)(high * 16 + low);
     at += 3u;
     if (byte < 0x80u) {
-      if (component == 0.0 && byte < 0x80u &&
-          strchr(NTS_URI_RESERVED, (int)byte) != NULL) {
+      if (component == 0.0 && nts_uri_among(NTS_URI_RESERVED, byte)) {
         /* Kept as written, which means the three units it arrived as. */
         out[written++] = nts_unit(s, start);
         out[written++] = nts_unit(s, start + 1u);
@@ -239,8 +244,7 @@ NtsString *nts_encode_uri(const NtsString *s, double component) {
       return NULL;
     }
     if (nts_uri_unescaped(point) ||
-        (component == 0.0 && point < 0x80u &&
-         strchr(NTS_URI_RESERVED, (int)point) != NULL)) {
+        (component == 0.0 && nts_uri_among(NTS_URI_RESERVED, point))) {
       out[written++] = (uint16_t)point;
       continue;
     }
