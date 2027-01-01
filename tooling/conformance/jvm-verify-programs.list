@@ -140,6 +140,7 @@
 ../../tests/programs/a-typed-json-object-accessed-by-an-open-key/tsconfig.json
 ../../tests/programs/a-typed-json-object-accessed-by-an-open-key-control/tsconfig.json
 ../../tests/programs/an-optional-chain-keeps-a-null-result/tsconfig.json
+../../tests/programs/console-inspects-classes/tsconfig.json
 ../../tests/programs/console-inspects-maps/tsconfig.json
 ../../tests/programs/console-inspects-objects/tsconfig.json
 ../../tests/programs/uint8-clamped-array/tsconfig.json

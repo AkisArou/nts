@@ -1,6 +1,8 @@
 // The compiler supplies the reads. The same spelling and layout functions
 // also serve the JavaScript-facing util.inspect entry.
 
+export { inspectCollectionLabel, inspectErrorHeader, inspectMapEntry, inspectRemaining } from "./inspect-text.ts";
+
 import { reduceToSingleString } from "./inspect-layout.ts";
 import { formatInspectedString, isBareInspectKey, quoteString, stylizeNoColor } from "./inspect-text.ts";
 
@@ -53,7 +55,7 @@ export function inspectLeave(
   padStart: boolean,
   hasMore: boolean,
 ): string {
-  return inspectFinish(state, identity, depth, output, array ? "[" : "{", array ? "]" : "}", array, padStart, hasMore);
+  return inspectFinish(state, identity, depth, output, "", array ? "[" : "{", array ? "]" : "}", array, padStart, hasMore);
 }
 
 function inspectFinish(
@@ -61,6 +63,7 @@ function inspectFinish(
   identity: InspectIdentity,
   depth: number,
   output: string[],
+  label: string,
   open: string,
   close: string,
   array: boolean,
@@ -69,7 +72,8 @@ function inspectFinish(
 ): string {
   state.seen.pop();
   const index = state.circular.indexOf(identity);
-  const base = index < 0 ? "" : `<ref *${index + 1}>`;
+  const reference = index < 0 ? "" : `<ref *${index + 1}>`;
+  const base = reference === "" ? label : label === "" ? reference : `${reference} ${label}`;
   const result = reduceToSingleString(
     { indentationLvl: depth * 2, breakLength: 80, currentDepth: state.currentDepth, compact: 3, colors: false },
     output,
@@ -99,10 +103,6 @@ export function inspectHole(count: number): string {
   return `<${count} empty item${count === 1 ? "" : "s"}>`;
 }
 
-export function inspectRemaining(count: number): string {
-  return `... ${count} more item${count === 1 ? "" : "s"}`;
-}
-
 export function inspectNamedEnter(
   state: Inspection,
   identity: InspectIdentity,
@@ -124,13 +124,29 @@ export function inspectNamedLeave(
   output: string[],
   prefix: string,
 ): string {
-  return inspectFinish(state, identity, depth, output, `${prefix} {`, "}", false, false, false);
+  return inspectFinish(state, identity, depth, output, "", `${prefix} {`, "}", false, false, false);
 }
 
-export function inspectCollectionLabel(kind: string, size: number): string {
-  return `${kind}(${size})`;
+export function inspectErrorEnter(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  name: string,
+  header: string,
+  empty: boolean,
+): string {
+  const early = inspectEnter(state, identity, depth, false, empty);
+  if (early === "{}") return header;
+  if (early === "[Object]") return `[${name}]`;
+  return early;
 }
 
-export function inspectMapEntry(key: string, value: string): string {
-  return `${key} => ${value}`;
+export function inspectErrorLeave(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  output: string[],
+  header: string,
+): string {
+  return inspectFinish(state, identity, depth, output, header, "{", "}", false, false, false);
 }

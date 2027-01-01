@@ -39,7 +39,7 @@ class Cycle {
 }
 assert.strictEqual(
   inspect(new Cycle()),
-  "<ref *1> { name: 'cycle', self: [Circular *1] }",
+  "<ref *1> Cycle { name: 'cycle', self: [Circular *1] }",
 );
 
 assert.strictEqual(inspect(new Set([2, 1])), 'Set(2) { 2, 1 }');

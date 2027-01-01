@@ -3,6 +3,7 @@
 
 mod array;
 mod collection;
+mod object;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -14,10 +15,10 @@ use rustc_hash::FxHashMap;
 use super::host_builtins::ConsoleMethod;
 use super::{
     Absent, ArrayFill, BinOp, Callee, Copy, Diagnostic, Enumerated, Facts, Func, FuncBuilder,
-    HirType, LayoutCollector, Lowered, LoweringSnapshot, ManagedType, NodeId, OpKind, Origin,
-    Param, ParamShape, Shared, Terminator, TypeId, TypeKind, ValueId, class_symbol, syntax,
+    HirType, LayoutCollector, Lowered, LoweringSnapshot, ManagedType, Native, NodeId, OpKind,
+    Origin, Param, ParamShape, Shared, Terminator, TypeId, TypeKind, ValueId, class_symbol, syntax,
 };
-use crate::hir::{ClassTest, array_helpers::ArrayOp, tags};
+use crate::hir::{array_helpers::ArrayOp, tags};
 
 const PROVIDER: &str = "@nts/node-inspect";
 const TEXT: HirType = HirType::Managed(ManagedType::String);
@@ -165,6 +166,14 @@ struct Frame {
     depth: ValueId,
 }
 
+#[derive(Clone, Copy)]
+enum Format {
+    Array,
+    Object,
+    Named { name: ValueId, prefix: ValueId },
+    Error { name: ValueId, header: ValueId },
+}
+
 impl FuncBuilder<'_> {
     pub(super) fn console_walks(&self, arguments: &[NodeId]) -> bool {
         self.inspect_entry("inspectCreate").is_some()
@@ -178,7 +187,7 @@ impl FuncBuilder<'_> {
                             ManagedType::Array(_) | ManagedType::Map(..) | ManagedType::Set(_),
                         )) => true,
                         Some(HirType::Managed(ManagedType::Object(owner))) => {
-                            self.inspects_plain(owner)
+                            self.inspects_object(owner)
                         }
                         _ => false,
                     })
@@ -250,7 +259,7 @@ impl FuncBuilder<'_> {
             HirType::Managed(
                 ManagedType::Array(_) | ManagedType::Map(..) | ManagedType::Set(_),
             ) => {}
-            HirType::Managed(ManagedType::Object(owner)) if self.inspects_plain(*owner) => {}
+            HirType::Managed(ManagedType::Object(owner)) if self.inspects_object(*owner) => {}
             _ => return None,
         }
         if let Some(word) = self.inspect_constant_absence(value) {
@@ -287,10 +296,9 @@ impl FuncBuilder<'_> {
         }
     }
 
-    fn inspects_plain(&self, owner: TypeId) -> bool {
-        !self.hierarchy.is_an_error(owner)
-            && class_symbol(self.snapshot, owner).is_none()
-            && matches!(
+    fn inspects_object(&self, owner: TypeId) -> bool {
+        self.hierarchy.is_an_error(owner)
+            || matches!(
                 self.snapshot
                     .types
                     .get(owner.0 as usize)
@@ -365,15 +373,9 @@ impl FuncBuilder<'_> {
                 let children = self.inspect_collection_types(source);
                 Ok(self.inspect_walk(frame, value, Shape { held, children }))
             }
-            HirType::Managed(ManagedType::Object(owner)) if self.inspects_plain(owner) => Ok(self
-                .inspect_walk(
-                    frame,
-                    value,
-                    Shape {
-                        held,
-                        children: [None; 2],
-                    },
-                )),
+            HirType::Managed(ManagedType::Object(owner)) if self.inspects_object(owner) => {
+                Ok(self.inspect_object_value(frame, value, owner))
+            }
             _ => Err(self.unsupported(
                 site,
                 "an aggregate member without a console inspection walk",
@@ -428,56 +430,70 @@ impl FuncBuilder<'_> {
             ));
         };
         let mut objects = Vec::new();
+        let mut collections = Vec::new();
         for ty in self.parts_of(source).present {
             if scalar(ty) {
                 continue;
             }
-            if !self.inspects_plain(ty) {
+            if self.inspects_object(ty) && self.inspect_collection_kind(ty).is_none() {
+                objects.push(ty);
+                continue;
+            }
+            let Some(kind) = self.inspect_collection_kind(ty) else {
                 return Err(self.unsupported(
                     site,
                     "an erased aggregate member without a console inspection walk",
                 ));
+            };
+            if collections.iter().any(|&(existing, _)| existing == kind) {
+                return Err(self.unsupported(site, "a console inspection of differently typed collections with the same runtime kind"));
             }
-            objects.push(ty);
+            collections.push((kind, ty));
         }
-        if objects.is_empty() {
+        if objects.is_empty() && collections.is_empty() {
             return self.inspect_tagged_scalar(frame, value);
         }
-        self.inspect_erased_objects(frame, value, &objects)
+        self.inspect_erased_aggregates(frame, value, &objects, &collections)
     }
 
-    fn inspect_erased_objects(
+    fn inspect_collection_kind(&self, ty: TypeId) -> Option<Native> {
+        match self.represent(ty)? {
+            HirType::Managed(ManagedType::Array(_)) => Some(Native::Array),
+            HirType::Managed(ManagedType::Map(..)) => Some(Native::Map),
+            HirType::Managed(ManagedType::Set(_)) => Some(Native::Set),
+            _ => None,
+        }
+    }
+
+    fn inspect_erased_aggregates(
         &mut self,
         frame: Frame,
         value: ValueId,
         owners: &[TypeId],
+        collections: &[(Native, TypeId)],
     ) -> Result<ValueId, Diagnostic> {
         let site = frame.site;
         let origin = self.origin(site);
         let join = self.new_block();
-        for &owner in owners {
-            let test = self.push(
-                OpKind::InstanceOf {
-                    value,
-                    classes: vec![owner],
-                    test: ClassTest::Layout,
-                },
-                HirType::Bool,
-                origin.clone(),
-            );
+        for &(kind, ty) in collections {
+            let test = self.native_test(kind, value, &origin);
             let (matches, next) = (self.new_block(), self.new_block());
             self.inspect_branch(test, matches, next);
             self.switch_to(matches);
-            let held = HirType::Managed(ManagedType::Object(owner));
-            let object = self.push(OpKind::unerase(value), held.clone(), origin.clone());
-            let rendered = self.inspect_walk(
-                frame,
-                object,
-                Shape {
-                    held,
-                    children: [None; 2],
-                },
-            );
+            let held = self
+                .represent(ty)
+                .expect("a native collection has a representation");
+            let collection = self.push(OpKind::unerase(value), held, origin.clone());
+            let rendered = self.inspect_present(frame, collection, Some(ty))?;
+            self.inspect_jump(join, vec![rendered]);
+            self.switch_to(next);
+        }
+        for owner in self.inspect_object_cases(owners) {
+            let test = self.inspect_object_test(site, value, owner);
+            let (matches, next) = (self.new_block(), self.new_block());
+            self.inspect_branch(test, matches, next);
+            self.switch_to(matches);
+            let rendered = self.inspect_exact_object(frame, value, owner);
             self.inspect_jump(join, vec![rendered]);
             self.switch_to(next);
         }
@@ -555,8 +571,7 @@ impl FuncBuilder<'_> {
         frame: Frame,
         value: ValueId,
         empty: ValueId,
-        label: Option<(ValueId, ValueId)>,
-        array: bool,
+        format: Format,
     ) -> Result<ValueId, Diagnostic> {
         let site = frame.site;
         let identity = self.push(
@@ -564,19 +579,25 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Identity),
             self.origin(site),
         );
-        let early = if let Some((name, prefix)) = label {
-            self.inspect_call(
+        let early = match format {
+            Format::Named { name, prefix } => self.inspect_call(
                 site,
                 "inspectNamedEnter",
                 vec![frame.state, identity, frame.depth, name, prefix, empty],
-            )?
-        } else {
-            let array = self.inspect_bool(array, site);
-            self.inspect_call(
+            )?,
+            Format::Error { name, header } => self.inspect_call(
                 site,
-                "inspectEnter",
-                vec![frame.state, identity, frame.depth, array, empty],
-            )?
+                "inspectErrorEnter",
+                vec![frame.state, identity, frame.depth, name, header, empty],
+            )?,
+            Format::Array | Format::Object => {
+                let array = self.inspect_bool(matches!(format, Format::Array), site);
+                self.inspect_call(
+                    site,
+                    "inspectEnter",
+                    vec![frame.state, identity, frame.depth, array, empty],
+                )?
+            }
         };
         let length = self.push(OpKind::Length(early), HirType::NUMBER, self.origin(site));
         let zero = self.inspect_number(0.0, site);
@@ -587,85 +608,6 @@ impl FuncBuilder<'_> {
         self.terminate(Terminator::Return(Some(early)));
         self.switch_to(children);
         Ok(identity)
-    }
-
-    fn inspect_object(&mut self, frame: Frame, object: ValueId) -> Result<ValueId, Diagnostic> {
-        let site = frame.site;
-        let own = self
-            .fixed_own_keys(site, site, object, true)
-            .ok_or_else(|| {
-                self.unsupported(
-                    site,
-                    "a console inspection without one proved own-key layout",
-                )
-            })?;
-        if self
-            .held_as(own.owner)
-            .into_iter()
-            .any(|owner| !self.inspects_plain(owner))
-            || own
-                .layout
-                .fields
-                .iter()
-                .any(|field| matches!(field.name, super::PropertyKey::Symbol(_)))
-        {
-            return Err(
-                self.unsupported(site, "a class instance or symbol key in console inspection")
-            );
-        }
-        let origin = self.origin(site);
-        let present = self.own_key_presence(object, &own.keys, &origin);
-        let count = self.count_present_keys(&present, &origin);
-        let zero = self.inspect_number(0.0, site);
-        let empty = self.inspect_bin(site, BinOp::Eq, count, zero, HirType::Bool);
-        let identity = self.inspect_enter(frame, object, empty, None, false)?;
-        let output = self.inspect_output(site);
-        let children = self.inspect_deeper(frame);
-        for (key, present) in own.keys.iter().zip(present) {
-            let include = present.map(|test| {
-                let (yes, join) = (self.new_block(), self.new_block());
-                self.inspect_branch(test, yes, join);
-                self.switch_to(yes);
-                join
-            });
-            let Enumerated::Slot(slot) = key.from else {
-                return Err(self.unsupported(site, "an accessor or method in a console inspection"));
-            };
-            let field = &own.layout.fields[slot];
-            let ty = field.ty.clone();
-            let source = self.inspect_property_type(own.owner, &key.name);
-            let mut absent = source.map_or(Absent::Impossible, |ty_id| {
-                self.absence_of_type(ty_id, &ty, false)
-            });
-            if absent == Absent::Impossible
-                && key.bit.is_some()
-                && tags::payload_is_a_reference(&ty)
-            {
-                absent = Absent::Undefined;
-            }
-            let value = self.push(
-                OpKind::FieldGet {
-                    object,
-                    field: u32::try_from(slot).unwrap_or(u32::MAX),
-                },
-                ty,
-                origin.clone(),
-            );
-            let value = self.inspect_child(children, value, source, absent)?;
-            let name = self.inspect_text(&key.name, site);
-            let text = self.inspect_call(site, "inspectProperty", vec![name, value])?;
-            self.inspect_append(site, output, text);
-            if let Some(join) = include {
-                self.inspect_jump(join, vec![]);
-                self.switch_to(join);
-            }
-        }
-        let no = self.inspect_bool(false, site);
-        self.inspect_call(
-            site,
-            "inspectLeave",
-            vec![frame.state, identity, frame.depth, output, no, no, no],
-        )
     }
 
     fn inspect_property_type(&self, owner: TypeId, key: &str) -> Option<TypeId> {
@@ -823,7 +765,10 @@ fn write(builder: &mut FuncBuilder<'_>, walk: &Walk) -> Result<Func, Diagnostic>
         HirType::Managed(ManagedType::Map(..) | ManagedType::Set(_)) => {
             builder.inspect_collection(frame, values[0], &walk.shape)?
         }
-        _ => builder.inspect_object(frame, values[0])?,
+        HirType::Managed(ManagedType::Object(owner)) => {
+            builder.inspect_object(frame, values[0], *owner)?
+        }
+        _ => unreachable!("inspection walk requires an aggregate"),
     };
     builder.terminate(Terminator::Return(Some(answer)));
     Ok(builder.finish(walk.name.clone(), params, TEXT, origin, false))

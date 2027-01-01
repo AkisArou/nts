@@ -37,7 +37,7 @@ import {
   type TypedArray,
 } from "./types.ts";
 import { reduceToSingleString } from "./inspect-layout.ts";
-import { formatBigInt, formatInspectedString, formatNumber, isBareInspectKey, quoteString, stylizeNoColor, type StyleType, type Stylize } from "./inspect-text.ts";
+import { formatBigInt, formatInspectedString, formatNumber, inspectCollectionLabel, inspectErrorHeader, inspectMapEntry, inspectRemaining, isBareInspectKey, quoteString, stylizeNoColor, type StyleType, type Stylize } from "./inspect-text.ts";
 export { formatBigInt, formatNumber, quoteString, stylizeNoColor, type StyleType, type Stylize } from "./inspect-text.ts";
 
 import { isArrayIndexKey, isURLValue } from "./value-shape.ts";
@@ -537,10 +537,14 @@ function formatObject(ctx: Context, value: InspectableObject, recurseTimes: numb
     return value.href;
   }
 
+  const collection = isMap(value) ? "Map" : isSet(value) ? "Set" : "";
+  if ((isMap(value) || isSet(value)) && value.size === 0 && Object.keys(value).length === 0) {
+    return `${inspectCollectionLabel(collection, 0)} {}`;
+  }
   const depthReached = ctx.depth !== null && recurseTimes > ctx.depth;
   if (depthReached) {
-    if (Array.isArray(value)) return ctx.stylize("[Array]", "special");
-    return ctx.stylize("[Object]", "special");
+    const name = Array.isArray(value) ? "Array" : collection || inspectConstructorName(value) || "Object";
+    return ctx.stylize(`[${name}]`, "special");
   }
 
   ctx.seen.push(value);
@@ -713,31 +717,33 @@ function formatByShape(ctx: Context, value: InspectableObject, recurseTimes: num
     );
   }
   if (isMap(value)) {
+    const limit = Math.max(0, ctx.maxArrayLength ?? value.size);
     const entries = indented(ctx, () => {
-      const formatted = new Array<string>(value.size);
-      let index = 0;
+      const formatted: string[] = [];
       for (const [key, entryValue] of value) {
-        formatted[index] =
-          `${formatValue(ctx, key, recurseTimes + 1)} => ${
-            formatValue(ctx, entryValue, recurseTimes + 1)
-          }`;
-        index += 1;
+        if (formatted.length >= limit) break;
+        formatted.push(inspectMapEntry(
+          formatValue(ctx, key, recurseTimes + 1),
+          formatValue(ctx, entryValue, recurseTimes + 1),
+        ));
       }
       return formatted;
     });
-    return formatWithKeys(ctx, value, recurseTimes, `Map(${value.size})`, ["{", "}"], entries);
+    if (value.size > limit) entries.push(inspectRemaining(value.size - limit));
+    return formatWithKeys(ctx, value, recurseTimes, inspectCollectionLabel("Map", value.size), ["{", "}"], entries);
   }
   if (isSet(value)) {
+    const limit = Math.max(0, ctx.maxArrayLength ?? value.size);
     const entries = indented(ctx, () => {
-      const formatted = new Array<string>(value.size);
-      let index = 0;
+      const formatted: string[] = [];
       for (const entryValue of value) {
-        formatted[index] = formatValue(ctx, entryValue, recurseTimes + 1);
-        index += 1;
+        if (formatted.length >= limit) break;
+        formatted.push(formatValue(ctx, entryValue, recurseTimes + 1));
       }
       return formatted;
     });
-    return formatWithKeys(ctx, value, recurseTimes, `Set(${value.size})`, ["{", "}"], entries);
+    if (value.size > limit) entries.push(inspectRemaining(value.size - limit));
+    return formatWithKeys(ctx, value, recurseTimes, inspectCollectionLabel("Set", value.size), ["{", "}"], entries);
   }
   if (isAnyArrayBuffer(value)) {
     const name = value instanceof ArrayBuffer ? "ArrayBuffer" : "SharedArrayBuffer";
@@ -784,7 +790,20 @@ function formatByShape(ctx: Context, value: InspectableObject, recurseTimes: num
     return formatDataView(ctx, value, recurseTimes);
   }
 
-  return formatWithKeys(ctx, value, recurseTimes, "", ["{", "}"], []);
+  return formatWithKeys(ctx, value, recurseTimes, inspectConstructorName(value), ["{", "}"], []);
+}
+
+/** The JS value's prototype supplies the display name for the source entry. */
+function inspectConstructorName(value: InspectableObject): string {
+  let prototype = Object.getPrototypeOf(value) as object | null;
+  while (prototype !== null) {
+    const constructor: unknown = Object.getOwnPropertyDescriptor(prototype, "constructor")?.value;
+    if (typeof constructor === "function" && constructor.name !== "") {
+      return constructor.name === "Object" ? "" : constructor.name;
+    }
+    prototype = Object.getPrototypeOf(prototype) as object | null;
+  }
+  return "";
 }
 
 function formatDataView(
@@ -867,7 +886,15 @@ function formatArrayEntries(ctx: Context, value: unknown[], recurseTimes: number
 /** An error prints as its stack, with any own properties appended. */
 function formatError(err: Error): string {
   const stack = err.stack;
-  return typeof stack === "string" && stack.length > 0 ? stack : `[${err.name}: ${err.message}]`;
+  const constructor = inspectConstructorName(err) || "Error";
+  const header = inspectErrorHeader(constructor, err.name, err.message);
+  if (typeof stack !== "string" || stack.length === 0) return `[${header}]`;
+  const original = inspectErrorHeader(err.name, err.name, err.message);
+  if (stack === original) return `[${header}]`;
+  if (original !== "" && stack.startsWith(`${original}\n`)) {
+    return header + stack.slice(original.length);
+  }
+  return stack;
 }
 
 /**

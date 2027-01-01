@@ -204,3 +204,22 @@ export function formatInspectedString(
   return `${stylize(quoteString(value), "string")}${trailer}`;
 }
 
+export function inspectCollectionLabel(kind: string, size: number): string {
+  return `${kind}(${size})`;
+}
+
+export function inspectMapEntry(key: string, value: string): string {
+  return `${key} => ${value}`;
+}
+
+export function inspectRemaining(count: number): string {
+  return `... ${count} more item${count === 1 ? "" : "s"}`;
+}
+
+/** The name and message that Node puts before an error's stack frames. */
+export function inspectErrorHeader(constructor: string, name: string, message: string): string {
+  const label = constructor !== name && name.endsWith("Error")
+    ? constructor.includes(name) ? constructor : `${constructor} [${name}]`
+    : name;
+  return label === "" ? message : message === "" ? label : `${label}: ${message}`;
+}

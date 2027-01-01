@@ -65,7 +65,12 @@ impl FuncBuilder<'_> {
         let empty = self.inspect_bin(site, BinOp::Eq, size, zero, HirType::Bool);
         let name = self.inspect_text(kind, site);
         let prefix = self.inspect_call(site, "inspectCollectionLabel", vec![name, size])?;
-        let identity = self.inspect_enter(frame, collection, empty, Some((name, prefix)), false)?;
+        let identity = self.inspect_enter(
+            frame,
+            collection,
+            empty,
+            super::Format::Named { name, prefix },
+        )?;
         let output = self.inspect_output(site);
         let children = self.inspect_deeper(frame);
         self.inspect_collection_entries(

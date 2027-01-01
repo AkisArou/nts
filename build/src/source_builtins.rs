@@ -528,7 +528,20 @@ fn inspects_aggregate(snapshot: &SemanticSnapshot, site: NodeId) -> bool {
 fn inspect_shape(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
     if matches!(
         snapshot.provided_name(ty),
-        Some("Map" | "ReadonlyMap" | "Set" | "ReadonlySet")
+        Some(
+            "Map"
+                | "ReadonlyMap"
+                | "Set"
+                | "ReadonlySet"
+                | "Error"
+                | "TypeError"
+                | "RangeError"
+                | "ReferenceError"
+                | "SyntaxError"
+                | "URIError"
+                | "EvalError"
+                | "AggregateError"
+        )
     ) {
         return true;
     }
@@ -536,9 +549,8 @@ fn inspect_shape(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
     match &record.kind {
         TypeKind::Array(_) | TypeKind::Tuple(_) => true,
         TypeKind::Object { .. } => !record.symbol.is_some_and(|symbol| {
-            snapshot.symbols[symbol.0 as usize]
-                .flags
-                .contains(SymbolFlags::CLASS)
+            let symbol = &snapshot.symbols[symbol.0 as usize];
+            symbol.flags.contains(SymbolFlags::CLASS) && symbol.declarations.is_empty()
         }),
         _ => false,
     }

@@ -13,7 +13,7 @@ use super::{
 /// is why the list is these eight and not a kind enum: a kind the compiler
 /// cannot name is a kind it cannot answer for, and a variant here that no
 /// `natives_declaring` entry mentions would be dead rather than conservative.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Native {
     /// An array or a tuple. One `nts_is_array`, which accepts both because the
     /// language calls a tuple an Array.

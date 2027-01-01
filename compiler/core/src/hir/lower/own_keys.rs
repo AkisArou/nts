@@ -350,7 +350,7 @@ impl FuncBuilder<'_> {
 
     /// The own enumerable keys of an object laid out as `owner`, in the order
     /// JavaScript lists them.
-    fn keys_laid_out(
+    pub(super) fn keys_laid_out(
         &mut self,
         id: NodeId,
         argument: Option<NodeId>,
