@@ -37,6 +37,21 @@ import {withBuildLock as sharedPinLock} from '../conformance/pin-lock.ts';
 const GiB=2**30;
 const cargoTag='Signature: 8a477f597d28d172789f06886806bc55\n';
 
+test('a push into a scratch origin leaves no automatic Git maintenance',t=>{
+  const s=scratchRepo(t,'disk-reclamation-git-maintenance');
+  const trace=join(s.dir,'git-events.jsonl');
+  const commit=s.commit({'value':'fixture update\n'},'update the scratch origin');
+  s.env.GIT_TRACE2_EVENT=trace;
+  s.git(['push','-q','origin','main']);
+
+  const events=readFileSync(trace,'utf8').trim().split('\n').map(line=>JSON.parse(line) as {event:string;name?:string;argv?:string[]});
+  assert.ok(events.some(row=>row.event==='cmd_name'&&row.name==='receive-pack'),'the trace observed the local receiver');
+  assert.deepEqual(events.filter(row=>row.event==='child_start'&&row.argv?.some(arg=>arg==='maintenance'||arg==='gc')),[]);
+  assert.equal(s.git(['rev-parse','main'],s.origin),commit);
+  assert.equal(s.git(['config','--global','--get','maintenance.auto'],s.origin),'false');
+  assert.equal(s.git(['config','--global','--get','gc.auto'],s.origin),'0');
+});
+
 test('a declared pin target takes its writer mutex outside the pool lock, or keeps a held target by name',t=>{
   assert.equal(withBuildLock,sharedPinLock,'pin writer and reclaimer export the same lock owner');
   const f=fixture(t),cache=join(f.s.dir,'cache'),keep=readKeep();f.setFree(0);

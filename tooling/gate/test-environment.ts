@@ -2,7 +2,7 @@ import {registerCommandCloser} from '../differential/command-entry/main.ts';
 import {assignOwnedValues} from './environment-values.ts';
 // Test children get tool capabilities and named run handoffs, never the shell's
 // policy. Mutable state belongs to the fixture; declared content caches are shared.
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {userInfo} from 'node:os';
 import {delimiter,dirname,join} from 'node:path';
 import {ENVIRONMENT_CONTEXT} from '../differential/oracle-seal/main.ts';
@@ -20,11 +20,12 @@ import {CONTENT_CACHE_ENVIRONMENT,FIXTURE_ENVIRONMENT,contentCacheEnvironment} f
 const HANDOFF = ['NTS_BIN','NTS_SUITE_BIN','NTS_TOOLING_SLICE','NTS_ORACLE_TYPESCRIPT','NTS_ORACLE_DEPENDENCIES'] as const;
 const RUN_HANDOFF = ['NTS_TOOLING_SLICE','NTS_MACHINE_JOB','NTS_MEMORY_PRIORITY','NTS_GATE_SCOPE_EXPECTED',
   'NTS_GATE_STEP','NTS_GATE_STEP_ATTEMPT','NTS_GATE_STEP_RESULT','NTS_GATE_STEP_MEMORY_BYTES','NTS_CHECKERS'] as const;
+const MAINTENANCE_AUTO='false',GC_AUTO='0';
+const FIXTURE_GIT={GIT_CONFIG_COUNT:'2',GIT_CONFIG_KEY_0:'maintenance.auto',GIT_CONFIG_VALUE_0:MAINTENANCE_AUTO,
+  GIT_CONFIG_KEY_1:'gc.auto',GIT_CONFIG_VALUE_1:GC_AUTO} as const;
 // Compiler telemetry is not a fixture handoff: synthetic checks must neither
 // publish into the enclosing run nor inherit only its directory and fall back
 // to per-PID files. A fixture may explicitly own its own observation directory.
-const FIXTURE_GIT={GIT_CONFIG_COUNT:'2',GIT_CONFIG_KEY_0:'maintenance.auto',GIT_CONFIG_VALUE_0:'false',
-  GIT_CONFIG_KEY_1:'gc.auto',GIT_CONFIG_VALUE_1:'0'} as const;
 const WRITABLE = ['HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_DATA_HOME','XDG_STATE_HOME','TMPDIR','NODE_COMPILE_CACHE','NODE_DISABLE_COMPILE_CACHE',
   'GIT_CONFIG_GLOBAL','GIT_CONFIG_SYSTEM','GIT_CONFIG_NOSYSTEM','GIT_TERMINAL_PROMPT',
   'GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL','GIT_COMMITTER_NAME','GIT_COMMITTER_EMAIL',...Object.keys(FIXTURE_GIT)] as const;
@@ -60,7 +61,7 @@ export function testEnvironment(owned:NodeJS.ProcessEnv={},source:NodeJS.Process
   for(const name of ['home','config','cache','data','state'])mkdirSync(join(root,name),{recursive:true});
   Object.assign(env,{HOME:join(root,'home'),XDG_CONFIG_HOME:join(root,'config'),XDG_CACHE_HOME:join(root,'cache'),
     XDG_DATA_HOME:join(root,'data'),XDG_STATE_HOME:join(root,'state'),
-    GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',
+    GIT_CONFIG_SYSTEM:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',
     GIT_AUTHOR_NAME:'Fixture',GIT_AUTHOR_EMAIL:'fixture@invalid',GIT_COMMITTER_NAME:'Fixture',GIT_COMMITTER_EMAIL:'fixture@invalid'});
   const grants:NodeJS.ProcessEnv={...contentCacheEnvironment(source),[FIXTURE_ENVIRONMENT]:'1'};
   if(context&&source[FIXTURE_ENVIRONMENT]===undefined)for(const name of CONTENT_CACHE_ENVIRONMENT)if(context.owned[name]!==undefined)grants[name]=context.owned[name];
@@ -92,7 +93,11 @@ export function testEnvironment(owned:NodeJS.ProcessEnv={},source:NodeJS.Process
     env[ENVIRONMENT_CONTEXT]=JSON.stringify(context);env.TMPDIR=context.temporary.path;
   }
   ownTemporary(root,env);
-  assignTestValues(env,{NTS_GATE_RUN_DIR:root,...FIXTURE_GIT,...NO_COMPILE_CACHE});
+  // A local transport clears repository-scoped overrides before running
+  // receive-pack. Its own maintenance policy comes from this private file.
+  const gitConfig=join(root,'gitconfig');
+  writeFileSync(gitConfig,`[maintenance]\n\tauto = ${MAINTENANCE_AUTO}\n[gc]\n\tauto = ${GC_AUTO}\n`);
+  assignTestValues(env,{NTS_GATE_RUN_DIR:root,GIT_CONFIG_GLOBAL:gitConfig,...FIXTURE_GIT,...NO_COMPILE_CACHE});
   assignTestValues(env,owned);
   if(owned.PATH===undefined)env.PATH=[...toolchainDirectories(process.execPath,env),...(env.PATH?[env.PATH]:[])].join(delimiter);
   if(context){
