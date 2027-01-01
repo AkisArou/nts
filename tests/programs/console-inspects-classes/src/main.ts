@@ -11,6 +11,8 @@ class LabelledPoint extends Point {
 
 class Empty {}
 
+class GridPoint extends Point {}
+
 export function instance(n: number): number {
   console.log(new Point(n));
   return n;
@@ -42,4 +44,16 @@ export function cutoff(n: number): number {
 export function cutoffControl(): number {
   console.log("[ [ { point: [Point], empty: Empty {} } ] ]");
   return 0;
+}
+
+export function constructorIdentity(n: number): number {
+  const values = new Set<Point>();
+  values.add(n > 0 ? new GridPoint(1) : new Point(1));
+  console.log(values);
+  return n;
+}
+
+export function constructorIdentityControl(n: number): number {
+  console.log(n > 0 ? "Set(1) { GridPoint { x: 1 } }" : "Set(1) { Point { x: 1 } }");
+  return n;
 }

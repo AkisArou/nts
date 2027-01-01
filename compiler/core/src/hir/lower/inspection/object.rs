@@ -21,11 +21,11 @@ impl FuncBuilder<'_> {
             cases.extend(
                 self.held_as(owner)
                     .into_iter()
-                    .chain(
-                        self.hierarchy.base.keys().copied().filter(|&child| {
-                            child != owner && self.hierarchy.descends(child, owner)
-                        }),
-                    )
+                    .chain(self.hierarchy.base.keys().copied().filter(|&child| {
+                        child != owner
+                            && self.hierarchy.descends(child, owner)
+                            && self.is_the_type_of_some_node(child)
+                    }))
                     .filter(|&child| self.inspect_class_name(child).is_some()),
             );
         }
@@ -197,11 +197,17 @@ impl FuncBuilder<'_> {
         } else {
             None
         };
-        let format = match (name, header) {
-            (Some(name), Some(header)) => super::Format::Error { name, header },
-            (Some(name), None) => super::Format::Named { name, prefix: name },
-            _ => super::Format::Object,
-        };
+        if let Some(header) = header {
+            let (done, fields) = (self.new_block(), self.new_block());
+            self.inspect_branch(empty, done, fields);
+            self.switch_to(done);
+            self.terminate(super::Terminator::Return(Some(header)));
+            self.switch_to(fields);
+        }
+        let format = name.map_or(super::Format::Object, |name| super::Format::Named {
+            name,
+            prefix: header.unwrap_or(name),
+        });
         let identity = self.inspect_enter(frame, object, empty, format)?;
         let output = self.inspect_output(site);
         let children = self.inspect_deeper(frame);

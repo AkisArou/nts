@@ -127,20 +127,6 @@ export function inspectNamedLeave(
   return inspectFinish(state, identity, depth, output, "", `${prefix} {`, "}", false, false, false);
 }
 
-export function inspectErrorEnter(
-  state: Inspection,
-  identity: InspectIdentity,
-  depth: number,
-  name: string,
-  header: string,
-  empty: boolean,
-): string {
-  const early = inspectEnter(state, identity, depth, false, empty);
-  if (early === "{}") return header;
-  if (early === "[Object]") return `[${name}]`;
-  return early;
-}
-
 export function inspectErrorLeave(
   state: Inspection,
   identity: InspectIdentity,

@@ -143,8 +143,8 @@ impl Entries {
     }
 }
 
-/// A walk reads an aggregate at its runtime storage type. An array's checked
-/// element type also supplies the meaning of its null reference.
+/// One walk per storage shape and checked child types. Child types supply
+/// nested descriptions and the meaning of a null reference in a typed slot.
 #[derive(Clone, PartialEq, Eq)]
 struct Shape {
     held: HirType,
@@ -174,7 +174,6 @@ enum Format {
     Array,
     Object,
     Named { name: ValueId, prefix: ValueId },
-    Error { name: ValueId, header: ValueId },
 }
 
 impl FuncBuilder<'_> {
@@ -590,11 +589,6 @@ impl FuncBuilder<'_> {
                 site,
                 "inspectNamedEnter",
                 vec![frame.state, identity, frame.depth, name, prefix, empty],
-            )?,
-            Format::Error { name, header } => self.inspect_call(
-                site,
-                "inspectErrorEnter",
-                vec![frame.state, identity, frame.depth, name, header, empty],
             )?,
             Format::Array | Format::Object => {
                 let array = self.inspect_bool(matches!(format, Format::Array), site);
