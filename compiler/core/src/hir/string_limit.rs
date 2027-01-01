@@ -457,7 +457,7 @@ impl<'a> Untested<'a> {
                 for operand in super::operands_of_terminator(&block.terminator) {
                     uses.entry(operand).or_default().push(Use::Ends(index));
                 }
-                for target in block.terminator.successors() {
+                for target in super::verify::successors_with_rejections(func, block) {
                     if let Some(entered) = entries.get_mut(target.0 as usize) {
                         *entered += 1;
                     }
@@ -480,7 +480,9 @@ impl<'a> Untested<'a> {
                 Vec::new()
             } else {
                 let reachable = super::verify::reachable_blocks(func);
-                super::verify::dominators(func, &reachable)
+                // A rejection can reach a reader before a later guard runs.
+                // It can also be the only way into a handler with its own guard.
+                super::verify::dominators_with_rejections(func, &reachable)
             };
             Shape {
                 uses,

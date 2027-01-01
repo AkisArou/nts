@@ -510,6 +510,77 @@ export function measured(a: string, b: string): number { return (a + b).length; 
     assert_eq!(hir::string_limit::untested(&program), vec![(at, built)]);
 }
 
+#[test]
+fn a_rejection_can_bypass_a_string_refusal_guard() {
+    let mut program = lower(
+        r"
+export async function measured(
+    a: string, b: string, promise: Promise<number>, alsoThrow: boolean,
+): Promise<number> {
+    const built = a + b;
+    try {
+        await promise;
+        if (alsoThrow) throw 0;
+        return built.length;
+    } catch {
+        return built.length;
+    }
+}
+",
+    );
+    assert_eq!(hir::string_limit::untested(&program), Vec::new());
+
+    let at = program
+        .funcs
+        .iter()
+        .position(|func| func.name == "measured")
+        .unwrap();
+    let func = &mut program.funcs[at];
+    let (guard_block, guard_position, guard) = located(func)
+        .find(|&(_, _, op)| hir::string_limit::refused(func, func.value(op)).is_some())
+        .unwrap();
+    let built = hir::string_limit::refused(func, func.value(guard)).unwrap();
+    let (await_block, await_position, awaited) = located(func)
+        .find(|&(_, _, op)| {
+            matches!(
+                kind(func, op),
+                OpKind::Await {
+                    rejects_to: Some(_),
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert_ne!(guard_block, await_block);
+
+    // Both an explicit throw and a rejection reach the same reader. Move the
+    // await before the guard so only the explicit throw has passed the test.
+    func.blocks[await_block].ops.remove(await_position);
+    func.blocks[guard_block].ops.insert(guard_position, awaited);
+    assert_eq!(hir::string_limit::untested(&program), vec![(at, built)]);
+}
+
+#[test]
+fn a_rejection_only_handler_can_guard_its_own_string() {
+    let program = lower(
+        r"
+export async function guarded(
+    a: string, b: string, promise: Promise<number>, extra: boolean,
+): Promise<number> {
+    try {
+        await promise;
+        return 0;
+    } catch {
+        const built = a + b;
+        if (extra) await Promise.resolve(0);
+        return built.length;
+    }
+}
+",
+    );
+    assert_eq!(hir::string_limit::untested(&program), Vec::new());
+}
+
 /// A many-argument `String.fromCharCode` is one concatenation per argument,
 /// each of a single unit, and lowering tests none of them: the whole chain is
 /// as long as the call has arguments. The check follows that bound through

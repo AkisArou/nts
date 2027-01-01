@@ -2962,27 +2962,31 @@ pub(super) fn reachable_blocks_from(func: &Func, mut worklist: Vec<BlockId>) -> 
         if !seen.insert(block) {
             continue;
         }
-        let block = &func.blocks[block.0 as usize];
-        worklist.extend(block.terminator.successors());
-        // A terminator is not the only thing that names a block. `Await`
-        // carries the handler its promise rejects into -- the one edge into a
-        // handler that no `throw` wrote -- and it is a real edge at run time,
-        // so a handler reachable only that way is reachable.
-        //
-        // Found by removing unreachable blocks and deleting one of these. The
-        // verifier had the same blind spot and had never reported it, because
-        // every handler it had seen was also reachable from a `throw`.
-        for value in &block.ops {
-            if let OpKind::Await {
-                rejects_to: Some(rejection),
-                ..
-            } = &func.values[value.0 as usize].kind
-            {
-                worklist.push(rejection.handler);
-            }
-        }
+        worklist.extend(successors_with_rejections(
+            func,
+            &func.blocks[block.0 as usize],
+        ));
     }
     seen
+}
+
+/// All ways out of a block before suspension is lowered. A rejected await can
+/// reach a handler without executing the block's terminator.
+pub(super) fn successors_with_rejections(func: &Func, block: &Block) -> Vec<BlockId> {
+    let mut targets = block.terminator.successors();
+    targets.extend(
+        block
+            .ops
+            .iter()
+            .filter_map(|&value| match &func.value(value).kind {
+                OpKind::Await {
+                    rejects_to: Some(rejection),
+                    ..
+                } => Some(rejection.handler),
+                _ => None,
+            }),
+    );
+    targets
 }
 
 /// Immediate dominators, by the iterative algorithm.
@@ -3003,18 +3007,7 @@ pub(super) fn dominators_with_rejections(
     reachable: &FxHashSet<BlockId>,
 ) -> Vec<Option<BlockId>> {
     dominators_over(func, reachable, &|block: BlockId| {
-        let block = &func.blocks[block.0 as usize];
-        let mut targets = block.terminator.successors();
-        for value in &block.ops {
-            if let OpKind::Await {
-                rejects_to: Some(rejection),
-                ..
-            } = &func.values[value.0 as usize].kind
-            {
-                targets.push(rejection.handler);
-            }
-        }
-        targets
+        successors_with_rejections(func, &func.blocks[block.0 as usize])
     })
 }
 

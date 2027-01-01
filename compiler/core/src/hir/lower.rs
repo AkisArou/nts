@@ -1442,6 +1442,7 @@ fn lower_indexed(
             refused_functions.insert(id);
             continue;
         }
+        let diagnostics_before_copies = lowered.diagnostics.len();
         for copy in copies {
             let probe = FuncBuilder::probe(snapshot);
             let retyped_symbols = retyped_symbols_of(&probe, id, &copy.retyped);
@@ -1492,7 +1493,14 @@ fn lower_indexed(
                         emitted.as_deref(),
                         &diagnostic,
                     );
-                    lowered.diagnostics.push(diagnostic);
+                    // Both entries must remain refused for callers. When the
+                    // raising copy fails at the same construct for the same
+                    // reason, there is only one diagnostic to report.
+                    if !copy.raises
+                        || !lowered.diagnostics[diagnostics_before_copies..].contains(&diagnostic)
+                    {
+                        lowered.diagnostics.push(diagnostic);
+                    }
                 }
             }
             builder.harvest(&mut wanted, &mut lowered.arrivals);

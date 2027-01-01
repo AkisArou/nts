@@ -393,63 +393,6 @@ impl FuncBuilder<'_> {
         let Some(&body) = parts.first() else {
             return Err(self.unsupported(id, "a `try` with nothing in it"));
         };
-        // **A `throw` that crosses a call reaches no handler here.** A `throw`
-        // lowers to a jump to the enclosing handler *block*, which is a branch
-        // inside one function; a callee has no edge back to its caller's
-        // handler, so a throw raised inside a call abandons the program where
-        // node's `catch` would run.
-        //
-        // Measured on all three backends before this was written: `try { return
-        // deep(n) } catch { return -1 }` with `deep` throwing gives
-        // `10 case(s) the compiled program declined` against node's -1, and the
-        // JVM emits no exception table at all. The uncaught case is *right* --
-        // an abort is what node does when nobody catches -- so the divergence
-        // is exactly a handler existing, which is what this refuses.
-        //
-        // **The precise rule, and this paragraph used to say otherwise.** It
-        // read "any call, rather than only one that can reach a `throw`. The
-        // precise rule wants a transitive `can throw` over the call graph and
-        // would refuse fewer" -- and that refinement was since built and the
-        // sentence was not updated. `calls_compiled_code` ends with
-        // `self.throwing.contains(&symbol.0)`, over the fixpoint
-        // `throwing_symbols` computes, so the transitive rule is live:
-        //
-        //     try { r = pure(4) } catch { }        lowers
-        //     try { r = outer(3) } catch { }       lowers, and `outer` calls
-        //                                          `inner`, neither throwing
-        //     try { r = bad(1) } catch { }         refused
-        //     try { r = mid(1) } catch { }         refused, `mid` calls `bad`
-        //
-        // `a_call_that_cannot_throw_still_compiles` pins the second of those.
-        // A comment describing this compiler as cruder than it is sends the
-        // next reader to build what is already here, which is the more
-        // expensive direction for a stale sentence to be wrong in.
-        //
-        // What remains is therefore *calls that genuinely can raise* -- 74
-        // sites in `runtime/node`, every one of them this message -- and
-        // closing those is real cross-call exception propagation rather than a
-        // sharper predicate.
-        //
-        // The argument that decided the original shape is still worth keeping:
-        // **the defect is masked by the boundary today.** A module has to
-        // publish a function before a caught throw inside it can be reached, and
-        // `assert` -- the most throw-heavy module in the profile -- fails 13 of
-        // 13 on names that do not exist. So this is cheapest to refuse now and
-        // grows more expensive as publishing improves, which is the opposite of
-        // the usual shape.
-        let mut handled = Vec::new();
-        let mut deferred = Vec::new();
-        if let Some((call, why)) =
-            self.check_call_within(body, &mut handled, &mut Some(&mut deferred))
-        {
-            return Err(self.uncarried_try_call(call, &why));
-        }
-        // Every call this `try` *can* handle names the callee's raising copy
-        // and is followed by a test. Recorded before the body is lowered,
-        // because `push_call` reads both while it walks it.
-        for call in handled {
-            self.raising_calls.insert(call);
-        }
         // The children are the block, an optional catch clause, and an optional
         // `finally` block. Which is which is read off the shape rather than off
         // a `CatchClause` kind number: every constant in `syntax` was read from
@@ -465,35 +408,42 @@ impl FuncBuilder<'_> {
             _ => return Err(self.unsupported(id, "a `try` of unexpected shape")),
         };
 
-        // Pushed before the handler, because the `finally` encloses the `catch`:
-        // a `throw` in the body is stopped by the `catch` and runs no `finally`,
-        // and a `throw` in the `catch` runs it on the way out.
-        if let Some(body) = finally_body {
-            self.exits.push(Exit::Finally(body));
-        }
-        let has_deferred = !deferred.is_empty();
-        if has_deferred {
-            let checks = deferred
-                .into_iter()
-                .map(|(call, why)| (call, self.uncarried_try_call(call, &why)))
-                .collect();
-            self.catch.guarded_calls.push(checks);
-        }
-        let guarded = self.lower_guarded(id, body, clause);
-        if has_deferred {
-            self.catch.guarded_calls.pop();
-        }
-        if finally_body.is_some() {
-            self.exits.pop();
-        }
-        guarded?;
+        self.with_guarded_calls(body, |this| match finally_body {
+            Some(cleanup) => this.lower_with_finally(id, body, clause, cleanup),
+            None => this.lower_guarded(
+                id,
+                body,
+                clause.expect("a try without finally has a catch"),
+                false,
+            ),
+        })
+    }
 
-        // Normal completion runs it too, and this is the copy that most
-        // programs execute.
-        if let Some(body) = finally_body.filter(|_| !self.is_terminated()) {
-            self.lower_statement(body)?;
+    /// Calls that can reach the handler must name a raising entry and test it.
+    fn with_guarded_calls(
+        &mut self,
+        body: NodeId,
+        lower: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        let mut handled = Vec::new();
+        let mut deferred = Vec::new();
+        if let Some((call, why)) =
+            self.check_call_within(body, &mut handled, &mut Some(&mut deferred))
+        {
+            return Err(self.uncarried_try_call(call, &why));
         }
-        Ok(())
+        self.raising_calls.extend(handled);
+        if deferred.is_empty() {
+            return lower(self);
+        }
+        let checks = deferred
+            .into_iter()
+            .map(|(call, why)| (call, self.uncarried_try_call(call, &why)))
+            .collect();
+        self.catch.guarded_calls.push(checks);
+        let lowered = lower(self);
+        self.catch.guarded_calls.pop();
+        lowered
     }
 
     fn uncarried_try_call(&self, call: NodeId, why: &str) -> Diagnostic {
@@ -503,93 +453,47 @@ impl FuncBuilder<'_> {
         )
     }
 
-    /// `try { … } finally { … }`, with no `catch`.
-    ///
-    /// A `throw` in the body finds the `finally` on the exit stack and whatever
-    /// encloses that, so it needs nothing from here — the body is lowered as it
-    /// stands and `unwind_to` does the rest.
-    ///
-    /// A **rejected `await`** is the exception. It leaves the `try` on a path
-    /// no `throw` wrote, and the `finally` has to run on it: node runs it, and
-    /// this compiler did not, which was a wrong answer rather than a gap. So a
-    /// handler is synthesised where the source wrote none —
-    ///
-    /// ```text
-    /// try { … } finally { F }   ->   try { … } catch (e) { F; throw e } finally { F }
-    /// ```
-    ///
-    /// — which is what explicit cleanup means and what `unwind_to`
-    /// already does for every other abrupt exit. It is built only when a
-    /// rejection recorded itself, so a `try`/`finally` around code that cannot
-    /// reject leaves nothing behind.
-    ///
-    /// The `finally` is taken **off** the exit stack while its own copy is
-    /// lowered here, for the reason `unwind_to` takes it off: the rethrow
-    /// at the end must run whatever encloses this `try`, and not this one
-    /// again.
-    fn lower_unguarded(&mut self, id: NodeId, body: NodeId) -> Result<(), Diagnostic> {
-        let origin = self.origin(id);
+    /// The cleanup handler receives throws, raised calls and rejected awaits.
+    /// A source catch sits inside it, so a throw in the try reaches that catch
+    /// first. A throw out of the catch arrives with the bindings at that exit.
+    fn lower_with_finally(
+        &mut self,
+        id: NodeId,
+        body: NodeId,
+        clause: Option<NodeId>,
+        cleanup: NodeId,
+    ) -> Result<(), Diagnostic> {
         let entry = self.bindings.clone();
-        self.exits.push(Exit::Handler(Handler {
-            block: None,
-            edges: Vec::new(),
-            rejections: Vec::new(),
-        }));
-        let lowered = self.lower_statement(body);
+        self.exits.push(Exit::Finally(cleanup));
+        self.exits.push(Exit::Handler(Handler::empty()));
+        let lowered = match clause {
+            Some(clause) => self.lower_guarded(id, body, clause, true),
+            None => self.lower_statement(body),
+        };
         let Some(Exit::Handler(frame)) = self.exits.pop() else {
             unreachable!("pushed immediately above")
         };
+        self.exits.pop();
         lowered?;
 
-        let body_tail = self.current;
-        let body_open = !self.is_terminated();
-        let body_bindings = std::mem::replace(&mut self.bindings, entry.clone());
-
-        let Some(handler) = frame.block else {
-            // Nothing rejected and nothing threw here, so there is no path this
-            // `try` needs a copy of the `finally` for.
-            self.bindings = body_bindings;
-            return Ok(());
-        };
-
-        let thrown = self.open_handler(handler, &frame, &entry, &origin);
-        self.switch_to(handler);
-        // Its own copy of the `finally`, and then the rethrow. Both with this
-        // `try`'s `finally` off the stack: the copy is being written here, and
-        // the rethrow belongs to whatever encloses.
-        let floor = self
-            .exits
-            .iter()
-            .rposition(|exit| matches!(exit, Exit::Finally(_)));
-        let above = floor.map(|at| self.exits.split_off(at));
-        let cleanup = self.finally_of(id).map(|body| self.lower_statement(body));
-        let rethrow = if self.is_terminated() {
-            // The `finally` left by itself -- a `return` or a `throw` in it
-            // replaces the completion on its way out, which is what the
-            // language says.
-            Ok(())
-        } else {
-            self.throw_erased(id, thrown)
-        };
-        if let Some(above) = above {
-            self.exits.extend(above);
+        if let Some(handler) = frame.block {
+            let normal_tail = self.current;
+            let normal_bindings = self.bindings.clone();
+            let thrown = self.open_handler(handler, &frame, &entry, &self.origin(id));
+            self.switch_to(handler);
+            // The cleanup and its rethrow see only the enclosing exits. If
+            // cleanup ends abruptly, that completion replaces the pending throw.
+            self.lower_statement(cleanup)?;
+            if !self.is_terminated() {
+                self.throw_erased(id, thrown)?;
+            }
+            self.switch_to(normal_tail);
+            self.bindings = normal_bindings;
         }
-        cleanup.transpose()?;
-        rethrow?;
-
-        self.bindings = body_bindings;
-        self.current = body_tail;
-        if !body_open {
-            self.terminate(Terminator::Unreachable);
+        if !self.is_terminated() {
+            self.lower_statement(cleanup)?;
         }
         Ok(())
-    }
-
-    /// The `finally` body of a `try`, where it has one.
-    fn finally_of(&mut self, id: NodeId) -> Option<NodeId> {
-        let parts = self.children(id);
-        let last = *parts.last()?;
-        (parts.len() >= 2 && self.kind_of(last) == Some(syntax::BLOCK)).then_some(last)
     }
 
     pub(super) fn an_empty_try_body(&self, body: NodeId) -> bool {
@@ -602,11 +506,9 @@ impl FuncBuilder<'_> {
         &mut self,
         id: NodeId,
         body: NodeId,
-        clause: Option<NodeId>,
+        clause: NodeId,
+        has_cleanup: bool,
     ) -> Result<(), Diagnostic> {
-        let Some(clause) = clause else {
-            return self.lower_unguarded(id, body);
-        };
         let clause_parts = self.children(clause);
         let Some(&handler_body) = clause_parts.last() else {
             return Err(self.unsupported(clause, "a `catch` with no body"));
@@ -658,7 +560,11 @@ impl FuncBuilder<'_> {
             self.bind_caught(declaration, thrown)?;
         }
         self.catch.bodies.push(handler_body);
-        let lowered = self.lower_statement(handler_body);
+        let lowered = if has_cleanup {
+            self.with_guarded_calls(handler_body, |this| this.lower_statement(handler_body))
+        } else {
+            self.lower_statement(handler_body)
+        };
         self.catch.bodies.pop();
         lowered?;
         let handler_tail = self.current;

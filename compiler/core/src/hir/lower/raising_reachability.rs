@@ -1476,7 +1476,7 @@ pub(super) fn closure_bodies_that_can_raise(
         .collect()
 }
 
-/// Every declaration a `try` body calls, anywhere in the program, and whether any
+/// Every declaration a `try` protects, anywhere in the program, and whether any
 /// `try` guarded a call at all.
 ///
 /// **Two facts from one walk**, because the second decides whether this program
@@ -1507,12 +1507,18 @@ pub(super) fn calls_guarded_by_a_try(
     for (index, node) in snapshot.nodes.iter().enumerate() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
         let regions = if node.kind == NodeKind::Syntax(syntax::TRY_STATEMENT) {
-            probe
-                .children(id)
-                .first()
-                .copied()
-                .into_iter()
-                .collect::<Vec<_>>()
+            let mut parts = probe.children(id);
+            // A finally also protects the catch: a call there must return its
+            // raised payload so the cleanup can run before it propagates.
+            let protected = if let [_, _, cleanup] = parts.as_slice()
+                && probe.kind_of(*cleanup) == Some(syntax::BLOCK)
+            {
+                2
+            } else {
+                1
+            };
+            parts.truncate(protected);
+            parts
         } else if probe.iterators.closes_at(id) {
             called.extend(probe.implicit_iterator_callees(id));
             guarded_calls.insert(id);
@@ -1546,9 +1552,6 @@ pub(super) fn calls_guarded_by_a_try(
                 rejecting
             }
         };
-        // The first child is the guarded block. A `catch` body is not guarded
-        // by this `try` -- a throw there reaches the handler *above* -- and
-        // including it would make a copy for a callee this `try` cannot catch.
         let mut pending = regions;
         while let Some(at) = pending.pop() {
             if probe.invocation(at).is_some()
