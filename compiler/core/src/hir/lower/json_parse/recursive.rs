@@ -4,6 +4,8 @@
 //! sibling. A variable-length container schedules one continuation, regardless
 //! of its width. Only the recursive reader graph has this calling convention.
 
+use nts_semantic_schema::TypeId;
+
 use super::{ENTRY, Kind, Reading, Shape, json_param, plan::Slot, table_of};
 use crate::hir::{
     BinOp, BlockId, HirType, ManagedType, OpKind, Terminator, ValueId,
