@@ -24,7 +24,7 @@ import {CASE_KEY,caseArms,compare,report} from './refusal-diff.ts';
 
 const ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const DIFF=fileURLToPath(new URL('./refusal-diff.ts',import.meta.url));
-const MiB=2**20;
+const PEAK_BYTES=96*2**20;
 // Paths in this tree: a case lies inside the tree it is measured in. The fake
 // compilers never read them.
 const MEASURED='runtime/node/os',UNMEASURED='runtime/node/path',CRASHED='runtime/node/util';
@@ -33,7 +33,7 @@ type Seen={arm:string;cmd:string;project:string;id:string|null;key:string|null};
 
 function fixture(t:TestContext){
   const root=newTestScratch('refusal-diff'),units:string[]=[];
-  const memory=ownMemory(join(root,'memory'),{availableKiB:8*2**20,totalKiB:32*2**20,resident:{kind:'live'}});
+  const memory=ownMemory(join(root,'memory'),{availableKiB:8*2**20,totalKiB:32*2**20,resident:{kind:'fixed',defaultBytes:PEAK_BYTES}});
   const env=gateEnvironment(fixtureEnvironment(t,{[JOB_ENV]:undefined}),{run:join(root,'canonical'),standalone:true,owned:memory}).env;
   const scopes=new GateScopes(env,{rank:'agent'});assignTestValues(env,{NTS_TOOLING_SLICE:scopes.slice});
   t.after(()=>{
@@ -43,9 +43,7 @@ function fixture(t:TestContext){
   });
   mkdirSync(memory.NTS_GATE_COSTS_DIR,{recursive:true});
   // Two compilers: `before` compiles `lost` and `kept`; `after` refuses `lost`
-  // and newly compiles `gained`. Each records the job it ran in. Each
-  // project's first `before` listing holds 96 MiB until its job's sampler
-  // has seen it.
+  // and newly compiles `gained`. Each records the job it ran in.
   const seen=join(root,'seen.jsonl'),bins=join(root,'bin');mkdirSync(bins);
   for(const arm of ['before','after'])writeFileSync(join(bins,arm),`#!${process.execPath}
 const fs=require('node:fs'),path=require('node:path');
@@ -60,11 +58,11 @@ const print=()=>{
   if(cmd==='hir')process.stdout.write(before?'2 function(s)\\nfunc kept(x: f64) -> f64 {\\nfunc lost(x: f64) -> f64 {\\n':'2 function(s)\\nfunc kept(x: f64) -> f64 {\\nfunc gained(x: f64) -> f64 {\\n');
   else process.stdout.write(before?'gained\\tnot yet\\n':'lost\\ta new reason\\n');
 };
-// Each project's first listing holds its memory until its job's sampler has said it saw it.
+// Each project's first listing waits for its sampler to publish the fixture's reading.
 // Outside any job (the comparison run in the test's own process) there is no sampler to wait on.
 if(before&&cmd==='hir'&&id!==null){
-  const held=Buffer.alloc(96*2**20,1),dir=path.join(process.env.NTS_MEMORY_LEDGER,'started'),file=path.join(dir,id+'.peak');
-  const sampled=()=>{try{return Number(fs.readFileSync(file,'utf8'))>=held.length;}catch{return false;}};
+  const dir=path.join(process.env.NTS_MEMORY_LEDGER,'started'),file=path.join(dir,id+'.peak');
+  const sampled=()=>{try{return Number(fs.readFileSync(file,'utf8'))===${PEAK_BYTES};}catch{return false;}};
   const done=()=>{if(!sampled())return;watch.close();print();};
   const watch=fs.watch(dir,done);done();
 }
@@ -100,8 +98,7 @@ test('each project is one job in the line, its peak recorded under the key, and 
   assert.deepEqual(lineView(f.memory.NTS_MEMORY_LEDGER),{waiting:[],started:[]},'every job left the register with its project');
   // Each project's peak went to the key's history.
   const kept=readCostHistory(historyFile(f.memory)).jobs.get(CASE_KEY);
-  assert.equal(kept?.observations.length,2,run.stderr);
-  assert.ok(kept!.observations.every(row=>row.peak>=96*MiB),JSON.stringify(kept!.observations));
+  assert.deepEqual(kept?.observations.map(row=>row.peak),[PEAK_BYTES,PEAK_BYTES],run.stderr);
   // The same listings compared in this process, outside the line, print the same report.
   const projects=[MEASURED,UNMEASURED],lines:string[]=[];
   const {results,unmeasured}=await compare(projects,project=>caseArms(f.before,f.after,project,f.env));
