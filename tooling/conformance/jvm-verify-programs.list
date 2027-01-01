@@ -176,3 +176,4 @@
 ../../tests/programs/a-borrowed-own-key-method-held-as-a-value/tsconfig.json
 ../../tests/programs/a-written-key-on-generic-this/tsconfig.json
 ../../tests/programs/console-inspects-sets/tsconfig.json
+../../tests/programs/an-array-cleared-through-a-stored-function-or-splice/tsconfig.json

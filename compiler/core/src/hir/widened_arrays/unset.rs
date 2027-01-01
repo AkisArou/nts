@@ -179,7 +179,8 @@ const CLEAR: &str = "nts_array_set_length_any";
 /// hands it on: `(b.items as number[]).length = 0` is right of names, and what
 /// else its function does with the array is asked there.
 fn clear_any(func: &mut Func, names: &Names) -> FxHashSet<ValueId> {
-    let calls: Vec<(ValueId, ValueId)> = live(func)
+    let splices = discarded_splices(func, names);
+    let calls: Vec<_> = live(func)
         .filter_map(|(id, _)| Some((id, length_set(func, id)?)))
         .filter(|&(id, array)| {
             names
@@ -192,7 +193,49 @@ fn clear_any(func: &mut Func, names: &Names) -> FxHashSet<ValueId> {
             *callee = Callee::External(CLEAR.to_owned());
         }
     }
-    calls.into_iter().map(|(_, array)| array).collect()
+    for &id in splices.keys() {
+        let op = &mut func.values[id.0 as usize];
+        if let OpKind::Call { callee, args, .. } = &mut op.kind {
+            *callee = Callee::External(CLEAR.to_owned());
+            args.truncate(2);
+            op.ty = HirType::Void;
+        }
+    }
+    calls
+        .into_iter()
+        .chain(splices)
+        .map(|(_, array)| array)
+        .collect()
+}
+
+/// Removing every element with `splice(0)` and discarding the removed array
+/// has the same effect as clearing the receiver. Its slots need no typed copy.
+fn discarded_splices(func: &Func, names: &Names) -> FxHashMap<ValueId, ValueId> {
+    let mut splices: FxHashMap<_, _> = live(func)
+        .filter_map(|(id, op)| {
+            let (name, [array, start, count]) = external(op)? else {
+                return None;
+            };
+            (names.get(array).is_some_and(|name| name.element == VALUES)
+                && matches!(array_helpers::operation(name), Some((ArrayOp::Splice, _)))
+                && holes::constant_length_op(func.value(*start)) == Some(0)
+                && matches!(func.value(*count).kind, OpKind::ConstFloat(n) if n == f64::INFINITY))
+            .then_some((id, *array))
+        })
+        .collect();
+    if !splices.is_empty() {
+        for block in &func.blocks {
+            for &id in &block.ops {
+                for value in verify::reads(&func.value(id).kind).to_vec() {
+                    splices.remove(&value);
+                }
+            }
+            for value in verify::terminator_operands(&block.terminator) {
+                splices.remove(&value);
+            }
+        }
+    }
+    splices
 }
 
 /// The array that operation `id` sets the length of.

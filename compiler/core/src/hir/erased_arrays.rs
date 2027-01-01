@@ -604,6 +604,7 @@ impl Flow {
 /// may be handed to a name that needs none.
 pub(super) struct Needs {
     names: FxHashMap<String, usize>,
+    slots: FxHashMap<u32, Vec<usize>>,
     params: Vec<Vec<bool>>,
 }
 
@@ -620,6 +621,7 @@ impl Needs {
             names: funcs
                 .map(|(index, func)| (func.name.as_str().to_owned(), index))
                 .collect(),
+            slots: program.slot_targets(),
             params: program
                 .funcs
                 .iter()
@@ -673,22 +675,29 @@ impl Needs {
             {
                 Takes::Descriptor
             }
-            OpKind::Call {
-                callee: Callee::Direct(name),
-                args,
-                ..
-            } => match self.names.get(name.as_str()) {
-                Some(&callee)
-                    if args.iter().enumerate().all(|(at, &arg)| {
-                        arg != value || self.params[callee].get(at) == Some(&false)
-                    }) =>
-                {
-                    Takes::Handed
-                }
-                _ => Takes::Slots,
-            },
+            OpKind::Call { callee, args, .. } if self.hands_over(callee, args, value) => {
+                Takes::Handed
+            }
             _ => Takes::Slots,
         }
+    }
+
+    fn targets(&self, callee: &Callee) -> &[usize] {
+        match callee {
+            Callee::Direct(name) => self.names.get(name).map_or(&[], std::slice::from_ref),
+            Callee::Closure { slot } => self.slots.get(slot).map_or(&[], Vec::as_slice),
+            Callee::Virtual { .. } | Callee::External(_) | Callee::Native(_) => &[],
+        }
+    }
+
+    fn hands_over(&self, callee: &Callee, args: &[ValueId], value: ValueId) -> bool {
+        let targets = self.targets(callee);
+        !targets.is_empty()
+            && targets.iter().all(|&target| {
+                args.iter()
+                    .enumerate()
+                    .all(|(at, &arg)| arg != value || self.params[target].get(at) == Some(&false))
+            })
     }
 }
 
@@ -939,33 +948,19 @@ impl Flow {
                     (Takes::Erased, _) => {
                         edges.insert((end(from), end(self.value(index, id))));
                     }
-                    (
-                        Takes::Handed,
-                        OpKind::Call {
-                            callee: Callee::Direct(name),
-                            args,
-                            ..
-                        },
-                    ) => {
-                        let callee = needs.names[name.as_str()];
-                        for at in (0..args.len()).filter(|&at| args[at] == array) {
-                            let place = self.param(callee, at);
-                            edges.insert((end(from), end(place)));
-                            if !handed.insert(place) {
-                                continue;
+                    (Takes::Handed, OpKind::Call { callee, args, .. }) => {
+                        for &callee in needs.targets(callee) {
+                            for (at, _) in args.iter().enumerate().filter(|(_, arg)| **arg == array)
+                            {
+                                let place = self.param(callee, at);
+                                edges.insert((end(from), end(place)));
+                                if handed.insert(place) {
+                                    names.extend(
+                                        parameter_values(&program.funcs[callee], at)
+                                            .map(|id| (callee, id, place)),
+                                    );
+                                }
                             }
-                            let values = program.funcs[callee].values.iter().enumerate();
-                            names.extend(
-                                values
-                                    .filter(|(_, op)| {
-                                        matches!(op.kind, OpKind::Param(param) if param as usize == at)
-                                    })
-                                    .map(|(id, _)| {
-                                        let id = u32::try_from(id)
-                                            .expect("a function's values fit a u32");
-                                        (callee, ValueId(id), place)
-                                    }),
-                            );
                         }
                     }
                     _ => {}
@@ -978,6 +973,14 @@ impl Flow {
         self.edges = edges.into_iter().collect();
         true
     }
+}
+
+fn parameter_values(func: &Func, at: usize) -> impl Iterator<Item = ValueId> + '_ {
+    func.values
+        .iter()
+        .enumerate()
+        .filter(move |(_, op)| matches!(op.kind, OpKind::Param(param) if param as usize == at))
+        .map(|(id, _)| ValueId(u32::try_from(id).expect("a function's values fit a u32")))
 }
 
 fn check(func: &mut Func, mut unproved: FxHashMap<ValueId, Uses>, needs: &Needs, jvm: bool) {
