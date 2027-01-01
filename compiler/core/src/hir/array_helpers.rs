@@ -298,6 +298,8 @@ fn base(name: &str) -> &str {
         "nts_array_at" => "nts_array_at_optional",
         // The same read of a reference array, answered with its absence.
         "nts_array_at_element" => "nts_array_at_ref",
+        "nts_array_fill_ref_fresh" => "nts_array_fill_ref",
+        "nts_array_fill_value_fresh" => "nts_array_fill_value",
         "nts_array_index_of_str" | "nts_array_index_of_str_value" => "nts_array_index_of_ref",
         "nts_array_last_index_of_str" => "nts_array_last_index_of_ref",
         "nts_array_includes_str" | "nts_array_includes_str_value" => "nts_array_includes_ref",

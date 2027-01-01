@@ -1140,6 +1140,13 @@ impl FuncBuilder<'_> {
             let element = element.clone();
             self.coerce(value, &element, id)?
         };
+        let helper = match helper {
+            "nts_array_fill_ref" if self.fresh_fill_slots(receiver) => "nts_array_fill_ref_fresh",
+            "nts_array_fill_value" if self.fresh_fill_slots(receiver) => {
+                "nts_array_fill_value_fresh"
+            }
+            _ => helper,
+        };
         let origin = self.origin(id);
         let ty = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
         Ok(self.push(
@@ -1151,5 +1158,25 @@ impl FuncBuilder<'_> {
             ty,
             origin,
         ))
+    }
+
+    /// A zeroed array with no intervening use has no previous counts to
+    /// release. Check after lowering the fill value, which may itself use the
+    /// receiver or transfer control to a different block.
+    fn fresh_fill_slots(&self, receiver: ValueId) -> bool {
+        if !matches!(
+            self.values[receiver.0 as usize].kind,
+            OpKind::ArrayNew { fill, .. } if fill.zeroed()
+        ) {
+            return false;
+        }
+        let ops = &self.blocks[self.current.0 as usize].ops;
+        ops.iter()
+            .rposition(|&id| id == receiver)
+            .is_some_and(|at| {
+                ops[at + 1..].iter().all(|id| {
+                    !crate::hir::operands_of(&self.values[id.0 as usize].kind).contains(&receiver)
+                })
+            })
     }
 }

@@ -270,6 +270,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_array_fill_foreign", None, None, Raising::NoRaise),
     ("nts_array_fill_from_nsarray", None, None, Raising::NoRaise),
     ("nts_array_fill_ref", None, None, Raising::NoRaise),
+    ("nts_array_fill_ref_fresh", None, None, Raising::NoRaise),
     (
         "nts_array_fill_strings_from_nsarray",
         None,
@@ -278,6 +279,12 @@ static SIGNATURES: &[Declared] = &[
     ),
     (
         "nts_array_fill_value",
+        Some(&[None, None]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_fill_value_fresh",
         Some(&[None, None]),
         None,
         Raising::NoRaise,
@@ -5010,6 +5017,7 @@ pub(super) fn polls_no_collector(name: &str) -> bool {
     (stores_nothing(name) && !REGION_CALLS.contains(&name))
         || matches!(memory_effect(name), Some(MemoryEffect::FreshAllocation))
         || APPENDS_A_REFERENCE.contains(&name)
+        || matches!(name, "nts_array_fill_ref_fresh" | "nts_array_pop_ref")
 }
 
 /// Helpers whose operands already have their native representation and whose

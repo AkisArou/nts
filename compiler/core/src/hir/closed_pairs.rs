@@ -1,12 +1,15 @@
 //! Which fixed-layout owning edges a nonzero release may inspect.
 //!
-//! The generated probe decides whether a particular cycle is closed from
+//! The formation and cost analysis selects from these licensed edges. The
+//! generated probe then decides whether a particular cycle is closed from
 //! live counts and reciprocal fields. This plan only licenses the reads:
 //! the slots are ordinary owning slots, including while RC moves references.
 //! A slot whose reference a load took is one too wherever a probe can run: the
 //! value that took the count still holds it there (`own::taken_slots`).
 
 use std::collections::{BTreeMap, BTreeSet};
+
+mod profit;
 
 use super::{Callee, EntryUnwind, Func, HirType, OpKind, Program, ValueId, fields, own};
 
@@ -103,7 +106,11 @@ impl Inputs {
         })
     }
 
-    pub(super) fn finish(self) -> Plan {
+    pub(super) fn finish(
+        self,
+        program: &Program,
+        effects: &super::slot_effects::SlotEffects,
+    ) -> Plan {
         let eligible = |at: usize| self.made.contains(&at) && !self.frames.contains(&at);
         let mut plan = Plan::default();
         for (&(layout, field), peers) in &self.writes {
@@ -116,17 +123,17 @@ impl Inputs {
                     continue;
                 }
                 if layout == peer {
-                    add_test(tests, Test::SelfEdge(field));
+                    tests.push(Test::SelfEdge(field));
                 }
                 for (&(_, back), owners) in self.writes.range((peer, 0)..=(peer, usize::MAX)) {
                     if owners.contains(&layout) {
-                        add_test(tests, Test::Pair { field, peer, back });
+                        tests.push(Test::Pair { field, peer, back });
                     }
                 }
             }
         }
         plan.0.retain(|_, tests| !tests.is_empty());
-        plan
+        profit::select(program, &plan, effects)
     }
 }
 

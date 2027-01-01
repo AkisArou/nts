@@ -209,6 +209,11 @@ static void nts_push(NtsHeader ***buffer, size_t *len, size_t *cap,
   (*buffer)[(*len)++] = object;
 }
 
+/* A full root buffer grows and appends together on the slow path. */
+static NTS_NOINLINE void nts_push_growing_root(NtsHeader *object) {
+  nts_push(&nts_env->roots, &nts_env->roots_len, &nts_env->roots_cap, object);
+}
+
 static void nts_work_push(NtsHeader *object) {
   nts_push(&nts_env->work, &nts_env->work_len, &nts_env->work_cap, object);
 }
@@ -241,7 +246,11 @@ static void nts_buffer_root(NtsHeader *object) {
     nts_root_index_store(object, nts_env->roots_len);
   }
 #endif
-  nts_push(&nts_env->roots, &nts_env->roots_len, &nts_env->roots_cap, object);
+  if (nts_env->roots_len == nts_env->roots_cap) {
+    nts_push_growing_root(object);
+  } else {
+    nts_env->roots[nts_env->roots_len++] = object;
+  }
   nts_env->candidates++;
 }
 

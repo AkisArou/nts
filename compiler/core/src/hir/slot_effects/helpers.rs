@@ -15,10 +15,11 @@ macro_rules! array_contracts {
             use Stores::{Elements, Every, Extent, Nothing};
 
             let read_unless_foreign = if foreign_counts { Every } else { Nothing };
+            let write_unless_foreign = if foreign_counts { Every } else { Elements };
             let resize_unless_foreign = if foreign_counts { Every } else { Extent };
             Some(match name {
                 $($($name)|+ => array_contracts!(
-                    $effect, read_unless_foreign, resize_unless_foreign
+                    $effect, read_unless_foreign, write_unless_foreign, resize_unless_foreign
                 )),+,
                 _ => return None,
             })
@@ -27,9 +28,10 @@ macro_rules! array_contracts {
         #[cfg(test)]
         const ARRAY_HELPERS: &[&str] = &[$($($name),+),+];
     };
-    (ReadUnlessForeign, $read:ident, $resize:ident) => { $read };
-    (ResizeUnlessForeign, $read:ident, $resize:ident) => { $resize };
-    ($stores:ident, $read:ident, $resize:ident) => { $stores };
+    (ReadUnlessForeign, $read:ident, $write:ident, $resize:ident) => { $read };
+    (WriteUnlessForeign, $read:ident, $write:ident, $resize:ident) => { $write };
+    (ResizeUnlessForeign, $read:ident, $write:ident, $resize:ident) => { $resize };
+    ($stores:ident, $read:ident, $write:ident, $resize:ident) => { $stores };
 }
 
 // The native array helper contract, independent of scalar ABI normalization,
@@ -113,6 +115,7 @@ array_contracts! {
         "nts_array_reverse_value",
         "nts_array_fill",
         "nts_array_fill_bool",
+        "nts_array_fill_ref_fresh",
         "nts_array_holes_carried",
         "nts_array_holes_filled",
         "nts_array_holes_filled_value",
@@ -141,6 +144,7 @@ array_contracts! {
         "nts_array_push_bool",
         "nts_array_pop",
         "nts_array_pop_bool",
+        "nts_array_pop_ref",
         "nts_array_pop_optional",
         "nts_array_pop_value",
         "nts_array_shift",
@@ -165,6 +169,12 @@ array_contracts! {
         "nts_array_extend",
         "nts_array_extend_bool",
         "nts_array_extend_ref",
+    ],
+
+    WriteUnlessForeign => [
+        "nts_array_fill_ref",
+        "nts_array_fill_value",
+        "nts_array_fill_value_fresh",
     ],
 
     // A release of a managed object may release a foreign field during
@@ -196,11 +206,6 @@ array_contracts! {
         "nts_array_join_any",
         "nts_array_to_string",
         "nts_array_set_width",
-        // Fill releases overwritten values. Keep fills and reference pop opaque until
-        // closed pairs can price their probes, which cost Richards 28% and Astar 8%.
-        "nts_array_fill_ref",
-        "nts_array_fill_value",
-        "nts_array_pop_ref",
     ],
 }
 
@@ -242,14 +247,16 @@ mod tests {
                 ("nts_array_push_value_in", Stores::Extent),
                 ("nts_array_join_any", Stores::Every),
                 ("nts_array_extend_foreign", Stores::Every),
-                ("nts_array_fill_ref", Stores::Every),
-                ("nts_array_fill_value", Stores::Every),
-                ("nts_array_pop_ref", Stores::Every),
+                ("nts_array_fill_ref_fresh", Stores::Elements),
+                ("nts_array_pop_ref", Stores::Extent),
             ] {
                 assert_eq!(array_stores(name, foreign_counts), Some(stores), "{name}");
             }
         }
         for (name, stores) in [
+            ("nts_array_fill_ref", Stores::Elements),
+            ("nts_array_fill_value", Stores::Elements),
+            ("nts_array_fill_value_fresh", Stores::Elements),
             ("nts_array_slice_value", Stores::Nothing),
             ("nts_array_element", Stores::Nothing),
             ("nts_array_set_length_ref", Stores::Extent),

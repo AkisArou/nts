@@ -224,6 +224,8 @@ int main(int argc, NtsCommandLineChar **argv) {
   COPY(nts_array_fill, numbers, 0);
   COPY(nts_array_fill_bool, booleans, false);
   COPY(nts_array_fill_ref, strings, NULL);
+  NtsArray *fresh_strings = nts_array_new(&nts_desc_ref_acyclic, 1);
+  COPY(nts_array_fill_ref_fresh, fresh_strings, text);
   COPY(nts_array_reverse, numbers);
   COPY(nts_array_slice, numbers, 0, 0);
   COPY(nts_array_splice_bool, booleans, 0, 0);
@@ -233,4 +235,6 @@ int main(int argc, NtsCommandLineChar **argv) {
   COPY(nts_array_splice_value, erased, 0, 0);
   COPY(nts_array_reverse_value, erased);
   COPY(nts_array_fill_value, erased, undefined);
+  NtsArray *fresh_values = nts_array_new(&erased_descriptor, 1);
+  COPY(nts_array_fill_value_fresh, fresh_values, undefined);
 }

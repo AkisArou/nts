@@ -1,0 +1,9 @@
+ideal 50
+allocated 22
+candidates 8
+pair-deaths 16
+answer 80
+
+The two arrays hold the members independently. When the arrays are dropped,
+the last outside count for each pair goes away and the probe reclaims both
+links. Dropping the first array leaves one member of each pair as a candidate.

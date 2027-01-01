@@ -1,11 +1,14 @@
-ideal 17
+ideal 11
 allocated 11
-because seventeen operations to give back eleven objects: three retains and four
-because releases of the program's own, and ten that are the pile coming back when
-because the array goes -- its one occupied slot gives the top disk back, and each
-because of the nine disks below is given back by the one above it.
+because Eleven releases for eleven heap allocations. The fill of the fresh,
+because zeroed array with null has no elements to retain or release. The array
+because gives the top disk back, and each of the nine disks below it is given
+because back by the disk above it.
 because
-because The array is the one cycle candidate here: its release from two to one
+because The previous fill counted three null retains and three null releases,
+because for seventeen operations in total.
+because
+because Earlier the array was the one cycle candidate: its release from two to one
 because buffers it, and the last release finds it buffered at zero. Until
 because 2026-10-14 a candidate at zero waited whole for the collector, so those
 because ten releases ran in the collection after the harness read its counters,

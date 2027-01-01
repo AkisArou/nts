@@ -588,6 +588,14 @@ object is named in the plan (`compiler/core/src/hir/closed_pairs.rs`), so one
 it does not know leaves the program without tests. Foreign ownership and a
 collection in progress also leave the release on the ordinary path.
 
+A licence pays only where the compiler sees a path that links the same
+instances and can leave their links intact at a return or around a loop.
+The plan weighs the collector visits those cycles can save against the
+reachable release checks and tests, weighting sites by loop nesting in
+the body and its direct callers. A store through an alias or a call that
+may write a link ends the evidence that the link still holds. A pair
+always broken on those paths offers no collector work to save.
+
 The tests trust what the cycle collector trusts: each traced field of a live
 object is one count, held by the slot or by the value a load
 [took it into](#taken-slots). A candidate release can start a collection, so an

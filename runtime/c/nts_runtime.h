@@ -4256,6 +4256,7 @@ NtsArray *nts_array_splice_bool(NtsArray *a, double start, double count);
 NtsArray *nts_array_reverse_value(NtsArray *a);
 NtsArray *nts_array_reverse_bool(NtsArray *a);
 NtsArray *nts_array_fill_value(NtsArray *a, NtsValue value);
+NtsArray *nts_array_fill_value_fresh(NtsArray *a, NtsValue value);
 NtsArray *nts_array_splice(NtsArray *a, double start, double count);
 /* `concat(ys)`, one array argument. See the note beside the definition for what
  * the other shapes are and why they are refused instead. */
@@ -4697,6 +4698,8 @@ NtsArray *nts_array_fill_bool(NtsArray *a, bool value);
  * retain per slot, and one release for whatever the slot held. The caller's own
  * reference is untouched, so this is a store rather than a hand-over. */
 NtsArray *nts_array_fill_ref(NtsArray *a, void *value);
+/* The caller proves that every slot is zeroed and still owns nothing. */
+NtsArray *nts_array_fill_ref_fresh(NtsArray *a, void *value);
 NtsArray *nts_array_reverse(NtsArray *a);
 /* `filter`'s *first* step: keep the first `count`, which is none of them, so
  * the room is there and the length is nothing. See the definition. */

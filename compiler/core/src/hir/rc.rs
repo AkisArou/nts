@@ -183,7 +183,7 @@ pub(super) fn insert_summarized(
         report.move_budget_exhaustions += one.move_budget_exhaustions;
     }
     program.closed_pairs = pairs
-        .map(super::closed_pairs::Inputs::finish)
+        .map(|inputs| inputs.finish(program, summaries.effects()))
         .unwrap_or_default();
     Ok(report)
 }

@@ -132,10 +132,11 @@ fn towers_at_the_memory_minimum(closed: bool) {
     // outside. It is still a compiled Towers, so Benchmark#verifyResult's slot
     // is sealed from the program's rows and `work` keeps its Towers in its
     // frame, as under closed roots (#1768).
-    assert_eq!(value("retains="), 3, "{output}");
-    assert_eq!(value("releases="), 19, "{output}");
-    assert_eq!(value("null-releases="), 4, "{output}");
-    assert_eq!(value("null-retains="), 3, "{output}");
+    // The fresh fill preserves the known empty entries when work starts.
+    assert_eq!(value("retains="), 0, "{output}");
+    assert_eq!(value("releases="), 16, "{output}");
+    assert_eq!(value("null-releases="), 1, "{output}");
+    assert_eq!(value("null-retains="), 0, "{output}");
     assert_eq!(value("effective-releases="), 15, "{output}");
     assert_eq!(value("allocated="), 15, "{output}");
     assert_eq!(value("leaked="), 0, "{output}");

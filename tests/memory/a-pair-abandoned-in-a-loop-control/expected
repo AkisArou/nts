@@ -1,0 +1,9 @@
+ideal 66
+allocated 22
+candidates 16
+pair-deaths 0
+answer 80
+
+The loop breaks the back edge before it goes around. The arrays have the
+same contents when they release their elements, and each cycle has
+already been broken.

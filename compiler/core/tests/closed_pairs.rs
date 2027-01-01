@@ -177,3 +177,21 @@ fn a_throw_between_the_stores_keeps_the_test() {
     );
     assert_ne!(tests("throw", &source, "child"), []);
 }
+
+#[test]
+fn an_abandoned_pair_earns_a_probe_and_an_unlinked_pair_does_not() {
+    let abandoned = include_str!("../../../tests/memory/a-pair-abandoned-in-a-loop/src/main.ts");
+    let unlinked =
+        include_str!("../../../tests/memory/a-pair-abandoned-in-a-loop-control/src/main.ts");
+    assert_eq!(tests("abandoned-in-a-loop", abandoned, "child").len(), 2);
+    assert_eq!(tests("unlinked-in-a-loop", unlinked, "child"), []);
+    let through_field = unlinked.replace("child.parent = null;", "parent.child!.parent = null;");
+    assert_eq!(tests("unlinked-through-field", &through_field, "child"), []);
+    let through_call = unlinked
+        .replace("    child.parent = null;", "    unlink(child);")
+        .replace(
+            "export function work",
+            "function unlink(child: Link): void { child.parent = null; }\nexport function work",
+        );
+    assert_eq!(tests("unlinked-through-call", &through_call, "child"), []);
+}

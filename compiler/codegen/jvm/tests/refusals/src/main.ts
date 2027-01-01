@@ -76,6 +76,7 @@ export function index(n: number): number { const all: Sink[] = [own]; all[0] = f
 export function push(n: number): number { const all: Sink[] = [own]; all.push(fresh()); return all[1].take(n); }
 export function unshift(n: number): number { const all: Sink[] = [own]; all.unshift(fresh()); return first(all, n); }
 export function fill(n: number): number { const all: Sink[] = [own]; all.fill(fresh()); return first(all, n); }
+export function fillFresh(n: number): number { const all = new Array<Sink>(1).fill(fresh()); return first(all, n); }
 export function concat(n: number): number { const all: Sink[] = [own]; const other = [fresh()]; return all.concat(other)[1].take(n); }
 export function map(n: number): number { const all = new Map<string, Sink>(); all.set("own", own); all.set("value", fresh()); const got = all.get("value"); return got ? got.take(n) : 0; }
 export function set(n: number): number { const all = new Set<Sink>(); all.add(own); all.add(fresh()); let result = 0; for (const got of all) result += got.take(n); return result; }

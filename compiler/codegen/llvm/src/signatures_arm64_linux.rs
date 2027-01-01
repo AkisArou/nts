@@ -250,6 +250,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_fill_ref_fresh",
+        returns: "ptr",
+        params: &["ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_fill_strings_from_nsarray",
         returns: "void",
         params: &["ptr", "ptr"],
@@ -257,6 +263,12 @@ pub const SIGNATURES_ARM64_LINUX: &[Signature] = &[
     },
     Signature {
         name: "nts_array_fill_value",
+        returns: "ptr",
+        params: &["ptr", "[2 x i64]"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_fill_value_fresh",
         returns: "ptr",
         params: &["ptr", "[2 x i64]"],
         attributes: &[],

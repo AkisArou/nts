@@ -637,6 +637,68 @@ fn mixed_array_helpers_keep_operand_types_and_element_identity() {
 }
 
 #[test]
+fn a_fresh_fill_preserves_the_array_storage_for_later_growth() {
+    for (name, growth, expected) in [
+        (
+            "fresh-growing-fill",
+            "objects.push(new Item(5)); values.push(6);",
+            "9\n",
+        ),
+        ("fresh-fixed-fill", "", "7\n"),
+    ] {
+        let project = crate::scratch::StdScratchDir::in_std_target(name);
+        let source = project.join("case.ts");
+        std::fs::write(
+            project.join("tsconfig.json"),
+            r#"{"compilerOptions":{"strict":true},"files":["case.ts"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &source,
+            format!(
+                r#"
+                class Item {{
+                    v: number;
+                    constructor(v: number) {{ this.v = v; }}
+                }}
+                export function work(n: number): number {{
+                    const objects = new Array<Item>(2).fill(new Item(n));
+                    const values = new Array<string | number>(2).fill("ab");
+                    {growth}
+                    const text = values[1];
+                    return objects[1].v + objects.length + values.length
+                        + (typeof text === "string" ? text.length : 0);
+                }}
+                "#,
+            ),
+        )
+        .unwrap();
+        let (answer, _) = run_project(
+            &project,
+            name,
+            "System.out.println((int) nts.gen.Program.work(1));",
+        )
+        .expect("the JVM verifies the freshly filled array");
+        let node = std::process::Command::new("node")
+            .args([
+                "--input-type=module",
+                "-e",
+                "const {work} = await import(process.argv[1]); console.log(work(1));",
+            ])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            node.status.success(),
+            "{}",
+            String::from_utf8_lossy(&node.stderr)
+        );
+        assert_eq!(node.stdout, expected.as_bytes(), "{name}");
+        assert_eq!(answer, expected, "{name}");
+    }
+}
+
+#[test]
 fn virtual_array_returns_use_the_layout_at_the_call_site() {
     let project = crate::scratch::StdScratchDir::in_std_target("virtual-array-returns");
     std::fs::write(

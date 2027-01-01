@@ -131,6 +131,10 @@ pub struct Summaries {
 }
 
 impl Summaries {
+    pub(super) const fn effects(&self) -> &super::slot_effects::SlotEffects {
+        &self.effects
+    }
+
     pub(in crate::hir) fn slot_contracts(
         &self,
     ) -> (&rustc_hash::FxHashSet<String>, &slots::Summaries) {
@@ -5029,8 +5033,10 @@ const RUNTIME_HANDS_BACK: &[&str] = &[
     "nts_array_fill",
     "nts_array_fill_bool",
     "nts_array_fill_ref",
+    "nts_array_fill_ref_fresh",
     "nts_array_fill_foreign",
     "nts_array_fill_value",
+    "nts_array_fill_value_fresh",
     "nts_array_reverse",
     "nts_array_reverse_bool",
     "nts_array_reverse_ref",

@@ -114,15 +114,17 @@ static inline NtsArray *nts_array_fill_counted(NtsArray *a, void *value,
                                                bool foreign) {
   void **items = NTS_ITEMS(a, void *);
   for (uint32_t at = 0; at < a->header.length; at++) {
-    /* Retain before release, so filling an array with something it already
-     * holds cannot free the value between the two. */
     retain(value);
+    void *old = items[at];
     if (foreign) {
-      nts_call_foreign_release(release, items[at]);
+      nts_call_foreign_release(release, old);
+      items[at] = value;
     } else {
-      release(items[at]);
+      /* Publish the counted replacement before a release can trace the array.
+       */
+      items[at] = value;
+      release(old);
     }
-    items[at] = value;
   }
   return nts_array_same(a);
 }
@@ -133,4 +135,25 @@ NtsArray *nts_array_fill_ref(NtsArray *a, void *value) {
 NtsArray *nts_array_fill_foreign(NtsArray *a, void *value) {
   const NtsFamilyOps *ops = nts_array_family(a);
   return nts_array_fill_counted(a, value, ops->retain, ops->release, true);
+}
+
+NtsArray *nts_array_fill_ref_fresh(NtsArray *a, void *value) {
+  if (!value) {
+    return nts_array_same(a);
+  }
+  void **items = NTS_ITEMS(a, void *);
+  for (uint32_t at = 0; at < a->header.length; at++) {
+    nts_count_managed(value);
+    items[at] = value;
+  }
+  return nts_array_same(a);
+}
+
+NtsArray *nts_array_fill_value_fresh(NtsArray *a, NtsValue value) {
+  NtsValue *items = NTS_ITEMS(a, NtsValue);
+  for (uint32_t at = 0; at < a->header.length; at++) {
+    nts_value_retain(value);
+    items[at] = value;
+  }
+  return nts_array_same(a);
 }

@@ -162,7 +162,16 @@ fn an_interface_that_carries_state_compiles_through_its_interface() {
 fn stateful_literal_container_contracts_are_refused_before_a_runtime_cast() {
     let diagnostics = declined();
     for function in [
-        "literal", "index", "push", "unshift", "fill", "concat", "map", "set", "promise",
+        "literal",
+        "index",
+        "push",
+        "unshift",
+        "fill",
+        "fillFresh",
+        "concat",
+        "map",
+        "set",
+        "promise",
     ] {
         assert!(
             diagnostics.iter().any(|(code, message)| code == "NTS4001"

@@ -5515,7 +5515,12 @@ fn resized_array(func: &Func, kind: &OpKind) -> Option<ValueId> {
 pub fn fills_every_slot(name: &str) -> bool {
     matches!(
         name,
-        "nts_array_fill" | "nts_array_fill_bool" | "nts_array_fill_ref" | "nts_array_fill_value"
+        "nts_array_fill"
+            | "nts_array_fill_bool"
+            | "nts_array_fill_ref"
+            | "nts_array_fill_ref_fresh"
+            | "nts_array_fill_value"
+            | "nts_array_fill_value_fresh"
     )
 }
 
@@ -11279,8 +11284,10 @@ mod tests {
         "nts_array_fill",
         "nts_array_fill_bool",
         "nts_array_fill_ref",
+        "nts_array_fill_ref_fresh",
         "nts_array_fill_foreign",
         "nts_array_fill_value",
+        "nts_array_fill_value_fresh",
         "nts_array_reverse",
         "nts_array_sort",
         "nts_array_sort_str",

@@ -232,9 +232,8 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
         "index_of_value" => ("indexOfValue", format!("(L{class};{VALUE})D")),
         "last_index_of_value" => ("lastIndexOfValue", format!("(L{class};{VALUE})D")),
         "includes_value" => ("includesValue", format!("(L{class};{VALUE})Z")),
-        "fill" | "fill_ref" | "fill_bool" | "fill_value" => {
-            ("fill", format!("(L{class};{element})L{class};"))
-        }
+        "fill" | "fill_ref" | "fill_bool" | "fill_value" | "fill_ref_fresh"
+        | "fill_value_fresh" => ("fill", format!("(L{class};{element})L{class};")),
         // **Void**, with `keep_first` below the only other one here. Most
         // growable helpers answer something -- a new length, an element, the
         // array back for chaining -- because most are expressions in
@@ -1016,7 +1015,10 @@ fn core_external(name: &str) -> Option<(&'static str, &'static str, &'static str
         "nts_date_value" => (types::DATE, "value", "(Lnts/rt/NtsDate;)D"),
         "nts_array_fill" => (RUNTIME, "arrayFill", "([DD)[D"),
         "nts_array_fill_bool" => (RUNTIME, "arrayFillBool", "([ZZ)[Z"),
-        "nts_array_fill_ref" | "nts_array_fill_value" => (
+        "nts_array_fill_ref"
+        | "nts_array_fill_ref_fresh"
+        | "nts_array_fill_value"
+        | "nts_array_fill_value_fresh" => (
             RUNTIME,
             "arrayFillRef",
             "([Ljava/lang/Object;Ljava/lang/Object;)[Ljava/lang/Object;",
@@ -4031,6 +4033,7 @@ impl Emitter<'_> {
                 let Some(stem) = name.strip_prefix("nts_array_") else {
                     return Ok(());
                 };
+                let stem = stem.strip_suffix("_fresh").unwrap_or(stem);
                 let stem = ["_ref", "_value", "_foreign", "_bool"]
                     .iter()
                     .find_map(|suffix| stem.strip_suffix(suffix))
