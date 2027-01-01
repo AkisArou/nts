@@ -411,17 +411,61 @@ impl FuncBuilder<'_> {
         key: ValueId,
         origin: &Origin,
     ) -> ValueId {
+        self.over_json_record_key(
+            (object, layout),
+            (record, key),
+            &HirType::Erased,
+            origin,
+            (
+                |this: &mut Self, field: &Field, value| {
+                    Ok(this.erase_json_property((owner, &field.name), value, origin))
+                },
+                |_: &mut Self, extra| Ok(extra),
+            ),
+        )
+        .expect("reading a recorded property is infallible")
+    }
+
+    /// The descriptor's typed field or the ordered record's extra payload.
+    pub(in crate::hir::lower) fn over_json_record_key(
+        &mut self,
+        (object, layout): (ValueId, &Layout),
+        (record, key): (ValueId, ValueId),
+        result: &HirType,
+        origin: &Origin,
+        (mut declared, extra): (
+            impl FnMut(&mut Self, &Field, ValueId) -> Result<ValueId, Diagnostic>,
+            impl FnOnce(&mut Self, ValueId) -> Result<ValueId, Diagnostic>,
+        ),
+    ) -> Result<ValueId, Diagnostic> {
         let done = self.new_block();
-        let answer = self.push_block_param(done, HirType::Erased, origin.clone());
-        for (index, field) in layout.fields.iter().enumerate() {
-            let Some(name) = field.name.public_name() else {
-                continue;
-            };
-            let name = self.push(OpKind::ConstString(name.into()), STRING, origin.clone());
-            let matches = self.read_compare(BinOp::Eq, key, name, origin);
-            let (declared, other) = (self.new_block(), self.new_block());
-            self.read_branch(matches, declared, other);
-            self.switch_to(declared);
+        let answer = self.push_block_param(done, result.clone(), origin.clone());
+        let fields = layout
+            .fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| field.name.public_name().map(|name| (index, field, name)));
+        let position_ty = crate::hir::lower::keyed_fields::POSITION;
+        let names =
+            crate::hir::key_names::KeyNames::new(fields.clone().map(|(_, _, name)| name.into()));
+        let position = self.push(
+            OpKind::KeyIndex {
+                key,
+                names: std::sync::Arc::new(names),
+            },
+            position_ty.clone(),
+            origin.clone(),
+        );
+        for (ordinal, (index, field, _)) in fields.enumerate() {
+            let ordinal = self.push(
+                OpKind::ConstInt(i128::try_from(ordinal).expect("key index")),
+                position_ty.clone(),
+                origin.clone(),
+            );
+            let matches = self.read_compare(BinOp::Eq, position, ordinal, origin);
+            let (matched, other) = (self.new_block(), self.new_block());
+            self.read_branch(matches, matched, other);
+            self.switch_to(matched);
             let value = self.push(
                 OpKind::FieldGet {
                     object,
@@ -430,14 +474,15 @@ impl FuncBuilder<'_> {
                 field.ty.clone(),
                 origin.clone(),
             );
-            let value = self.erase_json_property((owner, &field.name), value, origin);
+            let value = declared(self, field, value)?;
             self.read_jump(done, vec![value]);
             self.switch_to(other);
         }
         let key = self.erased(key, Absent::Impossible, origin);
         let value = self.json_record_get(record, key, origin);
+        let value = extra(self, value)?;
         self.read_jump(done, vec![value]);
         self.switch_to(done);
-        answer
+        Ok(answer)
     }
 }

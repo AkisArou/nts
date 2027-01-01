@@ -243,13 +243,7 @@ impl FuncBuilder<'_> {
                     &HirType::Bool,
                     &origin,
                     |lower, record, _, _, _| {
-                        let key = lower.key_value(key_node, key.clone())?;
-                        let action = if question == Question::Member {
-                            property_keys::Action::In
-                        } else {
-                            property_keys::Action::Has
-                        };
-                        property_keys::apply(lower, id, record, key, action)
+                        lower.json_key_question(id, key_node, &key, record, question)
                     },
                     |lower| {
                         lower.answer_layout_question(id, subject, key_node, key.clone(), question)
@@ -258,6 +252,62 @@ impl FuncBuilder<'_> {
             }
         }
         self.answer_layout_question(id, subject, key_node, key, question)
+    }
+
+    fn json_key_question(
+        &mut self,
+        id: NodeId,
+        key_node: NodeId,
+        key: &Key,
+        record: ValueId,
+        question: Question,
+    ) -> Result<ValueId, Diagnostic> {
+        if question != Question::Member {
+            let key = self.key_value(key_node, key.clone())?;
+            return property_keys::apply(self, id, record, key, property_keys::Action::Has);
+        }
+        let origin = self.origin(id);
+        match key {
+            Key::Name(name) => {
+                if OBJECT_PROTOTYPE_MEMBERS.contains(&name.as_str()) {
+                    return Ok(self.truth(id, true));
+                }
+                let key = self.key_value(key_node, key.clone())?;
+                Ok(self.json_record_has(record, key, &origin))
+            }
+            Key::Text(text) => {
+                let key = self.erased(*text, super::Absent::Impossible, &origin);
+                Ok(self.in_json_record(id, (record, *text, key)))
+            }
+            Key::Any(key) => property_keys::by_property_key(
+                self,
+                id,
+                *key,
+                HirType::Bool,
+                |lower, key| {
+                    let text = lower.push(
+                        OpKind::unerase(key),
+                        HirType::Managed(ManagedType::String),
+                        origin.clone(),
+                    );
+                    Ok(lower.in_json_record(id, (record, text, key)))
+                },
+                |lower| Ok(Some(lower.truth(id, false))),
+            ),
+            Key::Symbol(_) | Key::AnySymbol => Ok(self.truth(id, false)),
+        }
+    }
+
+    fn in_json_record(
+        &mut self,
+        id: NodeId,
+        (record, text, key): (ValueId, ValueId, ValueId),
+    ) -> ValueId {
+        let origin = self.origin(id);
+        let own = self.json_record_has(record, key, &origin);
+        let position = self.place_among(id, text, OBJECT_PROTOTYPE_MEMBERS.to_vec());
+        let inherited = self.compare_position(id, BinOp::Ge, position, 0);
+        self.bool_join(own, inherited, true, &origin)
     }
 
     pub(super) fn in_on_a_json_object(

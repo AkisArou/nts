@@ -157,12 +157,17 @@ impl FuncBuilder<'_> {
         let ty = self
             .type_of(id)
             .ok_or_else(|| self.unrepresentable(id, what))?;
+        let column = if pairs {
+            Column::Entries
+        } else {
+            Column::Values
+        };
+        if self.values[object.0 as usize].ty == HirType::Erased
+            && let Some(answer) = self.json_union_column((id, argument), object, &ty, column)?
+        {
+            return Ok(answer);
+        }
         if let Some(element) = self.indexed_elements(object) {
-            let column = if pairs {
-                Column::Entries
-            } else {
-                Column::Values
-            };
             return self.array_own_column(id, (object, &element), column, &ty);
         }
         let HirType::Managed(ManagedType::Array(element)) = ty.clone() else {
@@ -1133,7 +1138,8 @@ impl FuncBuilder<'_> {
         let element = HirType::Managed(ManagedType::String);
         let ty = HirType::Managed(ManagedType::Array(Box::new(element.clone())));
         if self.values[table.0 as usize].ty == HirType::Erased
-            && let Some(answer) = self.json_union_keys(id, argument, table, &ty)?
+            && let Some(answer) =
+                self.json_union_column((id, argument), table, &ty, Column::Keys)?
         {
             return Ok(answer);
         }
@@ -1176,12 +1182,12 @@ impl FuncBuilder<'_> {
 
     /// The producer of a discriminated JSON union chooses the concrete
     /// object layout. List the chosen arm's keys through its ordinary observer.
-    fn json_union_keys(
+    fn json_union_column(
         &mut self,
-        id: NodeId,
-        argument: NodeId,
+        (id, argument): (NodeId, NodeId),
         object: ValueId,
         ty: &HirType,
+        column: Column,
     ) -> Result<Option<ValueId>, Diagnostic> {
         let Some(TypeKind::Union(arms)) = self
             .snapshot
@@ -1235,14 +1241,22 @@ impl FuncBuilder<'_> {
                 HirType::Managed(ManagedType::Object(owner)),
                 origin.clone(),
             );
-            let keys = self.object_keys_value(id, argument, held)?;
+            let keys = match column {
+                Column::Keys => self.object_keys_value(id, argument, held)?,
+                Column::Values | Column::Entries => {
+                    self.object_columns_value(id, argument, held, column == Column::Entries)?
+                }
+            };
             self.terminate(Terminator::Jump {
                 target: done,
                 args: vec![keys],
             });
             self.switch_to(next);
         }
-        self.stop_by_name("`Object.keys` of a value outside its object union", &origin);
+        self.stop_by_name(
+            "an own-key enumeration of a value outside its object union",
+            &origin,
+        );
         self.switch_to(done);
         Ok(Some(answer))
     }
