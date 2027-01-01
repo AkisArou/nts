@@ -13,7 +13,7 @@
 use super::{
     Absent, ArrayFill, BinOp, Declares, Diagnostic, Enumerated, FuncBuilder, HirType, Layout,
     ManagedType, NodeId, OpKind, Origin, PRESENCE_INDEX, PropertyKey, Terminator, TypeId, TypeKind,
-    ValueId, interfaces, object_builtins::property_order, syntax,
+    ValueId, copied_keys::Lister, interfaces, object_builtins::property_order, syntax,
 };
 
 /// One own enumerable key.
@@ -282,7 +282,8 @@ impl FuncBuilder<'_> {
                     ),
                 ));
             }
-            let keys = self.keys_laid_out(id, None, owner, layout, copying);
+            let lister = (!copying).then(|| self.lister_at(id));
+            let keys = self.keys_laid_out(id, None, owner, layout, lister);
             // An error is what a type that names errors holds, and no accident
             // of its structure: one whose keys cannot be listed is refused here.
             let keys = if self.hierarchy.names_an_error(own.owner) {
@@ -345,21 +346,32 @@ impl FuncBuilder<'_> {
                 "object rest from a parsed object with a run-time own-key order",
             ));
         }
-        self.keys_laid_out(id, Some(argument), owner, layout, copying)
+        let lister = (!copying).then(|| self.lister_at(id));
+        self.keys_laid_out(id, Some(argument), owner, layout, lister)
+    }
+
+    /// Inspection reads the ordered keys of the exact layout it dispatches to.
+    pub(super) fn keys_to_inspect(
+        &mut self,
+        id: NodeId,
+        owner: TypeId,
+    ) -> Result<OwnKeys, Diagnostic> {
+        let layout = self.layout_of(id, owner)?;
+        self.keys_laid_out(id, None, owner, layout, Some(Lister::Keys))
     }
 
     /// The own enumerable keys of an object laid out as `owner`, in the order
     /// JavaScript lists them.
-    pub(super) fn keys_laid_out(
+    fn keys_laid_out(
         &mut self,
         id: NodeId,
         argument: Option<NodeId>,
         owner: TypeId,
         layout: Layout,
-        copying: bool,
+        lister: Option<Lister>,
     ) -> Result<OwnKeys, Diagnostic> {
-        if !copying {
-            self.copies_list_their_keys(id, owner, &layout, self.lister_at(id))
+        if let Some(lister) = lister {
+            self.copies_list_their_keys(id, owner, &layout, lister)
                 .map_err(|why| {
                     self.unsupported(id, &format!("an `Object` static or `for...in` over {why}"))
                 })?;

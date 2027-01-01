@@ -171,8 +171,7 @@ impl FuncBuilder<'_> {
         let site = frame.site;
         let name = self.inspect_class_name(owner).map(str::to_owned);
         let mut own = if name.is_some() {
-            let layout = self.layout_of(site, owner)?;
-            self.keys_laid_out(site, None, owner, layout)?
+            self.keys_to_inspect(site, owner)?
         } else {
             self.fixed_own_keys(site, site, object, true)
                 .ok_or_else(|| {

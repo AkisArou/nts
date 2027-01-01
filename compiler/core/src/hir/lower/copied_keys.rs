@@ -19,7 +19,7 @@ use super::{
 /// What lists the keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lister {
-    /// An `Object` static or `for...in`.
+    /// An `Object` static, `for...in`, or inspection of an object's fields.
     Keys,
     /// An `Object` static of whose array only the `length` is read, which no
     /// order changes.
