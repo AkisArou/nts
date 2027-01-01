@@ -4,6 +4,9 @@
 #[path = "support/repo_input.rs"]
 mod repo_input;
 
+#[path = "../../test-support/scratch.rs"]
+mod scratch;
+
 #[path = "a_sort_comparator_crosses_a_try.rs"]
 mod a_sort_comparator_crosses_a_try;
 
@@ -27,6 +30,9 @@ mod array_hole_observations;
 
 #[path = "array_views.rs"]
 mod array_views;
+
+#[path = "erased_arrays.rs"]
+mod erased_arrays;
 
 #[path = "count_free_sort.rs"]
 mod count_free_sort;

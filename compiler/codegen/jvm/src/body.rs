@@ -25,7 +25,7 @@ use crate::program::JvmProgram;
 use nts_codegen_common::symbols::jvm_member_name;
 use nts_codegen_common::{Copy, block_order, destruct, edge_copies};
 use nts_core::hir::{
-    BinOp, BlockId, Func, HirType, ManagedType, OpKind, Terminator, UnOp, ValueId,
+    BinOp, BlockId, Func, HirType, Licence, ManagedType, OpKind, Terminator, UnOp, ValueId,
 };
 use nts_diagnostics::Diagnostic;
 use nts_jvm_emitter::code::{Code, Label};
@@ -213,6 +213,34 @@ fn mixed_array_operation(program: &JvmProgram<'_>, func: &Func, value: ValueId) 
         } => args.iter().copied().any(mixed),
         _ => crate::ops::array_subject(func, value).is_some_and(mixed),
     }
+}
+
+/// The rows a claim is checked on (`hir::erased_arrays`), by the read that
+/// gives each, with the slots it must have. A read here casts the row to the
+/// class its type names, which a row of other slots fails before the check
+/// that follows it could stop by name, so the check goes before the cast too.
+/// One before a write or a copy says nothing of the read that gave the row.
+fn checked_rows(
+    func: &Func,
+) -> rustc_hash::FxHashMap<ValueId, nts_codegen_common::counting::Slots> {
+    let live = func.blocks.iter().flat_map(|block| &block.ops);
+    live.filter_map(|&id| {
+        let op = func.value(id);
+        let slots = nts_codegen_common::counting::checked_class(&op.kind, &op.ty)?;
+        let OpKind::Unerase {
+            value,
+            licence: Licence::Slots | Licence::Class,
+            ..
+        } = op.kind
+        else {
+            return None;
+        };
+        match func.value(value).kind {
+            OpKind::Erase { value: row, .. } => Some((row, slots)),
+            _ => None,
+        }
+    })
+    .collect()
 }
 
 /// The values whose slots need a declared verification type.
@@ -418,6 +446,8 @@ struct Held {
     fused: rustc_hash::FxHashSet<ValueId>,
     /// Erased map keys and values a helper takes unboxed; see `fuse::unboxed_operands`.
     unboxed_operands: rustc_hash::FxHashMap<ValueId, (ValueId, crate::fuse::Unboxed)>,
+    /// Rows whose slots are checked as they are read; see `checked_rows`.
+    rows: rustc_hash::FxHashMap<ValueId, nts_codegen_common::counting::Slots>,
     /// String accumulators held as a `StringBuilder`; see `builder`.
     accumulated: rustc_hash::FxHashSet<ValueId>,
     /// Index helpers whose answer every use converts to an integer; see `intcall`.
@@ -469,6 +499,7 @@ fn held_values(
         unboxed: crate::unbox::unboxable(func),
         fused: crate::fuse::fused(func),
         unboxed_operands: crate::fuse::unboxed_operands(func),
+        rows: checked_rows(func),
         accumulated: program.strings.values(func)?,
         narrowed: crate::intcall::narrowed(func),
         joined: crate::closures::joined(package, program, func),
@@ -500,6 +531,10 @@ pub struct Emitter<'a> {
     pub(crate) fused: rustc_hash::FxHashSet<ValueId>,
     /// Erased map keys and values a helper takes unboxed; see `fuse::unboxed_operands`.
     pub(crate) unboxed_operands: rustc_hash::FxHashMap<ValueId, (ValueId, crate::fuse::Unboxed)>,
+    /// Rows whose slots are checked as they are read; see `checked_rows`.
+    pub(crate) rows: rustc_hash::FxHashMap<ValueId, nts_codegen_common::counting::Slots>,
+    /// What the row this operation reads is checked to be, until it is.
+    pub(crate) row: Option<nts_codegen_common::counting::Slots>,
     /// String accumulators held as a `StringBuilder`; see `builder`.
     pub(crate) accumulated: rustc_hash::FxHashSet<ValueId>,
     /// Helper results declared `f64` and held as an `int`; see `intcall`.
@@ -742,6 +777,8 @@ impl<'a> Emitter<'a> {
             unboxed: plans.unboxed,
             fused: plans.fused,
             unboxed_operands: plans.unboxed_operands,
+            rows: plans.rows,
+            row: None,
             accumulated: plans.accumulated,
             char_codes,
             narrowed: plans.narrowed,

@@ -7337,3 +7337,45 @@ The coordinator assigned structured console inspection separately. It can
 use the same ordered record as the other observers.
 
 See [JSON](../../foundations/json.md#decisions).
+### Arrays read out of an `any` (12-31)
+
+For #1961. `v as string[]` out of an `any` believed that whatever array arrived
+had a `string[]`'s slots, so an `any[]` behind it was read at the wrong width:
+a crash or a wrong sum on C and LLVM and a `ClassCastException` on the JVM. A
+check alone would have stopped programs that answered right, such as an empty
+`any[]` a typed reader fills. So the array is built for its reader where the
+program shows it can be, and the check is only for the rest. Widening the reader
+instead would slow every typed array that reaches it, so a reader takes tagged
+slots only where no typed array does.
+
+Following every field, entry and element would be a second type system, so they
+are one place. That alone checked reads in programs typed throughout: a
+`number[] | null` field beside a `string[] | null` one went from 42 to 77
+instructions a read on C. Believing the declared type there brings back the crash
+for a slot an `any` was stored in. What separates the two is whether the source
+has a conversion that looks at nothing, so those are collected and a read is
+asked about only where one claims its type. A check at the store instead would
+miss what a container holds, which only a read of it sees.
+
+An empty array in a field or a dictionary has nothing for a check to find wrong,
+and stopping there stopped programs that answered right. Its kind is not known
+until something is put in it, so the array says so itself, by a descriptor of its
+own. The first reader gave it its kind at first, which stopped a loop over an
+empty field as an `unknown[]` before the field was filled with strings, and one
+empty default shared by readers of two kinds. So only a write does, and a name
+that outlives it is asked again. Keeping the first kind for good stopped one
+scratch array that was cleared and filled as another kind, so an array made of no
+kind is of none whenever it is empty. Giving the kind in the runtime, where an
+array grows, would have cost every array that grows a comparison; the compiler
+knows which names can be of one. Only an array that would have been checked anyway
+can be one, and the comparison that passes a typed array is the one that sends
+this to the slow path, so it costs no other read anything. Giving every `any[]` that state was
+not taken: a later name of another kind could then stop a program whose `any[]`
+name had already filled it.
+
+The check found one array main itself built wrong: `[1, 2]` written for the
+`(number | string)[]` of a tuple whose positions differ was a `number[]`, since
+the erased slot says nothing of it. A literal written for one array type is now
+built as that, as one written for a union already was.
+
+See [Arrays under two element types](../../foundations/objects.md#arrays-under-two-element-types).

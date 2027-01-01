@@ -3219,6 +3219,7 @@ export function work(n: number) {{
                     value: ValueId(6),
                     failure: None,
                     licence: nts_core::hir::Licence::Proved,
+                    slots: Absent::Impossible,
                 },
                 origin: origin(),
             },

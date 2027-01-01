@@ -556,12 +556,6 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
-        name: "nts_array_of_values",
-        returns: "ptr",
-        params: &["ptr"],
-        attributes: &[],
-    },
-    Signature {
         name: "nts_array_open",
         returns: "double",
         params: &["ptr", "double", "double"],
@@ -698,6 +692,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
     },
     Signature {
         name: "nts_array_set_length",
+        returns: "void",
+        params: &["ptr", "double"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_set_length_any",
         returns: "void",
         params: &["ptr", "double"],
         attributes: &[],
@@ -844,6 +844,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_array_unset",
+        returns: "noalias nonnull ptr",
+        params: &[],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_array_unshift",
         returns: "double",
         params: &["ptr", "double"],
@@ -865,6 +871,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         name: "nts_array_unshift_value",
         returns: "double",
         params: &["ptr", "ptr align 8 dead_on_return"],
+        attributes: &[],
+    },
+    Signature {
+        name: "nts_array_with_slots",
+        returns: "ptr",
+        params: &["ptr", "i32", "i32", "i32"],
         attributes: &[],
     },
     Signature {

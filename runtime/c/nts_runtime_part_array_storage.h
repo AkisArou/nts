@@ -92,8 +92,91 @@ NtsArray *nts_array_of_numbers(double length) {
   return nts_array_new(&nts_desc_number_array, length);
 }
 
+/* The width of the widest slot, and no slot: see `NTS_ARRAY_UNSET`. */
+static const NtsDescriptor nts_desc_array_unset = {
+    .kind = NTS_KIND_ARRAY,
+    .size = (uint32_t)sizeof(NtsValue),
+    .cyclic = 1,
+    .name = "[]",
+    .element = NTS_ARRAY_UNSET,
+    .to_string = nts_array_to_string,
+};
+
+NtsArray *nts_array_unset(void) {
+  return nts_array_new(&nts_desc_array_unset, 0);
+}
+
+/* What `codegen/c` emits for the other arrays a name in a program can read out
+ * of an erased value. */
+static const NtsDescriptor nts_desc_value_array = {
+    .kind = NTS_KIND_ARRAY,
+    .size = (uint32_t)sizeof(NtsValue),
+    .cyclic = 1,
+    .name = "NtsValue[]",
+    .erased = 1,
+    .element = NTS_ARRAY_VALUE,
+    .to_string = nts_array_to_string,
+    .release_foreign = nts_release_foreign,
+};
+static const NtsDescriptor nts_desc_boolean_array = {
+    .kind = NTS_KIND_ARRAY,
+    .size = (uint32_t)sizeof(bool),
+    .name = "bool[]",
+    .element = NTS_ARRAY_BOOL,
+    .to_string = nts_array_to_string,
+};
+static const NtsDescriptor nts_desc_bigint_array = {
+    .kind = NTS_KIND_ARRAY,
+    .size = (uint32_t)sizeof(__int128),
+    .name = "__int128[]",
+    .element = NTS_ARRAY_BIGINT,
+    .to_string = nts_array_to_string,
+};
+static const NtsDescriptor *const nts_array_descriptors[] = {
+    &nts_desc_ref, &nts_desc_value_array, &nts_desc_number_array,
+    &nts_desc_boolean_array, &nts_desc_bigint_array};
+
+/* The one whose slots are `element`, `size` bytes each, or NULL. */
+static const NtsDescriptor *nts_array_descriptor(uint32_t element,
+                                                 uint32_t size) {
+  const size_t count =
+      sizeof nts_array_descriptors / sizeof *nts_array_descriptors;
+  for (size_t at = 0; at < count; at++) {
+    const NtsDescriptor *descriptor = nts_array_descriptors[at];
+    if (descriptor->element == element && descriptor->size == size) {
+      return descriptor;
+    }
+  }
+  return NULL;
+}
+
+/* The one empty array of each of those, which nothing writes. */
+#define NTS_EMPTY_ARRAY(descriptor)                                            \
+  {{(descriptor), NTS_IMMORTAL, NTS_BLACK, 0u}, 0u, &nts_no_slot, {0u, 0u}}
+static NtsValue nts_no_slot;
+static NtsArray nts_empty_arrays[] = {NTS_EMPTY_ARRAY(&nts_desc_ref),
+                                      NTS_EMPTY_ARRAY(&nts_desc_value_array),
+                                      NTS_EMPTY_ARRAY(&nts_desc_number_array),
+                                      NTS_EMPTY_ARRAY(&nts_desc_boolean_array),
+                                      NTS_EMPTY_ARRAY(&nts_desc_bigint_array)};
+
+static NtsArray *nts_array_empty(uint32_t element, uint32_t size) {
+  const size_t count = sizeof nts_empty_arrays / sizeof *nts_empty_arrays;
+  for (size_t at = 0; at < count; at++) {
+    const NtsDescriptor *descriptor = nts_empty_arrays[at].header.descriptor;
+    if (descriptor->element == element && descriptor->size == size) {
+      return &nts_empty_arrays[at];
+    }
+  }
+  return NULL;
+}
+
 uint32_t nts_array_length(NtsValue array) {
   if (!nts_is_array(array)) {
+    /* `(v as string[]).length` of a string, whose length is its own. */
+    if (nts_value_tag(array) == NTS_TAG_STRING) {
+      return nts_value_reference(array)->length;
+    }
     fprintf(stderr, NTS_REFUSED "the length of a non-array value\n");
     abort();
   }

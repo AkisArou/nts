@@ -3,7 +3,7 @@
 //
 // **Stops by name on the JVM, where it took a number into a `string[]`.** An
 // `unknown` cast to `unknown[]` is checked on C and LLVM since 36f49b76f
-// (`nts_array_of_values`: the array must hold erased values, otherwise it
+// (`nts_array_with_slots`: the array must hold erased values, otherwise it
 // stops by name). The JVM's check was the `checkcast` the unerase already
 // spelled, and it names the *class*, not the element: a growable `string[]`,
 // a `Box[]` and an `unknown[]` are all `nts/rt/NtsArrayL`, so the cast passed
@@ -13,7 +13,7 @@
 //
 // What C reads, the JVM now carries too: `NtsArrayL.values`, set by the
 // factories that make an `unknown[]` (`ofValues`) and kept by its copies, and
-// read by `NtsValue.arrayOfValues` at the unerase, which stops in C's words.
+// read by `NtsValue.arrayWithSlots` at the unerase, which stops in C's words.
 // A `number[]` is `NtsArrayD` or `[D`, which the `checkcast` rejected with a
 // `ClassCastException`; that is the named stop now as well.
 //

@@ -44,7 +44,10 @@
 use nts_diagnostics::Location;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod claimed;
+mod gaps;
 mod host;
+pub(super) mod unset;
 mod walks;
 
 use self::host::Host;
@@ -58,6 +61,9 @@ use super::{
 /// The lowering's mark where an array of one kind of slot takes the type of
 /// another: its result is its argument.
 pub(super) const VIEW: &str = "nts_array_view";
+/// An empty array of no kind yet, which the first write gives one
+/// (`claimed::leave_open`, `unset`).
+pub(super) const UNSET: &str = "nts_array_unset";
 /// The lowering's mark for `typeof` of an element read through a narrow name,
 /// which the element answers where its array holds values.
 pub(super) const TYPEOF: &str = "nts_array_element_typeof";
@@ -159,6 +165,7 @@ pub(super) fn settle(program: &mut Program) -> Vec<Refused> {
     for func in &mut program.funcs {
         super::holes::values::drop_unseen(func);
     }
+    claimed::settle(program);
     let mut walks = Walks::of(program);
     if has_views(program) || walks.may_leave_holes(program) {
         loop {
@@ -285,7 +292,7 @@ pub(super) fn has_views(program: &Program) -> bool {
 }
 
 /// Every operation some block holds.
-fn live(func: &Func) -> impl Iterator<Item = (ValueId, &Op)> {
+pub(super) fn live(func: &Func) -> impl Iterator<Item = (ValueId, &Op)> {
     func.blocks
         .iter()
         .flat_map(|block| &block.ops)
@@ -338,6 +345,8 @@ struct Class {
     holes: bool,
     /// What reads or fills the block at a width of its own.
     fixed: Option<String>,
+    /// The same of an array it names as one of values.
+    pinned: Option<String>,
 }
 
 /// The runtime helpers that put an array in a promise and take it out again,
@@ -352,11 +361,30 @@ struct Classes {
     parents: Vec<usize>,
     /// Each root's class.
     of_root: Vec<Class>,
+    /// Whether these are the places `claimed` asks about, which follows erased
+    /// values itself: an `any[]` put in one is not held there, nor is an array
+    /// read out of one. Arrays of references have places too, though this pass
+    /// chooses no slots for them.
+    follows: bool,
 }
 
 impl Classes {
     fn of(program: &Program) -> Self {
-        let mut classes = Self::default();
+        Self::default().joined(program)
+    }
+
+    /// The places of every array, one of references included, where something
+    /// else follows what an erased value holds.
+    fn beside_erased(program: &Program) -> Self {
+        let classes = Self {
+            follows: true,
+            ..Self::default()
+        };
+        classes.joined(program)
+    }
+
+    fn joined(self, program: &Program) -> Self {
+        let mut classes = self;
         let functions: FxHashMap<&str, usize> = program
             .funcs
             .iter()
@@ -385,7 +413,7 @@ impl Classes {
     /// The node of `place`, which holds an array of `ty`; `None` where `ty` is
     /// not one of the arrays this pass is about.
     fn node(&mut self, place: Place, ty: &HirType) -> Option<usize> {
-        let element = element(ty)?;
+        let element = self.element(ty)?;
         let wide = Slots::of(element) == Some(Slots::Values);
         let next = self.parents.len();
         let node = *self.places.entry(place).or_insert(next);
@@ -397,6 +425,14 @@ impl Classes {
         self.of_root[root].values |= wide;
         self.of_root[root].narrow |= !wide;
         Some(root)
+    }
+
+    /// The element of an array these places are about.
+    fn element<'t>(&self, ty: &'t HirType) -> Option<&'t HirType> {
+        match ty {
+            HirType::Managed(ManagedType::Array(element)) if self.follows => Some(element),
+            _ => element(ty),
+        }
     }
 
     fn root(&mut self, mut node: usize) -> usize {
@@ -421,6 +457,7 @@ impl Classes {
         into.values |= from.values;
         into.narrow |= from.narrow;
         into.holes |= from.holes;
+        into.pinned = into.pinned.take().or(from.pinned);
         into.fixed = into.fixed.take().or(from.fixed);
     }
 
@@ -431,7 +468,7 @@ impl Classes {
     /// `id`'s array joined with every one held at its element type.
     fn holds(&mut self, index: usize, func: &Func, id: ValueId) {
         let ty = &func.value(id).ty;
-        let Some(element) = element(ty) else {
+        let Some(element) = self.element(ty) else {
             return;
         };
         let held = self.node(Place::Held(element.clone()), ty);
@@ -444,12 +481,17 @@ impl Classes {
     /// what a widened class is, so only a narrow name keeps the class narrow.
     fn fix(&mut self, node: Option<usize>, ty: &HirType, why: impl FnOnce() -> String) {
         let values = element(ty).and_then(Slots::of) == Some(Slots::Values);
-        if let Some(node) = node
-            && !values
-        {
-            let root = self.root(node);
-            self.of_root[root].fixed.get_or_insert_with(why);
-        }
+        let Some(node) = node else {
+            return;
+        };
+        let root = self.root(node);
+        let class = &mut self.of_root[root];
+        let reason = if values {
+            &mut class.pinned
+        } else {
+            &mut class.fixed
+        };
+        reason.get_or_insert_with(why);
     }
 
     /// Something this pass does not compile holds a value of `ty` at `node`: the
@@ -481,7 +523,7 @@ impl Classes {
         ty: &HirType,
         why: impl Fn() -> String,
     ) {
-        if let Some(element) = element(ty) {
+        if let Some(element) = self.element(ty) {
             let held = self.node(Place::Held(element.clone()), ty);
             self.join(node, held);
         }
@@ -532,7 +574,7 @@ impl Classes {
     fn signature(&mut self, index: usize, func: &Func, tabled: bool, host: &mut Host) {
         for (place, ty) in signature_places(index, func) {
             let node = self.node(place, ty);
-            if let (true, Some(element)) = (tabled, element(ty)) {
+            if let (true, Some(element)) = (tabled, self.element(ty)) {
                 let held = self.node(Place::Held(element.clone()), ty);
                 self.join(node, held);
             }
@@ -599,6 +641,9 @@ impl Classes {
             | OpKind::Binary { .. }
             | OpKind::Retain(_)
             | OpKind::Release(_) => {}
+            OpKind::Unerase { .. } if self.follows => {}
+            OpKind::Erase { value, .. }
+                if self.follows && func.value(*value).ty == array_of_values() => {}
             OpKind::Param(at) => {
                 let at = *at as usize;
                 let value = self.value(index, func, id);
@@ -681,7 +726,7 @@ impl Classes {
         let answer = self.value(index, func, id);
         let Some((op, _)) = array_helpers::operation(name) else {
             // Each of these reads any kind of slot.
-            let any = [VIEW, "nts_array_join_any", "nts_array_to_string"].contains(&name)
+            let any = [VIEW, UNSET, "nts_array_join_any", "nts_array_to_string"].contains(&name)
                 || asks_the_element(name)
                 || is_a_hole_mark(name)
                 || [super::holes::values::HAS_INDEX, super::holes::values::MADE].contains(&name);
@@ -786,7 +831,7 @@ impl Classes {
 
     fn wide_stores_make_holes(&mut self, program: &Program) -> bool {
         program.funcs.iter().enumerate().any(|(function, func)| {
-            super::bounds::indexed_store_may_make_holes(func, |array| {
+            super::bounds::indexed_store_may_make_holes(func, |_, array| {
                 let node = self.value(function, func, array);
                 self.wide(node)
             })
@@ -836,7 +881,7 @@ fn signature_places(index: usize, func: &Func) -> impl Iterator<Item = (Place, &
 
 /// The functions something other than a direct call reaches, whose signature
 /// is a contract with every other one in the same slot.
-fn tabled(program: &Program) -> FxHashSet<&str> {
+pub(super) fn tabled(program: &Program) -> FxHashSet<&str> {
     let mut names: FxHashSet<&str> = program
         .layouts
         .iter()

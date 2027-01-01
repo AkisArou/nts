@@ -30,7 +30,7 @@
 
 use rustc_hash::FxHashMap;
 
-use super::{BinOp, Callee, Func, HirType, Op, OpKind, ValueId};
+use super::{BinOp, Callee, Func, HirType, Licence, ManagedType, Op, OpKind, ValueId};
 
 /// Replace operations that return an operand unchanged, and report how many.
 pub fn simplify(func: &mut Func) -> usize {
@@ -398,10 +398,26 @@ fn identity(func: &Func, value: ValueId) -> Option<ValueId> {
         // preserves every value. A BigInt keeps every bit; a double, a boolean,
         // a reference and a 32-bit integer survive the double an erased number
         // is. A wider native integer does not -- it can round -- so it stays.
-        OpKind::Unerase { value, .. } => {
+        // So does a read whose slots are checked: an array's type is what it
+        // doubts, unless the array is made here or has passed that very check. An
+        // array of values stays one; what an array of references holds is asked
+        // of an element, which may come later.
+        OpKind::Unerase { value, licence, .. } => {
             let OpKind::Erase { value: source, .. } = func.value(*value).kind else {
                 return None;
             };
+            let known = match func.value(source).kind {
+                OpKind::ArrayNew { .. } => true,
+                OpKind::Unerase { licence, .. } => licence == Licence::Slots && of_values(&op.ty),
+                _ => false,
+            };
+            let checks = matches!(
+                licence,
+                Licence::Slots | Licence::Fills | Licence::Copies | Licence::Class
+            );
+            if checks && !known {
+                return None;
+            }
             (func.value(source).ty == op.ty && erasure_round_trips(&op.ty)).then_some(source)
         }
         OpKind::Binary { op: bin, lhs, rhs } => {
@@ -434,6 +450,11 @@ fn identity(func: &Func, value: ValueId) -> Option<ValueId> {
         }
         _ => None,
     }
+}
+
+/// Whether `ty` is an array whose slots are tagged values.
+fn of_values(ty: &HirType) -> bool {
+    matches!(ty, HirType::Managed(ManagedType::Array(element)) if **element == HirType::Erased)
 }
 
 /// A value's integer constant, if it is one.

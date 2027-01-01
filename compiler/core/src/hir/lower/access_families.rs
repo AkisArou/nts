@@ -630,6 +630,7 @@ impl FuncBuilder<'_> {
                 value: object,
                 failure: Some(cast_field_failure(self.hierarchy, face, member)),
                 licence: crate::hir::Licence::Proved,
+                slots: crate::hir::Absent::Impossible,
             },
             HirType::Managed(ManagedType::Object(face)),
             origin.clone(),

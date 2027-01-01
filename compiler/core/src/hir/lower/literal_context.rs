@@ -229,19 +229,24 @@ impl<'s> FuncBuilder<'s> {
         Ok(())
     }
 
-    /// The layout of a literal written for a tuple or union.
+    /// The layout of a literal written for an array, tuple or union.
     ///
     /// The literal's own type says what its elements are. `[{ b: 1 }]` for a
     /// `string | Json[]` is read as an array of `Json`, whose elements are held
     /// erased, and an array of pointers to `{ b: number }` is not one. A tuple
     /// of the literal's length is another member it could be, so it is left
-    /// alone there.
+    /// alone there. One array is asked for too: a tuple of unlike positions
+    /// holds each erased, and says nothing of `[1, 2]` written for its
+    /// `(number | string)[]`.
     pub(super) fn contextual_array_literal(
         &mut self,
         id: NodeId,
     ) -> Result<Option<HirType>, Diagnostic> {
         let target = self.destinations(id, 0);
-        if let [member] = target.as_slice() {
+        if let [member] = target.as_slice()
+            && let Some(TypeKind::Tuple(_)) =
+                self.snapshot.types.get(member.0 as usize).map(|r| &r.kind)
+        {
             return self.contextual_tuple_literal(id, *member);
         }
         let written = self.children(id).len();

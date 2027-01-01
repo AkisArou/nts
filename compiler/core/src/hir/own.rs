@@ -5025,7 +5025,7 @@ const RUNTIME_HANDS_BACK: &[&str] = &[
     "nts_array_hole_read",
     // The same for a tagged element, whose mark is an `undefined`.
     "nts_array_hole_read_value",
-    "nts_array_of_values",
+    "nts_array_with_slots",
     "nts_array_fill",
     "nts_array_fill_bool",
     "nts_array_fill_ref",

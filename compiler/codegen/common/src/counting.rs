@@ -9,7 +9,7 @@
 //! `nts_retain((NtsHeader *)handle)` compiling and corrupting the object.
 
 use nts_core::hir::native::{Counting, Family};
-use nts_core::hir::{HirType, OpKind, Program};
+use nts_core::hir::{Absent, HirType, Licence, ManagedType, OpKind, Program};
 use rustc_hash::FxHashSet;
 
 // Equality is the complete producer carrier, including NULL behavior. The
@@ -92,6 +92,85 @@ pub fn array_element(ty: &HirType) -> u32 {
         counted if counted_element(counted).is_some() => ARRAY_FOREIGN,
         _ => 0,
     }
+}
+
+/// What the slots of an array are checked to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slots {
+    /// `NTS_ARRAY_*`.
+    pub element: u32,
+    /// A slot's bytes.
+    pub size: u32,
+    /// Which references they hold, as the tag of `hir::erased_arrays::family`,
+    /// with [`HOLDS_NULLS`] where a null slot is `null`, and zero for no
+    /// reference. What becomes of an array of no kind yet is here too
+    /// ([`FILLS`], [`COPIES`]).
+    pub holds: u32,
+}
+
+/// `NTS_HOLDS_NULLS`.
+const HOLDS_NULLS: u32 = 0x100;
+/// `NTS_SLOTS_FILL`: an array of no kind yet becomes this one.
+const FILLS: u32 = 0x400;
+/// `NTS_SLOTS_COPY`: an empty array of this kind is answered in place of one
+/// of no kind yet.
+const COPIES: u32 = 0x800;
+/// `NtsValue.ANY_SLOTS`.
+const ANY_SLOTS: u32 = 0x200;
+
+/// What an [`OpKind::Unerase`] checks the slots of the array it reads to be, or
+/// `None` where the kind that arrives is proved (`hir::erased_arrays`). The one
+/// place the three backends ask.
+#[must_use]
+pub fn checked_slots(kind: &OpKind, ty: &HirType) -> Option<Slots> {
+    let OpKind::Unerase { licence, slots, .. } = kind else {
+        return None;
+    };
+    let unset = match licence {
+        Licence::Slots => 0,
+        Licence::Fills => FILLS,
+        Licence::Copies => COPIES,
+        _ => return None,
+    };
+    let mut checked = slots_of(ty, *slots)?;
+    checked.holds |= unset;
+    Some(checked)
+}
+
+/// The slots of an array of `ty`, where a null one is `null`.
+fn slots_of(ty: &HirType, null: Absent) -> Option<Slots> {
+    let HirType::Managed(ManagedType::Array(element)) = ty else {
+        return None;
+    };
+    let size = nts_core::hir::layout::shape_of(element)?.size;
+    let holds = match &**element {
+        HirType::Managed(managed) => {
+            let nulls = if null == Absent::Null { HOLDS_NULLS } else { 0 };
+            nts_core::hir::erased_arrays::family(managed) | nulls
+        }
+        _ => 0,
+    };
+    Some(Slots {
+        element: array_element(element),
+        size,
+        holds,
+    })
+}
+
+/// What a backend that holds arrays of unlike slots in unlike classes checks:
+/// [`checked_slots`], and the class alone of an array whose slots nothing reads
+/// ([`Licence::Class`]).
+#[must_use]
+pub fn checked_class(kind: &OpKind, ty: &HirType) -> Option<Slots> {
+    let OpKind::Unerase { licence, .. } = kind else {
+        return None;
+    };
+    if *licence != Licence::Class {
+        return checked_slots(kind, ty);
+    }
+    let mut slots = slots_of(ty, Absent::Impossible)?;
+    slots.holds |= ANY_SLOTS;
+    Some(slots)
 }
 
 /// `NTS_ARRAY_FOREIGN`: a counted foreign object per slot.

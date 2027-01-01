@@ -1669,20 +1669,28 @@ impl FuncBuilder<'_> {
     /// the copy's sources say it stands for: the representation cannot say,
     /// since `JsonValue` and `JsonValue | null` are one pointer.
     pub(super) fn null_only_element(&self, array: TypeId) -> bool {
-        self.parts_of(array).present.into_iter().any(|array| {
-            if let Some(answer) = self.kept_element(array) {
-                return answer.stored.is_managed() && answer.null && !answer.undefined;
-            }
-            let Some(TypeKind::Array(element)) = self
-                .snapshot
-                .types
-                .get(array.0 as usize)
-                .map(|record| &record.kind)
-            else {
-                return false;
-            };
-            self.parts_of(*element).absent() == Absent::Null
-        })
+        self.element_absences(array).contains(&Absent::Null)
+    }
+
+    /// What a null slot means in each array `array` may be.
+    pub(super) fn element_absences(&self, array: TypeId) -> Vec<Absent> {
+        let arrays = self.parts_of(array).present.into_iter();
+        arrays
+            .filter_map(|array| {
+                if let Some(kept) = self.kept_element(array) {
+                    return Some(match (kept.null, kept.undefined) {
+                        (true, false) if kept.stored.is_managed() => Absent::Null,
+                        (false, true) if kept.stored.is_managed() => Absent::Undefined,
+                        _ => Absent::Impossible,
+                    });
+                }
+                let record = self.snapshot.types.get(array.0 as usize)?;
+                let TypeKind::Array(element) = &record.kind else {
+                    return None;
+                };
+                Some(self.parts_of(*element).absent())
+            })
+            .collect()
     }
 
     /// `new Array(n)` where the array's element admits `null` and not

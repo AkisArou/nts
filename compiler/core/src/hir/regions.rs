@@ -281,6 +281,7 @@ fn helper_by_name(name: &str, entry_unwind: Option<super::EntryUnwind>) -> Optio
         | "nts_array_unshift_bool"
         | "nts_array_unshift"
         | "nts_array_set_length"
+        | "nts_array_set_length_any"
         | "nts_array_set_length_ref"
         | "nts_array_set_length_value"
         | "nts_array_fill"

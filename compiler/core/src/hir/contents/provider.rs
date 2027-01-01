@@ -433,6 +433,7 @@ mod tests {
                     value: ValueId(6),
                     failure: None,
                     licence: crate::hir::Licence::Proved,
+                    slots: crate::hir::Absent::Impossible,
                 },
                 map(HirType::Erased),
             ),

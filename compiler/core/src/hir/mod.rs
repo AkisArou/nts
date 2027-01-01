@@ -47,6 +47,7 @@ pub mod dce;
 mod destinations;
 pub mod elements;
 pub mod entries;
+pub mod erased_arrays;
 mod erased_uses;
 pub mod escape;
 mod exposure;
@@ -1200,6 +1201,7 @@ impl OpKind {
             value,
             failure: None,
             licence: Licence::Proved,
+            slots: Absent::Impossible,
         }
     }
 
@@ -1217,6 +1219,7 @@ impl OpKind {
             value,
             failure: None,
             licence: Licence::RepresentationClaim { absent },
+            slots: Absent::Impossible,
         }
     }
 }
@@ -1235,6 +1238,19 @@ pub enum Licence {
     /// A claim stored into a field scalarization made a value. The slot's
     /// own representation is checked at the store, before its typed reads.
     StoredClaim { absent: Absent },
+    /// An array which may have slots of another kind than its type names: the
+    /// backend tests the one that arrived and stops by name
+    /// ([`erased_arrays`]).
+    Slots,
+    /// The same before a write, which gives an array of no kind yet this one.
+    /// [`Self::Slots`] leaves it with none (`widened_arrays::unset`).
+    Fills,
+    /// The same before a copy, which takes an empty array of this kind in
+    /// place of one that has none.
+    Copies,
+    /// The same of an array whose slots nothing reads. Only a backend that
+    /// holds arrays of unlike slots in unlike classes tests it.
+    Class,
 }
 
 /// A parameter a bridge receives as a boxed record's pointer: its index among
@@ -1832,6 +1848,12 @@ pub enum OpKind {
         /// Why reading the payload unchecked is sound, or that it is still a
         /// claim to resolve.
         licence: Licence,
+        /// What a null slot means to a reader of an array of references, as
+        /// [`OpKind::Erase`]'s `slots` says of one that is erased:
+        /// `Undefined` for a `(string | undefined)[]`, which a `string[]`,
+        /// `Impossible`, is not. Only `widened_arrays` asks, where it builds
+        /// the array that arrives as its reader's.
+        slots: Absent,
     },
     Binary {
         op: BinOp,
@@ -3810,6 +3832,9 @@ pub struct Program {
     /// Which element accesses in a loop index one load of their array's
     /// storage, and where; planned last, for the native backends.
     pub array_views: array_storage::Views,
+    /// The array types some conversion gave an array of other slots without a
+    /// look: a read of any other finds what its type says.
+    pub claimed_arrays: erased_arrays::ClaimedArrays,
     /// Where a closure's written `call` sits in every dispatch table, and where
     /// its uniform entry sits.
     ///
@@ -5502,6 +5527,7 @@ pub fn sets_length(name: &str) -> bool {
     matches!(
         name,
         "nts_array_set_length"
+            | "nts_array_set_length_any"
             | "nts_array_set_length_ref"
             | "nts_array_set_length_value"
             | "nts_array_keep_first"
@@ -10216,6 +10242,9 @@ fn prepare_early(
     // which leaves the reads and writes the program keeps; before escape and
     // counting, which have to see the calls that replace them.
     entries::share_with_foreign_counts(&mut program, options.table_entries(), foreign_counts);
+    // Once every read of an erased value is the one a backend sees, and before
+    // escape and counting, which have to see the reads of rows this adds.
+    erased_arrays::decide(&mut program);
     if matches!(
         options.backend,
         backend::Backend::C | backend::Backend::Llvm
@@ -11241,6 +11270,7 @@ mod tests {
         "nts_array_slice_foreign",
         "nts_array_slice_value",
         "nts_array_new",
+        "nts_array_unset",
         "nts_array_new_uninitialized",
         "nts_array_new_in",
         "nts_array_new_uninitialized_in",
@@ -11285,6 +11315,9 @@ mod tests {
         "nts_array_unlend",
         // Checks the immutable flag and returns the same array.
         "nts_array_writable",
+        // Checks what the slots hold and returns the same array.
+        "nts_array_with_slots",
+        "nts_array_read_as",
         // An array made from C's, for a callback: the result is new.
         "nts_array_from_handles",
     ];

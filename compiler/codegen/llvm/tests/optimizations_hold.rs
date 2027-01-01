@@ -58,6 +58,43 @@ fn a_class_test_of_an_object_calls_nothing() {
     assert_eq!(asked, 1, "only `erased` asks the runtime: {module}");
 }
 
+/// An array read out of an erased value is checked by two loads where it is
+/// read, and the word they ask is where a descriptor says what its slots are:
+/// a wrong one would answer right and always call (`array_slots`, #1961).
+#[test]
+fn the_check_of_an_arrays_slots_asks_the_word_that_says_them() {
+    let (module, _) = rendered(
+        "array-slots",
+        r"class Slot { value: number[] | string | null = null; }
+        export function given(v: any): number {
+          const s = new Slot(); s.value = v; const held = s.value;
+          return Array.isArray(held) ? held[0]! : 0;
+        }
+        export function names(n: number): unknown { const all: unknown[] = [['a'], [n]]; return all[n]; }",
+    );
+    assert!(
+        module.contains("call ptr @__nts_array_read_as("),
+        "no array is checked: {module}"
+    );
+    let descriptor = module
+        .lines()
+        .find(|line| line.starts_with("@nts_desc_arr_f64 = "))
+        .and_then(|line| line.split_once("%NtsDescriptor {"))
+        .expect("an array of doubles has a descriptor")
+        .1;
+    let words: Vec<&str> = descriptor.split(',').map(str::trim).collect();
+    let asked = |name: &str| {
+        let line = module
+            .lines()
+            .find(|line| line.trim().starts_with(&format!("%{name}.at = ")))
+            .expect("the check reads a word");
+        let at = line.rsplit_once("i32 ").expect("an index").1;
+        words[at.parse::<usize>().expect("a number")]
+    };
+    assert_eq!(asked("width"), "i32 8", "a double's bytes");
+    assert_eq!(asked("found"), "i32 3", "`NTS_ARRAY_FLOAT`");
+}
+
 /// Throw-only blocks are a function of their own, `cold` and never inlined,
 /// so clang cannot put them back into the loop's machine function
 /// (`hir::cold_regions`, #1481).

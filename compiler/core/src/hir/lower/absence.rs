@@ -287,6 +287,25 @@ impl FuncBuilder<'_> {
         }
     }
 
+    /// What a null slot of the array of `want` this node reads out of an
+    /// erased value means to it.
+    pub(super) fn slots_read_at(&self, source: NodeId, want: &HirType) -> Absent {
+        let HirType::Managed(ManagedType::Array(element)) = want else {
+            return Absent::Impossible;
+        };
+        if !element.is_managed() {
+            return Absent::Impossible;
+        }
+        let absences = self
+            .read_type(source)
+            .map(|ty| self.element_absences(ty))
+            .unwrap_or_default();
+        match absences.as_slice() {
+            [first, rest @ ..] if rest.iter().all(|other| other == first) => *first,
+            _ => Absent::Impossible,
+        }
+    }
+
     /// What a **null** pointer means for the value this node holds.
     ///
     /// A reference and its absence share one representation:

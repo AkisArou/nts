@@ -153,3 +153,14 @@
 ../../tests/programs/an-object-rest-in-a-nested-pattern/tsconfig.json
 ../../tests/programs/an-object-rest-in-an-assignment/tsconfig.json
 ../../tests/programs/an-object-rest-in-a-loop/tsconfig.json
+../../tests/programs/a-slot-given-an-any-reads-back-the-array-it-says/tsconfig.json
+../../tests/programs/a-row-read-as-unknown-keeps-its-own-slots/tsconfig.json
+../../tests/programs/an-any-array-read-as-one-kind/tsconfig.json
+../../tests/programs/an-any-array-written-past-its-end-keeps-its-gap/tsconfig.json
+../../tests/programs/an-array-literal-written-into-a-tuple-of-unlike-positions/tsconfig.json
+../../tests/programs/an-empty-array-takes-the-kind-first-written-in-it/tsconfig.json
+../../tests/programs/an-empty-array-looked-at-keeps-no-kind/tsconfig.json
+../../tests/programs/an-emptied-array-of-no-kind-takes-another/tsconfig.json
+../../tests/programs/a-record-in-its-slot-holds-what-an-any-array-held/tsconfig.json
+../../tests/programs/an-array-of-no-kind-answered-or-none/tsconfig.json
+../../tests/programs/an-array-of-no-kind-given-a-length-under-any-name/tsconfig.json

@@ -384,10 +384,13 @@ pub(super) fn erased_conversion(
                 "reference" => {
                     let ty = c_type_of(context.program, &op.ty, &op.origin)?;
                     let mut reference = format!("nts_value_reference({})", value_name(*value));
-                    // An `unknown` holding an array can hold one of any element
-                    // kind, so an array of erased values is checked to be one.
-                    if op.ty == HirType::Managed(ManagedType::Array(Box::new(HirType::Erased))) {
-                        reference = format!("nts_array_of_values((NtsArray *){reference})");
+                    if let Some(slots) =
+                        nts_codegen_common::counting::checked_slots(&op.kind, &op.ty)
+                    {
+                        reference = format!(
+                            "nts_array_read_as((NtsArray *){reference}, {}u, {}u, {}u)",
+                            slots.element, slots.size, slots.holds
+                        );
                     }
                     if context.templates && matches!(op.ty, HirType::Managed(ManagedType::Array(_)))
                     {

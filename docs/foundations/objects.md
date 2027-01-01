@@ -603,6 +603,97 @@ one whose element a `??`, a `?.` or a default takes as never absent; and any
 pair but numbers or booleans with tagged values, since a reference's slot does
 not say which absence it holds.
 
+**An array behind an `any`** has no type between the name it was built under and
+the name it is read by: `const e: any = [2, 3]; sum(e as number[])`. The program
+is followed instead (`hir::erased_arrays`): through every binding, parameter,
+result and helper that carries an erased value, which arrays reach each read,
+and which reads each array reaches. The two then agree in the first way of these
+that holds (`hir::widened_arrays::claimed`):
+
+| The arrays that reach a read | The read |
+|---|---|
+| every one has the slots it names, or no unchecked conversion of the program reaches the type it names | is free |
+| an `any[]` kept in bindings, parameters and results, whose every reader names one kind and which only ever holds that kind | is free: the array is built as that kind, and its `any[]` name erases what it reads |
+| an `any[]` made empty, whose readers cannot be told apart or name two kinds | is checked, and the first write gives the array its kind |
+| only `any[]`s, read as numbers or booleans | takes each slot as a claim, as a narrow name of a tagged array does |
+| anything else: a typed array beside a tagged one, an `any[]` in a field or another array, a host's, what an untyped `JSON.parse` made | is checked, and an array of other slots stops by name |
+
+An empty array that nothing at its making gives a kind is made of none
+(`nts_array_unset`): `items: any = []` in a field, or an entry of a dictionary
+that keeps a `string[]` under one key and a `number[]` under another. Its
+descriptor is one no fast path takes, so a typed array pays nothing for it. **What
+is first written says what it holds.** An empty array is right under every name,
+so a read passes it and leaves it as it was, and the check before a write replaces
+the descriptor with that of the writer's kind (`widened_arrays::unset`):
+
+| What a name of one does | Checks |
+|---|---|
+| reads a slot | once where the name is made, and again after anything that may have filled the array under another name since |
+| writes, or may make a slot | before the first write, which gives the array the kind, and again after another name may have written |
+| sets its length to zero, or shortens it as an `unknown[]` | none: what the array holds says what is released, and the name is asked at its next use. A longer `unknown[]` is asked for its slots as it grows |
+| is copied by `concat`, whose result is made like it | takes an empty array of the name's kind in its place |
+| is kept in a field, an element or a binding | none: it is asked when it is read back |
+
+An array made of no kind is of none again once it is empty, so one scratch array
+may hold names, be cleared, and then hold sizes. It carries that it was made so
+(`NTS_ARRAY_KINDLESS`), and one made as a `string[]` stays one.
+
+A function is handed, and answers, only a name asked since. A program that makes
+no such array has none of these checks, and in one that does, neither has a name
+no such array can reach. The JVM holds numbers and booleans in classes of their
+own, which an array already made is not, so there a `number[]` or `boolean[]` name
+of one stops by name where its bytecode needs the class.
+
+An `any[]` is built as another kind only where no slot of it can be missing,
+counting what is written through every name it has. A store past the end leaves
+the slots before it missing, so an array is built as another kind only where
+every indexed store is into a slot it has or the one after
+(`widened_arrays::gaps`): what it was made with, an index the store before has
+written, a count that only a store steps, or one a length or a guard proves. The
+rest stay tagged, and answer a read that asks no slot. A null slot of a reference is
+the absence its readers say it is, `undefined` in a `(string | undefined)[]` and
+`null` in a `(string | null)[]`, and none in a `string[]`. Two readers of numbers
+that share an array take all of theirs alike, so rebuilding one array never
+stops the read of another. So do two that share one made of no kind: where one joins or
+sorts it, both keep plain numbers in it.
+
+The check asks the array's descriptor, which is one for every array of
+references; whether they are strings, symbols or anything else is asked of the
+first element there is, where more than one of the three can arrive. A row of a
+nested array is checked as it is read. Two object types are not told apart. The
+three backends ask one table (`counting::checked_slots`) what to check.
+
+**A read that uses no slot is no claim about one**, and is not checked: a row of
+a `string[][]` read as an `unknown[][]` for its `length`, its `join` or an
+element, which ask the array's own descriptor, or one handed to a function that
+needs no more. The reader is followed into the functions it is handed to
+(`erased_arrays::Needs`), and an array that goes on under its false name is
+checked at the next read that does use its slots. The JVM still asks such a
+reader its class, which its bytecode names, and stops by name on another.
+
+What a field, an entry, an element or a promise holds is not followed one by one:
+an array that goes into any of them may come out of another. So a program with
+both a `number[] | null` field and a `string[] | null` one would have every read
+of either checked, though their types say which is where. A type is false only
+where some conversion of the source gave it to an array nobody looked at, so
+those are collected first (`lower::array_claims`), and only a read at an array
+type one of them claims is asked about:
+
+| A conversion | Claims |
+|---|---|
+| an `any` or `unknown` to a type: a store, a cast, an argument, a type guard | every array type inside it |
+| `any[]` to `string[]`, or any array to one of other slots | the second |
+| one container to another of it (`Map<string, any>`, `Box<T>`, `Row[]`, an object) | the same of what they hold, both ways, since either name can write |
+| a method to the one it overrides, a function to a wider one | the same of its parameters, backwards |
+| `number[]` to `(number \| string)[] \| null`, which keeps its own slots | the union's arrays |
+| an object to a type without one of its members, and later to a type that names it again | the same of that member's two types |
+| a value written in a form the walk does not know | every array type |
+
+`Object.create(null)` is `any` to TypeScript and is built as the dictionary it is
+written for, so it claims nothing. A program with none of these is the code it
+would be without the question. A checked read asks the array's descriptor in
+line, and calls the runtime only for what that does not settle.
+
 A host chooses the slots of every array it makes or reads. That is an exported
 function's parameters and result, an exported binding or class, and what a
 function outside the program and its runtime takes or answers, together with
@@ -863,6 +954,14 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
   tagged values, by class:** the storage is chosen after every alias is seen,
   so arrays with one element type pay nothing
   ([Arrays under two element types](#arrays-under-two-element-types)).
+- **An array read out of an `any` is never believed to have the slots the read
+  names:** the arrays that arrive are followed over the whole program, an
+  `any[]` is built as its reader's kind where it can be, and what is left is
+  checked and stops by name. The typed reader is never the one that widens where
+  a typed array reaches it
+  ([Arrays under two element types](#arrays-under-two-element-types);
+  12-31,
+  [log](../records/notebooks/decisions-log.md#arrays-read-out-of-an-any-12-31)).
 - **A typed-array subclass is its own class** with the view's
   representation: its own descriptor, a view test that reads the descriptor's
   kind, the view made with its class, and species through the receiver's

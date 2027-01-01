@@ -30,7 +30,7 @@ public final class NtsArrayL {
      * other reference array -- a {@code string[]}, a {@code Box[]} -- is this
      * class too. C reads the same fact from its descriptor ({@code erased}),
      * and {@code h as unknown[]} checks it before trusting the array
-     * ({@link NtsValue#arrayOfValues}).
+     * ({@link NtsValue#arrayWithSlots}).
      *
      * <p><strong>False unless a factory for an array of values says
      * otherwise</strong>, so a path that builds one and forgets is a named
@@ -41,6 +41,20 @@ public final class NtsArrayL {
      * below, which keep their receiver's.
      */
     boolean values;
+    /**
+     * Whether the array has no kind yet: it is empty, and what is first
+     * written says what it holds ({@link NtsValue#arrayWithSlots}). C's
+     * {@code NTS_ARRAY_UNSET}.
+     */
+    boolean unset;
+    /**
+     * Whether the array was made of no kind, whatever it has been given since,
+     * so that once it is empty the next write may give it another. C's
+     * {@code NTS_ARRAY_KINDLESS}.
+     */
+    boolean kindless;
+    /** Whether a null slot is {@code null}. C's {@code NTS_NULL_SLOTS}. */
+    boolean nulls;
 
     private NtsArrayL(Object[] items, int length) { this.items = items; this.length = length; }
 
@@ -74,6 +88,13 @@ public final class NtsArrayL {
     public static NtsArrayL ofValues(int n) { return holdingValues(of(n)); }
     public static NtsArrayL ofValues(double n) { return holdingValues(of(n)); }
 
+    /** {@code nts_array_unset}; see {@link #unset}. */
+    public static NtsArrayL unset() {
+        NtsArrayL a = empty();
+        a.unset = true;
+        return a;
+    }
+
     private static NtsArrayL holdingValues(NtsArrayL a) {
         a.values = true;
         return a;
@@ -82,6 +103,7 @@ public final class NtsArrayL {
     /** A copy holds what its source held. */
     private static NtsArrayL like(NtsArrayL source, NtsArrayL copy) {
         copy.values = source.values;
+        copy.unset = source.unset;
         return copy;
     }
     public static double length(NtsArrayL a) { return a.length; }
@@ -269,6 +291,21 @@ public final class NtsArrayL {
         reserve(a, want);
         Arrays.fill(a.items, a.length, want, null);
         a.length = want;
+    }
+
+    /**
+     * {@code nts_array_set_length_any}: `length` of an array whatever it holds.
+     * Shorter, it keeps its kind. Only an array of values has slots to add.
+     */
+    public static void setLengthAny(NtsArrayL a, double n) {
+        if (n > a.length) {
+            NtsValue.arrayWithSlots(a, 2, 16, NtsValue.FILL);
+        }
+        if (a.values) {
+            setLengthErased(a, n);
+        } else {
+            setLength(a, n);
+        }
     }
 
     public static Object pop(NtsArrayL a) {

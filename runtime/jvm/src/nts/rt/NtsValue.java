@@ -536,23 +536,106 @@ public final class NtsValue {
         }
     }
 
+    /** {@code NTS_HOLDS_NULLS}: a null slot of the array asked for is {@code null}. */
+    private static final int HOLDS_NULLS = 0x100;
+    /** Nothing reads the slots, so any array this class can hold will do. */
+    private static final int ANY_SLOTS = 0x200;
+    /** {@code NTS_SLOTS_FILL}: an array of no kind yet becomes this one. */
+    static final int FILL = 0x400;
+    /** {@code NTS_SLOTS_COPY}: an empty array of this kind stands for one of none. */
+    private static final int COPY = 0x800;
+
     /**
-     * An array read back out of an erased value as an array of erased values --
-     * {@code h as unknown[]} -- which it must be, as C's
-     * {@code nts_array_of_values} checks. The unerase's {@code checkcast} names
-     * the class and not the element, and a growable {@code string[]} is an
-     * {@link NtsArrayL} as an {@code unknown[]} is, so the cast passed and a
-     * write stored a number among the strings. A bare {@code NtsValue[]} is a
-     * non-growing program's {@code unknown[]}; null is the absent value a
-     * nullable array is. Anything else stops by name, in C's words.
+     * An array read back out of an erased value, whose slots must be
+     * {@code element} ({@code NTS_ARRAY_*}), {@code size} bytes each in C, and
+     * hold references of {@code holds}: the tag of a string, of a symbol, or
+     * of an object for any other. C's {@code nts_array_with_slots} checks the
+     * same. The unerase's {@code checkcast}
+     * names a class and not a slot: a growable {@code string[]} is an
+     * {@link NtsArrayL} as an {@code unknown[]} is, and a cast that does fail
+     * is no answer to a program. Null is the absent value a nullable array is.
+     * One of no kind yet ({@link NtsArrayL#unset}) is empty and passes, where
+     * its class can hold the kind asked for, which a write then gives it. So
+     * does one made of none that was emptied ({@link NtsArrayL#kindless}).
+     * Anything else stops by name, in C's words.
      */
-    public static Object arrayOfValues(Object ref) {
-        if (ref == null || ref instanceof NtsValue[] || (ref instanceof NtsArrayL && ((NtsArrayL) ref).values)) {
+    public static Object arrayWithSlots(Object ref, int element, int size, int holds) {
+        int family = holds & 0xff;
+        if (ref == null || hasSlots(ref, element, size, family)) {
             return ref;
         }
+        if (ref instanceof NtsArrayL && (element <= 2 || element == 8)) {
+            NtsArrayL array = (NtsArrayL) ref;
+            if ((holds & ANY_SLOTS) != 0) {
+                return ref;
+            }
+            if (array.unset || array.length == 0 && array.kindless) {
+                if ((holds & COPY) != 0) {
+                    return element == 2 ? NtsArrayL.ofValues(0) : NtsArrayL.of(0);
+                }
+                if ((holds & FILL) == 0) {
+                    return ref;
+                }
+                array.unset = false;
+                array.kindless = true;
+                array.values = element == 2;
+                array.nulls = (holds & HOLDS_NULLS) != 0;
+                return ref;
+            }
+        }
+        String claim;
+        switch (element) {
+            case 2: claim = "`unknown[]` whose elements are not erased values"; break;
+            case 3:
+            case 4:
+            case 5: claim = "`number[]` whose elements are not held as numbers"; break;
+            case 6: claim = "`boolean[]` whose elements are not held as booleans"; break;
+            case 8: claim = "`bigint[]` whose elements are not held as bigints"; break;
+            default:
+                claim = family == STRING ? "`string[]` whose elements are not held as strings"
+                    : family == SYMBOL ? "`symbol[]` whose elements are not held as symbols"
+                    : "one of objects whose elements are not held as objects";
+                break;
+        }
         throw NtsRefusal.missing(
-            "an array read as `unknown[]` whose elements are not erased values, which this compiler holds as "
-                + "another kind of element");
+            "an array read as " + claim + ", which this compiler holds as another kind of element");
+    }
+
+    private static boolean hasSlots(Object ref, int element, int size, int holds) {
+        switch (element) {
+            case 2:
+                return ref instanceof NtsValue[] || (ref instanceof NtsArrayL && ((NtsArrayL) ref).values);
+            case 3:
+                return size == 4 ? ref instanceof float[] : ref instanceof NtsArrayD || ref instanceof double[];
+            case 4:
+            case 5:
+                return size == 8 ? ref instanceof long[] : ref instanceof int[];
+            case 6:
+                return ref instanceof NtsArrayZ || ref instanceof boolean[];
+            default:
+                return ref instanceof NtsArrayL
+                    ? !((NtsArrayL) ref).values && !((NtsArrayL) ref).unset && holds(((NtsArrayL) ref).items, holds)
+                    : ref instanceof Object[] && !(ref instanceof NtsValue[]) && holds((Object[]) ref, holds);
+        }
+    }
+
+    /**
+     * Whether these are references of {@code holds}. An array that never grows
+     * says so by its class, empty or not, and the first element says it for a
+     * growable one, whose backing names none: it was built under one element
+     * type.
+     */
+    private static boolean holds(Object[] items, int holds) {
+        Class<?> element = items.getClass().getComponentType();
+        for (int at = 0; element == Object.class && at < items.length; at++) {
+            if (items[at] != null) {
+                element = items[at].getClass();
+            }
+        }
+        boolean string = element == String.class;
+        boolean symbol = element == NtsSymbol.class;
+        return element == Object.class
+            || (holds == STRING ? string : holds == SYMBOL ? symbol : !string && !symbol);
     }
 
     public static Object arrayReference(Object ref) {
@@ -823,6 +906,10 @@ public final class NtsValue {
         if (ref instanceof NtsTemplate) {
             return NtsTemplate.count((NtsTemplate) ref);
         }
+        // `(v as string[]).length` of a string, whose length is its own.
+        if (ref instanceof String) {
+            return ((String) ref).length();
+        }
         if (ref instanceof NtsTuple) {
             throw new NtsRefusal("the length of an erased tuple, which carries no position count at run time");
         }
@@ -870,7 +957,7 @@ public final class NtsValue {
         }
         if (ref instanceof NtsArrayL) {
             NtsArrayL xs = (NtsArrayL) ref;
-            return at < (int) NtsArrayL.length(xs) ? held(xs.items[at], xs.values ? UNDEFINED : nullSlot) : UNDEFINED_VALUE;
+            return at < (int) NtsArrayL.length(xs) ? held(xs.items[at], xs.values ? UNDEFINED : xs.nulls ? NULL : nullSlot) : UNDEFINED_VALUE;
         }
         if (ref instanceof double[]) {
             double[] xs = (double[]) ref;

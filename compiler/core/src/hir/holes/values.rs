@@ -112,7 +112,7 @@ pub(in crate::hir) fn drop_unseen(func: &mut Func) {
 pub(in crate::hir) fn makes_holes(func: &Func) -> bool {
     marks(func)
         .any(|(name, args)| name == MADE || name == GROWS && !super::holey::shrinks(func, args))
-        || super::super::bounds::indexed_store_may_make_holes(func, |array| {
+        || super::super::bounds::indexed_store_may_make_holes(func, |_, array| {
             holds_values(&func.value(array).ty)
         })
 }

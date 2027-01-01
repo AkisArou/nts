@@ -399,6 +399,29 @@ void nts_array_set_length_value(NtsArray *a, double n) {
   }
 }
 
+void nts_array_set_length_any(NtsArray *a, double n) {
+  const NtsDescriptor *descriptor = a->header.descriptor;
+  if (descriptor->kind != NTS_KIND_ARRAY) {
+    fprintf(stderr, NTS_REFUSED "the length written to a value of `%s`\n",
+            descriptor->name ? descriptor->name : "?");
+    abort();
+  }
+  /* Shorter, it keeps its kind. Only an array of values has slots to add. */
+  if (n > (double)a->header.length) {
+    nts_array_with_slots(a, NTS_ARRAY_VALUE, sizeof(NtsValue), NTS_SLOTS_FILL);
+    descriptor = a->header.descriptor;
+  }
+  if (descriptor->erased) {
+    nts_array_set_length_value(a, n);
+  } else if (descriptor->element == NTS_ARRAY_FOREIGN) {
+    nts_array_set_length_foreign(a, n);
+  } else if (descriptor->element == NTS_ARRAY_REFERENCE) {
+    nts_array_set_length_ref(a, n);
+  } else {
+    nts_array_set_length(a, n);
+  }
+}
+
 NtsArray *nts_array_splice(NtsArray *a, double start, double count) {
   return nts_array_splice_at(a, start, count, sizeof(double));
 }

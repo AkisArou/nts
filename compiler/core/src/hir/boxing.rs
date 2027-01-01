@@ -55,6 +55,7 @@ fn materialize_func(func: &mut Func) {
                             value,
                             failure: None,
                             licence,
+                            slots: super::Absent::Impossible,
                         }
                     },
                     ty: HirType::Managed(ManagedType::BoxedBigInt),

@@ -506,7 +506,6 @@ static SIGNATURES: &[Declared] = &[
         Raising::NoRaise,
     ),
     ("nts_array_of_numbers", None, None, Raising::NoRaise),
-    ("nts_array_of_values", None, None, Raising::NoRaise),
     (
         "nts_array_open",
         Some(&[
@@ -614,6 +613,26 @@ static SIGNATURES: &[Declared] = &[
         Some(HirType::Float { bits: 64 }),
         Raising::NoRaise,
     ),
+    (
+        "nts_array_read_as",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+        ]),
+        None,
+        Raising::NoRaise,
+    ),
     ("nts_array_reverse", None, None, Raising::NoRaise),
     (
         "nts_array_reverse_bool",
@@ -630,6 +649,12 @@ static SIGNATURES: &[Declared] = &[
     ),
     (
         "nts_array_set_length",
+        Some(&[None, Some(HirType::Float { bits: 64 })]),
+        None,
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_set_length_any",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
         None,
         Raising::NoRaise,
@@ -794,6 +819,7 @@ static SIGNATURES: &[Declared] = &[
     ),
     ("nts_array_to_string", None, None, Raising::MayRaise),
     ("nts_array_unlend", Some(&[None]), None, Raising::NoRaise),
+    ("nts_array_unset", Some(&[]), None, Raising::NoRaise),
     (
         "nts_array_unshift",
         Some(&[None, Some(HirType::Float { bits: 64 })]),
@@ -816,6 +842,26 @@ static SIGNATURES: &[Declared] = &[
         "nts_array_unshift_value",
         Some(&[None, None]),
         Some(HirType::Float { bits: 64 }),
+        Raising::NoRaise,
+    ),
+    (
+        "nts_array_with_slots",
+        Some(&[
+            None,
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+            Some(HirType::Int {
+                bits: 32,
+                signed: false,
+            }),
+        ]),
+        None,
         Raising::NoRaise,
     ),
     ("nts_array_writable", Some(&[None]), None, Raising::NoRaise),
@@ -4218,8 +4264,9 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_array_from_handles"
         | "nts_object_new"
         | "nts_object_new_in" => PassedIn,
-        "nts_array_of_values"
-        | "nts_array_sort_str"
+        "nts_array_sort_str"
+        | "nts_array_read_as"
+        | "nts_array_with_slots"
         | "nts_array_writable"
         | "nts_region_detach" => FirstArgument,
         // The array itself, or a new one of its kind.
@@ -4252,7 +4299,8 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_view_like"
         | "nts_view_from_bytes"
         | "nts_view_from_elements"
-        | "nts_winrt_received" => Cyclic,
+        | "nts_winrt_received"
+        | "nts_array_unset" => Cyclic,
         "nts_array_of_numbers"
         | "nts_json_tape"
         | "nts_date_new"

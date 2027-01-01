@@ -185,27 +185,117 @@ bool nts_is_buffer(NtsValue value) {
          object->descriptor->kind == NTS_KIND_BUFFER;
 }
 
-/* An erased value read back as an array of erased values -- `h as unknown[]`,
- * or an `unknown[]` slot's value out of an `unknown` -- which is a claim about
- * the array's elements the object may not keep: an `unknown` can hold any
- * array, and a `number[]` is eight-byte doubles where this reads sixteen-byte
- * values. A write through the claim stored a value's bits into a double's slot.
- * So the claim is checked, as an unerase to a class is, and anything other than
- * an array of values stops by name. NULL is the absent value a nullable array
+/* Whether the first reference `array` holds is of `holds`. One slot answers for
+ * all: an array of references is built under one element type, and one whose
+ * elements are of several holds tagged values instead. */
+static bool nts_array_holds(const NtsArray *array, uint32_t holds) {
+  for (uint32_t at = 0; at < array->header.length; at++) {
+    const NtsHeader *element = NTS_ITEMS(array, NtsHeader *)[at];
+    if (element && element != NTS_ARRAY_HOLE) {
+      const uint32_t tag = nts_tag_of_reference(element);
+      const bool other = tag != NTS_TAG_STRING && tag != NTS_TAG_SYMBOL;
+      return holds == NTS_TAG_OBJECT ? other : tag == holds;
+    }
+  }
+  return true;
+}
+
+static const NtsDescriptor *nts_array_descriptor(uint32_t element,
+                                                 uint32_t size);
+static NtsArray *nts_array_empty(uint32_t element, uint32_t size);
+
+/* An array read back out of an erased value is a claim about its slots which
+ * the array may not keep: an `unknown` can hold any array, and a `number[]` is
+ * eight-byte doubles where an `unknown[]` is sixteen-byte values. Reading one
+ * as the other reads a pointer out of a tag, and writing stores a value's bits
+ * into a double's slot. So where the compiler cannot prove which array arrives
+ * (`hir::erased_arrays`) the claim is checked, and an array of other slots, or
+ * no array, stops by name. All arrays of references share a descriptor, so what
+ * they hold is asked of an element. NULL is the absent value a nullable array
  * is. Hands back the same array without retaining it. */
-NtsArray *nts_array_of_values(NtsArray *array) {
+/* An empty array made of no kind, which is this one until it is empty again. */
+static void nts_array_give_kind(NtsArray *array, const NtsDescriptor *given) {
+  const uint32_t width = array->header.descriptor->size;
+  if (given->size != width) {
+    /* The same block holds as many slots of the new width as fit in it, and
+     * is counted at what its array says it holds (`nts_array_grow_to`). */
+    const uint32_t capacity =
+        (uint32_t)((uint64_t)array->capacity * width / given->size);
+    if (!nts_array_is_inline(array)) {
+      nts_env->bytes_held -= (size_t)array->capacity * width;
+      nts_env->bytes_held += (size_t)capacity * given->size;
+    }
+    array->capacity = capacity;
+  }
+  array->header.descriptor = given;
+  array->header.flags =
+      (array->header.flags & ~(NTS_NULL_SLOTS | NTS_ARRAY_HOLEY)) |
+      NTS_ARRAY_KINDLESS;
+}
+
+NtsArray *nts_array_with_slots(NtsArray *array, uint32_t element, uint32_t size,
+                               uint32_t holds) {
   if (!array) {
     return NULL;
   }
   const NtsDescriptor *descriptor = array->header.descriptor;
-  if (descriptor->kind == NTS_KIND_ARRAY && descriptor->erased) {
+  const uint32_t family = holds & NTS_HOLDS_FAMILY;
+  if (descriptor->kind == NTS_KIND_ARRAY && descriptor->element == element &&
+      descriptor->size == size && (!family || nts_array_holds(array, family))) {
     return array;
   }
+  /* One of no kind, or made of none and emptied, has no slot of another kind
+   * for a read to find. What is next written says what it holds. */
+  if (descriptor->kind == NTS_KIND_ARRAY &&
+      (descriptor->element == NTS_ARRAY_UNSET ||
+       (!array->header.length && (array->header.flags & NTS_ARRAY_KINDLESS)))) {
+    if (!(holds & (NTS_SLOTS_FILL | NTS_SLOTS_COPY))) {
+      return array;
+    }
+    if (holds & NTS_SLOTS_COPY) {
+      NtsArray *empty = nts_array_empty(element, size);
+      if (empty) {
+        return empty;
+      }
+    }
+    const NtsDescriptor *given = nts_array_descriptor(element, size);
+    if (given) {
+      nts_array_give_kind(array, given);
+      if (holds & NTS_HOLDS_NULLS) {
+        nts_array_mark_null_slots(array);
+      }
+      return array;
+    }
+  }
+  const char *claim;
+  switch (element) {
+  case NTS_ARRAY_VALUE:
+    claim = "`unknown[]` whose elements are not erased values";
+    break;
+  case NTS_ARRAY_FLOAT:
+  case NTS_ARRAY_INT:
+  case NTS_ARRAY_UINT:
+    claim = "`number[]` whose elements are not held as numbers";
+    break;
+  case NTS_ARRAY_BOOL:
+    claim = "`boolean[]` whose elements are not held as booleans";
+    break;
+  case NTS_ARRAY_BIGINT:
+    claim = "`bigint[]` whose elements are not held as bigints";
+    break;
+  default:
+    claim = family == NTS_TAG_STRING
+                ? "`string[]` whose elements are not held as strings"
+            : family == NTS_TAG_SYMBOL
+                ? "`symbol[]` whose elements are not held as symbols"
+                : "one of objects whose elements are not held as objects";
+    break;
+  }
   fflush(stdout);
-  fputs("nts: refused at run time: an array read as `unknown[]` whose "
-        "elements are not erased values, which this compiler holds as "
-        "another kind of element\n",
-        stderr);
+  fprintf(stderr,
+          "nts: refused at run time: an array read as %s, which this compiler "
+          "holds as another kind of element\n",
+          claim);
   abort();
 }
 

@@ -462,7 +462,13 @@ impl FuncBuilder<'_> {
         self.materialize(id, &want)?;
         let origin = self.origin(id);
         self.refuse_a_foreign_layout(id, value, &want, &origin)?;
-        Ok(self.push(OpKind::unerase(value), want, origin))
+        let read = OpKind::Unerase {
+            value,
+            failure: None,
+            licence: crate::hir::Licence::Proved,
+            slots: self.slots_read_at(id, &want),
+        };
+        Ok(self.push(read, want, origin))
     }
 
     /// Stop where the program claims `value` is a table or a collection and it

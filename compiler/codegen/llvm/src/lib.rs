@@ -41,6 +41,7 @@
 //! *something* for every input is a backend nobody can trust the output of.
 
 mod aggregate;
+mod array_slots;
 mod closed_pair;
 mod com;
 mod concat;
@@ -627,6 +628,9 @@ pub fn emit_for_census<'a>(
     let _ = writeln!(text, "{descriptors}");
     let (literal_text, literal_count) = literals(program, &pool, &kept);
     let _ = writeln!(text, "{literal_text}");
+    if let Err(diagnostic) = array_slots::emit(&mut text, program, platform) {
+        diagnostics.push(diagnostic);
+    }
     // Only an evaluation this module defines runs at load: a declined one is
     // reported above, and a constructor naming it would be an undefined
     // symbol at the link instead.
@@ -4438,7 +4442,7 @@ pub const ALWAYS_DECLARED: &[&str] = &[
     "nts_array_from_handles",
     "nts_handle_check",
     "nts_array_writable",
-    "nts_array_of_values",
+    "nts_array_with_slots",
     // The growing pair, here for the reason the view trio is: `index_lines`
     // writes the call as raw IR, so `externals` -- which reads `OpKind::Call` --
     // never sees it, and the module referred to an undefined symbol.
@@ -7363,33 +7367,25 @@ fn tagging(
                     )?
                 ));
             }
-            // An `unknown` holding an array can hold one of any element kind,
-            // so an array of erased values is checked to be one, as C checks it.
-            let of_values = op.ty
-                == HirType::Managed(nts_core::hir::ManagedType::Array(Box::new(HirType::Erased)));
+            let slots = nts_codegen_common::counting::checked_slots(&op.kind, &op.ty);
             let writable = templates
                 && matches!(
                     op.ty,
                     HirType::Managed(nts_core::hir::ManagedType::Array(_))
                 );
-            if of_values || writable {
+            if slots.is_some() || writable {
                 let mut text = format!("{read}\n  {out}.reference = inttoptr i64 {bits} to ptr");
                 let mut reference = format!("{out}.reference");
-                if of_values {
+                if let Some(slots) = slots {
                     let checked = if writable {
-                        format!("{out}.values")
+                        format!("{out}.checked")
                     } else {
                         out.clone()
                     };
                     let _ = write!(
                         text,
-                        "\n  {checked} = {}",
-                        runtime_call::call(
-                            Site::function(func),
-                            platform,
-                            "nts_array_of_values",
-                            &[Operand::new("ptr", reference.as_str())]
-                        )?
+                        "\n  {}",
+                        array_slots::read(&checked, &reference, slots)
                     );
                     reference = checked;
                 }

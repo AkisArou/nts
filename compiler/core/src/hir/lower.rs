@@ -1679,6 +1679,7 @@ fn lower_indexed(
         );
     }
     prune_class_tests(&mut lowered.program);
+    array_claims::settle(&mut lowered.program, &FuncBuilder::probe(snapshot));
     settle_widened_arrays(&mut lowered);
     lowered.linked = super::linked_sources::LinkedSources {
         files: snapshot.linked_files.clone(),
@@ -2936,6 +2937,7 @@ mod accessors;
 mod answered_generators;
 mod answered_records;
 mod arguments;
+mod array_claims;
 mod array_construction;
 mod array_from;
 mod array_methods;

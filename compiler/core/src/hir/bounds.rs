@@ -497,10 +497,11 @@ fn answers_undefined_out_of_range(func: &Func, array: ValueId, result: &HirType)
 }
 
 /// A checked store can use dense storage only when the index has a current
-/// slot or is the current length. A larger index creates holes.
+/// slot or is the current length. A larger index creates holes. `observes` says
+/// which stores are asked about, by the store and its array.
 pub(super) fn indexed_store_may_make_holes(
     func: &Func,
-    observes: impl FnMut(ValueId) -> bool,
+    observes: impl FnMut(ValueId, ValueId) -> bool,
 ) -> bool {
     indexed_store_can_leave_holes(func, observes, |_, _, _| false)
 }
@@ -517,7 +518,7 @@ pub(super) fn record_store_bounds(
     let past = std::cell::OnceCell::new();
     let makes_holes = indexed_store_can_leave_holes(
         func,
-        |receiver| receiver == array,
+        |_, receiver| receiver == array,
         |analysis, access, in_bounds| {
             let existing_slot = in_bounds
                 || past
@@ -534,7 +535,7 @@ pub(super) fn record_store_bounds(
 
 fn indexed_store_can_leave_holes(
     func: &Func,
-    mut observes: impl FnMut(ValueId) -> bool,
+    mut observes: impl FnMut(ValueId, ValueId) -> bool,
     mut accepts: impl FnMut(&Analysis, &Access, bool) -> bool,
 ) -> bool {
     // No program here: `Default` lets every field write store every field
@@ -545,7 +546,7 @@ fn indexed_store_can_leave_holes(
         .into_iter()
         .filter(|access| {
             matches!(func.value(access.value).kind, OpKind::ArraySet { .. })
-                && observes(access.array)
+                && observes(access.value, access.array)
         })
         .peekable();
     if candidates.peek().is_none() {

@@ -2262,6 +2262,8 @@ public final class NtsRuntime {
     public static Object arrayAtRef(Object[] a, double index) {
         int at = NtsArrays.offset(index, a.length); return at < 0 ? null : a[at];
     }
+    /** {@code nts_array_unset} where no array grows: an empty one of values. */
+    public static NtsValue[] arrayOfNoValues() { return new NtsValue[0]; }
     /** {@link NtsArrayL#atElement} on a bare array. */
     public static NtsValue arrayAtElement(Object[] a, double index, int nullSlot) {
         int at = NtsArrays.offset(index, a.length);

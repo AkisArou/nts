@@ -3957,6 +3957,25 @@ fn render_erasure(index: usize, ty: &str, kind: &OpKind, value: nts_core::hir::V
             licence: nts_core::hir::Licence::RepresentationClaim { .. },
             ..
         } => "unerase.claim",
+        // Checked to have the slots it names (`hir::erased_arrays`).
+        OpKind::Unerase {
+            licence: nts_core::hir::Licence::Slots,
+            ..
+        } => "unerase.slots",
+        // So before a write, and before a `concat`, for an array of no kind yet.
+        OpKind::Unerase {
+            licence: nts_core::hir::Licence::Fills,
+            ..
+        } => "unerase.fills",
+        OpKind::Unerase {
+            licence: nts_core::hir::Licence::Copies,
+            ..
+        } => "unerase.copies",
+        // And of a class that can hold them, where nothing reads one.
+        OpKind::Unerase {
+            licence: nts_core::hir::Licence::Class,
+            ..
+        } => "unerase.class",
         _ => "unerase",
     };
     let mut rendered = format!("%{index} = {verb} %{} : {ty}", value.0);

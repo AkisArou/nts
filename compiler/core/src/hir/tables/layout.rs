@@ -450,6 +450,7 @@ fn rewrite_access(
                         value,
                         failure: None,
                         licence: super::super::Licence::Proved,
+                        slots: super::super::Absent::Impossible,
                     }
                 } else {
                     OpKind::Convert(value)

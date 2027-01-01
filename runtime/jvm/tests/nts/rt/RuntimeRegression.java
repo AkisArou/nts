@@ -106,7 +106,8 @@ public final class RuntimeRegression {
             check(NtsValue.arrayLength(NtsValue.ofObject(bare[i])) == want[i], "a bare " + bare[i].getClass().getSimpleName());
         }
         check(lengthRefuses(new NtsTuple() { }), "a tuple refuses by name: it carries no position count");
-        check(lengthRefuses("not an array") && lengthRefuses(new Object()) && lengthRefuses(null), "a non-array refuses");
+        check(NtsValue.arrayLength(NtsValue.ofString("text")) == 4, "a string answers its own length");
+        check(lengthRefuses(new Object()) && lengthRefuses(null), "a non-array refuses");
     }
 
     private static boolean setRefuses(Runnable store) {

@@ -148,6 +148,7 @@ pub(in crate::hir) fn materialize(program: &mut Program) -> Vec<EntryDecision> {
 /// | `function_names, member_origins, uncompiled` | Keep observable source identities and refusal causes. |
 /// | `outlined` | Empty here: throw-only regions leave their functions after materialization, at the end of native preparation. |
 /// | `NativeBridge/NativeCallback targets in ops` | Keep borrowed targets; only Direct calls are rewritten. |
+/// | `claimed_arrays` | A fact of the source program, which sharing an entry keeps. |
 /// | `native_dispatch; inline_strings; string_views; array_views; closed_pairs; ownership/bounds/backend name indexes` | Not built yet; rebuilt from final functions. |
 /// | `can_overflow` | Lowering's verdict on the whole program's cycles; an entry adds none. |
 /// | `string_limit` | The program's, not a function's; unchanged. |
@@ -167,6 +168,7 @@ fn move_metadata(program: &mut Program, entries: &FxHashMap<String, String>) {
         inline_strings,
         string_views,
         array_views,
+        claimed_arrays: _,
         closed_pairs,
         guarded_dispatch,
         constructed_as,

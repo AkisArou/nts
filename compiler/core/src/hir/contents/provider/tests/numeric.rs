@@ -43,6 +43,7 @@ fn selected(stored: Op) -> Func {
                 value: ValueId(9),
                 failure: None,
                 licence: crate::hir::Licence::Proved,
+                slots: crate::hir::Absent::Impossible,
             },
             number(),
         ), // 19
@@ -229,6 +230,7 @@ fn many_narrowed_uses_fit_the_provider_budget() {
                 value: read,
                 failure: None,
                 licence: crate::hir::Licence::Proved,
+                slots: crate::hir::Absent::Impossible,
             },
             number(),
         )

@@ -192,7 +192,7 @@ impl<'a> ErasedSources<'a> {
                     (
                         "nts_array_new"
                         | "nts_array_new_uninitialized"
-                        | "nts_array_of_values"
+                        | "nts_array_with_slots"
                         | "nts_array_concat_value"
                         | "nts_array_fill_value"
                         | "nts_array_reverse_value"

@@ -13,6 +13,7 @@
 use std::fmt::Write as _;
 
 use nts_codegen_common::Copy;
+use nts_codegen_common::counting::{Slots, checked_class};
 use nts_core::hir::{
     BinOp, BlockId, Callee, ClassTest, Func, HirType, ManagedType, OpKind, Terminator, UnOp,
     ValueId,
@@ -245,7 +246,12 @@ pub fn growable_external(name: &str, holds: &str) -> Option<(String, &'static st
         // The class comes from the argument as it does above, so `_ref` needs
         // no separate method -- `NtsArrayL.setLength` is the one that clears
         // the dropped slots.
-        "set_length" | "set_length_ref" => ("setLength", format!("(L{class};D)V")),
+        "set_length_any" if class == "nts/rt/NtsArrayL" => {
+            ("setLengthAny", format!("(L{class};D)V"))
+        }
+        "set_length" | "set_length_ref" | "set_length_any" => {
+            ("setLength", format!("(L{class};D)V"))
+        }
         // An array of erased values can grow this way: its empty slot is a hole.
         "set_length_value" => ("setLengthErased", format!("(L{class};D)V")),
         "reverse" | "reverse_ref" | "reverse_value" | "reverse_bool" => {
@@ -422,19 +428,26 @@ pub fn json_external(name: &str, grows: bool) -> Option<(&'static str, &'static 
     Some((types::JSON, member, signature))
 }
 
-/// `split` where its result's layout can grow. The parts are a fresh array
-/// nothing else holds, so the runtime answers a wrapper that owns them: a
-/// wrapper adopting them as a foreign array would copy them at the first
-/// `pop` (`clbg-k-nucleotide` splits its whole input and pops once).
+/// The helpers that make an array, where its layout can grow. The parts of a
+/// `split` are a fresh array nothing else holds, so the runtime answers a
+/// wrapper that owns them: a wrapper adopting them as a foreign array would copy
+/// them at the first `pop` (`clbg-k-nucleotide` splits its whole input and pops
+/// once). An array of no kind yet is one that says so.
 #[must_use]
-pub fn split_external(name: &str, grows: bool) -> Option<(&'static str, &'static str, String)> {
-    (name == "nts_str_split" && grows).then(|| {
-        (
+pub fn made_external(name: &str, grows: bool) -> Option<(&'static str, &'static str, String)> {
+    if !grows {
+        return None;
+    }
+    let (class, member, signature) = match name {
+        "nts_str_split" => (
             RUNTIME,
             "strSplitArray",
-            "(Ljava/lang/String;Ljava/lang/String;)Lnts/rt/NtsArrayL;".to_owned(),
-        )
-    })
+            "(Ljava/lang/String;Ljava/lang/String;)Lnts/rt/NtsArrayL;",
+        ),
+        "nts_array_unset" => ("nts/rt/NtsArrayL", "unset", "()Lnts/rt/NtsArrayL;"),
+        _ => return None,
+    };
+    Some((class, member, signature.to_owned()))
 }
 
 /// The array helpers, which need one entry point per element width.
@@ -695,6 +708,8 @@ fn value_external(name: &str) -> Option<(&'static str, &'static str, &'static st
             "arrayReference",
             "(Ljava/lang/Object;)Ljava/lang/Object;",
         ),
+        // One that cannot grow is an empty array of values ([`made_external`]).
+        "nts_array_unset" => (RUNTIME, "arrayOfNoValues", "()[Lnts/rt/NtsValue;"),
         "nts_array_length" => (types::VALUE, "arrayLength", "(Lnts/rt/NtsValue;)I"),
         "nts_array_hole_read_value" => (
             types::VALUE,
@@ -1994,6 +2009,7 @@ impl Emitter<'_> {
             let before = code.depth();
             let shape = self.shape;
             self.shape = shape.value(self.func, value);
+            self.row = self.rows.get(&value).copied();
             let emitted = self.operation(code, pool, value);
             self.shape = shape;
             emitted?;
@@ -2649,6 +2665,7 @@ impl Emitter<'_> {
             };
         }
         if types::kind(result) == Some(Kind::Ref) {
+            with_slots(code, pool, self.row.take(), origin);
             code.check_cast(origin, pool, &want);
         }
         Ok(())
@@ -4385,7 +4402,7 @@ impl Emitter<'_> {
                 // end proved still has to be spelled for the verifier.
                 self.load(code, pool, *value)?;
                 self.writable_array(code, pool, ty, origin);
-                values_array(code, pool, ty, origin);
+                with_slots(code, pool, checked_class(kind, ty), origin);
                 if let Some(want) = types::descriptor(self.shape, ty) {
                     code.check_cast(origin, pool, &want);
                 }
@@ -4421,7 +4438,7 @@ impl Emitter<'_> {
                     HirType::Managed(_) => {
                         code.get_field(origin, pool, types::VALUE, "ref", "Ljava/lang/Object;");
                         self.writable_array(code, pool, ty, origin);
-                        values_array(code, pool, ty, origin);
+                        with_slots(code, pool, checked_class(kind, ty), origin);
                         let descriptor = types::descriptor(self.shape, ty).ok_or_else(|| {
                             refuse(self.func, "unerasing to an unrepresentable reference")
                         })?;
@@ -4516,7 +4533,7 @@ impl Emitter<'_> {
             }
         }
         let found = if let Some(found) =
-            json_external(name, grows).or_else(|| split_external(name, grows))
+            json_external(name, grows).or_else(|| made_external(name, grows))
         {
             Some(found)
         } else if name == "nts_promise_all" {
@@ -4859,6 +4876,7 @@ impl Emitter<'_> {
             && want != element
             && types::kind(ty) == Some(Kind::Ref)
         {
+            with_slots(code, pool, self.row.take(), origin);
             code.check_cast(origin, pool, &want);
         }
         Self::hole_reads_undefined(code, pool, ty, origin);
@@ -5222,6 +5240,7 @@ impl Emitter<'_> {
                     && want != element
                     && types::kind(ty) == Some(Kind::Ref)
                 {
+                    with_slots(code, pool, self.row.take(), origin);
                     code.check_cast(origin, pool, &want);
                 }
                 Self::hole_reads_undefined(code, pool, ty, origin);
@@ -10247,7 +10266,7 @@ fn holds_values(ty: &HirType) -> bool {
 
 /// The `NtsArrayL` factory for an array of `ty`: `ofValues` for an
 /// `unknown[]`, which marks the array as holding erased values, and `of` for
-/// everything else. The mark is what `NtsValue.arrayOfValues` reads; see
+/// everything else. The mark is what `NtsValue.arrayWithSlots` reads; see
 /// `NtsArrayL.values`.
 fn of_holding(ty: &HirType) -> &'static str {
     if holds_values(ty) { "ofValues" } else { "of" }
@@ -10285,24 +10304,27 @@ fn table_constructor(member: &'static str, made: &HirType) -> &'static str {
     }
 }
 
-/// An array read back out of an erased value as an `unknown[]` is checked to
-/// be one, as C's unerase calls `nts_array_of_values`. The `checkcast` after it
-/// names the class and not the element, and a growable `string[]` is the same
-/// class as an `unknown[]`
+/// An array read back out of an erased value is checked to have the slots its
+/// type names where that is not proved, as C's unerase calls
+/// `nts_array_with_slots`. The `checkcast` after it names the class and not
+/// the element, and a growable `string[]` is the same class as an `unknown[]`
 /// (`outcomes/a-string-array-cast-to-an-unknown-array-takes-a-number-on-the-jvm`).
-fn values_array(
+fn with_slots(
     code: &mut Code,
     pool: &mut Pool,
-    ty: &HirType,
+    slots: Option<Slots>,
     origin: &nts_semantic_schema::Origin,
 ) {
-    if holds_values(ty) {
+    if let Some(slots) = slots {
+        for part in [slots.element, slots.size, slots.holds] {
+            code.const_int(origin, pool, part.cast_signed());
+        }
         code.invoke_static(
             origin,
             pool,
             types::VALUE,
-            "arrayOfValues",
-            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            "arrayWithSlots",
+            "(Ljava/lang/Object;III)Ljava/lang/Object;",
         );
     }
 }

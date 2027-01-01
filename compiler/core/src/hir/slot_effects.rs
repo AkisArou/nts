@@ -880,6 +880,12 @@ mod tests {
             "clears the storage of an array being freed, which no live value names",
             None,
         ),
+        (
+            "nts_array_give_kind",
+            "counts the slots of another width that fit the block of an empty array, which keeps \
+             its block and its length",
+            Some(&["nts_array_with_slots"]),
+        ),
     ];
 
     /// Whether the tokens from `at` on assign the field just before them:
@@ -1122,7 +1128,9 @@ mod tests {
         let source = |callers: &[&str]| {
             let mut text = String::from(
                 "static void nts_array_shape(NtsArray *array, uint32_t count) {\n\
-                 \x20 array->capacity = count;\n}\n",
+                 \x20 array->capacity = count;\n}\n\
+                 NtsArray *nts_array_with_slots(NtsArray *array) {\n\
+                 \x20 nts_array_give_kind(array);\n  return array;\n}\n",
             );
             for caller in callers {
                 let _ = write!(

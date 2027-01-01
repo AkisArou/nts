@@ -74,8 +74,8 @@ array_contracts! {
         "nts_array_new_in",
         "nts_array_new_uninitialized",
         "nts_array_new_uninitialized_in",
+        "nts_array_unset",
         "nts_array_of_numbers",
-        "nts_array_of_values",
         "nts_array_join_num",
         "nts_array_join_num_bounded",
         "nts_array_join_str",
@@ -104,6 +104,8 @@ array_contracts! {
     // Reverse swaps slots and returns the same array borrowed. Fills
     // here write scalars or holes. The flags affect how a slot reads.
     // String sort only compares units and releases its own temporary.
+    // A check of what an array holds returns the same array, or stops. It
+    // gives an empty one of no kind yet its descriptor and null flag.
     Elements => [
         "nts_array_reverse",
         "nts_array_reverse_bool",
@@ -117,6 +119,8 @@ array_contracts! {
         "nts_array_hole_put_value",
         "nts_array_holes_made_value",
         "nts_array_mark_null_slots",
+        "nts_array_with_slots",
+        "nts_array_read_as",
         "nts_array_sort_str",
     ],
 
@@ -169,6 +173,7 @@ array_contracts! {
     ResizeUnlessForeign => [
         "nts_array_set_length_ref",
         "nts_array_set_length_value",
+        "nts_array_set_length_any",
         "nts_array_extend_value",
         "nts_array_sort_writeback_ref",
         "nts_array_sort_writeback_value",

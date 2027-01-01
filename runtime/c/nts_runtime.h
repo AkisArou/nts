@@ -533,6 +533,11 @@ typedef struct {
 /* Unboxed signed 128-bit BigInt slots. A dynamic read creates an owned box;
  * this is distinct from a numeric slot whose conversion rounds to double. */
 #define NTS_ARRAY_BIGINT 8u
+/* No kind yet: an array nothing has been put in, read back out of an erased
+ * value by names that disagree on what it holds (`nts_array_unset`). It is
+ * empty for as long as it is this, so no slot is ever read as one. What is
+ * written gives it a kind, until it is empty again (`NTS_ARRAY_KINDLESS`). */
+#define NTS_ARRAY_UNSET 9u
 
 /* One header for every variable-length managed object: an array and a
  * string differ by descriptor, not by shape, so `length` is the same field at
@@ -1631,9 +1636,23 @@ static inline bool nts_str_terminate(const NtsString *s) {
 #define NTS_ARRAY_IMMUTABLE 64u
 
 NtsArray *nts_array_writable(NtsArray *array);
-/* And one read back as an array of erased values, which it must be, or the
- * program stops by name; NULL stays NULL. */
-NtsArray *nts_array_of_values(NtsArray *array);
+/* And one read back as an array whose slots are `element` (`NTS_ARRAY_*`),
+ * `size` bytes each, and hold references of `holds`: `NTS_TAG_STRING`,
+ * `NTS_TAG_SYMBOL`, or `NTS_TAG_OBJECT` for any other, with
+ * `NTS_HOLDS_NULLS` where a null slot is `null`. They must, or the program
+ * stops by name; NULL stays NULL.
+ *
+ * An array of no kind yet is empty, which an array of any kind may be, so it
+ * passes and keeps none, and so does one made of none that was emptied
+ * (`NTS_ARRAY_KINDLESS`). Before a write, `NTS_SLOTS_FILL` makes it of this
+ * kind. Before a copy, which is made like what it copies, `NTS_SLOTS_COPY`
+ * answers an empty array of this kind in its place. */
+#define NTS_HOLDS_FAMILY 0xffu
+#define NTS_HOLDS_NULLS 0x100u
+#define NTS_SLOTS_FILL 0x400u
+#define NTS_SLOTS_COPY 0x800u
+NtsArray *nts_array_with_slots(NtsArray *array, uint32_t element, uint32_t size,
+                               uint32_t holds);
 void nts_template_reflection(NtsValue value);
 
 /* The smallest capacity a grown string takes, in code units. See
@@ -1860,6 +1879,16 @@ void nts_array_mark_null_slots(NtsArray *array);
 #define NTS_ARRAY_HOLEY (1u << (NTS_PRESENCE_SHIFT + 2u))
 _Static_assert((NTS_ARRAY_HOLEY & (NTS_ARRAY_IMMUTABLE | NTS_NULL_SLOTS |
                                    ((1u << NTS_PRESENCE_SHIFT) - 1u))) == 0u,
+               "an array's flags are the presence bits, one each");
+
+/* An array that was made of no kind (`nts_array_unset`), whatever kind it has
+ * been given since: the fourth of an array's presence bits, set with the first
+ * kind and never cleared. What it holds is all that says its kind, so once it
+ * is empty the next write may give it another (`nts_array_with_slots`). */
+#define NTS_ARRAY_KINDLESS (1u << (NTS_PRESENCE_SHIFT + 3u))
+_Static_assert((NTS_ARRAY_KINDLESS &
+                (NTS_ARRAY_IMMUTABLE | NTS_NULL_SLOTS | NTS_ARRAY_HOLEY |
+                 ((1u << NTS_PRESENCE_SHIFT) - 1u))) == 0u,
                "an array's flags are the presence bits, one each");
 
 /* Record every optional property the construction itself wrote, in one store.
@@ -2186,6 +2215,10 @@ NTS_ALLOCATES NtsArray *nts_array_new(const NtsDescriptor *descriptor,
  * `elements` is `NTS_ITEMS(array, double)` and `header.length` is how many
  * there are, exactly as for a generated one. */
 NTS_ALLOCATES NtsArray *nts_array_of_numbers(double length);
+/* An empty array of no kind yet, which the first write gives one
+ * (`nts_array_with_slots`): `const e: any = []` filled as a `string[]` in one
+ * place, beside another filled as a `number[]`. */
+NTS_ALLOCATES NtsArray *nts_array_unset(void);
 /* The same, without zeroing the elements. Only for an allocation the compiler
  * fills completely before anything can read it; see the definition. */
 NTS_ALLOCATES NtsArray *
@@ -4079,10 +4112,14 @@ double nts_array_open_value(NtsArray *a, double at, double count);
  * `nts_bigint_from_number` does.
  *
  * `_ref` and `_value` release what they drop. `splice` beside them does not
- * have to, because it *moves* the dropped run into the array it returns. */
+ * have to, because it *moves* the dropped run into the array it returns.
+ *
+ * `_any` is for a name that does not know what the array holds, as one which
+ * empties it need not: the array's descriptor says what is released. */
 void nts_array_set_length(NtsArray *a, double n);
 void nts_array_set_length_ref(NtsArray *a, double n);
 void nts_array_set_length_value(NtsArray *a, double n);
+void nts_array_set_length_any(NtsArray *a, double n);
 
 /* # A hole in an array of references
  *
@@ -4105,6 +4142,34 @@ extern const NtsHeader nts_array_hole;
 NTS_READS_ONLY bool nts_array_hole_is(const void *element);
 NTS_READS_ONLY void *nts_array_hole_read(void *element);
 void *nts_array_hole_checked(void *element);
+/* `nts_array_with_slots`, inlined where the array is read. What is asked is
+ * constant there, so two loads settle numbers and booleans and a look at the
+ * first element settles references; the call is for the rest. LLVM's is
+ * `array_slots.rs`. */
+static inline NtsArray *nts_array_read_as(NtsArray *array, uint32_t element,
+                                          uint32_t size, uint32_t holds) {
+  if (!array) {
+    return NULL;
+  }
+  const NtsDescriptor *descriptor = array->header.descriptor;
+  if (descriptor->element == element && descriptor->size == size) {
+    const uint32_t family = holds & NTS_HOLDS_FAMILY;
+    if (!family || !array->header.length) {
+      return array;
+    }
+    const NtsHeader *first = *(NtsHeader *const *)array->elements;
+    if (first && first != &nts_array_hole) {
+      const uint32_t kind = first->descriptor->kind;
+      if (family == NTS_TAG_STRING ? kind == NTS_KIND_STRING
+          : family == NTS_TAG_SYMBOL
+              ? kind == NTS_KIND_SYMBOL
+              : kind != NTS_KIND_STRING && kind != NTS_KIND_SYMBOL) {
+        return array;
+      }
+    }
+  }
+  return nts_array_with_slots(array, element, size, holds);
+}
 /* Before an operation that does not know holes, on an array of a holey type:
  * stops by name where the array carries `NTS_ARRAY_HOLEY`. */
 void nts_array_dense(const NtsArray *array);
