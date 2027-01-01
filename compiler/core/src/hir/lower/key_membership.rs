@@ -28,7 +28,7 @@ use super::{
 use crate::hir::features::{RealmKey, RealmObject, compiler_realm_object};
 use crate::hir::key_names::KeyNames;
 use crate::hir::tags;
-use nts_semantic_schema::WellKnownSymbol;
+use nts_semantic_schema::{DeclarationModifiers, WellKnownSymbol, syntax};
 
 /// A key, evaluated and not yet converted to a property key.
 #[derive(Debug, Clone)]
@@ -95,7 +95,9 @@ impl FuncBuilder<'_> {
     ) -> Option<Result<ValueId, Diagnostic>> {
         let call = self.key_call(id).filter(|call| !call.borrowed)?;
         let asked = match &self.values[receiver.0 as usize].ty {
-            HirType::Managed(ManagedType::Object(ty)) => self.lists_its_keys(*ty),
+            HirType::Managed(ManagedType::Object(ty)) => {
+                self.lists_its_keys(*ty) || self.function_has_prototype(*ty).is_some()
+            }
             HirType::Managed(
                 ManagedType::Table(_, _)
                 | ManagedType::Array(_)
@@ -170,10 +172,10 @@ impl FuncBuilder<'_> {
             let key = property_keys::capture(self, call.key, key)?;
             return property_keys::apply(self, id, subject.value, key, property_keys::Action::Has);
         }
-        // A function has a `name`, a class its statics, and no layout lists them.
         if call.borrowed
             && matches!(self.values[subject.value.0 as usize].ty,
-                HirType::Managed(ManagedType::Object(ty)) if crate::hir::is_closure_type(ty))
+                HirType::Managed(ManagedType::Object(ty))
+                    if crate::hir::is_closure_type(ty) && self.function_has_prototype(ty).is_none())
         {
             return Err(self.no_list_of_keys(id, subject));
         }
@@ -340,6 +342,15 @@ impl FuncBuilder<'_> {
         key: Key,
         question: Question,
     ) -> Result<ValueId, Diagnostic> {
+        if let HirType::Managed(ManagedType::Object(ty)) = self.values[subject.value.0 as usize].ty
+            && let Some(prototype) = self.function_has_prototype(ty)
+            && let Key::Name(name) = &key
+            && question != Question::Member
+        {
+            let own = question == Question::Own
+                && (matches!(name.as_str(), "length" | "name") || prototype && name == "prototype");
+            return Ok(self.truth(id, own));
+        }
         match self.values[subject.value.0 as usize].ty.clone() {
             HirType::Managed(ManagedType::Object(ty)) if self.lists_its_keys(ty) => match key {
                 Key::Name(name) if question != Question::Member => {
@@ -380,6 +391,31 @@ impl FuncBuilder<'_> {
                 self.element_or_member(id, subject, key, question)
             }
             _ => Err(self.no_list_of_keys(id, subject)),
+        }
+    }
+
+    /// The authored callable's layout identifies its declaration. Its captures
+    /// are implementation fields and never JavaScript own properties.
+    fn function_has_prototype(&self, ty: TypeId) -> Option<bool> {
+        use super::ClosureSource;
+        if !crate::hir::is_closure_type(ty) {
+            return None;
+        }
+        let closure = self.closures.get(super::closure_index(ty))?;
+        match closure.source {
+            ClosureSource::Authored
+            | ClosureSource::Function
+            | ClosureSource::Method { value: true } => {
+                let modifiers = self.node(closure.node).modifiers;
+                let generator = modifiers.contains(DeclarationModifiers::GENERATOR);
+                let ordinary = matches!(
+                    self.kind_of(closure.node),
+                    Some(syntax::FUNCTION_DECLARATION | syntax::FUNCTION_EXPRESSION)
+                ) && !modifiers.contains(DeclarationModifiers::ASYNC);
+                Some(generator || ordinary)
+            }
+            ClosureSource::Bound => Some(false),
+            _ => None,
         }
     }
 
