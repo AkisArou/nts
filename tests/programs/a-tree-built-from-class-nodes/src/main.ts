@@ -1,6 +1,4 @@
-// The control for a-function-returning-a-recursive-array-type
-// (tests/refusals): the same recursively built tree with class nodes
-// instead of a recursive array alias. Agrees everywhere.
+// The control for a-function-returning-a-recursive-array-type.
 
 class Node {
   kids: Node[];

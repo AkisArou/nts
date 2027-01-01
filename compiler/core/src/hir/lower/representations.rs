@@ -1,5 +1,9 @@
 //! Select HIR representations for semantic types and substitutions.
 
+mod recursive;
+
+pub(super) use recursive::{array_slot_is_tagged, recursive_array};
+
 use super::{
     HirType, LiteralValue, ManagedType, SemanticSnapshot, Substitution, TypeId, TypeKind,
     abstract_generator_kind, declares_storage, generator_element_type, inherited_typed_array,
@@ -679,23 +683,7 @@ fn provided_representation(
     // signature -- and a map would lose the fields' offsets while a struct
     // loses the dynamic keys. Refused rather than half-represented, which is
     // the same rule `cross` applies to a nested object at the boundary.
-    if let Some(signatures) = snapshot.index_signatures.get(&ty)
-        && let Some(signature) = signatures.first()
-    {
-        let named_members = match &snapshot.types.get(ty.0 as usize)?.kind {
-            TypeKind::Object { properties } => properties.len(),
-            // A named interface carrying a signature decomposes elsewhere; only
-            // the anonymous forms reach here as a whole type.
-            #[expect(
-                clippy::match_same_arms,
-                reason = "keep audited semantic type variants explicit"
-            )]
-            TypeKind::NonPrimitive | TypeKind::UniqueSymbol => return None,
-            _ => return None,
-        };
-        if named_members > 0 || signatures.len() > 1 {
-            return None;
-        }
+    if let Some(signature) = recursive::dictionary_signature(snapshot, ty) {
         let key = representation_within(snapshot, signature.key, path, subst)?;
         // Only a string key. A numeric index signature is what an array *is*,
         // and giving one a hash table would be a slower array with worse
@@ -703,7 +691,11 @@ fn provided_representation(
         if !matches!(key, HirType::Managed(ManagedType::String)) {
             return None;
         }
-        let value = representation_within(snapshot, signature.value, path, subst)?;
+        let value = if recursive::tagged_slot(snapshot, ty, signature.value) {
+            HirType::Erased
+        } else {
+            representation_within(snapshot, signature.value, path, subst)?
+        };
         return Some(HirType::Managed(ManagedType::Table(
             Box::new(key),
             Box::new(value),
@@ -956,6 +948,7 @@ fn array_representation(
 ) -> Option<HirType> {
     let element = match subst.kept.and_then(|kept| kept.array_storage(array)) {
         Some(held) => held,
+        None if recursive::tagged_slot(snapshot, array, element) => HirType::Erased,
         None => slot_for(snapshot, element, path, subst)?,
     };
     Some(HirType::Managed(ManagedType::Array(Box::new(element))))

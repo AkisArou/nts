@@ -286,32 +286,7 @@ impl FuncBuilder<'_> {
             ManagedType::Object(object) => Value::Object {
                 dispatcher: self.json_dispatch(planning, *object)?,
             },
-            ManagedType::Array(slot) => {
-                let element_ty = ty.and_then(|ty| self.json_element_type(ty));
-                let answer = ty.and_then(|ty| self.kept_element(ty));
-                let mut element =
-                    self.json_value_holding(planning, slot, element_ty, answer.as_ref())?;
-                // An array writes either absence `null`.
-                if element.held == Held::OrEither {
-                    element.held = Held::OrNull;
-                }
-                let name = format!("Array<{}>#json", element.key());
-                let have = if self.snapshot.json_array_writers.is_tagged(&name) {
-                    element = self.json_erased(planning, None)?;
-                    HirType::Erased
-                } else {
-                    (**slot).clone()
-                };
-                let writer = Named {
-                    name,
-                    walks: element.walks(),
-                };
-                if writer.walks {
-                    planning.request_walk();
-                }
-                planning.request(&writer.name, Shape::Array { element, have });
-                Value::Array { writer }
-            }
+            ManagedType::Array(slot) => self.json_array(planning, slot, ty)?,
             ManagedType::Table(_, slot) => {
                 // Held narrower than its type says, as `const wider:
                 // Record<string, unknown> = counts` is, it may have been
@@ -351,6 +326,47 @@ impl FuncBuilder<'_> {
             _ => return Err(Why::Refused(format!("a value held as {have:?}"))),
         };
         Ok(Plan { value, held })
+    }
+
+    fn json_array(
+        &mut self,
+        planning: &mut Planning,
+        slot: &HirType,
+        ty: Option<TypeId>,
+    ) -> Result<Value, Why> {
+        let array = ty.and_then(|ty| self.json_array_type(ty));
+        let element_ty = array.and_then(|ty| self.json_element_type(ty));
+        let answer = ty.and_then(|ty| self.kept_element(ty));
+        let mut element = if *slot == HirType::Erased
+            && array.is_some_and(|ty| {
+                super::super::representations::array_slot_is_tagged(self.snapshot, ty)
+            }) {
+            // This edge already has a tag. Use the walker for its
+            // payload so planning a monomorphic Tree ends here too.
+            planning.any(Absent::Impossible)?
+        } else {
+            self.json_value_holding(planning, slot, element_ty, answer.as_ref())?
+        };
+        // An array writes either absence `null`.
+        if element.held == Held::OrEither {
+            element.held = Held::OrNull;
+        }
+        let name = format!("Array<{}>#json", element.key());
+        let have = if self.snapshot.json_array_writers.is_tagged(&name) {
+            element = self.json_erased(planning, None)?;
+            HirType::Erased
+        } else {
+            slot.clone()
+        };
+        let writer = Named {
+            name,
+            walks: element.walks(),
+        };
+        if writer.walks {
+            planning.request_walk();
+        }
+        planning.request(&writer.name, Shape::Array { element, have });
+        Ok(Value::Array { writer })
     }
 
     /// Whether `ty` is an object type with members a writer can name.
@@ -496,17 +512,20 @@ impl FuncBuilder<'_> {
         }
     }
 
-    /// The element type of an array type, or of the array a `T[] | null` holds.
-    fn json_element_type(&self, ty: TypeId) -> Option<TypeId> {
+    /// The array type, possibly with an absent member beside it.
+    fn json_array_type(&self, ty: TypeId) -> Option<TypeId> {
         let kind = |ty: TypeId| self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind);
         let ty = self.stated(ty);
-        let array = match kind(ty)? {
+        Some(match kind(ty)? {
             TypeKind::Union(members) => *members.iter().find(|member| {
                 crate::hir::lower::absence_of_member(self.snapshot, **member).is_none()
             })?,
             _ => ty,
-        };
-        match kind(array)? {
+        })
+    }
+
+    fn json_element_type(&self, array: TypeId) -> Option<TypeId> {
+        match &self.snapshot.types.get(array.0 as usize)?.kind {
             TypeKind::Array(element) => Some(*element),
             _ => self
                 .snapshot

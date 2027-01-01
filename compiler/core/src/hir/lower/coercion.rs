@@ -654,6 +654,10 @@ impl FuncBuilder<'_> {
         // own type while it is still in hand -- the erased read that comes
         // later sees `any[]`. See `OpKind::Erase`.
         let slots = self.erased_slots_at(source, have);
+        let value = match self.recursive_array_erasure_view(source, have)? {
+            Some(view) => self.coerce_concrete(value, have, &view, id)?,
+            None => value,
+        };
         Ok(self.push(
             OpKind::Erase {
                 value,

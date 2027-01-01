@@ -67,6 +67,13 @@ pub(super) fn narrowed(
     if builder.keeps_its_tag(at, read) {
         return Ok(read);
     }
+    if builder.values[read.0 as usize].ty == HirType::Erased
+        && builder.kind_of(at) == Some(syntax::IDENTIFIER)
+        && let Some(symbol) = builder.node(at).symbol
+        && recursive_array_binding(builder, symbol).is_some()
+    {
+        return builder.project_recursive_array_slot(at, read);
+    }
     let scalar = scalar(builder, at);
     if builder.values[read.0 as usize].ty == HirType::Erased
         && (keeps_which_absence(builder, at)
@@ -547,9 +554,10 @@ pub(super) fn holds_a_claim(builder: &FuncBuilder<'_>, declaration: NodeId) -> b
     // An entry whose type admits `null` is held tagged only for a mention that
     // tells the two absences apart.
     let nullable = builder.reads_a_nullable_entry(initializer);
+    let recursive = recursive_array_claim(builder, initializer).is_some();
     if builder.kind_of(name) != Some(syntax::IDENTIFIER)
         || builder.kind_of(initializer) == Some(syntax::IDENTIFIER)
-        || !(nullable || claimed(builder, initializer))
+        || !(nullable || claimed(builder, initializer) || recursive)
     {
         return false;
     }
@@ -557,7 +565,7 @@ pub(super) fn holds_a_claim(builder: &FuncBuilder<'_>, declaration: NodeId) -> b
         if nullable {
             tells_absences_apart(builder, at)
         } else {
-            asks(builder, at)
+            asks(builder, at) || recursive && tests_array(builder, at)
         }
     };
     let owner = super::closed_calls::enclosing_function(builder, declaration);
@@ -570,6 +578,61 @@ pub(super) fn holds_a_claim(builder: &FuncBuilder<'_>, declaration: NodeId) -> b
             && mentions
                 .iter()
                 .any(|&at| at != name && at != declaration && asked(at))
+}
+
+fn recursive_array_claim(builder: &FuncBuilder<'_>, initializer: NodeId) -> Option<HirType> {
+    // An optional chain already carries its own missing result.
+    if !builder.reads_tagged_recursive_array_slot(initializer) || builder.pending_chain(initializer)
+    {
+        return None;
+    }
+    builder
+        .type_of(initializer)
+        .filter(|ty| matches!(ty, HirType::Managed(ManagedType::Array(_))))
+}
+
+fn recursive_array_binding(
+    builder: &FuncBuilder<'_>,
+    symbol: nts_semantic_schema::SymbolId,
+) -> Option<HirType> {
+    let [declaration] = builder.snapshot.symbols[symbol.0 as usize].declarations[..] else {
+        return None;
+    };
+    let [_, _, _, Some(initializer)] = builder.child_slots::<4>(declaration)? else {
+        return None;
+    };
+    recursive_array_claim(builder, builder.through_parentheses(initializer))
+}
+
+fn array_test_argument(builder: &FuncBuilder<'_>, call: NodeId) -> Option<NodeId> {
+    let site = builder.invocation(call)?;
+    let (global, member) = builder.builtin_global_member(site.callee)?;
+    let arguments = site.arguments(builder);
+    let [argument] = arguments.as_slice() else {
+        return None;
+    };
+    (global.name == "Array" && member == "isArray").then_some(*argument)
+}
+
+fn tests_array(builder: &FuncBuilder<'_>, at: NodeId) -> bool {
+    let value = builder.replay_outer_value(at);
+    builder
+        .syntactic_parent(value)
+        .is_some_and(|call| array_test_argument(builder, call) == Some(value))
+}
+
+pub(super) fn tested_recursive_array(
+    builder: &FuncBuilder<'_>,
+    condition: NodeId,
+) -> Option<(u32, HirType)> {
+    let argument = array_test_argument(builder, builder.through_parentheses(condition))?;
+    let argument = builder.through_parentheses(argument);
+    if builder.kind_of(argument) != Some(syntax::IDENTIFIER) {
+        return None;
+    }
+    let symbol = builder.node(argument).symbol?;
+    let want = recursive_array_binding(builder, symbol)?;
+    (builder.type_of(argument).as_ref() == Some(&want)).then_some((symbol.0, want))
 }
 
 fn has_intrinsic_receiver_use(

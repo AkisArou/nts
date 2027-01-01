@@ -539,6 +539,9 @@ impl FuncBuilder<'_> {
         {
             return Ok(self.push(OpKind::Convert(read), declared, origin));
         }
+        if ty == HirType::Erased && self.reads_tagged_recursive_array_slot(id) {
+            return self.project_recursive_array_slot(id, read);
+        }
         Ok(read)
     }
 
@@ -550,6 +553,48 @@ impl FuncBuilder<'_> {
                         .is_some_and(|name| self.mixed_discriminant_receiver(at, name).is_some())
                 })
         })
+    }
+
+    pub(super) fn reads_tagged_recursive_array_slot(&self, id: NodeId) -> bool {
+        if self.kind_of(id) != Some(syntax::ELEMENT_ACCESS_EXPRESSION) {
+            return false;
+        }
+        let Some(receiver) = self
+            .children(id)
+            .first()
+            .and_then(|&node| self.read_type(node))
+        else {
+            return false;
+        };
+        let parts = self.parts_of(receiver);
+        matches!(parts.present.as_slice(), [array]
+            if super::representations::array_slot_is_tagged(self.snapshot, *array))
+    }
+
+    pub(super) fn project_recursive_array_slot(
+        &mut self,
+        id: NodeId,
+        read: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.keeps_its_tag(id, read) || claimed_reads::keeps_an_absence(self, id, None) {
+            return Ok(read);
+        }
+        if let Some(HirType::Managed(ManagedType::Array(_))) = self.type_of(id) {
+            // Covariance can expose a tagged recursive array through a wider
+            // element type. Establish the loaded value's kind before taking
+            // its payload. An explicit test of the load keeps the tag.
+            let origin = self.origin(id);
+            let is_array = self.call_runtime("nts_is_array", vec![read], HirType::Bool, &origin);
+            let allowed = self.absences_of(id).unwrap_or_default();
+            let wrong = super::assertions::disallowed(self, id, read, is_array, &allowed);
+            super::assertions::decline_when(
+                self,
+                id,
+                wrong,
+                "a recursive array read as a non-array",
+            );
+        }
+        self.narrowed(id, read)
     }
 
     /// Keep a numeric read in its slot representation unless its consumer

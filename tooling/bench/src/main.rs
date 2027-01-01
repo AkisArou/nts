@@ -4990,13 +4990,13 @@ mod tests {
         let session = super::build::Session::new(&root)?;
         let mut builds = super::build::Recorder::new(&session);
         let dir = super::scratch::ScratchDir::in_target("refused-row");
-        let mut row = |name: &str, global: &str, uses: &str| -> anyhow::Result<super::Emissions> {
+        let mut row = |name: &str, before_return: &str| -> anyhow::Result<super::Emissions> {
             let case = dir.join(name);
             std::fs::create_dir(&case)?;
             std::fs::write(
                 case.join("case.ts"),
                 format!(
-                    "{global}\nexport function work(n: number): number {{ return n + {uses}; }}\nexport const seed = 3;\n"
+                    "export function work(n: number): number {{ {before_return}return n + 1; }}\nexport const seed = 3;\n"
                 ),
             )?;
             let tsconfig = case.join("tsconfig.json");
@@ -5025,11 +5025,7 @@ mod tests {
             emitted.write(&specialized, &plain, &rendered)
         };
 
-        let refused = row(
-            "refused",
-            "type Tree = Tree[];\nconst tree: Tree = [];",
-            "tree.length",
-        )?;
+        let refused = row("refused", "Object.setPrototypeOf(Array.prototype, null); ")?;
         assert_eq!(
             refused.refused.as_deref(),
             Some("work"),
@@ -5052,7 +5048,7 @@ mod tests {
                 .contains("refuses `work`, so its four columns are `--`")
         );
 
-        let control = row("control", "const offset = 1;", "offset")?;
+        let control = row("control", "")?;
         assert_eq!(control.refused, None, "{}", control.specialized);
         assert!(
             write(&control, "control")?,

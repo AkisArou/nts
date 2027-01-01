@@ -110,6 +110,7 @@ exist.
   fills children before proceeding to their next sibling, so the machine
   stack does not grow with the text's depth. A type whose reader graph is
   acyclic uses direct readers.
+  Recursive aliases through arrays or dictionaries use the same heap stack.
 - **A mismatch is a `TypeError` naming the JSON path**:
   `JSON.parse as Row: $.rows[3].id: expected a number, found a string`, or
   `...: missing the property "id"`. Readers never raise: they answer null with
@@ -119,7 +120,9 @@ exist.
   `boolean`, `null`, literals and enums, plain objects, arrays,
   `Record<string, V>`, fixed-length tuples, optional members, `any`, `unknown`
   and `object`. Unions can use distinct JSON kinds or a required literal
-  field to distinguish their object arms. Refused by name, except where
+  field to distinguish their object arms. Recursive collection aliases keep
+  their declared element and entry types when planning readers. Refused by
+  name, except where
   the place holds any value (below): a class, methods and accessors, tuples
   of variable length, an object union without a discriminator, a union of
   two array types, `Map`, `Date`, `bigint` and recursive aliases whose
@@ -212,6 +215,7 @@ generated parsers.
 - `json-build-join`
 - `json-parse`
 - `json-parse-builtin`
+- `json-parse-recursive-alias`
 - `json-parse-typed`
 - `json-parse-unknown`
 - `json-quote`

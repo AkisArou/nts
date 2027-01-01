@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "functions": {
+    "work": {
+      "offset": {
+        "min": 0,
+        "max": 7,
+        "integer": true,
+        "reason": "Each offset selects a different document in the batch."
+      }
+    }
+  }
+}

@@ -676,6 +676,12 @@ impl FuncBuilder<'_> {
         if let Some((symbol, ty)) = self.javascript_guard(condition, when) {
             return self.narrow_binding(symbol.0, ty, condition);
         }
+        if when
+            && let Some((symbol, ty)) =
+                super::claimed_reads::tested_recursive_array(self, condition)
+        {
+            return self.narrow_binding(symbol, ty, condition);
+        }
         let (symbol, class, proved) = self.instanceof_proved_by(condition)?;
         if proved != when {
             return None;

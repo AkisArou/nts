@@ -22,8 +22,8 @@ pub(super) fn string_literal(value: &JsText) -> String {
 
 impl FuncBuilder<'_> {
     /// `ty` as TypeScript writes it: `number`, `Point[]`, `Point | null`,
-    /// `Record<string, number>`. Recursive references use their name where
-    /// one is available.
+    /// `Record<string, number>`. A recursive back edge uses the alias's name
+    /// or says that the type is recursive.
     pub(super) fn json_type_spelled(&self, ty: TypeId) -> String {
         self.spell_json_type(ty, &mut Vec::new())
     }
@@ -31,7 +31,10 @@ impl FuncBuilder<'_> {
     fn spell_json_type(&self, ty: TypeId, path: &mut Vec<TypeId>) -> String {
         let ty = self.json_type(ty).unwrap_or(ty);
         if path.contains(&ty) {
-            return self.json_type_name(ty);
+            return self
+                .json_type_name(ty)
+                .unwrap_or("a recursive type")
+                .to_owned();
         }
         let Some(kind) = self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind) else {
             return "an object type".to_owned();
@@ -103,11 +106,12 @@ impl FuncBuilder<'_> {
             );
         }
         self.json_type_name(ty)
+            .unwrap_or("an object type")
+            .to_owned()
     }
 
-    fn json_type_name(&self, ty: TypeId) -> String {
+    fn json_type_name(&self, ty: TypeId) -> Option<&str> {
         self.name_of_type(ty)
             .filter(|name| !name.starts_with("__") && !is_anonymous_shape(self.snapshot, ty))
-            .map_or_else(|| "an object type".to_owned(), str::to_owned)
     }
 }

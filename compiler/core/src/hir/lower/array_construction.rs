@@ -724,7 +724,7 @@ impl FuncBuilder<'_> {
         // C compiler then reports -- which is how this was found, four
         // conversion sites after the first.
         if element == HirType::Erased && held != HirType::Erased {
-            return Ok(self.coerce(value, &HirType::Erased, id).unwrap_or(value));
+            return self.coerce(value, &HirType::Erased, id);
         }
         if held == element {
             return Ok(value);

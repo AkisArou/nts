@@ -72,6 +72,8 @@ const COUNT_ADAPTER_COMPATIBILITY = [
   // counts still build and measure with the same commands and work windows.
   ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "42e42b96c37fbab261a1f9c6656f56261caf15ac"],
   ["tooling/bench/src/build.rs", "acc8a9d756c3a8f4e8ed1936410e6e2287835d62", "89ce6c30b273c74365facd65b844cdefb565db41"],
+  // #2001 changes only the refused-row unit test in main.rs.
+  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "7fd0e82537ebb55017e84366cb0d3e9d5d21fa70"],
 ] as const;
 
 export interface HostTools { clang: string; perf: string }

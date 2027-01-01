@@ -243,11 +243,18 @@ impl<'s> FuncBuilder<'s> {
         id: NodeId,
     ) -> Result<Option<HirType>, Diagnostic> {
         let target = self.destinations(id, 0);
-        if let [member] = target.as_slice()
-            && let Some(TypeKind::Tuple(_)) =
-                self.snapshot.types.get(member.0 as usize).map(|r| &r.kind)
-        {
-            return self.contextual_tuple_literal(id, *member);
+        if let [member] = target.as_slice() {
+            // A literal in a tagged recursive slot still builds the array
+            // its destination describes, including empty child literals.
+            if super::representations::recursive_array(self.snapshot, *member) {
+                return Ok(self.represent(*member));
+            }
+            if matches!(
+                self.snapshot.types.get(member.0 as usize).map(|r| &r.kind),
+                Some(TypeKind::Tuple(_))
+            ) {
+                return self.contextual_tuple_literal(id, *member);
+            }
         }
         let written = self.children(id).len();
         let mut found = None;
@@ -270,6 +277,52 @@ impl<'s> FuncBuilder<'s> {
             found = held;
         }
         Ok(found)
+    }
+
+    /// The array view a recursive union will read from its tagged slot.
+    /// Keep a typed array's identity when it enters that slot. Its existing
+    /// aliases and the recursive read must agree on one element layout.
+    pub(super) fn recursive_array_erasure_view(
+        &self,
+        source: NodeId,
+        held: &HirType,
+    ) -> Result<Option<HirType>, Diagnostic> {
+        let HirType::Managed(ManagedType::Array(element)) = held else {
+            return Ok(None);
+        };
+        if **element == HirType::Erased {
+            return Ok(None);
+        }
+        let source = if self.kind_of(source) == Some(syntax::BINARY_EXPRESSION) {
+            self.children(source)
+                .first()
+                .and_then(|&target| self.assigned_value(target))
+                .unwrap_or(source)
+        } else {
+            source
+        };
+        let Some(given) = self.read_type(source) else {
+            return Ok(None);
+        };
+        let view = HirType::Managed(ManagedType::Array(Box::new(HirType::Erased)));
+        let mut recursive = false;
+        let mut differs = false;
+        for member in self.destinations(source, 0) {
+            if !self.can_hold(member, given, 0) {
+                continue;
+            }
+            if let Some(held @ HirType::Managed(ManagedType::Array(_))) = self.represent(member) {
+                differs |= held != view;
+                recursive |= super::representations::array_slot_is_tagged(self.snapshot, member);
+            }
+        }
+        if recursive && differs {
+            return Err(self.unsupported(
+                source,
+                "an array that can enter two members of a recursive union with different element layouts",
+            ));
+        }
+        Ok(recursive.then_some(view))
     }
 
     /// An array of values of any type, where `any` or `unknown` is what the

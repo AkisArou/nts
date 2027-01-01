@@ -190,3 +190,5 @@
 ../../tests/programs/console-inspects-symbol-keys/tsconfig.json
 ../../tests/programs/console-inspects-views/tsconfig.json
 ../../tests/programs/console-inspects-wide-arrays/tsconfig.json
+../../tests/programs/a-function-returning-a-recursive-array-type/tsconfig.json
+../../tests/programs/a-json-parse-with-recursive-aliases/tsconfig.json

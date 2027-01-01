@@ -1,9 +1,4 @@
-// expect: a function returning a recursive array type
-//
-// Reduced from AWFY Storage (2026-10-27): `type ArrayTree = ArrayTree[]`
-// built recursively and returned. A recursive array alias has no finite
-// layout to return by, and lowering refuses the function and its call
-// results. The same tree as class nodes is the control:
+// Reduced from AWFY Storage. The class-node control is
 // a-tree-built-from-class-nodes.
 
 type ArrayTree = ArrayTree[];

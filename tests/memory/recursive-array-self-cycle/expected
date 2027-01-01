@@ -1,0 +1,7 @@
+ideal 10
+allocated 10
+candidates 5
+answer 5
+because each of five arrays is grown once and stores itself. The tagged slot
+because owns a retain. Dropping the last local reference buffers the array
+because for cycle collection, which frees the array and its backing storage.
