@@ -38,27 +38,35 @@ const ECMASCRIPT_DATE: &[(&str, &str)] = &[
 ];
 
 const INSPECT_PACKAGE: &str = "@nts/node-inspect";
-const INSPECT_ENTRY: &str = "inspect-compiled.ts";
+const INSPECT_ENTRY: &str = "node/util/src/inspect-compiled.ts";
 const INSPECT_SOURCES: SourceClosure = &[
     (
         INSPECT_ENTRY,
         include_str!("../../runtime/node/util/src/inspect-compiled.ts"),
     ),
     (
-        "inspect-layout.ts",
+        "node/util/src/inspect-layout.ts",
         include_str!("../../runtime/node/util/src/inspect-layout.ts"),
     ),
     (
-        "inspect-text.ts",
+        "node/util/src/inspect-text.ts",
         include_str!("../../runtime/node/util/src/inspect-text.ts"),
     ),
     (
-        "width-columns.ts",
+        "node/util/src/width-columns.ts",
         include_str!("../../runtime/node/util/src/width-columns.ts"),
     ),
     (
-        "format-scan.ts",
+        "node/util/src/format-scan.ts",
         include_str!("../../runtime/node/util/src/format-scan.ts"),
+    ),
+    (
+        "ecmascript/src/date/calendar.ts",
+        include_str!("../../runtime/ecmascript/src/date/calendar.ts"),
+    ),
+    (
+        "ecmascript/src/date/format.ts",
+        include_str!("../../runtime/ecmascript/src/date/format.ts"),
     ),
 ];
 
@@ -559,6 +567,8 @@ fn inspect_shape(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
         provided,
         Some(
             "Map"
+                | "Date"
+                | "RegExp"
                 | "ReadonlyMap"
                 | "Set"
                 | "ReadonlySet"
@@ -576,7 +586,7 @@ fn inspect_shape(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
     }
     let record = &snapshot.types[ty.0 as usize];
     match &record.kind {
-        TypeKind::Array(_) | TypeKind::Tuple(_) => true,
+        TypeKind::Array(_) | TypeKind::Tuple(_) | TypeKind::Function(_) => true,
         TypeKind::Object { .. } => !record.symbol.is_some_and(|symbol| {
             let symbol = &snapshot.symbols[symbol.0 as usize];
             symbol.flags.contains(SymbolFlags::CLASS) && symbol.declarations.is_empty()

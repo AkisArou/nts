@@ -25,6 +25,8 @@ pub(super) enum Native {
     ArrayBuffer,
     Map,
     Set,
+    Date,
+    RegExp,
     Promise,
     /// Not a descriptor at all: a closure's erased form carries its own tag.
     Function,

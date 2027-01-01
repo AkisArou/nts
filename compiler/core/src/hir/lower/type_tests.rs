@@ -521,6 +521,8 @@ impl FuncBuilder<'_> {
             Native::ArrayBuffer => call(self, "nts_is_buffer"),
             Native::Map => call(self, "nts_is_map"),
             Native::Set => call(self, "nts_is_set"),
+            Native::Date => call(self, "nts_is_date"),
+            Native::RegExp => call(self, "nts_is_regexp"),
             Native::Promise => call(self, "nts_is_promise"),
             // The tag, and no call at all: a closure's erased form carries
             // `tags::FUNCTION`, which is what `typeof f === "function"` already

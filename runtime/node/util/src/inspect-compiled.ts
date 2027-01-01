@@ -3,6 +3,7 @@
 
 import { reduceArrayToSingleString, reduceToSingleString } from "./inspect-layout.ts";
 import { formatInspectedString, inspectRemaining, isBareInspectKey, quoteString, stylizeNoColor } from "./inspect-text.ts";
+import { formatISO } from "../../../ecmascript/src/date/format.ts";
 
 /**
  * A borrowed aggregate reference usable only for identity. Compiled walks
@@ -86,6 +87,35 @@ export function inspectObjectLeave(
 
 export function inspectString(value: string, depth: number): string {
   return formatInspectedString(value, 10000, 80, depth * 2, stylizeNoColor);
+}
+
+export function inspectDate(time: number): string {
+  return Number.isNaN(time) ? "Invalid Date" : formatISO(time);
+}
+
+export function inspectCallable(kind: string, name: string): string {
+  return name === "" ? `[${kind} (anonymous)]` : `[${kind}: ${name}]`;
+}
+
+export function inspectConstructor(name: string): string {
+  return name === "" ? "[class (anonymous)]" : `[class ${name}]`;
+}
+
+export function inspectRegExpWithIndex(
+  state: Inspection,
+  depth: number,
+  text: string,
+  index: string,
+): string {
+  if (depth > state.depth) return text;
+  return reduceToSingleString(
+    { indentationLvl: depth * 2, breakLength: 80, currentDepth: depth, compact: 3, colors: false },
+    [`[lastIndex]: ${index}`],
+    text,
+    "{",
+    "}",
+    depth,
+  );
 }
 
 export function inspectHole(count: number): string {

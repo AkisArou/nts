@@ -3,6 +3,7 @@
 
 mod array;
 mod collection;
+mod intrinsic;
 mod object;
 mod symbol;
 mod view;
@@ -197,8 +198,9 @@ impl FuncBuilder<'_> {
                             | ManagedType::View(_)
                             | ManagedType::Buffer,
                         )) => true,
+                        Some(HirType::Managed(ManagedType::Date | ManagedType::RegExp)) => true,
                         Some(HirType::Managed(ManagedType::Object(owner))) => {
-                            self.inspects_object(owner)
+                            self.inspects_object(owner) || self.inspects_callable(owner)
                         }
                         _ => false,
                     })
@@ -298,6 +300,8 @@ impl FuncBuilder<'_> {
                 | ManagedType::View(_)
                 | ManagedType::Buffer,
             ) => {}
+            HirType::Managed(ManagedType::Date | ManagedType::RegExp) => {}
+            HirType::Managed(ManagedType::Object(owner)) if self.inspects_callable(*owner) => {}
             HirType::Managed(ManagedType::Object(owner)) if self.inspects_object(*owner) => {}
             _ => return None,
         }
@@ -440,6 +444,8 @@ impl FuncBuilder<'_> {
             | HirType::Float { .. }
             | HirType::Managed(ManagedType::Symbol) => self.inspected(site, value),
             HirType::Erased => self.inspect_erased(frame, value, source),
+            HirType::Managed(ManagedType::Date) => self.inspect_date(site, value),
+            HirType::Managed(ManagedType::RegExp) => self.inspect_regexp(frame, value),
             HirType::Managed(ManagedType::Array(_)) => {
                 let element = source.and_then(|ty| self.inspect_element_type(ty));
                 Ok(self.inspect_walk(
@@ -463,6 +469,9 @@ impl FuncBuilder<'_> {
                     children: [None; 2],
                 },
             )),
+            HirType::Managed(ManagedType::Object(owner)) if self.inspects_callable(owner) => {
+                self.inspect_callable(site, value, owner)
+            }
             HirType::Managed(ManagedType::Object(owner)) if self.inspects_object(owner) => {
                 Ok(self.inspect_object_value(frame, value, owner))
             }
@@ -525,11 +534,11 @@ impl FuncBuilder<'_> {
             if scalar(ty) {
                 continue;
             }
-            if self.inspects_object(ty) && self.inspect_collection_kind(ty).is_none() {
+            if self.inspects_object(ty) && self.inspect_native_kind(ty).is_none() {
                 objects.push(ty);
                 continue;
             }
-            let Some(kind) = self.inspect_collection_kind(ty) else {
+            let Some(kind) = self.inspect_native_kind(ty) else {
                 return Err(self.unsupported(
                     site,
                     "an erased aggregate member without a console inspection walk",
@@ -546,11 +555,13 @@ impl FuncBuilder<'_> {
         self.inspect_erased_aggregates(frame, value, &objects, &collections)
     }
 
-    fn inspect_collection_kind(&self, ty: TypeId) -> Option<Native> {
+    fn inspect_native_kind(&self, ty: TypeId) -> Option<Native> {
         match self.represent(ty)? {
             HirType::Managed(ManagedType::Array(_)) => Some(Native::Array),
             HirType::Managed(ManagedType::Map(..)) => Some(Native::Map),
             HirType::Managed(ManagedType::Set(_)) => Some(Native::Set),
+            HirType::Managed(ManagedType::Date) => Some(Native::Date),
+            HirType::Managed(ManagedType::RegExp) => Some(Native::RegExp),
             _ => None,
         }
     }
@@ -572,7 +583,7 @@ impl FuncBuilder<'_> {
             self.switch_to(matches);
             let held = self
                 .represent(ty)
-                .expect("a native collection has a representation");
+                .expect("a native inspection kind has a representation");
             let collection = self.push(OpKind::unerase(value), held, origin.clone());
             let rendered = self.inspect_present(frame, collection, Some(ty))?;
             self.inspect_jump(join, vec![rendered]);
