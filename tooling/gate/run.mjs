@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { measuredDirectory, measuresRecords } from "../records/measured.ts";
 import {gitArguments} from "./git-arguments/main.ts";
 import {CheckStream} from './check-stream.ts';
 import {liveTreeRunLock,treeRunLockPath} from './tree-run-lock.ts';
@@ -1471,6 +1472,7 @@ async function start(step, slots, rider = false, signal) {
   const log = join(RUN_DIR, `${step.name}.log`);
   const timeFile = join(RUN_DIR, `${step.name}.gnu-time`);
   rmSync(join(RUN_DIR, `${step.name}.instrument.json`), { force: true });
+  if (measuresRecords(step.name)) rmSync(measuredDirectory(RUN_DIR, step.name), { recursive: true, force: true });
   let cmd = countCommand !== undefined && step.name === NATIVE_COUNTS_STEP
     ? [process.execPath, countCommand, "--probe", countCommit ?? "", "--snapshot-digest", countSnapshot ?? ""]
     : ["sh", join(HERE, "all.sh"), "--call", step.name];

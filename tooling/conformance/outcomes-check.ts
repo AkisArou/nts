@@ -1,4 +1,5 @@
 import {oracleCommandOptions} from '../gate/oracle-entry-options.ts';
+import { measuredWriter } from "../records/measured.ts";
 import {withPreparedOracle} from '../gate/canonical-environment.ts';
 import {oracleToolchainLocation,ownTemporary} from '../gate/host-environment.ts';
 // Defects that neither `tests/programs/` nor `blockers/` can hold, each pinned to what
@@ -622,8 +623,10 @@ const tally = new Map();
 // --record-pending: the pending and improved fixtures' measurements, written
 // only when no fixture needs a person.
 const toRecord = new Map();
+const keepRecord = measuredWriter();
+const recordText = (now: Awaited<ReturnType<typeof measure>>) => `${JSON.stringify(outcomeRecord(now, FINGERPRINT), null, 2)}\n`;
 function writeRecord(name, now) {
-  writeFileSync(join(FIXTURES, name, RECORD), `${JSON.stringify(outcomeRecord(now, FINGERPRINT), null, 2)}\n`);
+  writeFileSync(join(FIXTURES, name, RECORD), recordText(now));
   console.log(`  recorded      ${name}: ${now.category} -- ${now.nts}${now.ran !== undefined ? `; ran: ${now.ran}` : ""}${now.node ? `  (node: ${now.node})` : ""}`);
 }
 for (const name of inventory.stale) {
@@ -670,12 +673,15 @@ for (const name of chosen) {
   if (!verdict.ok) evidence.failures.push({kind:"outcome-comparison",subject:fixturePath(name),reason:`${verdict.word}: ${verdict.why}`});
   if (verdict.loud) loud += 1;
   if (acceptedChange(verdict)) {
-    if (recordingPending) toRecord.set(name, now);
+    if (recordingPending || keepRecord) toRecord.set(name, now);
     console.log(`  ${acceptedLine(verdict, fixturePath(name), `${fixturePath(name)}/${RECORD}`, `${was.category} (${was.nts})`, `${now.category} (${now.nts})`)}`);
   } else console.log(`  ${verdict.word.padEnd(14)}${name}: ${verdict.why}`);
 }
 
 const {failures,holds,instruments}=evidence;
+if (keepRecord && !failures.length && !holds.length && !instruments.length) {
+  for (const [name, now] of toRecord) keepRecord(`${fixturePath(name)}/${RECORD}`, recordText(now));
+}
 let written = recording ? chosen.filter(name => !holds.some(hold => hold.path === fixturePath(name))) : [];
 if (recordingPending && failures.length) console.log(`  not recorded: ${failures.length} fixture(s) need a person; records are written only when none does`);
 else if (recordingPending && (holds.length||instruments.length)) console.log("  not recorded: some fixtures did not complete");

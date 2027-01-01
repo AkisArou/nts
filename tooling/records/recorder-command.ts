@@ -53,7 +53,7 @@ export function createRecorderCommand(table:RecorderCommandTable,env:NodeJS.Proc
  };
  const recorder=createRecorder(table,run,{environment:env});
  function command(request:RecordingRequest,root=resolve(fileURLToPath(new URL('../..',import.meta.url)))):number{
-  const {after,delta}=request,kinds=request.kinds.filter(kind=>!after||recorder.partOf(kind)===after.part);
+  const {after,delta}=request,kinds=request.kinds.filter(kind=>!after||table[kind]?.measuredSteps||recorder.partOf(kind)===after.part);
   const accepted=after?recorder.acceptedIn(root,after.run):{byKind:new Map<string,Pending[]>(),pendingByKind:new Map<string,Pending[]>(),unowned:[]};
   for(const record of accepted.unowned)console.log(`an accepted change names ${record}, which no kind records; skipped`);
   const recording=after?createRecorder(table,run,{environment:env,recordingRun:after.run,checkpoint}):recorder;

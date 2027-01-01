@@ -33,7 +33,7 @@ test("every recorder family declares who admits its commands", () => {
     "type-checks": ["tooling/gate/tooling-types.ts", "records-type-checks"],
     "memory-census": ["tooling/records/memory-census.ts", "command"],
   } as const satisfies Record<keyof typeof RECORD_FAMILIES, readonly [string, string, string?]>;
-  assert.deepEqual(Object.keys(RECORD_FAMILIES), Object.keys(routes));
+  assert.deepEqual(Object.keys(RECORD_FAMILIES).sort(), Object.keys(routes).sort());
   for (const kind of Object.keys(routes) as (keyof typeof routes)[]) {
     const [script, owner, record = "pending"] = routes[kind];
     const runs = recorderRuns(kind, [{ kind, name: "test/one", record }]);
@@ -175,7 +175,7 @@ if (JSON.parse(process.env.NTS_ORACLE_DEPENDENCIES).seal) {
 }
 `));
   const command = [process.execPath, "--import", preload, fileURLToPath(new URL("./record-pending.ts", import.meta.url)),
-    "--after", "core", after, ...units.map(unit => unit.kind)];
+    "--delta", join(after, "delta.json"), ...units.map(unit => unit.kind)];
   const request = {
     tree: repo, run: join(root, "candidate"), discardTemporary: true,
     owned: { ...memory, NTS_BIN: "fixture-pin", NTS_TOOLING_SLICE: slice },

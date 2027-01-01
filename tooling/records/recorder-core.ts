@@ -7,6 +7,7 @@ import {dirname,join,relative} from 'node:path';
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import {appliedLine,MalformedDelta,parseDelta,serializeDelta,type ApplyCounts,type Delta,type DeltaRow} from './delta.ts';
 import {listedIn,pendingLine} from './pending.ts';
+import {readMeasuredRecords} from './measured.ts';
 import type {RecordRow} from './recorder-format.ts';
 export type Part='core'|'wide';
 export type Pending={kind:string;name:string;record:string};
@@ -50,7 +51,7 @@ export interface RecordFamily{
  lineHeader?:boolean;
  unreadableRows?:boolean;
 }
-export type RecordTable=Readonly<Record<string,{family:RecordFamily;steps:readonly string[];part:Part}>>;
+export type RecordTable=Readonly<Record<string,{family:RecordFamily;steps:readonly string[];part:Part;measuredSteps?:readonly string[]}>>;
 const inCheckout = (root: string) => existsSync(join(root, ".git"));
 
 export type SourceRevision = {
@@ -255,6 +256,14 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
   const problem = (kind: string, what: string, error: unknown) => { say(`  ${kind}: REFUSED ${what}: ${error instanceof Error ? error.message : String(error)}`); failed += 1; };
   for (const kind of kinds) {
     if (context.checkpoint?.() === false) return RECORDING_SUPERSEDED;
+    const steps = table[kind]?.measuredSteps;
+    const measured = context.recordingRun && steps
+      ? readMeasuredRecords(context.recordingRun, steps, recordFiles(root, kind))
+      : undefined;
+    if (measured && !measured.size) {
+      say(`${kind}: no updates from completed comparisons`);
+      continue;
+    }
     let missing: Pending[], refreshes: Pending[];
     // One family's failed question is its own problem; later families still record.
     try {
@@ -262,7 +271,14 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
       refreshes = (family(kind).refresh?.(root) ?? []).map(one=>({...one,kind}));
     } catch (error) { problem(kind, "finding its pending cases", error); continue; }
     const pending = [...missing, ...refreshes], changes = accepted.get(kind) ?? [];
-    if (!pending.length && !changes.length) { say(`${kind}: nothing pending and no accepted change listed; not run`); continue; }
+    if (measured && family(kind).pendingFromDelta) {
+      for (const [file, text] of measured) {
+        for (const row of changedRows(kind, file, read(root, file), text)) {
+          if (row.before === null) pending.push({ kind, name: row.case, record: file });
+        }
+      }
+    }
+    if (!measured && !pending.length && !changes.length) { say(`${kind}: nothing pending and no accepted change listed; not run`); continue; }
     say(`${kind}: ${missing.length} pending${refreshes.length ? `, ${refreshes.length} recorded refresh(es)` : ''}${changes.length ? `, ${changes.length} accepted change(s) listed` : ''}`);
     for (const one of missing) say(`  ${pendingLine(one.name, one.record)}`);
     for (const one of refreshes) say(family(kind).refreshLine!(one));
@@ -270,7 +286,8 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
     // New rows are only for missing cases; family audits authorize current
     // observation refreshes and accepted outcome changes.
     const before = snapshot(root, kind, pending);
-    for (const args of recorderRuns(kind, [...pending, ...changes], ledger)) {
+    for (const [file, text] of measured ?? []) storage.write(join(root, file), text);
+    for (const args of measured ? [] : recorderRuns(kind, [...pending, ...changes], ledger)) {
       say(`  running: node ${args.join(" ")}`);
       const status = run(args, root, kind);
       if (status !== 0) { say(`  ${kind}: the recorder exited ${status}`); failed += 1; }

@@ -152,7 +152,7 @@ import { judgeEarlyNegative, judgeEarlyPositive } from "./early-errors.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { BACKENDS, selfChecks } from "./attempt262.ts";
@@ -170,6 +170,7 @@ import { ownCensusScratch } from "./census-scratch.ts";
 import { provenanceOf } from "../conformance/pin.ts";
 import {ToolingInstrumentError} from "../gate/step-result.ts";
 import {durableRecord} from "../gate/durable-record.ts";
+import {measuredWriter} from "../records/measured.ts";
 import { memoryRun, closeMemoryRun } from "./worker-memory.ts";
 import { runMemoryWorkers } from "./worker-pool.ts";
 import { acquireToken, withToken } from "../gate/tokens.mjs";
@@ -1241,6 +1242,12 @@ else if(pendingWrite?.write) {
   } catch (error) { cannotMeasure(`${recordPendingFile}: not recorded: ${error.message}`); }
   if (!TYPESCRIPT) for (const [path, row] of recordUpdates) say(`  recorded ${recordPendingFile}: ${path} ${row.outcome}${row.outcome === "fail" ? `: ${row.detail}` : ""}`);
   say(pendingRecordedLine(recordPendingFile,recordUpdates.size));
+}
+const keepRecord = measuredWriter();
+if (keepRecord && checkFile && recordUpdates.size && mayRecord && !undelivered.size &&
+    !problems.length && !evidence.failures.length && !evidence.instruments.length && (TYPESCRIPT || !degraded)) {
+  const text = readFileSync(checkFile, "utf8");
+  keepRecord(relative(ROOT, resolve(ROOT, checkFile)), TYPESCRIPT ? mergeTypeScriptRecord(text, recordUpdates) : mergeTest262Record(text, recordUpdates));
 }
 console.log(out.join("\n"));
 
