@@ -358,7 +358,7 @@ fn a_typed_json_parse_names_what_a_wider_type_mismatches() {
         parsed a\n\
         parsed a,c,__proto__\n\
         parsed corners1\n\
-        parsed corners1\n\
+        parsed corners,more1\n\
         parsed {\"w\":1,\"z\":2}\n\
         parsed stored\n\
         parsed 1\n\

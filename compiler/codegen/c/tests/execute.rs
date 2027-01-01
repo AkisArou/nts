@@ -234,7 +234,7 @@ int main(void) {
         parsed a\n\
         parsed a,c,__proto__\n\
         parsed corners1\n\
-        parsed corners1\n\
+        parsed corners,more1\n\
         parsed {\"w\":1,\"z\":2}\n\
         parsed stored\n\
         parsed 1\n\
