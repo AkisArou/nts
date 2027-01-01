@@ -77,7 +77,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::fields::StorageGroups;
 use super::reachable::Roots;
 use super::{
-    BinOp, BlockId, Callee, Func, HirType, ManagedType, OpKind, Program, Terminator, ValueId,
+    BinOp, BlockId, Callee, Func, HirType, ManagedType, Op, OpKind, Program, Terminator, ValueId,
 };
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
@@ -474,7 +474,7 @@ impl Guards {
             else {
                 continue;
             };
-            let Some((tested, null_on_true)) = null_test(func, *cond) else {
+            let Some((tested, null_on_true)) = null_test(&func.values, *cond) else {
                 continue;
             };
             let present = if null_on_true {
@@ -523,8 +523,8 @@ impl Guards {
 
 /// `value == null` (true on null) or `value != null` (false on null), for a
 /// reference compared with a null or undefined constant.
-pub(super) fn null_test(func: &Func, cond: ValueId) -> Option<(ValueId, bool)> {
-    let OpKind::Binary { op, lhs, rhs } = func.values[cond.0 as usize].kind else {
+pub(super) fn null_test(values: &[Op], cond: ValueId) -> Option<(ValueId, bool)> {
+    let OpKind::Binary { op, lhs, rhs } = values[cond.0 as usize].kind else {
         return None;
     };
     let null_on_true = match op {
@@ -534,7 +534,7 @@ pub(super) fn null_test(func: &Func, cond: ValueId) -> Option<(ValueId, bool)> {
     };
     let absence = |value: ValueId| {
         matches!(
-            func.values[value.0 as usize].kind,
+            values[value.0 as usize].kind,
             OpKind::ConstNull | OpKind::ConstUndefined
         )
     };
@@ -545,7 +545,7 @@ pub(super) fn null_test(func: &Func, cond: ValueId) -> Option<(ValueId, bool)> {
     } else {
         return None;
     };
-    func.values[tested.0 as usize]
+    values[tested.0 as usize]
         .ty
         .is_managed()
         .then_some((tested, null_on_true))

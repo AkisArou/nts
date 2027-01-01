@@ -289,7 +289,7 @@ fn asks_a_claim(func: &Func, unset: &Unset) -> bool {
     func.values.iter().enumerate().any(|(at, _)| {
         u32::try_from(at)
             .ok()
-            .and_then(|at| null_test(func, ValueId(at)))
+            .and_then(|at| null_test(&func.values, ValueId(at)))
             .is_some_and(|(tested, _)| claimed_read(func, unset, tested).is_some())
     })
 }
@@ -557,7 +557,7 @@ impl<'f> Flow<'f> {
             .iter()
             .flat_map(|block| &block.ops)
             .filter_map(|&op| {
-                let (tested, absent_on_true) = null_test(self.func, op)?;
+                let (tested, absent_on_true) = null_test(&self.func.values, op)?;
                 let read = claimed_read(self.func, self.unset, tested)?;
                 known.contains(&read).then_some((op, !absent_on_true))
             })
@@ -640,7 +640,7 @@ impl<'f> Flow<'f> {
         let mut on_true = true;
         // Bounded by the function: a chain of copies visits a value once.
         for _ in 0..self.func.values.len() {
-            if let Some((tested, absent_on_true)) = null_test(self.func, at) {
+            if let Some((tested, absent_on_true)) = null_test(&self.func.values, at) {
                 let read = claimed_read(self.func, self.unset, tested)?;
                 return Some((read, on_true != absent_on_true, true));
             }

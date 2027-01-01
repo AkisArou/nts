@@ -116,3 +116,5 @@
 ../../tests/programs/a-walk-reads-which-absence-a-record-holds/tsconfig.json
 ../../tests/programs/a-stored-element-keeps-the-absence-its-walk-says/tsconfig.json
 ../../tests/programs/a-method-held-by-an-object-throws-inside-a-try/tsconfig.json
+../../tests/programs/optional-values-in-branches/tsconfig.json
+../../tests/programs/optional-values-in-branches-control/tsconfig.json

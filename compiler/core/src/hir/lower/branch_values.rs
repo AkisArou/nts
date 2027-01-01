@@ -5,9 +5,9 @@ use super::literals::enum_member;
 use super::module_namespaces::{denotes_a_module, module_export_symbol};
 use super::snapshot_queries::{binding_is_immutable, names_a_member};
 use super::{
-    BlockId, Branch, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, NodeId, OpKind,
-    Origin, SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId, an_unchosen_collection,
-    chooses, named_representation, syntax, through_parentheses,
+    Absent, BlockId, Branch, Diagnostic, FuncBuilder, HirType, LiteralValue, ManagedType, NodeId,
+    OpKind, Origin, SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId,
+    an_unchosen_collection, chooses, named_representation, syntax, through_parentheses,
 };
 use nts_semantic_schema::{VariableKind, walk};
 use rustc_hash::FxHashMap;
@@ -978,7 +978,13 @@ impl FuncBuilder<'_> {
         let then_block = self.new_block();
         let else_block = self.new_block();
         self.branch_empty(condition, then_block, else_block);
-        self.lower_value_arms_at(id, ty, (then_block, then_branch), (else_block, else_branch))
+        self.lower_value_arms_at(
+            id,
+            ty,
+            (then_block, then_branch),
+            (else_block, else_branch),
+            Some(condition),
+        )
     }
 
     pub(super) fn lower_value_arms(
@@ -992,7 +998,7 @@ impl FuncBuilder<'_> {
             Some(ty) => ty,
             None => self.branch_value_type(id)?,
         };
-        self.lower_value_arms_at(id, ty, first, second)
+        self.lower_value_arms_at(id, ty, first, second, None)
     }
 
     fn lower_value_arms_at(
@@ -1001,6 +1007,7 @@ impl FuncBuilder<'_> {
         ty: HirType,
         (then_block, then_branch): (BlockId, Branch),
         (else_block, else_branch): (BlockId, Branch),
+        condition: Option<ValueId>,
     ) -> Result<ValueId, Diagnostic> {
         // The node each arm's *value* came from, where there is one. A merge's
         // own node carries the whole expression's type, which for an optional
@@ -1011,6 +1018,7 @@ impl FuncBuilder<'_> {
             _ => None,
         };
         let (then_node, else_node) = (arm_node(&then_branch), arm_node(&else_branch));
+        let absent_edge = condition.and_then(|cond| self.absent_edge(cond));
         // Whether each arm *is* the short-circuit's `undefined`, which the other
         // arm's absence has to set aside.
         let then_absent = matches!(then_branch, Branch::Absent | Branch::AbsentAt(_));
@@ -1123,13 +1131,15 @@ impl FuncBuilder<'_> {
         let mut args = Vec::new();
         if carries_a_value {
             // From the **arm's** node, not the merge's: see `coerce_from`.
-            args.push(self.coerce_arm(
+            let source = then_node.unwrap_or(id);
+            let then_value = self.value_on_join_edge(
+                id,
+                source,
                 then_value,
                 &ty,
-                id,
-                then_node.unwrap_or(id),
-                else_absent,
-            )?);
+                absent_edge == Some((then_value, true)),
+            );
+            args.push(self.coerce_arm(then_value, &ty, id, source, else_absent)?);
         }
         args.extend(joined.first_args);
         self.terminate(Terminator::Jump {
@@ -1140,13 +1150,15 @@ impl FuncBuilder<'_> {
         self.switch_to(else_tail);
         let mut args = Vec::new();
         if carries_a_value {
-            args.push(self.coerce_arm(
+            let source = else_node.unwrap_or(id);
+            let else_value = self.value_on_join_edge(
+                id,
+                source,
                 else_value,
                 &ty,
-                id,
-                else_node.unwrap_or(id),
-                then_absent,
-            )?);
+                absent_edge == Some((else_value, false)),
+            );
+            args.push(self.coerce_arm(else_value, &ty, id, source, then_absent)?);
         }
         args.extend(joined.second_args);
         self.terminate(Terminator::Jump {
@@ -1160,6 +1172,44 @@ impl FuncBuilder<'_> {
             Some(param) => param,
             None => self.push(OpKind::ConstUndefined, ty, origin),
         })
+    }
+
+    /// What a condition proves absent, and which edge proves it.
+    fn absent_edge(&self, cond: ValueId) -> Option<(ValueId, bool)> {
+        if let OpKind::Unary {
+            op: UnOp::Truthy,
+            operand,
+        } = self.values[cond.0 as usize].kind
+        {
+            // A present object is truthy. A present string can be empty, and
+            // a dynamic value can carry a falsy primitive.
+            return matches!(&self.values[operand.0 as usize].ty, HirType::Managed(managed)
+                if !matches!(managed, ManagedType::String | ManagedType::BoxedBigInt))
+            .then_some((operand, false));
+        }
+        crate::hir::reference_presence::null_test(&self.values, cond)
+    }
+
+    /// A branch keeping the reference it just proved absent can produce that
+    /// absence directly at the join's layout.
+    fn value_on_join_edge(
+        &mut self,
+        id: NodeId,
+        source: NodeId,
+        value: ValueId,
+        want: &HirType,
+        absent: bool,
+    ) -> ValueId {
+        let have = &self.values[value.0 as usize].ty;
+        if !absent || have == want || !want.is_managed() {
+            return value;
+        }
+        let kind = match self.absence_at_excluding(source, have, false) {
+            Absent::Null => OpKind::ConstNull,
+            Absent::Undefined => OpKind::ConstUndefined,
+            Absent::Impossible => return value,
+        };
+        self.push(kind, want.clone(), self.origin(id))
     }
 
     /// What the two arms of an optional chain meet at, where the chain is a
