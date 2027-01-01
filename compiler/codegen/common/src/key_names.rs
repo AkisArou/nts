@@ -7,9 +7,115 @@
 //! its slot is in the next free one. A multiplier that keeps every name in its
 //! own slot is looked for here.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use nts_core::hir::key_names::KeyNames;
+use nts_core::hir::layout::RUNTIME_STATIC_STRINGS;
+use nts_semantic_schema::JsText;
+
+use crate::literals::Pool;
 
 const MULTIPLIERS: u64 = 512;
+
+/// Static string slots are numbered in the order the literals are emitted.
+#[must_use]
+pub fn literal_slots(definitions: &[(usize, JsText)]) -> BTreeMap<usize, usize> {
+    let first = RUNTIME_STATIC_STRINGS as usize;
+    definitions
+        .iter()
+        .enumerate()
+        .map(|(at, (literal, _))| (*literal, first + at))
+        .collect()
+}
+
+#[derive(Debug)]
+pub struct StaticName {
+    pub slot: usize,
+    pub literal: usize,
+    pub position: usize,
+}
+
+/// The native literal and header slot for each stored field.
+#[must_use]
+pub fn static_fields(
+    names: &KeyNames,
+    pool: &Pool,
+    slots: &BTreeMap<usize, usize>,
+) -> Vec<StaticName> {
+    names
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(position, text)| {
+            let literal = pool.string(text);
+            StaticName {
+                slot: slots[&literal],
+                literal,
+                position,
+            }
+        })
+        .collect()
+}
+
+/// The hot path of a computed read considers short, one-byte field names.
+/// The length and the most discriminating byte of that length select the
+/// candidates. The usual lookup handles any spelling outside this path.
+#[derive(Debug)]
+pub struct FieldNames {
+    pub length: usize,
+    pub unit: usize,
+    pub candidates: BTreeMap<u8, Vec<FieldName>>,
+}
+
+#[derive(Debug)]
+pub struct FieldName {
+    pub position: usize,
+    pub bytes: Vec<u8>,
+}
+
+#[must_use]
+pub fn short_fields(names: &KeyNames) -> Vec<FieldNames> {
+    let mut by_length: BTreeMap<usize, Vec<FieldName>> = BTreeMap::new();
+    for (position, name) in names.fields().iter().enumerate() {
+        let units = name.utf16();
+        if !(1..=16).contains(&units.len()) {
+            continue;
+        }
+        let bytes: Result<Vec<_>, _> = units.iter().copied().map(u8::try_from).collect();
+        if let Ok(bytes) = bytes {
+            by_length
+                .entry(bytes.len())
+                .or_default()
+                .push(FieldName { position, bytes });
+        }
+    }
+    by_length
+        .into_iter()
+        .map(|(length, fields)| fields_at_length(length, fields))
+        .collect()
+}
+
+fn fields_at_length(length: usize, fields: Vec<FieldName>) -> FieldNames {
+    let unit = (0..length)
+        .rev()
+        .max_by_key(|&at| {
+            fields
+                .iter()
+                .map(|field| field.bytes[at])
+                .collect::<BTreeSet<_>>()
+                .len()
+        })
+        .expect("a short field is nonempty");
+    let mut candidates: BTreeMap<u8, Vec<_>> = BTreeMap::new();
+    for field in fields {
+        candidates.entry(field.bytes[unit]).or_default().push(field);
+    }
+    FieldNames {
+        length,
+        unit,
+        candidates,
+    }
+}
 
 /// The names of one list that are stored one byte a unit.
 #[derive(Debug, Clone, PartialEq, Eq)]

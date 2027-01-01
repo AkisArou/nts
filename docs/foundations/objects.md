@@ -348,7 +348,14 @@ uses the names of the receiver's actual layout.
   layout has no room for a new property.
 
 An open string key uses the same layout dispatch and shared functions as the
-membership queries below. The selected data slot keeps its own storage type.
+membership queries below. A native read dispatches a program literal by its
+static string slot and confirms its address. For other short one-byte keys,
+the length and a distinguishing byte pick the candidates, then the units
+confirm equality. The general lookup handles keys outside those paths.
+The JVM can map cached string hashes to a dense jump table and checks the
+selected name with `String.equals`.
+
+The selected data slot keeps its own storage type.
 A read joins the field values and `undefined` for a missing key, using the
 ordinary tagged representation when the result includes a scalar and
 `undefined` or the fields have different representations. Optional fields use
@@ -1017,6 +1024,7 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 - `instanceof`
 - `keyed-lookup`
 - `open-keyed-lookup`
+- `open-keyed-lookup-built`
 - `objects`
 
 ### functions

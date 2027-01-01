@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use nts_core::hir::key_names::KeyNames;
 use nts_core::hir::{OpKind, Program};
-use nts_jvm_emitter::code::{Code, Error};
-use nts_jvm_emitter::insn::Compare;
+use nts_jvm_emitter::code::{Code, Error, Label};
+use nts_jvm_emitter::insn::{self, Compare};
 use nts_jvm_emitter::{Class, ClassBuilder, Kind, Pool, VType, access};
 use nts_semantic_schema::Origin;
 
@@ -82,13 +82,22 @@ fn class(name: &str, names: &KeyNames, origin: &Origin) -> Result<Class, Error> 
     let cases: Vec<_> = alike.keys().map(|&hash| (hash, code.label())).collect();
     code.load(origin, Kind::Ref, 0);
     code.invoke_virtual(origin, &mut pool, STRING, "hashCode", "()I");
-    code.lookup_switch(origin, missing, &cases);
+    let compact =
+        !names.fields().is_empty() && dense_switch(&mut code, &mut pool, origin, missing, &cases);
+    if !compact {
+        code.lookup_switch(origin, missing, &cases);
+    }
     for ((_, label), positions) in cases.into_iter().zip(alike.into_values()) {
         code.bind(label);
         for position in positions {
             let next = code.label();
-            code.load(origin, Kind::Ref, 0);
-            crate::regexp::load_text(&mut code, &mut pool, origin, &names.names()[position]);
+            if compact {
+                crate::regexp::load_text(&mut code, &mut pool, origin, &names.names()[position]);
+                code.load(origin, Kind::Ref, 0);
+            } else {
+                code.load(origin, Kind::Ref, 0);
+                crate::regexp::load_text(&mut code, &mut pool, origin, &names.names()[position]);
+            }
             code.invoke_virtual(origin, &mut pool, STRING, "equals", "(Ljava/lang/Object;)Z");
             code.branch_zero(origin, Compare::Eq, next);
             code.const_int(origin, &mut pool, i32::try_from(position).unwrap_or(-1));
@@ -108,6 +117,58 @@ fn class(name: &str, names: &KeyNames, origin: &Origin) -> Result<Class, Error> 
         Some(body),
     );
     builder.build(pool)
+}
+
+/// Compress the distinct full hashes into a jump table. A key outside the
+/// names can also land in a slot, so the selected literal still checks equality.
+fn dense_switch(
+    code: &mut Code,
+    pool: &mut Pool,
+    origin: &Origin,
+    missing: Label,
+    cases: &[(i32, Label)],
+) -> bool {
+    if !(5..=64).contains(&cases.len()) {
+        return false;
+    }
+    let first = cases.len().next_power_of_two() * 2;
+    for size in [first, first * 2] {
+        let shift = u32::BITS - size.ilog2();
+        for step in 1_u32..=512 {
+            let multiplier = step.wrapping_mul(0x9E37_79B9) | 1;
+            if let Some(table) = place_cases(cases, missing, size, multiplier, shift) {
+                code.const_int(origin, pool, multiplier.cast_signed());
+                code.arithmetic(origin, insn::MUL, Kind::Int);
+                code.const_int(
+                    origin,
+                    pool,
+                    i32::try_from(shift).expect("an integer shift"),
+                );
+                code.shift(origin, insn::USHR, Kind::Int);
+                code.table_switch(origin, missing, &table);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn place_cases(
+    cases: &[(i32, Label)],
+    missing: Label,
+    size: usize,
+    multiplier: u32,
+    shift: u32,
+) -> Option<Vec<Label>> {
+    let mut table = vec![missing; size];
+    for &(hash, target) in cases {
+        let at = (hash.cast_unsigned().wrapping_mul(multiplier) >> shift) as usize;
+        if table[at] != missing {
+            return None;
+        }
+        table[at] = target;
+    }
+    Some(table)
 }
 
 #[cfg(test)]

@@ -780,6 +780,20 @@ impl Code {
         }
     }
 
+    /// Pop an integer and dispatch by a dense range of keys starting at zero.
+    pub fn table_switch(&mut self, origin: &Origin, default: Label, cases: &[Label]) {
+        let from = self.offset();
+        let padding = (3 - from % 4) as usize;
+        self.emit(origin, &[0xaa, 0, 0, 0][..=padding], 1, 0);
+        self.switch_target(origin, from, default);
+        self.emit(origin, &[0; 4], 0, 0);
+        let high = i32::try_from(cases.len()).expect("switch case count") - 1;
+        self.emit(origin, &high.to_be_bytes(), 0, 0);
+        for &target in cases {
+            self.switch_target(origin, from, target);
+        }
+    }
+
     fn switch_target(&mut self, origin: &Origin, from: u16, label: Label) {
         let operand = self.offset();
         self.emit(origin, &[0; 4], 0, 0);

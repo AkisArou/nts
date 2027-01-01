@@ -12,6 +12,7 @@ use super::{
     Absent, BinOp, ClassTest, Diagnostic, Field, FuncBuilder, HirType, Layout, ManagedType, NodeId,
     OpKind, Terminator, TypeId, TypeKind, ValueId, erasable, interfaces,
 };
+use crate::hir::key_names::KeyNames;
 use crate::hir::tags;
 
 const TEXT: HirType = HirType::Managed(ManagedType::String);
@@ -484,7 +485,9 @@ impl FuncBuilder<'_> {
         if slots.is_empty() && names.is_empty() {
             return Ok(self.missing_open_key(at, stored.is_some(), shape.keys.open));
         }
-        let position = self.place_among(at, text, names);
+        let names = KeyNames::new(names.into_iter().map(Into::into));
+        let fields = if stored.is_none() { slots.len() } else { 0 };
+        let position = self.place_among_names(at, text, names.for_read(fields));
         let origin = self.origin(at);
         let join = self.new_block();
         let missing = self.new_block();

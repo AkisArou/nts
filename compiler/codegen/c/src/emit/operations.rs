@@ -45,11 +45,15 @@ pub(super) fn emit_op(
                 op.origin.location,
             ));
         }
-        OpKind::KeyIndex { key, names } => format!(
-            "{name} = nts_key_index({}, &__nts_names_{});",
-            value_name(*key),
-            context.literals.names(names)
-        ),
+        OpKind::KeyIndex { key, names } => {
+            let list = context.literals.names(names);
+            let key = value_name(*key);
+            if names.fields().is_empty() {
+                format!("{name} = nts_key_index({key}, &__nts_names_{list});")
+            } else {
+                format!("{name} = __nts_find_name_{list}({key});")
+            }
+        }
         OpKind::Validation(_) => {
             return Err(Diagnostic::error(
                 "NTS2007",

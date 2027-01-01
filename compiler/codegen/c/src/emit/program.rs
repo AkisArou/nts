@@ -763,13 +763,20 @@ pub fn emit_planned_for_census<'p>(
         };
     emit_descriptors(&mut data, &origin, &descriptors);
     emit_templates(&mut data, program, &literals, &literals.templates(&kept));
+    let literal_definitions = literals.definitions(&kept);
     emit_literals(
         &mut writer,
         &origin,
-        &literals.definitions(&kept),
+        &literal_definitions,
         (program.product, uses_runtime_helper),
     );
-    emit_key_names(&mut writer, &origin, &literals, &literals.name_lists(&kept));
+    emit_key_names(
+        &mut writer,
+        &origin,
+        &literals,
+        &literals.name_lists(&kept),
+        &literal_definitions,
+    );
     for line in regexp_text.lines() {
         writer.line(&origin, line);
     }

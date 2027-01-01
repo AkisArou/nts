@@ -626,7 +626,7 @@ pub fn emit_for_census<'a>(
     }
     let descriptors = descriptors(program, &pool, platform, &constructions, &mut diagnostics);
     let _ = writeln!(text, "{descriptors}");
-    let (literal_text, literal_count) = literals(program, &pool, &kept);
+    let (literal_text, literal_count) = literals(program, &pool, &kept, platform, &mut diagnostics);
     let _ = writeln!(text, "{literal_text}");
     if let Err(diagnostic) = array_slots::emit(&mut text, program, platform) {
         diagnostics.push(diagnostic);
@@ -1194,6 +1194,8 @@ fn literals(
     program: &Program,
     pool: &LiteralPool,
     kept: &std::collections::BTreeSet<&str>,
+    platform: Platform,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> (String, usize) {
     // The %NtsHeader, pointer, and i32 hash precede the typed unit array.
     const _: () = assert!(nts_core::hir::layout::STRING_UNITS.is_multiple_of(2));
@@ -1230,7 +1232,6 @@ fn literals(
         );
     }
     let templates = template_data(program, pool, &pool.templates(kept));
-    let key_names = key_names::data(pool, kept);
     let definitions = pool.definitions(kept);
     let first = nts_core::hir::layout::RUNTIME_STATIC_STRINGS as usize;
     for (at, (index, text)) in definitions.iter().enumerate() {
@@ -1277,7 +1278,11 @@ fn literals(
         );
     }
     out.push_str(&templates);
-    out.push_str(&key_names);
+    let site = runtime_call::Site::synthetic(program, "computed field lookup");
+    match key_names::data(pool, kept, &definitions, (site, platform)) {
+        Ok(key_names) => out.push_str(&key_names),
+        Err(diagnostic) => diagnostics.push(diagnostic),
+    }
 
     (out, definitions.len())
 }

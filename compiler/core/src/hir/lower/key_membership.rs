@@ -910,9 +910,20 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn place_among(&mut self, id: NodeId, text: ValueId, names: Vec<&str>) -> ValueId {
-        let names = Arc::new(KeyNames::new(names.into_iter().map(Into::into)));
+        self.place_among_names(id, text, KeyNames::new(names.into_iter().map(Into::into)))
+    }
+
+    pub(super) fn place_among_names(
+        &mut self,
+        id: NodeId,
+        text: ValueId,
+        names: KeyNames,
+    ) -> ValueId {
         self.push(
-            OpKind::KeyIndex { key: text, names },
+            OpKind::KeyIndex {
+                key: text,
+                names: Arc::new(names),
+            },
             POSITION,
             self.origin(id),
         )

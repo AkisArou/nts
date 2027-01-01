@@ -1,5 +1,8 @@
 use super::context::Emission;
 use nts_codegen_common::CodeWriter;
+use nts_codegen_common::key_names::{
+    FieldNames, StaticName, literal_slots, short_fields, static_fields,
+};
 use nts_codegen_common::literals::Pool as Literals;
 use nts_codegen_common::product::Product;
 use nts_semantic_schema::{JsText, Origin};
@@ -191,7 +194,9 @@ pub(super) fn emit_key_names(
     origin: &Origin,
     literals: &Literals,
     lists: &[(usize, std::sync::Arc<nts_core::hir::key_names::KeyNames>)],
+    definitions: &[(usize, JsText)],
 ) {
+    let mut ids = None;
     for (index, list) in lists {
         let name = |at: usize| {
             format!(
@@ -243,7 +248,89 @@ pub(super) fn emit_key_names(
                 slots.multiplier, slots.shift
             ),
         );
+        if !list.fields().is_empty() {
+            let ids = ids.get_or_insert_with(|| literal_slots(definitions));
+            let names = static_fields(list, literals, ids);
+            emit_field_lookup(writer, origin, *index, &short_fields(list), &names);
+        }
     }
+}
+
+fn emit_field_lookup(
+    writer: &mut CodeWriter,
+    origin: &Origin,
+    list: usize,
+    fields: &[FieldNames],
+    names: &[StaticName],
+) {
+    writer.line(
+        origin,
+        format!("static inline int32_t __nts_find_name_{list}(const NtsString *key) {{"),
+    );
+    writer.line(origin, "  NTS_NOT_REFUSED(key);");
+    writer.line(
+        origin,
+        "  unsigned kind = key->flags & (NTS_TWO_BYTE | NTS_STRING_STATIC);",
+    );
+    writer.line(origin, "  if (kind == 0) {");
+    if !fields.is_empty() {
+        emit_text_search(writer, origin, fields, names);
+    }
+    writer.line(origin, "  } else if (kind & NTS_STRING_STATIC) {");
+    writer.line(origin, "    switch (nts_str_word(key)) {");
+    for name in names {
+        writer.line(origin, format!(
+            "    case {}u: if (key == (const NtsString *)(const void *)&__nts_str_{}) return {}; break;",
+            name.slot, name.literal, name.position
+        ));
+    }
+    writer.line(origin, "    }");
+    writer.line(origin, "  }");
+    writer.line(
+        origin,
+        format!("  return nts_key_index(key, &__nts_names_{list});"),
+    );
+    writer.line(origin, "}");
+}
+
+fn emit_text_search(
+    writer: &mut CodeWriter,
+    origin: &Origin,
+    fields: &[FieldNames],
+    names: &[StaticName],
+) {
+    writer.line(
+        origin,
+        "    const unsigned char *data = NTS_ELEMENTS(key, const unsigned char);",
+    );
+    writer.line(origin, "    switch (key->length) {");
+    for group in fields {
+        writer.line(origin, format!("    case {}:", group.length));
+        let choose = group.candidates.len() > 1;
+        if choose {
+            writer.line(origin, format!("      switch (data[{}]) {{", group.unit));
+        }
+        for (unit, fields) in &group.candidates {
+            if choose {
+                writer.line(origin, format!("      case {unit}:"));
+            }
+            for field in fields {
+                let literal = names[field.position].literal;
+                writer.line(origin, format!(
+                    "        if (memcmp(data, __nts_str_{literal}.__nts_data, {}) == 0) return {};",
+                    group.length, field.position
+                ));
+            }
+            if choose {
+                writer.line(origin, "        break;");
+            }
+        }
+        if choose {
+            writer.line(origin, "      }");
+        }
+        writer.line(origin, "      break;");
+    }
+    writer.line(origin, "    }");
 }
 
 /// Immutable arrays are static data. Their identity is the source site rather
