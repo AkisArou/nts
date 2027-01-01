@@ -767,7 +767,10 @@ fn count_cases(
             build::children_cpu()?,
         );
         let computed = run_case(root, case, out, Some(counting), None, &mut recorder);
-        write_counted_phases(out, name, computed.is_ok(), started, recorder)?;
+        let complete = computed
+            .as_ref()
+            .is_ok_and(|measured| measured.absences.build_failures.is_empty());
+        write_counted_phases(out, name, complete, started, recorder)?;
         if let Err(error) = &computed
             && !error.is::<build::NotMeasured>()
         {
@@ -776,6 +779,7 @@ fn count_cases(
         let Some(measured) = accept_build(name, computed, &mut row_failures, &mut failed)? else {
             continue;
         };
+        measured.note_build_failures(&mut failed);
         let timeouts = note_uncounted_hosts(&measured);
         host_timeout_count += timeouts.len();
         let verified = verify_counted(&measured, lanes.is_some());
@@ -908,11 +912,16 @@ fn counted_cell(
     }
     let reason = match (at, host_cell) {
         (Some(at), _) => measured
-            .absences
-            .outcomes
-            .iter()
-            .find(|(column, _)| column.index() == at)
-            .map(|(_, outcome)| outcome.to_string())
+            .build_failure(at)
+            .map(|reason| format!("build failed: {reason}"))
+            .or_else(|| {
+                measured
+                    .absences
+                    .outcomes
+                    .iter()
+                    .find(|(column, _)| column.index() == at)
+                    .map(|(_, outcome)| outcome.to_string())
+            })
             .or_else(|| (!measured.lowers).then(|| "refused".to_owned())),
         (None, Some(cell)) => cell["status"].as_str().map(|status| {
             cell["reason"]
@@ -1061,6 +1070,7 @@ fn measure_cases(
                 if let Some(row) = accept_result(&measurements.shown, assembled, &mut failed) {
                     rows.push(row);
                 }
+                measurements.note_build_failures(&mut failed);
                 measured.push(measurements);
             }
             None => {}
@@ -1851,21 +1861,43 @@ fn variants(
             host,
             column: variant.column(),
         };
-        let built = compile(root, request, builds).and_then(|()| {
-            measure_or_count(
-                &mut std::process::Command::new(&binary),
-                counting,
-                name,
-                (variant.column(), variant.label),
-                builds,
-            )
-        });
-        results.push(observe(built, variant.generated, &mut absences.outcomes)?);
+        results.push(native_variant(
+            root,
+            request,
+            variant,
+            name,
+            counting,
+            builds,
+            &mut absences,
+        )?);
         if let (Some(counting), None, Some(Some(_))) = (counting, &reference, results.last()) {
             reference = Some(counting.reference(name, &binary)?);
         }
     }
     Ok((results, absences, reference))
+}
+
+fn native_variant(
+    root: &Utf8Path,
+    request: NativeBuild<'_>,
+    variant: &Variant,
+    name: &str,
+    counting: Option<&Counting>,
+    builds: &mut build::Recorder<'_>,
+    absences: &mut Absences,
+) -> Result<Option<Measured>> {
+    if !absences.built(variant, compile(root, request, builds))? {
+        return Ok(None);
+    }
+    harness_shape::one_window_loop(request.binary)?;
+    let run = measure_or_count(
+        &mut std::process::Command::new(request.binary),
+        counting,
+        name,
+        (request.column, variant.label),
+        builds,
+    );
+    observe(run, variant.generated, &mut absences.outcomes)
 }
 
 /// The JVM column's measurement, and why it has none when it has none.
@@ -1925,6 +1957,8 @@ fn observe(
 struct Absences {
     #[serde(default)]
     outcomes: std::collections::BTreeMap<execution::Column, execution::Outcome>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    build_failures: std::collections::BTreeMap<String, String>,
     jvm: Option<JvmAbsence>,
     #[serde(default)]
     cpp: Option<String>,
@@ -1933,6 +1967,17 @@ struct Absences {
 }
 
 impl Absences {
+    fn built(&mut self, variant: &Variant, result: Result<()>) -> Result<bool> {
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) if error.is::<build::NotMeasured>() => Err(error),
+            Err(error) => {
+                self.build_failures
+                    .insert(variant.column().to_owned(), format!("{error:#}"));
+                Ok(false)
+            }
+        }
+    }
     fn missing_corpus(
         &mut self,
         case: &Utf8Path,
@@ -2192,6 +2237,21 @@ struct Measurements {
     /// compares exactly, and a parse here would round its floats.
     #[serde(default)]
     launch: Option<String>,
+}
+
+impl Measurements {
+    fn build_failure(&self, at: usize) -> Option<&str> {
+        let column = VARIANTS.get(at)?.column();
+        self.absences.build_failures.get(column).map(String::as_str)
+    }
+
+    fn note_build_failures(&self, failed: &mut Vec<String>) {
+        for (column, reason) in &self.absences.build_failures {
+            let failure = format!("{}/{} failed to build: {reason}", self.shown, column);
+            eprintln!("{failure}");
+            failed.push(failure);
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2469,8 +2529,15 @@ enum MeasurementMode {
     Counted,
 }
 
-/// A runtime abort and a timing for one column cannot both be true.
+/// A failed build or runtime abort cannot also return a timing.
 fn validate_absences(measured: &Measurements) -> Result<()> {
+    for (at, result) in measured.results.iter().enumerate() {
+        ensure!(
+            result.is_none() || measured.build_failure(at).is_none(),
+            "{} has both a build failure and a timing",
+            VARIANTS[at].column()
+        );
+    }
     for (column, outcome) in &measured.absences.outcomes {
         outcome.validate()?;
         if measured
@@ -2495,6 +2562,7 @@ fn validate_absences(measured: &Measurements) -> Result<()> {
 fn required(measured: &Measurements, filtered: bool, at: usize) -> Result<Option<f64>> {
     match measured.results.get(at).and_then(Option::as_ref) {
         Some(result) => Ok(Some(result.ns_per_op)),
+        None if measured.build_failure(at).is_some() => Ok(None),
         None if filtered => Ok(Some(f64::NAN)),
         None if !measured.lowers
             || VARIANTS
@@ -3584,7 +3652,7 @@ fn compile(
     if !link.status.success() {
         bail!("link: {}", String::from_utf8_lossy(&link.stderr));
     }
-    harness_shape::one_window_loop(binary)
+    Ok(())
 }
 
 /// How many processes each variant is run in, best taken.
@@ -4412,12 +4480,7 @@ mod tests {
                 Some(counted(626_620.0)),
                 Some(counted(1_000_000.0)),
             ],
-            absences: Absences {
-                outcomes: std::collections::BTreeMap::new(),
-                jvm: None,
-                cpp: None,
-                java: None,
-            },
+            absences: Absences::default(),
             lowers: true,
             bun: Some(counted(1_000_000.0)),
             launch: None,
@@ -5192,12 +5255,11 @@ mod tests {
             results: vec![None, None, Some(measured(10.0)), None, None, None],
             absences: super::Absences {
                 jvm: Some(super::JvmAbsence::RuntimeAbort),
-                cpp: None,
-                java: None,
                 outcomes: [Column::C, Column::F64, Column::Llvm, Column::Jvm]
                     .into_iter()
                     .map(|column| (column, abort.clone()))
                     .collect(),
+                ..Default::default()
             },
             lowers: true,
             node: Some(measured(20.0)),
@@ -5250,10 +5312,8 @@ mod tests {
                 Some(measured(10.5)),
             ],
             absences: super::Absences {
-                outcomes: std::collections::BTreeMap::new(),
                 jvm: Some(super::JvmAbsence::NotRun),
-                cpp: None,
-                java: None,
+                ..Default::default()
             },
             lowers: true,
             node: Some(measured(30.0)),
@@ -5290,10 +5350,8 @@ mod tests {
                 Some(measured(1.0)),
             ],
             absences: super::Absences {
-                outcomes: std::collections::BTreeMap::new(),
-                jvm: None,
                 cpp: Some(absent.to_owned()),
-                java: None,
+                ..Default::default()
             },
             lowers: true,
             node: Some(measured(1.0)),

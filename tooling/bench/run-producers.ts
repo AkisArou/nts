@@ -250,7 +250,8 @@ export function fromNts(
     } else if (m) {
       const measuredCells = values(m.results),
         absences = object(m.absences),
-        outcomes = object(absences.outcomes ?? {});
+        outcomes = object(absences.outcomes ?? {}),
+        buildFailures = object(absences.build_failures ?? {});
       assert.equal(measuredCells.length, 6, "unknown native column inventory");
       for (const { column, index, key } of NATIVE) {
         if (!meta.columns.includes(column)) continue;
@@ -268,7 +269,11 @@ export function fromNts(
           cells[column] = absent("NOT_RUN", "Lane was not requested");
           continue;
         }
-        if (measuredCells[index] !== null) cells[column] = measured(measuredCells[index]);
+        if (Object.hasOwn(buildFailures, column)) {
+          assert.equal(measuredCells[index], null, column + " has both a build failure and a timing");
+          cells[column] = absent("BUILD_FAILED", string(buildFailures[column]));
+        }
+        else if (measuredCells[index] !== null) cells[column] = measured(measuredCells[index]);
         else if (Object.hasOwn(outcomes, key))
           cells[column] = absent(
             "ABORTED",

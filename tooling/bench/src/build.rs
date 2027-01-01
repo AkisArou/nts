@@ -542,6 +542,36 @@ mock.module({active},{{namedExports:{{...real,activeCommand:async(command,args,o
         );
         Ok(())
     }
+
+    #[test]
+    fn a_spinning_native_variant_leaves_the_next_column_available() -> Result<()> {
+        let own = fixture()?;
+        let mut absences = crate::Absences::default();
+        let failed = &crate::VARIANTS[0];
+        let next = &crate::VARIANTS[1];
+        assert!(!absences.built(failed, own.output(&mut own.tool("spin")).map(|_| ()),)?);
+        assert!(absences.built(next, own.output(&mut own.tool("complete")).map(|_| ()),)?);
+        let failures = serde_json::to_value(&absences)?["build_failures"].clone();
+        assert_eq!(
+            failures.as_object().expect("column failures by name").len(),
+            1
+        );
+        assert!(
+            failures[failed.column()]
+                .as_str()
+                .expect("the spinning column has a failure reason")
+                .contains("own CPU reached")
+        );
+        assert!(own.dir.join("next built").exists());
+        assert!(
+            absences
+                .built(next, own.output(&mut own.tool("idle")).map(|_| ()))
+                .expect_err("an instrument failure must still hold the run")
+                .is::<NotMeasured>()
+        );
+        Ok(())
+    }
+
     #[test]
     fn bare_reserved_exits_are_ordinary_tool_failures() -> Result<()> {
         let own = fixture()?;

@@ -68,6 +68,10 @@ const COUNT_ADAPTER_COMPATIBILITY = [
   // without one builds from the same files; build.rs changes only a test's initializer.
   ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "b9b087506adf634cd72ce51780bcecf3e83a69f7"],
   ["tooling/bench/src/build.rs", "acc8a9d756c3a8f4e8ed1936410e6e2287835d62", "3c684d9633572e842c068ebb0f99b168d3832a15"],
+  // #1969 records compile and link failures per column. Completed native
+  // counts still build and measure with the same commands and work windows.
+  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "42e42b96c37fbab261a1f9c6656f56261caf15ac"],
+  ["tooling/bench/src/build.rs", "acc8a9d756c3a8f4e8ed1936410e6e2287835d62", "89ce6c30b273c74365facd65b844cdefb565db41"],
 ] as const;
 
 export interface HostTools { clang: string; perf: string }

@@ -89,6 +89,31 @@ test('journal recovery preserves completed build CPU on a failed row and omits a
   assert.deepEqual(first.builds,builds);assert.equal(first.cells['nts C'].status,'BUILD_FAILED');
   assert.equal(second.builds,undefined);
 });
+
+test("a native build failure keeps the other columns' measurements", () => {
+  const raw = fixture();
+  const [control] = raw.measured;
+  assert.ok(control);
+  const measured = {
+    ...control,
+    results: [null, ...control.results.slice(1)],
+    absences: { ...control.absences, build_failures: { "nts C": "clang timed out" } },
+  };
+  const [row] = fromNts(raw.metadata, { ...raw, measured: [measured] }).rows;
+  assert.ok(row);
+  assert.equal(row.cells["nts C"]?.status, "BUILD_FAILED");
+  assert.equal(row.cells["nts C"]?.reason, "clang timed out");
+  assert.equal(row.cells["nts LLVM"]?.status, "OK");
+  assert.equal(row.cells["nts JVM"]?.status, "OK");
+  assert.equal(row.cells.node?.status, "OK");
+  assert.equal(row.cells["Bun JIT"]?.status, "OK");
+
+  const [unbroken] = fromNts(raw.metadata, raw).rows;
+  assert.equal(unbroken?.cells["nts C"]?.status, "OK");
+  assert.throws(() => fromNts(raw.metadata, {
+    ...raw, measured: [{ ...measured, results: control.results }],
+  }), /both a build failure and a timing/);
+});
 test("actual session CLI renders a header and a typed row, and rejects the old missing-import bridge", () => {
   const root = newTestScratch("bench-session-cli");
   try {
