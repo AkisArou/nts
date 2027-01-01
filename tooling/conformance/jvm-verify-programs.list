@@ -118,3 +118,5 @@
 ../../tests/programs/a-method-held-by-an-object-throws-inside-a-try/tsconfig.json
 ../../tests/programs/optional-values-in-branches/tsconfig.json
 ../../tests/programs/optional-values-in-branches-control/tsconfig.json
+../../tests/programs/a-cold-module-block-storing-frame-records-in-an-array/tsconfig.json
+../../tests/programs/a-cold-module-block-storing-frame-records-in-an-array-control/tsconfig.json

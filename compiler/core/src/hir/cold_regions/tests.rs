@@ -133,7 +133,7 @@ fn blocks_that_reach_only_throws_are_doomed() {
 fn a_region_feeding_two_throws_moves_whole() {
     let mut func = two_throws();
     let mut taken: FxHashSet<String> = std::iter::once(func.name.clone()).collect();
-    let made = outline_func(&mut func, &mut taken);
+    let made = outline_func(&mut func, &mut taken, Exit::Unknown);
     assert_eq!(made.len(), 1, "one head, one function");
     let (into, outlining) = &made[0];
     assert_eq!(into.name, "@cold:finish");
@@ -179,7 +179,7 @@ fn a_bare_throw_stays() {
     func.blocks
         .push(block(vec![throw], Terminator::Unreachable));
     let mut taken = FxHashSet::default();
-    assert!(outline_func(&mut func, &mut taken).is_empty());
+    assert!(outline_func(&mut func, &mut taken, Exit::Unknown).is_empty());
     assert_eq!(func.blocks.len(), 3);
 }
 
@@ -318,7 +318,7 @@ fn a_throw_a_local_handler_catches_is_not_doomed() {
         .push(block(Vec::new(), Terminator::Return(Some(zero))));
     assert!(doomed_blocks(&func).iter().all(|d| !d));
     let mut taken = FxHashSet::default();
-    assert!(outline_func(&mut func, &mut taken).is_empty());
+    assert!(outline_func(&mut func, &mut taken, Exit::Unknown).is_empty());
 }
 
 #[test]
@@ -337,7 +337,7 @@ fn a_region_reading_frame_storage_stays() {
     let reads = call(&mut func, "describe", vec![object]);
     func.blocks[2].ops.insert(0, reads);
     let mut taken = FxHashSet::default();
-    assert!(outline_func(&mut func, &mut taken).is_empty());
+    assert!(outline_func(&mut func, &mut taken, Exit::Unknown).is_empty());
 }
 
 /// The message's number text placed in the frame moves with the message: it
@@ -358,7 +358,7 @@ fn a_region_placing_its_own_frame_storage_moves() {
     let reads = call(&mut func, "describe", vec![text]);
     func.blocks[2].ops.insert(1, reads);
     let mut taken = FxHashSet::default();
-    let made = outline_func(&mut func, &mut taken);
+    let made = outline_func(&mut func, &mut taken, Exit::Unknown);
     assert_eq!(made.len(), 1);
     let (into, _) = &made[0];
     assert!(
@@ -467,7 +467,7 @@ fn stays_with(kind: OpKind, ty: HirType) -> bool {
     let op = value(&mut func, kind, ty);
     func.blocks[3].ops.insert(0, op);
     let mut taken = FxHashSet::default();
-    outline_func(&mut func, &mut taken).is_empty()
+    outline_func(&mut func, &mut taken, Exit::Unknown).is_empty()
 }
 
 #[test]
@@ -574,7 +574,7 @@ fn head_parameter_fed(frame: Option<u32>) -> Func {
 fn a_head_parameter_fed_frame_storage_stays() {
     let mut func = head_parameter_fed(Some(40));
     let mut taken = FxHashSet::default();
-    assert!(outline_func(&mut func, &mut taken).is_empty());
+    assert!(outline_func(&mut func, &mut taken, Exit::Unknown).is_empty());
     assert_eq!(func.blocks.len(), 3);
 }
 
@@ -582,7 +582,7 @@ fn a_head_parameter_fed_frame_storage_stays() {
 fn a_head_parameter_fed_heap_storage_moves() {
     let mut func = head_parameter_fed(None);
     let mut taken = FxHashSet::default();
-    let made = outline_func(&mut func, &mut taken);
+    let made = outline_func(&mut func, &mut taken, Exit::Unknown);
     assert_eq!(made.len(), 1);
     assert_eq!(made[0].0.params.len(), 1, "the head's parameter arrives");
 }
@@ -596,7 +596,7 @@ fn a_function_whose_entry_is_doomed_stays_whole() {
     func.blocks
         .push(block(vec![zero, first, throw], Terminator::Unreachable));
     let mut taken = FxHashSet::default();
-    assert!(outline_func(&mut func, &mut taken).is_empty());
+    assert!(outline_func(&mut func, &mut taken, Exit::Unknown).is_empty());
 }
 
 /// Two entries into one shared throw block: the shared block is its own head,
@@ -625,7 +625,7 @@ fn a_shared_throw_is_moved_once() {
         .push(block(Vec::new(), Terminator::Return(Some(zero))));
     func.blocks.push(block(Vec::new(), branch(which, 2, 4)));
     let mut taken = FxHashSet::default();
-    let made = outline_func(&mut func, &mut taken);
+    let made = outline_func(&mut func, &mut taken, Exit::Unknown);
     // Heads 3 (its dominator is the entry), 1 and 2.
     assert_eq!(made.len(), 3);
     let shared_copies: usize = made

@@ -59,11 +59,10 @@
 //! - Frame storage the caller placed. A region that reads a value that is or
 //!   holds storage in the caller's frame stays, whether it reads it as a
 //!   live-in or receives it into its head's parameter along an edge: the
-//!   callee would reach storage its caller owns. Storage the region places itself (a message's number
-//!   text, an error object that never leaves) moves with it and is placed in
-//!   the new function's frame. Its lifetime is unchanged: escape analysis
-//!   proved it ends with the caller's activation, and the caller's activation
-//!   after the region is the call and its ending, so both end together.
+//!   callee would reach storage its caller owns. Storage the region places
+//!   itself can move to the new function's frame if that function keeps it
+//!   within its frame. The caller's placement proof alone does not establish
+//!   this: an array can hold a frame-placed record past the new boundary.
 //!   [`verify`] checks the boundary from both sides ([`frame_leaks`]).
 //! - Native stack storage (`NativeLocal`, a native block): its pointers have
 //!   their own lifetime checks, written for the function that declared them.
@@ -332,6 +331,7 @@ fn edges(terminator: &Terminator) -> Vec<(BlockId, &[ValueId])> {
 /// Move every eligible doomed region of every function into a function of its
 /// own, recorded in [`Program::outlined`]. Returns what moved where.
 pub fn outline(program: &mut Program) -> Vec<Outlining> {
+    let exit = super::memory::outcomes::Exit::of(program);
     let mut taken: FxHashSet<String> = program.funcs.iter().map(|f| f.name.clone()).collect();
     // Only a body a native backend emits: one native dispatch omits or
     // aliases has no caller left to call its regions.
@@ -342,7 +342,7 @@ pub fn outline(program: &mut Program) -> Vec<Outlining> {
         if func.abstract_declaration || func.blocks.is_empty() || !emitted.contains(&func.name) {
             continue;
         }
-        for (into, outlining) in outline_func(func, &mut taken) {
+        for (into, outlining) in outline_func(func, &mut taken, exit) {
             program
                 .outlined
                 .insert(into.name.clone(), outlining.from.clone());
@@ -354,7 +354,11 @@ pub fn outline(program: &mut Program) -> Vec<Outlining> {
     outlinings
 }
 
-fn outline_func(func: &mut Func, taken: &mut FxHashSet<String>) -> Vec<(Func, Outlining)> {
+fn outline_func(
+    func: &mut Func,
+    taken: &mut FxHashSet<String>,
+    exit: super::memory::outcomes::Exit,
+) -> Vec<(Func, Outlining)> {
     let doomed = doomed_blocks(func);
     if !doomed.iter().any(|&d| d) || doomed[0] {
         return Vec::new();
@@ -381,8 +385,11 @@ fn outline_func(func: &mut Func, taken: &mut FxHashSet<String>) -> Vec<(Func, Ou
             continue;
         };
         let name = super::unclaimed_name(taken, format!("{PREFIX}{}", func.name));
-        taken.insert(name.clone());
         let (into, values) = build(func, head, &content, &inputs, name);
+        if !frame_leaks(&into, exit).is_empty() {
+            continue;
+        }
+        taken.insert(into.name.clone());
         stub(func, head, &into, &inputs.live);
         rematerialized.extend(inputs.rematerialized);
         made.push((
