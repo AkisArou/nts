@@ -1,6 +1,7 @@
 //! Lower console inspection and timers into the supplied runtime operations.
 
 mod format;
+pub(super) use format::string_conversion_operands;
 
 use super::{
     Absent, BinOp, Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
@@ -217,7 +218,25 @@ impl FuncBuilder<'_> {
                 Some(TypeKind::Literal(nts_semantic_schema::LiteralValue::String(value))) => {
                     value.encode_utf16().any(|unit| unit == u16::from(b'%'))
                 }
-                Some(TypeKind::Object { .. } | TypeKind::Array(_) | TypeKind::Tuple(_)) => !inspect,
+                Some(
+                    TypeKind::Object { .. }
+                    | TypeKind::Array(_)
+                    | TypeKind::Tuple(_)
+                    | TypeKind::Function(_),
+                ) => !inspect,
+                Some(TypeKind::Structured) if inspect => !matches!(
+                    self.represent(*member),
+                    Some(HirType::Managed(
+                        ManagedType::Array(_)
+                            | ManagedType::Buffer
+                            | ManagedType::Date
+                            | ManagedType::Map(..)
+                            | ManagedType::RegExp
+                            | ManagedType::Set(_)
+                            | ManagedType::Table(..)
+                            | ManagedType::View(_)
+                    ))
+                ),
                 Some(
                     TypeKind::Number
                     | TypeKind::Boolean

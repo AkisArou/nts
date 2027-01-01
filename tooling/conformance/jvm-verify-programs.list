@@ -203,3 +203,4 @@
 ../../tests/programs/console-inspects-dates/tsconfig.json
 ../../tests/programs/console-inspects-regexps/tsconfig.json
 ../../tests/programs/console-inspects-callables/tsconfig.json
+../../tests/programs/console-inspects-custom-string/tsconfig.json

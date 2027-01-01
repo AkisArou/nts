@@ -176,6 +176,9 @@ fn conversion_call_inputs(probe: &FuncBuilder<'_>, at: NodeId, callee: NodeId) -
     }
     if let Some((global, member)) = probe.builtin_global_member(callee) {
         match (global.name.as_str(), member.as_str()) {
+            ("console", "log") => {
+                return super::host_builtins::string_conversion_operands(probe, at);
+            }
             ("Math" | "Date" | "String" | "BigInt", _)
             | ("JSON", "parse")
             | ("Number", "parseInt" | "parseFloat") => {

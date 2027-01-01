@@ -7,7 +7,7 @@ use super::super::{
 };
 use nts_semantic_schema::{JsText, LiteralValue, TypeKind};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Directive {
     String = b's',
@@ -88,6 +88,32 @@ impl Format {
         }
         changed.then_some(Self { parts, consumed })
     }
+}
+
+pub(in crate::hir::lower) fn string_conversion_operands(
+    probe: &FuncBuilder<'_>,
+    at: NodeId,
+) -> Vec<NodeId> {
+    let arguments = probe.arguments_of(at);
+    let [first, operands @ ..] = arguments.as_slice() else {
+        return Vec::new();
+    };
+    if let Some(written) = probe.written_console_format(*first) {
+        return Format::written(&written, operands.len())
+            .into_iter()
+            .flat_map(|plan| plan.parts)
+            .filter_map(|part| match part {
+                Part::Value(directive) => Some(directive),
+                Part::Literal(_) => None,
+            })
+            .zip(operands)
+            .filter_map(|(directive, &operand)| (directive == Directive::String).then_some(operand))
+            .collect();
+    }
+    if probe.type_of(*first) == Some(HirType::Managed(ManagedType::String)) {
+        return operands.to_vec();
+    }
+    Vec::new()
 }
 
 impl FuncBuilder<'_> {
@@ -173,7 +199,7 @@ impl FuncBuilder<'_> {
                     let Some((argument, operand)) = arguments.next() else {
                         unreachable!("the format plan only consumes available arguments");
                     };
-                    self.console_directive(argument, operand, directive)?
+                    self.console_directive(site, argument, operand, directive)?
                 }
             };
             line = Some(self.checked_join(site, line, word)?);
@@ -216,7 +242,7 @@ impl FuncBuilder<'_> {
             let code = self.inspect_call(site, "formatStep", vec![cursor, more])?;
             let text = self.inspect_call(site, "formatChunk", vec![cursor])?;
             let prefix = self.checked_join(site, line, text)?;
-            let formatted = self.console_dynamic_directive(argument, operand, code)?;
+            let formatted = self.console_dynamic_directive(site, argument, operand, code)?;
             line = Some(self.checked_join(site, Some(prefix), formatted)?);
         }
         self.inspect_call(site, "formatStep", vec![cursor, done])?;
@@ -226,6 +252,7 @@ impl FuncBuilder<'_> {
 
     fn console_dynamic_directive(
         &mut self,
+        site: NodeId,
         argument: NodeId,
         operand: (ValueId, bool),
         code: ValueId,
@@ -257,7 +284,7 @@ impl FuncBuilder<'_> {
                 else_args: vec![],
             });
             self.switch_to(selected);
-            let word = self.console_directive(argument, operand, directive)?;
+            let word = self.console_directive(site, argument, operand, directive)?;
             self.console_format_jump(join, word);
             self.switch_to(next);
         }
@@ -288,6 +315,7 @@ impl FuncBuilder<'_> {
 
     fn console_directive(
         &mut self,
+        site: NodeId,
         argument: NodeId,
         (value, spelled): (ValueId, bool),
         directive: Directive,
@@ -303,6 +331,16 @@ impl FuncBuilder<'_> {
             Directive::Json => self.json_console_argument(argument, value, spelled),
             Directive::String | Directive::Object | Directive::Hidden if spelled => Ok(value),
             Directive::String | Directive::Object | Directive::Hidden => {
+                if directive == Directive::String
+                    && let HirType::Managed(ManagedType::Object(owner)) =
+                        self.values[value.0 as usize].ty
+                    && matches!(
+                        self.printers.class_target(owner),
+                        super::super::printed::ClassTarget::Method(_)
+                    )
+                {
+                    return self.lower_string_conversion(site, argument, value);
+                }
                 let depth = match directive {
                     Directive::String => Some(0),
                     Directive::Hidden => Some(4),
