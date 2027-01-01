@@ -181,14 +181,7 @@ impl FuncBuilder<'_> {
                     )
                 })?
         };
-        if own
-            .layout
-            .fields
-            .iter()
-            .any(|field| matches!(field.name, super::super::PropertyKey::Symbol(_)))
-        {
-            return Err(self.unsupported(site, "a symbol key in console inspection"));
-        }
+        let symbols = self.inspect_symbols(site, own.owner, &own.layout)?;
         let origin = self.origin(site);
         let error = self.hierarchy.is_an_error(owner);
         if error {
@@ -196,9 +189,13 @@ impl FuncBuilder<'_> {
                 .retain(|key| key.name != "name" && key.name != "message");
         }
         let present = self.own_key_presence(object, &own.keys, &origin);
-        let count = self.count_present_keys(&present, &origin);
-        let zero = self.inspect_number(0.0, site);
-        let empty = self.inspect_bin(site, BinOp::Eq, count, zero, HirType::Bool);
+        let empty = if symbols.is_empty() {
+            let count = self.count_present_keys(&present, &origin);
+            let zero = self.inspect_number(0.0, site);
+            self.inspect_bin(site, BinOp::Eq, count, zero, HirType::Bool)
+        } else {
+            self.inspect_bool(false, site)
+        };
         let name = name.as_deref().map(|name| self.inspect_text(name, site));
         let header = if error {
             let name = name
@@ -222,6 +219,7 @@ impl FuncBuilder<'_> {
         let output = self.inspect_output(site);
         let children = self.inspect_deeper(frame);
         self.inspect_object_entries(children, object, output, &own, present)?;
+        self.inspect_symbol_entries(children, object, output, &own, symbols)?;
         if let Some(header) = header {
             return self.inspect_call(
                 site,
@@ -261,9 +259,11 @@ impl FuncBuilder<'_> {
             });
             let value = match key.from {
                 Enumerated::Slot(slot) => self.inspect_field(children, object, keys, key, slot)?,
-                Enumerated::Getter => {
-                    self.inspect_accessor_label(children, keys.owner, &key.name)?
-                }
+                Enumerated::Getter => self.inspect_accessor_label(
+                    children,
+                    keys.owner,
+                    &super::super::PropertyKey::Name(key.name.clone()),
+                )?,
                 Enumerated::Method => {
                     return Err(self.unsupported(site, "a method in a console inspection"));
                 }
@@ -289,7 +289,7 @@ impl FuncBuilder<'_> {
     ) -> Result<ValueId, Diagnostic> {
         let field = &keys.layout.fields[slot];
         let ty = field.ty.clone();
-        let source = self.inspect_property_type(keys.owner, &key.name);
+        let source = self.inspect_property_source(keys.owner, &field.name);
         let mut absent = source.map_or(Absent::Impossible, |ty_id| {
             self.absence_of_type(ty_id, &ty, false)
         });
@@ -307,15 +307,14 @@ impl FuncBuilder<'_> {
         self.inspect_child(children, value, source, absent)
     }
 
-    fn inspect_accessor_label(
+    pub(super) fn inspect_accessor_label(
         &mut self,
         frame: Frame,
         owner: TypeId,
-        name: &str,
+        key: &super::super::PropertyKey,
     ) -> Result<ValueId, Diagnostic> {
         use nts_semantic_schema::{Accessor, MemberKind};
-        let key = super::super::PropertyKey::Name(name.to_owned());
-        let property = super::super::interfaces::property(self.snapshot, owner, &key);
+        let property = super::super::interfaces::property(self.snapshot, owner, key);
         let label = match property.map(|property| property.kind) {
             Some(MemberKind::Accessor(Accessor::Get)) => "[Getter]",
             Some(MemberKind::Accessor(Accessor::Set)) => "[Setter]",

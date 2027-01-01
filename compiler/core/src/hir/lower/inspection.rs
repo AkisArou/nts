@@ -4,6 +4,7 @@
 mod array;
 mod collection;
 mod object;
+mod symbol;
 mod view;
 
 use std::cell::RefCell;
@@ -222,7 +223,7 @@ impl FuncBuilder<'_> {
             .copied()
     }
 
-    fn inspect_call(
+    pub(super) fn inspect_call(
         &mut self,
         site: NodeId,
         name: &str,
@@ -684,14 +685,14 @@ impl FuncBuilder<'_> {
         Ok(identity)
     }
 
-    fn inspect_property_type(&self, owner: TypeId, key: &str) -> Option<TypeId> {
+    fn inspect_property_source(&self, owner: TypeId, key: &super::PropertyKey) -> Option<TypeId> {
         let TypeKind::Object { properties } = &self.snapshot.types.get(owner.0 as usize)?.kind
         else {
             return None;
         };
         properties
             .iter()
-            .find(|property| property.name.public_name() == Some(key))
+            .find(|property| property.name == *key)
             .map(|property| property.ty)
     }
 

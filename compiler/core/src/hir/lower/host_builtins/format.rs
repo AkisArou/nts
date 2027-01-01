@@ -2,35 +2,40 @@
 //! of the original operands always precedes any conversion or inspection.
 
 use super::super::{
-    Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, ValueId, syntax,
+    BinOp, BlockId, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Terminator,
+    ValueId, syntax,
 };
 use nts_semantic_schema::{JsText, LiteralValue, TypeKind};
 
 #[derive(Clone, Copy)]
+#[repr(u8)]
 enum Directive {
-    String,
-    Number,
-    Integer,
-    Float,
-    Json,
-    Hidden,
-    Object,
-    Style,
+    String = b's',
+    Number = b'd',
+    Integer = b'i',
+    Float = b'f',
+    Json = b'j',
+    Hidden = b'o',
+    Object = b'O',
+    Style = b'c',
 }
 
 impl Directive {
+    const ALL: [Self; 8] = [
+        Self::String,
+        Self::Number,
+        Self::Integer,
+        Self::Float,
+        Self::Json,
+        Self::Hidden,
+        Self::Object,
+        Self::Style,
+    ];
+
     fn from_unit(unit: u16) -> Option<Self> {
-        Some(match u8::try_from(unit).ok()? {
-            b's' => Self::String,
-            b'd' => Self::Number,
-            b'i' => Self::Integer,
-            b'f' => Self::Float,
-            b'j' => Self::Json,
-            b'o' => Self::Hidden,
-            b'O' => Self::Object,
-            b'c' => Self::Style,
-            _ => return None,
-        })
+        Self::ALL
+            .into_iter()
+            .find(|&directive| u16::from(directive as u8) == unit)
     }
 }
 
@@ -98,7 +103,15 @@ impl FuncBuilder<'_> {
             return Ok(None);
         }
         let Some(written) = self.written_console_format(*first) else {
-            return Ok(None);
+            return if self.snapshot.node_types.get(first).is_some_and(|ty| {
+                matches!(self.snapshot.types[ty.0 as usize].kind, TypeKind::String)
+            }) && self.may_format(*first, true)
+            {
+                self.render_dynamic_console_format(site, *first, operands)
+                    .map(Some)
+            } else {
+                Ok(None)
+            };
         };
         let plan = Format::written(&written, operands.len());
         // A written percent with no reachable directive still prints
@@ -182,6 +195,95 @@ impl FuncBuilder<'_> {
         }
         Ok(line
             .unwrap_or_else(|| self.push(OpKind::ConstString("".into()), text, self.origin(site))))
+    }
+
+    fn render_dynamic_console_format(
+        &mut self,
+        site: NodeId,
+        first: NodeId,
+        operands: &[NodeId],
+    ) -> Result<ValueId, Diagnostic> {
+        let format = self.lower_expression(first)?;
+        let values = operands
+            .iter()
+            .map(|&argument| self.console_operand(argument, true))
+            .collect::<Result<Vec<_>, _>>()?;
+        let cursor = self.inspect_call(site, "formatScan", vec![format])?;
+        let more = self.push(OpKind::ConstBool(true), HirType::Bool, self.origin(site));
+        let done = self.push(OpKind::ConstBool(false), HirType::Bool, self.origin(site));
+        let mut line = None;
+        for (argument, operand) in operands.iter().copied().zip(values) {
+            let code = self.inspect_call(site, "formatStep", vec![cursor, more])?;
+            let text = self.inspect_call(site, "formatChunk", vec![cursor])?;
+            let prefix = self.checked_join(site, line, text)?;
+            let formatted = self.console_dynamic_directive(argument, operand, code)?;
+            line = Some(self.checked_join(site, Some(prefix), formatted)?);
+        }
+        self.inspect_call(site, "formatStep", vec![cursor, done])?;
+        let tail = self.inspect_call(site, "formatChunk", vec![cursor])?;
+        self.checked_join(site, line, tail)
+    }
+
+    fn console_dynamic_directive(
+        &mut self,
+        argument: NodeId,
+        operand: (ValueId, bool),
+        code: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let text = HirType::Managed(ManagedType::String);
+        let origin = self.origin(argument);
+        let join = self.new_block();
+        for directive in Directive::ALL {
+            let unit = self.push(
+                OpKind::ConstFloat(f64::from(directive as u8)),
+                HirType::NUMBER,
+                origin.clone(),
+            );
+            let matches = self.push(
+                OpKind::Binary {
+                    op: BinOp::Eq,
+                    lhs: code,
+                    rhs: unit,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            let (selected, next) = (self.new_block(), self.new_block());
+            self.terminate(Terminator::Branch {
+                cond: matches,
+                then_target: selected,
+                then_args: vec![],
+                else_target: next,
+                else_args: vec![],
+            });
+            self.switch_to(selected);
+            let word = self.console_directive(argument, operand, directive)?;
+            self.console_format_jump(join, word);
+            self.switch_to(next);
+        }
+        let (value, spelled) = operand;
+        let space = self.push(
+            OpKind::ConstString(" ".into()),
+            text.clone(),
+            origin.clone(),
+        );
+        let ordinary = if spelled {
+            value
+        } else {
+            self.console_top(argument, value, true)?
+        };
+        let ordinary = self.checked_join(argument, Some(space), ordinary)?;
+        self.console_format_jump(join, ordinary);
+        let answer = self.push_block_param(join, text, origin);
+        self.switch_to(join);
+        Ok(answer)
+    }
+
+    fn console_format_jump(&mut self, target: BlockId, word: ValueId) {
+        self.terminate(Terminator::Jump {
+            target,
+            args: vec![word],
+        });
     }
 
     fn console_directive(

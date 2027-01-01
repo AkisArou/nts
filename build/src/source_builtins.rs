@@ -56,6 +56,10 @@ const INSPECT_SOURCES: SourceClosure = &[
         "width-columns.ts",
         include_str!("../../runtime/node/util/src/width-columns.ts"),
     ),
+    (
+        "format-scan.ts",
+        include_str!("../../runtime/node/util/src/format-scan.ts"),
+    ),
 ];
 
 /// The entry module of the `Temporal` namespace and its import closure, which
@@ -508,20 +512,25 @@ fn inspects_aggregate(snapshot: &SemanticSnapshot, site: NodeId) -> bool {
         return false;
     };
     let arguments = walk::children(snapshot, arguments);
-    let quoted = arguments.len() > 1
+    let format = arguments.len() > 1
         && arguments.first().is_some_and(|&first| {
             let first = walk::through_value_wrappers(snapshot, first).unwrap_or(first);
-            snapshot.nodes[first.0 as usize]
-                .text
-                .as_ref()
-                .is_some_and(|text| {
-                    let units = text.utf16();
-                    units
-                        .windows(2)
-                        .any(|pair| pair[0] == u16::from(b'%') && matches!(pair[1], 79 | 111))
-                })
+            let dynamic = snapshot
+                .node_types
+                .get(&first)
+                .is_some_and(|ty| matches!(snapshot.types[ty.0 as usize].kind, TypeKind::String));
+            dynamic
+                || snapshot.nodes[first.0 as usize]
+                    .text
+                    .as_ref()
+                    .is_some_and(|text| {
+                        let units = text.utf16();
+                        units
+                            .windows(2)
+                            .any(|pair| pair[0] == u16::from(b'%') && matches!(pair[1], 79 | 111))
+                    })
         });
-    quoted
+    format
         || arguments.into_iter().any(|argument| {
             let value = walk::through_value_wrappers(snapshot, argument).unwrap_or(argument);
             if snapshot.node_types.get(&value).is_some_and(|ty| {

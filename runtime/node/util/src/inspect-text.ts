@@ -66,6 +66,21 @@ export function quoteString(str: string): string {
   return `${quote}${escaped}${quote}`;
 }
 
+export function inspectSymbolProperty(key: string, value: string): string {
+  let escaped = "";
+  for (let i = 0; i < key.length; i++) {
+    const code = key.charCodeAt(i);
+    if (code === 0x5c) {
+      escaped += "\\\\";
+    } else if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+      escaped += escapeControlCharacter(code);
+    } else {
+      escaped += key.charAt(i);
+    }
+  }
+  return escaped + ": " + value;
+}
+
 function escapeControlCharacter(code: number): string {
   switch (code) {
     case 0x08:

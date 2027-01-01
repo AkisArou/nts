@@ -148,7 +148,7 @@ export function inspectErrorLeave(
   return inspectLabelledFinish(state, identity, depth, output, header, "{");
 }
 
-export { inspectCollectionLabel, inspectEmptyCollection, inspectErrorHeader, inspectMapEntry, inspectRemaining } from "./inspect-text.ts";
+export { inspectCollectionLabel, inspectEmptyCollection, inspectErrorHeader, inspectMapEntry, inspectRemaining, inspectSymbolProperty } from "./inspect-text.ts";
 
 export function inspectViewEnter(
   state: Inspection,
@@ -236,3 +236,5 @@ export function inspectHiddenArrayLeave(
   output.push("[length]: " + length);
   return inspectLeave(state, identity, depth, output, true, padStart, hasMore);
 }
+
+export { formatScan, formatStep, formatChunk } from "./format-scan.ts";
