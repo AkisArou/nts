@@ -3046,15 +3046,21 @@ impl Layout {
 pub const SYNTHETIC_TYPE_FLOOR: u32 = SYNTHETIC_CELLS - (1 << 20);
 
 /// The layout of a parsed object whose own keys differ from its static layout.
+///
+/// # Panics
+///
+/// Panics if the checker type is beyond the reserved range for these layouts.
+#[must_use]
 pub fn json_record_type(base: TypeId) -> TypeId {
-    let id = SYNTHETIC_TYPE_FLOOR + base.0;
     assert!(
-        id < SYNTHETIC_CELLS,
+        base.0 < SYNTHETIC_CELLS - SYNTHETIC_TYPE_FLOOR,
         "too many checked types for JSON record ids"
     );
-    TypeId(id)
+    TypeId(SYNTHETIC_TYPE_FLOOR + base.0)
 }
 
+/// Whether this is the extended layout for a parsed object's own keys.
+#[must_use]
 pub fn is_json_record(ty: TypeId) -> bool {
     (SYNTHETIC_TYPE_FLOOR..SYNTHETIC_CELLS).contains(&ty.0)
 }
