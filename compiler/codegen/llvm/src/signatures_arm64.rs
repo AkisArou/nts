@@ -1969,6 +1969,12 @@ pub const SIGNATURES_ARM64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_literal_tree",
+        returns: "noalias nonnull ptr",
+        params: &["ptr", "ptr", "ptr", "ptr"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_live_bytes",
         returns: "i64",
         params: &[],

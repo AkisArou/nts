@@ -1859,6 +1859,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_landing_push", None, None, Raising::NoRaise),
     ("nts_landing_thrown", None, None, Raising::NoRaise),
     ("nts_leave", None, None, Raising::MayRaise),
+    ("nts_literal_tree", None, None, Raising::NoRaise),
     (
         "nts_live_bytes",
         Some(&[]),
@@ -4291,6 +4292,9 @@ pub enum AllocationDescriptor {
     FirstArgument,
     /// The emitted call passes a descriptor explicitly.
     PassedIn,
+    /// The literal stream selects the built-in table descriptor or an emitted
+    /// descriptor from the call's table of layouts.
+    FromLiteral,
     /// A projected payload keeps the descriptor its own producer supplied.
     FromPayload,
     /// The allocation has no managed header.
@@ -4301,7 +4305,9 @@ pub enum AllocationDescriptor {
 /// The runtime declaration coverage test checks every corresponding helper.
 #[must_use]
 pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
-    use AllocationDescriptor::{Acyclic, Cyclic, FirstArgument, FromPayload, PassedIn, Unmanaged};
+    use AllocationDescriptor::{
+        Acyclic, Cyclic, FirstArgument, FromLiteral, FromPayload, PassedIn, Unmanaged,
+    };
     Some(match name {
         // These projections can have an array result. They return an
         // existing header with its original descriptor.
@@ -4314,6 +4320,7 @@ pub fn allocation_descriptor(name: &str) -> Option<AllocationDescriptor> {
         | "nts_array_from_handles"
         | "nts_object_new"
         | "nts_object_new_in" => PassedIn,
+        "nts_literal_tree" => FromLiteral,
         "nts_array_sort_str"
         | "nts_array_read_as"
         | "nts_array_with_slots"

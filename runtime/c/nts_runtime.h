@@ -2042,6 +2042,9 @@ void nts_census_frame(const void *slot, uint32_t site, size_t bytes,
                       uint32_t entering);
 void *nts_census_native_alloc(size_t bytes);
 void nts_census_native_free(void *block);
+NTS_ALLOCATES NtsHeader *
+nts_literal_tree(const unsigned char *bytes, const NtsString *const *strings,
+                 const NtsDescriptor *const *descriptors, const uint32_t *keys);
 size_t nts_live_bytes(void);
 void nts_retain(NtsHeader *object);
 /* How many allocated objects still hold a reference.

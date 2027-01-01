@@ -2,8 +2,8 @@
 
 use super::{Emission, Operand, Platform, Site, array_descriptor, array_element, global, ty_of};
 use nts_core::hir::layout::ELEMENTS_OFFSET;
-use nts_core::hir::literal_data::{Array, Item, NumberData, Plan, Record};
-use nts_core::hir::{Func, HirType, ValueId};
+use nts_core::hir::literal_data::{Array, Item, NumberData, Plan, Record, TreePlan};
+use nts_core::hir::{Func, HirType, ManagedType, ValueId};
 use nts_diagnostics::Diagnostic;
 use std::fmt::Write as _;
 
@@ -30,20 +30,7 @@ pub(super) fn builder(
     let name = global(&identifier);
     let data = global(&format!("{identifier}.data"));
     if !plan.data.is_empty() {
-        let _ = write!(
-            out,
-            "{data} = private unnamed_addr constant [{} x i8] c\"",
-            plan.data.len()
-        );
-        for &byte in &plan.data {
-            match byte {
-                b'"' | b'\\' | 0..=31 | 127..=255 => {
-                    let _ = write!(out, "\\{byte:02X}");
-                }
-                _ => out.push(char::from(byte)),
-            }
-        }
-        out.push_str("\"\n");
+        blob(out, &data, &plan.data);
     }
     let _ = writeln!(
         out,
@@ -64,6 +51,120 @@ pub(super) fn builder(
     body.array(&plan.array, "entry")?;
     let _ = writeln!(body.out, "  ret ptr %a{}\n}}\n", plan.array.sample.0);
     Ok(())
+}
+
+fn blob(out: &mut String, data: &str, bytes: &[u8]) {
+    let _ = write!(
+        out,
+        "{data} = private unnamed_addr constant [{} x i8] c\"",
+        bytes.len()
+    );
+    for &byte in bytes {
+        match byte {
+            b'"' | b'\\' | 0..=31 | 127..=255 => {
+                let _ = write!(out, "\\{byte:02X}");
+            }
+            _ => out.push(char::from(byte)),
+        }
+    }
+    out.push_str("\"\n");
+}
+
+fn tree_symbol(program: &Emission<'_>, func: &Func, root: ValueId, suffix: &str) -> String {
+    global(&format!("{}.{suffix}", identifier(program, func, root)))
+}
+
+pub(super) fn tree(
+    out: &mut String,
+    program: &Emission<'_>,
+    func: &Func,
+    pool: &super::LiteralPool,
+    plan: &TreePlan,
+) -> Result<(), Diagnostic> {
+    let symbol = |suffix| tree_symbol(program, func, plan.root, suffix);
+    blob(out, &symbol("data"), &plan.data);
+    table(
+        out,
+        &symbol("strings"),
+        "ptr",
+        plan.strings
+            .iter()
+            .map(|text| format!("@nts_str_{}", pool.string(text))),
+    );
+    let descriptors = plan
+        .descriptors
+        .iter()
+        .map(|&sample| {
+            Ok(match &func.value(sample).ty {
+                HirType::Managed(ManagedType::Object(id)) => {
+                    let layout = program
+                        .source
+                        .layout(*id)
+                        .ok_or_else(|| super::refuse(func, "a literal object with no layout"))?;
+                    format!(
+                        "@nts_desc_{}",
+                        super::descriptor_for(program, layout, Some(*id))
+                    )
+                }
+                _ => array_descriptor(program, &program.cycle_graph, array_element(func, sample)?),
+            })
+        })
+        .collect::<Result<Vec<_>, Diagnostic>>()?;
+    table(out, &symbol("descriptors"), "ptr", descriptors.into_iter());
+    table(out, &symbol("keys"), "i32", plan.keys.iter());
+    Ok(())
+}
+
+fn table(
+    out: &mut String,
+    symbol: &str,
+    ty: &str,
+    values: impl ExactSizeIterator<Item = impl std::fmt::Display>,
+) {
+    if values.len() == 0 {
+        return;
+    }
+    let _ = write!(
+        out,
+        "{symbol} = private unnamed_addr constant [{} x {ty}] [",
+        values.len()
+    );
+    for (index, value) in values.enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{ty} {value}");
+    }
+    out.push_str("]\n");
+}
+
+pub(super) fn construct(
+    program: &Emission<'_>,
+    func: &Func,
+    platform: Platform,
+    plan: &TreePlan,
+) -> Result<String, Diagnostic> {
+    let pointer = |suffix, present| {
+        Operand::new(
+            "ptr",
+            if present {
+                tree_symbol(program, func, plan.root, suffix)
+            } else {
+                "null".to_owned()
+            },
+        )
+    };
+    super::runtime_call::call(
+        Site::function(func),
+        platform,
+        "nts_literal_tree",
+        &[
+            pointer("data", true),
+            pointer("strings", !plan.strings.is_empty()),
+            pointer("descriptors", !plan.descriptors.is_empty()),
+            pointer("keys", !plan.keys.is_empty()),
+        ],
+    )
 }
 
 struct Builder<'a, 'p> {

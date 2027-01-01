@@ -594,10 +594,12 @@ pub fn emit_for_census<'a>(
     let enters = product.enters(uses_runtime_helper);
     let mut bodies = String::new();
     let mut kept = std::collections::BTreeSet::new();
+    let mut literal_trees = false;
     for func in program.native_funcs() {
         let body_pool = pool.for_body(&func.name);
         match function(program, func, platform, templates, enters, &body_pool) {
-            Ok(rendered) => {
+            Ok((rendered, uses_literal_trees)) => {
+                literal_trees |= uses_literal_trees;
                 kept.insert(func.name.as_str());
                 let _ = writeln!(bodies, "\n{rendered}");
             }
@@ -619,6 +621,9 @@ pub fn emit_for_census<'a>(
                 }
             }
         }
+    }
+    if literal_trees && let Some(line) = declaration("nts_literal_tree", platform, false) {
+        let _ = writeln!(text, "{line}");
     }
     callback_adapters(&mut text, program, &kept, platform, &mut diagnostics);
     if let Err(diagnostic) = entry_parameters::printers(program, &kept, platform, &mut text) {
@@ -5258,7 +5263,7 @@ fn function(
     templates: bool,
     enters: bool,
     pool: &LiteralPool,
-) -> Result<String, Diagnostic> {
+) -> Result<(String, bool), Diagnostic> {
     let physical = entry_parameters::physical(program, func);
     let func = physical.as_ref();
     let nested = if program.census.is_none() {
@@ -5270,12 +5275,15 @@ fn function(
     let func = rebased.as_ref();
     let mut out = String::new();
     let literal_data = if program.census.is_none() {
-        nts_core::hir::literal_data::Plans::select(program.source, func, |_| true)
+        nts_core::hir::literal_data::Plans::native(program.source, func)
     } else {
         nts_core::hir::literal_data::Plans::default()
     };
     for plan in &literal_data.sites {
         literal_data::builder(&mut out, program, func, platform, plan)?;
+    }
+    for plan in &literal_data.trees {
+        literal_data::tree(&mut out, program, func, pool, plan)?;
     }
     let mut returns = return_ty_of(&func.return_type, func)?.to_owned();
     let mut params = Vec::new();
@@ -5406,6 +5414,11 @@ fn function(
         let mut suspension_slots = Vec::new();
         for &value in &block.ops {
             if literal_data.omitted(value) {
+                continue;
+            }
+            if let Some(tree) = literal_data.tree(value) {
+                let call = literal_data::construct(program, func, platform, tree)?;
+                lines.push(format!("{} = {call}", name(value)));
                 continue;
             }
             if literal_data.root(value).is_some() {
@@ -5636,11 +5649,10 @@ fn function(
         let _ = writeln!(out, "  {last}");
     }
     let _ = writeln!(out, "}}");
-    Ok(if entry {
-        out + &c_entry(program, func, &returns, platform)?
-    } else {
-        out
-    })
+    if entry {
+        out.push_str(&c_entry(program, func, &returns, platform)?);
+    }
+    Ok((out, !literal_data.trees.is_empty()))
 }
 
 /// Whether any export of `program` adopts a string parameter

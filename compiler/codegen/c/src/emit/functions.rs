@@ -81,7 +81,7 @@ fn values_read(
     for block in &func.blocks {
         read.extend(nts_core::hir::operands_of_terminator(&block.terminator));
         for &value in &block.ops {
-            if literal_data.omitted(value) || literal_data.root(value).is_some() {
+            if literal_data.omitted(value) || literal_data.constructs(value) {
                 continue;
             }
             let op = &func.values[value.0 as usize];
@@ -253,7 +253,7 @@ impl<'e, 'p> BodyEmitter<'e, 'p> {
         let mut body = CodeWriter::new();
         let body_literals = self.literals.for_body(&func.name);
         let literal_data = if self.program.census.is_none() {
-            Plans::select(self.program.source, func, |_| true)
+            Plans::native(self.program.source, func)
         } else {
             Plans::default()
         };
@@ -462,7 +462,7 @@ fn emit_body(
     declared.retain(|value| {
         !context.literal_data.omitted(*value)
             && (read.contains(value)
-                || (context.literal_data.root(*value).is_none()
+                || (!context.literal_data.constructs(*value)
                     && !matches!(
                         func.values[value.0 as usize].kind,
                         OpKind::ClosureStatic
@@ -714,7 +714,7 @@ fn emit_block(
         if context.literal_data.omitted(value) {
             continue;
         }
-        if context.literal_data.root(value).is_some() {
+        if context.literal_data.constructs(value) {
             literal_data::construct(writer, func, value, context);
             continue;
         }

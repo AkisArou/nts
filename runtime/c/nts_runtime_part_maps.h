@@ -832,6 +832,199 @@ nts_map_set(NtsMap *map, NtsValue key, NtsValue value, uint32_t kind) {
   return nts_map_set_as(map, key, value, kind);
 }
 
+/* The native compiler's closed-literal data format (hir/literal_data/trees.rs).
+ * Keys retain source insertion order and use the ordinary map insertion path.
+ * Each child is newly allocated, and its initial count moves to its parent. */
+typedef struct {
+  const unsigned char *next;
+  const NtsString *const *strings;
+  const NtsDescriptor *const *descriptors;
+  const uint32_t *keys;
+} NtsLiteralReader;
+
+enum NtsLiteralKind {
+  NTS_LITERAL_UNDEFINED,
+  NTS_LITERAL_NULL,
+  NTS_LITERAL_FALSE,
+  NTS_LITERAL_TRUE,
+  NTS_LITERAL_INTEGER,
+  NTS_LITERAL_NUMBER,
+  NTS_LITERAL_STRING,
+  NTS_LITERAL_ARRAY,
+  NTS_LITERAL_TABLE,
+  NTS_LITERAL_RECORD,
+  NTS_LITERAL_FUNCTION_RECORD
+};
+
+enum NtsLiteralStorage {
+  NTS_LITERAL_VALUE,
+  NTS_LITERAL_REFERENCE,
+  NTS_LITERAL_BOOL,
+  NTS_LITERAL_I8,
+  NTS_LITERAL_I16,
+  NTS_LITERAL_I32,
+  NTS_LITERAL_I64,
+  NTS_LITERAL_F32,
+  NTS_LITERAL_F64
+};
+
+static inline uint32_t nts_literal_word(NtsLiteralReader *reader) {
+  uint32_t word;
+  memcpy(&word, reader->next, sizeof word);
+  reader->next += sizeof word;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  word = __builtin_bswap32(word);
+#endif
+  return word;
+}
+
+static inline uint64_t nts_literal_quad(NtsLiteralReader *reader) {
+  uint64_t word;
+  memcpy(&word, reader->next, sizeof word);
+  reader->next += sizeof word;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  word = __builtin_bswap64(word);
+#endif
+  return word;
+}
+
+static NtsValue nts_literal_read(NtsLiteralReader *reader);
+
+static inline void nts_literal_store(void *into, unsigned char storage,
+                                     NtsValue value) {
+  switch (storage) {
+  case NTS_LITERAL_VALUE:
+    *(NtsValue *)into = value;
+    return;
+  case NTS_LITERAL_REFERENCE: {
+    NtsHeader *reference = nts_value_reference(value);
+    memcpy(into, &reference, sizeof reference);
+    return;
+  }
+  case NTS_LITERAL_BOOL: {
+    bool boolean = nts_value_boolean(value);
+    memcpy(into, &boolean, sizeof boolean);
+    return;
+  }
+  case NTS_LITERAL_I8: {
+    uint8_t integer = (uint8_t)value.payload;
+    memcpy(into, &integer, sizeof integer);
+    return;
+  }
+  case NTS_LITERAL_I16: {
+    uint16_t integer = (uint16_t)value.payload;
+    memcpy(into, &integer, sizeof integer);
+    return;
+  }
+  case NTS_LITERAL_I32: {
+    uint32_t integer = (uint32_t)value.payload;
+    memcpy(into, &integer, sizeof integer);
+    return;
+  }
+  case NTS_LITERAL_I64:
+  case NTS_LITERAL_F64:
+    memcpy(into, &value.payload, sizeof value.payload);
+    return;
+  case NTS_LITERAL_F32: {
+    float number = (float)nts_value_number(value);
+    memcpy(into, &number, sizeof number);
+    return;
+  }
+  }
+  __builtin_unreachable();
+}
+
+static NtsArray *nts_literal_array(NtsLiteralReader *reader) {
+  const NtsDescriptor *descriptor =
+      reader->descriptors[nts_literal_word(reader)];
+  uint32_t count = nts_literal_word(reader);
+  unsigned char storage = *reader->next++;
+  NtsArray *array = nts_array_new(descriptor, count);
+  if (storage == NTS_LITERAL_VALUE) {
+    NtsValue *items = NTS_ITEMS(array, NtsValue);
+    for (uint32_t at = 0; at < count; ++at) {
+      items[at] = nts_literal_read(reader);
+    }
+  } else {
+    unsigned char *items = NTS_ITEMS(array, unsigned char);
+    for (uint32_t at = 0; at < count; ++at) {
+      nts_literal_store(items, storage, nts_literal_read(reader));
+      items += descriptor->size;
+    }
+  }
+  return array;
+}
+
+static NtsMap *nts_literal_table(NtsLiteralReader *reader) {
+  const uint32_t *keys = reader->keys + nts_literal_word(reader);
+  uint32_t count = *keys++;
+  NtsMap *table = nts_table_new(NTS_KEY_STRING);
+  for (uint32_t at = 0; at < count; ++at) {
+    NtsValue key = nts_value_of_reference(
+        (NtsHeader *)reader->strings[keys[at]], NTS_TAG_STRING);
+    bool owned = *reader->next >= NTS_LITERAL_ARRAY;
+    NtsValue value = nts_literal_read(reader);
+    nts_map_set(table, key, value, NTS_KEY_STRING);
+    if (owned) {
+      nts_release(nts_value_reference(value));
+    }
+  }
+  return table;
+}
+
+static NtsHeader *nts_literal_record(NtsLiteralReader *reader) {
+  const NtsDescriptor *descriptor =
+      reader->descriptors[nts_literal_word(reader)];
+  uint32_t count = nts_literal_word(reader);
+  NtsHeader *object = nts_object_new(descriptor);
+  for (uint32_t at = 0; at < count; ++at) {
+    uint32_t offset = nts_literal_word(reader);
+    unsigned char storage = *reader->next++;
+    nts_literal_store((unsigned char *)object + offset, storage,
+                      nts_literal_read(reader));
+  }
+  return object;
+}
+
+static NtsValue nts_literal_read(NtsLiteralReader *reader) {
+  switch (*reader->next++) {
+  case NTS_LITERAL_UNDEFINED:
+    return nts_value_of_undefined();
+  case NTS_LITERAL_NULL:
+    return nts_value_of_null();
+  case NTS_LITERAL_FALSE:
+    return nts_value_of_boolean(false);
+  case NTS_LITERAL_TRUE:
+    return nts_value_of_boolean(true);
+  case NTS_LITERAL_INTEGER:
+    return (NtsValue){0, nts_literal_quad(reader)};
+  case NTS_LITERAL_NUMBER:
+    return (NtsValue){NTS_TAG_NUMBER, nts_literal_quad(reader)};
+  case NTS_LITERAL_STRING:
+    return nts_value_of_reference(
+        (NtsHeader *)reader->strings[nts_literal_word(reader)], NTS_TAG_STRING);
+  case NTS_LITERAL_ARRAY:
+    return nts_value_of_reference((NtsHeader *)nts_literal_array(reader),
+                                  NTS_TAG_OBJECT);
+  case NTS_LITERAL_TABLE:
+    return nts_value_of_reference((NtsHeader *)nts_literal_table(reader),
+                                  NTS_TAG_OBJECT);
+  case NTS_LITERAL_RECORD:
+    return nts_value_of_reference(nts_literal_record(reader), NTS_TAG_OBJECT);
+  case NTS_LITERAL_FUNCTION_RECORD:
+    return nts_value_of_reference(nts_literal_record(reader), NTS_TAG_FUNCTION);
+  }
+  __builtin_unreachable();
+}
+
+NtsHeader *nts_literal_tree(const unsigned char *bytes,
+                            const NtsString *const *strings,
+                            const NtsDescriptor *const *descriptors,
+                            const uint32_t *keys) {
+  NtsLiteralReader reader = {bytes, strings, descriptors, keys};
+  return nts_value_reference(nts_literal_read(&reader));
+}
+
 static NTS_NOINLINE NtsMap *
 nts_map_set_f64_unpromised(NtsMap *map, NtsValue key, double value) {
   if (!nts_map_fits(map, key)) {

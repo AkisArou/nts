@@ -9,6 +9,9 @@ use super::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Range;
 
+mod trees;
+pub use trees::TreePlan;
+
 const MIN_STORES: usize = 1024;
 const MAX_DEPTH: usize = 64;
 
@@ -539,21 +542,28 @@ fn find_at(
 /// Find the disjoint runs a backend can replace. Blocks too small to pay for
 /// a plan never build a use census or examine literal shapes.
 #[must_use]
-fn find(program: &Program, func: &Func) -> Vec<Plan> {
-    let mut out = Vec::new();
+fn find(program: &Program, func: &Func, native: bool) -> (Vec<Plan>, Vec<TreePlan>) {
+    let mut arrays = Vec::new();
+    let mut trees = Vec::new();
     let mut uses = None;
+    let mut census = trees::Census::default();
     for (block, body) in func.blocks.iter().enumerate() {
         let mut at = 0;
         while body.ops.len() - at >= MIN_STORES {
             if let Some(plan) = find_at(program, func, block, at, &mut uses) {
                 at = plan.span.end;
-                out.push(plan);
+                arrays.push(plan);
+            } else if native
+                && let Some(plan) = trees::find_at(program, func, block, at, &mut census)
+            {
+                at = plan.span.end;
+                trees.push(plan);
             } else {
                 at += 1;
             }
         }
     }
-    out
+    (arrays, trees)
 }
 
 /// Plans selected for this emission and a constant-time lookup by operation.
@@ -561,14 +571,26 @@ fn find(program: &Program, func: &Func) -> Vec<Plan> {
 #[derive(Debug, Default)]
 pub struct Plans {
     pub sites: Vec<Plan>,
+    pub trees: Vec<TreePlan>,
     roots: FxHashMap<ValueId, usize>,
+    tree_roots: FxHashMap<ValueId, usize>,
     omitted: Vec<bool>,
 }
 
 impl Plans {
     pub fn select(program: &Program, func: &Func, keep: impl Fn(&Plan) -> bool) -> Self {
-        let sites: Vec<_> = find(program, func).into_iter().filter(keep).collect();
-        if sites.is_empty() {
+        let (sites, trees) = find(program, func, false);
+        Self::index(func, sites.into_iter().filter(keep).collect(), trees)
+    }
+
+    #[must_use]
+    pub fn native(program: &Program, func: &Func) -> Self {
+        let (sites, trees) = find(program, func, true);
+        Self::index(func, sites, trees)
+    }
+
+    fn index(func: &Func, sites: Vec<Plan>, trees: Vec<TreePlan>) -> Self {
+        if sites.is_empty() && trees.is_empty() {
             return Self::default();
         }
         let mut roots = FxHashMap::default();
@@ -579,11 +601,30 @@ impl Plans {
                 omitted[id.0 as usize] = id != plan.root;
             }
         }
+        let mut tree_roots = FxHashMap::default();
+        for (index, plan) in trees.iter().enumerate() {
+            tree_roots.insert(plan.root, index);
+            for &id in &func.blocks[plan.block].ops[plan.span.clone()] {
+                omitted[id.0 as usize] = id != plan.root;
+            }
+        }
         Self {
             sites,
+            trees,
             roots,
+            tree_roots,
             omitted,
         }
+    }
+
+    #[must_use]
+    pub fn tree(&self, value: ValueId) -> Option<&TreePlan> {
+        self.tree_roots.get(&value).map(|&at| &self.trees[at])
+    }
+
+    #[must_use]
+    pub fn constructs(&self, value: ValueId) -> bool {
+        self.roots.contains_key(&value) || self.tree_roots.contains_key(&value)
     }
 
     #[must_use]

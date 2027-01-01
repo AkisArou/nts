@@ -531,7 +531,7 @@ fn every_name_this_lane_renders_names_a_method_the_jar_has() {
 // 203 includes native literal backreferences and their capture state.
 // 204 for nts_key_index, the native backends' form of `OpKind::KeyIndex`: this
 // lane renders the operation itself, as a switch on the key's hash.
-const REFUSED_FLOOR: usize = 204;
+const REFUSED_FLOOR: usize = 205;
 
 /// Only C and LLVM replace substring keys with borrowed ranges.
 const NATIVE_SUBSTRING_KEY_HELPERS: [&str; 10] = [

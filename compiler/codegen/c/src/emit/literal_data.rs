@@ -4,7 +4,7 @@ use super::context::Context;
 use super::functions::value_name;
 use super::memory::{allocate_object, element_descriptor, element_type};
 use nts_codegen_common::CodeWriter;
-use nts_core::hir::literal_data::{Array, Item, NumberData, Plan, Record};
+use nts_core::hir::literal_data::{Array, Item, NumberData, Plan, Record, TreePlan};
 use nts_core::hir::{Func, HirType, ManagedType, ValueId};
 use nts_diagnostics::Diagnostic;
 use nts_semantic_schema::Origin;
@@ -24,7 +24,22 @@ pub(super) fn construct(
     root: ValueId,
     context: &Context<'_>,
 ) {
-    let call = format!("{}()", name(context, func, root));
+    let name = name(context, func, root);
+    let call = if let Some(tree) = context.literal_data.tree(root) {
+        let table = |suffix, present| {
+            if present {
+                format!("{name}_{suffix}")
+            } else {
+                "NULL".to_owned()
+            }
+        };
+        let strings = table("strings", !tree.strings.is_empty());
+        let descriptors = table("descriptors", !tree.descriptors.is_empty());
+        let keys = table("keys", !tree.keys.is_empty());
+        format!("(void *)nts_literal_tree({name}_data, {strings}, {descriptors}, {keys})")
+    } else {
+        format!("{name}()")
+    };
     let text = if context.read.contains(&root) {
         format!("{} = {call};", value_name(root))
     } else {
@@ -41,6 +56,65 @@ pub(super) fn builders(
     for plan in &context.literal_data.sites {
         builder(writer, func, context, plan)?;
     }
+    for plan in &context.literal_data.trees {
+        tree(writer, func, context, plan)?;
+    }
+    Ok(())
+}
+
+fn tree(
+    writer: &mut CodeWriter,
+    func: &Func,
+    context: &Context<'_>,
+    plan: &TreePlan,
+) -> Result<(), Diagnostic> {
+    let origin = &func.value(plan.root).origin;
+    let name = name(context, func, plan.root);
+    data(writer, origin, &name, &plan.data);
+    if !plan.strings.is_empty() {
+        writer.line(
+            origin,
+            format!("static const NtsString *const {name}_strings[] = {{"),
+        );
+        for text in &plan.strings {
+            let string = super::literals::literal_name(context.literals, text);
+            writer.line(
+                origin,
+                format!("    (const NtsString *)(const void *)&{string},"),
+            );
+        }
+        writer.line(origin, "};");
+    }
+    if !plan.descriptors.is_empty() {
+        writer.line(
+            origin,
+            format!("static const NtsDescriptor *const {name}_descriptors[] = {{"),
+        );
+        for &sample in &plan.descriptors {
+            let op = func.value(sample);
+            let descriptor = match &op.ty {
+                HirType::Managed(ManagedType::Object(id)) => {
+                    let layout = super::layouts::layout_of(context.program, &op.ty, &op.origin)?;
+                    super::descriptors::descriptor_for(context.program, layout, Some(*id))
+                }
+                _ => element_descriptor(&op.ty, &op.origin, context)?,
+            };
+            writer.line(origin, format!("    &{descriptor},"));
+        }
+        writer.line(origin, "};");
+    }
+    if !plan.keys.is_empty() {
+        writer.line(origin, format!("static const uint32_t {name}_keys[] = {{"));
+        for row in plan.keys.chunks(16) {
+            let mut line = String::new();
+            for key in row {
+                let _ = write!(line, "{key}u, ");
+            }
+            writer.line(origin, line);
+        }
+        writer.line(origin, "};");
+    }
+    writer.blank(origin);
     Ok(())
 }
 

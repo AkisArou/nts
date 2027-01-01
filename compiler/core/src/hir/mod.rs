@@ -5742,7 +5742,7 @@ impl Cycles {
     #[must_use]
     pub fn buffers_allocation(&self, func: &Func, value: ValueId) -> bool {
         use runtime::AllocationDescriptor::{
-            Acyclic, Cyclic, FirstArgument, FromPayload, PassedIn, Unmanaged,
+            Acyclic, Cyclic, FirstArgument, FromLiteral, FromPayload, PassedIn, Unmanaged,
         };
 
         fn is_array(ty: &HirType) -> bool {
@@ -5767,7 +5767,7 @@ impl Cycles {
                     ..
                 } => match runtime::allocation_descriptor(name) {
                     Some(Acyclic | Unmanaged) => return false,
-                    Some(Cyclic | FromPayload | PassedIn) => return true,
+                    Some(Cyclic | FromLiteral | FromPayload | PassedIn) => return true,
                     Some(FirstArgument) => {
                         let Some(&source) = args.first() else {
                             return true;
