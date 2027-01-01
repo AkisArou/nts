@@ -124,7 +124,10 @@ export function commitMessage(git: Git, commit: string): string {
 export function fullCheckOwns(git: Git, kind: "records" | "reverts", owner: string, submitted: string): boolean {
   if (!/^[a-f0-9]{40,64}$/.test(owner)) return false;
   const ref = run(git, ["rev-parse", "--verify", `refs/full-check/${kind}/${owner.slice(0, 12)}`]);
-  return ref.status === 0 && ref.stdout.trim() === submitted;
+  if (ref.status === 0 && ref.stdout.trim() === submitted) return true;
+  if (kind !== "records") return false;
+  const family = run(git, ["rev-parse", "--verify", `refs/full-check/records/${owner.slice(0, 12)}-${submitted.slice(0, 12)}`]);
+  return family.status === 0 && family.stdout.trim() === submitted;
 }
 
 export type Rebased = { tip: string; replayed: number; skipped: number; leftPending?:string[]; allOracleEditsDropped?:true; inventoriesDropped?:true;

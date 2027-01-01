@@ -1,6 +1,6 @@
 // The gate keeps the comparison's candidate records beside its verdicts.
-// A candidate can be left by an interrupted attempt, so readers also require
-// PASS from the same step. The runner clears these files before each retry.
+// Readers require PASS from the step and a completion receipt from the
+// comparison that produced the candidate. The runner clears both before retry.
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { durableBytes } from "../gate/durable-record.ts";
@@ -14,17 +14,33 @@ export const MEASURED_STEPS = {
 const steps = new Set<string>(Object.values(MEASURED_STEPS).flat());
 export const measuresRecords = (step: string): boolean => steps.has(step);
 export const measuredDirectory = (run: string, step: string): string => join(run, "record-updates", step);
+const completionPath = (directory: string, record?: string): string =>
+  record === undefined ? join(directory, "complete") : join(directory, `${record}.complete`);
+
+/** A multi-directory comparison needs a receipt for the directory's own record. */
+export function measuredComparisonComplete(run: string, step: string, record: string): boolean {
+  const directory = measuredDirectory(run, step);
+  if (relative(directory, resolve(directory, record)) !== record || isAbsolute(record) || record.startsWith("../")) return false;
+  if (existsSync(completionPath(directory, record))) return true;
+  // The earlier single-comparison format put its receipt at the step root.
+  const single = step === "outcomes" || step.startsWith("typescript-") || step === "test262-cases" || step === "test262-builtins-cases";
+  return single && existsSync(completionPath(directory));
+}
 
 export function measuredWriter(env: Readonly<NodeJS.ProcessEnv> = process.env) {
   const { NTS_GATE_STEP: step, NTS_GATE_RUN_DIR: run } = env;
   if (!run || !step || !steps.has(step)) return undefined;
   const directory = measuredDirectory(run, step);
-  const write = (record: string, text: string) => {
+  const recordPath = (record: string) => {
     const file = resolve(directory, record);
     if (relative(directory, file) !== record || isAbsolute(record) || record.startsWith("../")) throw Error(`invalid measured record path: ${record}`);
-    durableBytes(file, text);
+    return file;
   };
-  return Object.assign(write, { complete: () => durableBytes(join(directory, "complete"), "") });
+  const write = (record: string, text: string) => durableBytes(recordPath(record), text);
+  return Object.assign(write, { complete: (record?: string) => {
+    if (record !== undefined) recordPath(record);
+    durableBytes(completionPath(directory, record), "");
+  } });
 }
 
 export function passedSteps(run: string): Set<string> {
@@ -43,8 +59,10 @@ export function readMeasuredRecords(run: string, steps: readonly string[], files
   const passed = passedSteps(run), records = new Map<string, string>();
   for (const step of steps) {
     if (!passed.has(step)) continue;
+    const directory = measuredDirectory(run, step);
     for (const record of files) {
-      const file = join(measuredDirectory(run, step), record);
+      if (!measuredComparisonComplete(run, step, record)) continue;
+      const file = join(directory, record);
       if (existsSync(file)) records.set(record, readFileSync(file, "utf8"));
     }
   }

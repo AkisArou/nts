@@ -34,12 +34,7 @@ import { newToolingSlice, stopToolingSlice, toolingSlice, toolingSliceArgs } fro
 import { oomRank, rankOfSlice, RANK_SLICES, withOomScore, type Priority } from "../gate/ranks.ts";
 import { ownUnit, rankHierarchySlice, requireOwnUnit, requirePlacement, startBoundSlice } from "../gate/scopes/bound-slice.ts";
 import { temporaryScopeBinding } from "../gate/run-temporary-receipt.ts";
-import { moduleGraph } from "../gate/module-closure.ts";
-import { matchesModuleMember, selectionInput } from "../gate/reader-inputs/main.ts";
-import { parseNameStatus } from "../gate/change-paths.ts";
-import { changedProjectMember, type ProjectMatch } from "../gate/project-discovery.ts";
 import { userManager, userManagerFailure } from "../gate/user-manager.ts";
-import type { Git } from "./git.ts";
 
 /** One unit: its name, the tree it works in and whose code it runs, its command, and the file its output goes to. */
 export type UnitSpec = {
@@ -98,40 +93,6 @@ export const STARTS = 2;
 
 /** What every outcome says: when the work ended, and its exit status. Each kind of work adds its own fields. */
 export type Outcome = { version: 1; at: string; status: number };
-
-/** Use the pinned entry's reader declarations. Compare committed paths so a
- * writer in that worktree cannot turn an output into a change to its code. */
-export function pinnedModuleChanges(git: Git, measured: string, entry: string) {
-  let checked = measured, reads: ((path: string) => boolean) | undefined;
-  let projects: readonly ProjectMatch[] = [];
-  return (main = git.run(["rev-parse", "refs/heads/main"])): { main: string; path: string } | undefined => {
-    if (main === checked) return undefined;
-    if (!reads) {
-      if (git.run(["rev-parse", "HEAD"]) !== measured) throw Error(`records tooling tree is no longer at ${measured}`);
-      const graph = moduleGraph({ sourceRoot: git.cwd, declaredCorpus: true });
-      try {
-        const { files, directories, optionalFiles, projectMatches } = graph.describe([entry]);
-        projects = projectMatches;
-        const exact = new Set(files);
-        for (const row of optionalFiles) if (!row.inspectionOnly && selectionInput(row)) exact.add(row.path);
-        // A recursive declaration selects new members as well as the paths
-        // tracked in the pinned tree. Use the same matcher as module discovery.
-        const populations = directories.filter(row => row.kind !== "inspection" && !row.fixture)
-          .map(({ directory, member }) => ({ prefix: directory ? `${directory}/` : "", member }));
-        reads = path => path !== "" && (exact.has(path) || populations.some(({ prefix, member }) =>
-          path.startsWith(prefix) && (member === undefined || matchesModuleMember(path.slice(prefix.length), member))));
-      }
-      finally { graph.close(); }
-    }
-    const changes = parseNameStatus(git.output(["diff", "--name-status", "--no-renames", "-z", measured, main, "--"]));
-    const declared = reads;
-    const path = changes.find(change => declared(change.path))?.path ??
-      changedProjectMember(git.cwd, projects, changes, file => git.output(["show", `${main}:${file}`]));
-    if (path) return { main, path };
-    checked = main;
-    return undefined;
-  };
-}
 
 /** The outcome, whole: written beside itself and renamed into place, so a reader finds all of it or nothing. */
 export function writeOutcome<T extends object>(file: string, value: T & { status: number }, at = new Date()): void {

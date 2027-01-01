@@ -10,7 +10,7 @@ import {createRecorder,type Pending,type RecordTable,type Runner} from './record
 // itself, so one past them fails here instead of holding the full check.
 export const RECORDER_CPU_SECONDS = 4 * 3600;
 export const RECORDER_IDLE_SECONDS = 30 * 60;
-export const RECORDS_CHECKPOINT_ENV = 'NTS_FULL_CHECK_RECORDS';
+export const RECORDS_FAMILY_DELTAS_ENV = 'NTS_RECORD_FAMILY_DELTAS';
 const CASE_BOUND = fileURLToPath(new URL("../gate/case-bound.ts", import.meta.url));
 const ADMIT = fileURLToPath(new URL("../gate/admit.ts", import.meta.url));
 export type RecorderAdmission = 'command' | { key: string };
@@ -30,7 +30,7 @@ export function recorderRequest(argv:readonly string[],KINDS:readonly string[],e
  if(argv[0]==='--apply')return {apply:argv.slice(1)};
  const after=argv[0]==='--after'?{part:argv[1],run:argv[2]}:null;
  let named=after?argv.slice(3):argv;
- let delta=after?.run?join(after.run,DELTA_FILE):undefined,badDelta=false;
+ let delta=after?.run && env[RECORDS_FAMILY_DELTAS_ENV] !== '1' ? join(after.run,DELTA_FILE) : undefined,badDelta=false;
  if(named[0]==='--delta'){delta=named[1];badDelta=!delta;named=named.slice(2);}
  const unknown=named.filter(kind=>!KINDS.includes(kind));
  const badAfter=after&&((after.part!=='core'&&after.part!=='wide')||!after.run||!existsSync(after.run));
@@ -43,7 +43,7 @@ export function recorderRequest(argv:readonly string[],KINDS:readonly string[],e
  return {kinds:named.length?named:KINDS,after:after as RecordingRequest['after'],delta:delta&&resolve(delta)};
 }
 /** The entry supplies a prepared context. Library construction never prepares or samples the ambient environment. */
-export function createRecorderCommand(table:RecorderCommandTable,env:NodeJS.ProcessEnv,checkpoint?:()=>boolean){
+export function createRecorderCommand(table:RecorderCommandTable,env:NodeJS.ProcessEnv){
  assertSealedOracleRun(env);
  const run:Runner=(args,root,kind)=>{
   const admission=table[kind]?.admission;
@@ -56,7 +56,7 @@ export function createRecorderCommand(table:RecorderCommandTable,env:NodeJS.Proc
   const {after,delta}=request,kinds=request.kinds.filter(kind=>!after||table[kind]?.measuredSteps||recorder.partOf(kind)===after.part);
   const accepted=after?recorder.acceptedIn(root,after.run):{byKind:new Map<string,Pending[]>(),pendingByKind:new Map<string,Pending[]>(),unowned:[]};
   for(const record of accepted.unowned)console.log(`an accepted change names ${record}, which no kind records; skipped`);
-  const recording=after?createRecorder(table,run,{environment:env,recordingRun:after.run,checkpoint}):recorder;
+  const recording=after?createRecorder(table,run,{environment:env,recordingRun:after.run,familyDeltas:delta ? undefined : after.run}):recorder;
   return recording.recordPending(root,kinds,run,line=>console.log(line),accepted.byKind,delta,accepted.pendingByKind);
  }
  return {...recorder,command};

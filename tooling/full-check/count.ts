@@ -171,7 +171,7 @@ export function poolWorktree(path: string, cache: string): string | null {
   }
   if (inside(p, join(c, "nts-landing"))) return "the landing check's";
   const full = fullCheckLayout(c);
-  if ([full.controller, full.controllerRun, full.measurementCode, full.tree, full.bench, ...Object.values(full.records)].includes(p))
+  if ([full.controller, full.controllerRun, full.measurementCode, full.tree, full.bench, full.recordsPublish, ...Object.values(full.records)].includes(p))
     return "the full check's";
   if (p === join(c, "nts-pins", "tree")) return "pin.ts's build tree";
   if (p === join(c, "nts-gate", "tree")) return "pinned.sh's tree";

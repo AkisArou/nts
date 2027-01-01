@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import {existsSync,mkdirSync,readdirSync,readFileSync,renameSync,rmSync,statSync,writeFileSync} from 'node:fs';
 import {dirname,join,relative} from 'node:path';
 import {gitArguments} from '../gate/git-arguments/main.ts';
-import {appliedLine,MalformedDelta,parseDelta,serializeDelta,type ApplyCounts,type Delta,type DeltaRow} from './delta.ts';
+import {appliedLine,familyDeltaPath,MalformedDelta,parseDelta,serializeDelta,type ApplyCounts,type Delta,type DeltaRow} from './delta.ts';
 import {listedIn,pendingLine} from './pending.ts';
 import {passedSteps,readMeasuredRecords,recordsComparisonPassed} from './measured.ts';
 import type {RecordRow} from './recorder-format.ts';
@@ -13,8 +13,6 @@ export type Part='core'|'wide';
 export type Pending={kind:string;name:string;record:string};
 export type RecordCase=Omit<Pending,'kind'>;
 export type Runner=(args:string[],root:string,kind:string)=>number;
-/** A supervised transaction yielded at a checkpoint and its delta must not be applied. */
-export const RECORDING_SUPERSEDED=75;
 /** What this records run has written so far: each record path it changed from
  * its committed bytes, with the SHA-256 of the bytes it left there. A path
  * already dirty when the run first touched it never enters the ledger. */
@@ -22,7 +20,7 @@ export type RecordRun={readonly written:ReadonlyMap<string,string>};
 /** The context of a question asked outside any records run. */
 export const NO_RUN:RecordRun={written:new Map()};
 export type ApplyOptions={say?:(line:string)=>void;identities?:(root:string,paths:readonly string[])=>Promise<Map<string,{source:string;driver:string}>>};
-export type RecordContext={environment?:Readonly<NodeJS.ProcessEnv>;recordingRun?:string;checkpoint?:()=>boolean};
+export type RecordContext={environment?:Readonly<NodeJS.ProcessEnv>;recordingRun?:string;familyDeltas?:string};
 export interface RecordFamily{
  /** Bind detached input observations to one record/apply transaction. */
  scope?(root:string,context?:RecordContext):RecordFamily;
@@ -36,6 +34,8 @@ export interface RecordFamily{
  validate(row:DeltaRow,bad:(row:DeltaRow,why:string)=>never):void;
  merge(file:string,text:string|null,rows:readonly DeltaRow[],header:string|undefined):string;
  sourceDigests(root:string,names:readonly string[],run:RecordRun):Map<string,string|null>;
+ /** Repository-relative harness inputs shared by this family. */
+ harnessInputs?:readonly string[];
  sourceAtApply?(root:string,row:DeltaRow):string|null|undefined;
  /** Why this ready row cannot apply beside the delta's other ready rows, if it cannot. */
  conflict?(root:string,row:DeltaRow,others:readonly DeltaRow[]):string|undefined;
@@ -222,7 +222,18 @@ export function createRecorder(table:RecordTable,defaultRun:Runner=()=>{throw Er
  const recorderRuns=(kind:string,pending:readonly Pending[],run:RecordRun=NO_RUN,selected=false)=>family(kind).runs(pending,run,selected);
  const auditRecord=(kind:string,file:string,before:string|null,after:string|null,pending:ReadonlySet<string>,root?:string):string[]=>{if(before===after)return [];assert.ok(after!==null,`${file} was removed`);return family(kind).audit(file,before,after,pending,root);};
  const changedRows=(kind:string,file:string,before:string|null,after:string)=>family(kind).changes(kind,file,before,after);
- const sourceDigests=(root:string,cases:readonly {kind:string;name:string}[],run:RecordRun=NO_RUN):Map<string,string|null>=>{const digests=new Map<string,string|null>();for(const [kind,group]of Map.groupBy(cases,one=>one.kind))for(const [name,digest]of family(kind).sourceDigests(root,group.map(one=>one.name),run))digests.set(`${kind}\0${name}`,digest);return digests;};
+ function sourceDigests(root: string, cases: readonly { kind: string; name: string }[], run: RecordRun = NO_RUN): Map<string, string | null> {
+  const digests = new Map<string, string | null>();
+  for (const [kind, group] of Map.groupBy(cases, one => one.kind)) {
+    const handler = family(kind);
+    const harness = handler.harnessInputs &&
+      digestSources(root, [{ name: kind, paths: handler.harnessInputs, except: null }]).get(kind);
+    for (const [name, digest] of handler.sourceDigests(root, group.map(one => one.name), run)) {
+      digests.set(`${kind}\0${name}`, digest && harness ? sha256(JSON.stringify([digest, harness])) : digest);
+    }
+  }
+  return digests;
+ }
 function acceptedIn(root: string, run: string): { byKind: Map<string, Pending[]>; pendingByKind: Map<string, Pending[]>; unowned: string[] } {
   const owner = new Map<string, string>();
   for (const kind of KINDS) for (const file of recordFiles(root, kind)) owner.set(file, kind);
@@ -256,7 +267,8 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
   const problem = (kind: string, what: string, error: unknown) => { say(`  ${kind}: REFUSED ${what}: ${error instanceof Error ? error.message : String(error)}`); failed += 1; };
   const passed = context.recordingRun ? passedSteps(context.recordingRun) : new Set<string>();
   for (const kind of kinds) {
-    if (context.checkpoint?.() === false) return RECORDING_SUPERSEDED;
+    const familyFile = context.familyDeltas && familyDeltaPath(context.familyDeltas, kind);
+    if (familyFile && storage.read(familyFile)) continue;
     const steps = table[kind]?.measuredSteps;
     const measured = context.recordingRun && steps
       ? readMeasuredRecords(context.recordingRun, steps, recordFiles(root, kind))
@@ -330,21 +342,26 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
       storage.remove(join(root, file));
       failed += 1;
     }
-    if (delta && changed.length) {
+    if ((delta || familyFile) && changed.length) {
+      const completed: Delta = { version: 1, commit: out.commit, headers: {}, rows: [] };
       let sources: Map<string, string | null>;
       try { sources = sourceDigests(root, changed.map(row => ({ kind, name: row.case })), ledger); }
       catch (error) { problem(kind, "naming the sources of its rows; they are not in the delta", error); continue; }
       for (const row of changed) {
         const digest = sources.get(`${kind}\0${row.case}`);
         if (!digest) { say(`  REFUSED ${row.record}: ${row.case} is recorded, but none of its sources is in the tree; it is not in the delta`); failed += 1; continue; }
-        out.rows.push({ ...row, sources: digest });
+        completed.rows.push({ ...row, sources: digest });
         // What a tree without this record yet starts it from.
-        if (family(kind).lineHeader) out.headers[row.record] ??= read(root, row.record)!.split("\n", 1)[0]!;
+        if (family(kind).lineHeader) completed.headers[row.record] ??= read(root, row.record)!.split("\n", 1)[0]!;
       }
-      storage.delta(delta, out);
+      if (familyFile && completed.rows.length) storage.delta(familyFile, completed);
+      if (delta) {
+        for (const row of completed.rows) out.rows.push(row);
+        Object.assign(out.headers, completed.headers);
+        storage.delta(delta, out);
+      }
     }
   }
-  if (context.checkpoint?.() === false) return RECORDING_SUPERSEDED;
   if (delta) say(`record-pending: the delta of its ${out.rows.length} row(s) is ${delta}`);
   say(`record-pending: ${recorded} row(s) recorded${failed ? `, ${failed} problem(s)` : ""}; nothing is committed`);
   return failed ? 1 : 0;

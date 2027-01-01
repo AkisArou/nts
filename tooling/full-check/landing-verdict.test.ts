@@ -75,9 +75,13 @@ test("a fresh deferred failure remains the commit's failure beside reused passes
   assert.equal(result.reasons.examples, "fixture failure");
 });
 
-for (const complete of [true, false]) test(`reused comparisons carry their exact attempt's records (available: ${complete})`, t => {
-  const f = fixture(t), step = "typescript-c", record = "results/typescript/c/cases.tsv";
-  const notice = `improved, record pending: tests/typescript/case.ts in ${record}: refused -> pass\n`;
+for (const { step, records } of [
+  { step: "typescript-c", records: ["results/typescript/c/cases.tsv"] },
+  { step: "test262-cases", records: ["results/test262/c/language.tsv"] },
+  { step: "test262-rest-cases", records: ["results/test262/c/annexb.tsv", "results/test262/c/harness.tsv"] },
+]) for (const complete of [true, false]) test(`${step}: reused comparisons carry their exact attempt's records (available: ${complete})`, t => {
+  const f = fixture(t);
+  const notice = records.map(record => `improved, record pending: fixture in ${record}: refused -> pass\n`).join("");
   const receipt = recordLandingFixture(f.home, commit, tree, [step], { logs: { [step]: notice } });
   const part = join(f.home, "copied-part");
   const log = join(part, step + ".log");
@@ -86,12 +90,14 @@ for (const complete of [true, false]) test(`reused comparisons carry their exact
   receipt.steps[0]!.outcome.log = log;
   writeFileSync(verdictPath(f.home, commit), JSON.stringify(receipt));
   const writer = measuredWriter({ NTS_GATE_STEP: step, NTS_GATE_RUN_DIR: part })!;
-  writer(record, "candidate rows\n");
-  if (complete) writer.complete();
+  for (const [index, record] of records.entries()) {
+    writer(record, `candidate ${index}\n`);
+    if (complete || index < records.length - 1) writer.complete(record);
+  }
   const result = measureWithLanding({ ...f.options, requested: [step] });
   assert.equal(result.verdict, "green");
   assert.deepEqual(f.measured, complete ? [] : [[step]]);
-  assert.deepEqual(readMeasuredRecords(result.run, [step], [record]), new Map(complete ? [[record, "candidate rows\n"]] : []));
+  assert.deepEqual(readMeasuredRecords(result.run, [step], records), new Map(complete ? records.map((record, index) => [record, `candidate ${index}\n`]) : []));
 });
 
 test("a fresh gate report failure holds the core beside reused passes", t => {

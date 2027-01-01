@@ -42,11 +42,9 @@ import { expireMeasurementBudget, readMeasurementUnit, recoverSession, SESSION_J
 import {CommandLifetime} from "../differential/command-entry/main.ts";
 import { fileLockDeadline, lockFileSync } from "../differential/file-lock.ts";
 import type {CandidateCommand} from "../landing/candidate-environment.ts";
-import {DELTA_FILE, parseDelta, serializeDelta} from "../records/delta.ts";
+import {DELTA_FILE, familyDeltaPath, parseDelta, serializeDelta} from "../records/delta.ts";
 import {oracleSourceDigests} from "../differential/oracle-source-digests.ts";
-import {RECORDS_CHECKPOINT_ENV} from "../records/recorder-command.ts";
-import {createRecorder, RECORDING_SUPERSEDED} from "../records/recorder-core.ts";
-import {RECORD_FAMILIES, recordsCheckpoint} from "../records/record-pending.ts";
+import {RECORDS_FAMILY_DELTAS_ENV} from "../records/recorder-command.ts";
 import {refreshLine} from "../records/pending.ts";
 import {reopenIssue, scopedRevertPaths, type Gh} from "./revert.ts";
 import {askBisect, emptyState, probeKey, readCount, readState, retainTaskHistory, withdrawBisect, writeState, newTask, type CountRecord, type Part, type RunRecord, type State} from "./state.ts";
@@ -78,7 +76,7 @@ import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
 import { ownMemory } from "../gate/test-memory.ts";
 import { fixtureEnvironment } from "../gate/test-environment.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
-import { pinnedModuleChanges, readOutcome, systemdUnits, writeOutcome } from "./background.ts";
+import { readOutcome, systemdUnits, writeOutcome } from "./background.ts";
 import { bisect } from "./bisect.ts";
 import { layout as fullCheckLayout } from "./layout.ts";
 import { CPU_WEIGHT, OOM_SCORE, OOM_SCORES, PRIORITIES, rankOfSlice, readOomScore, type Priority } from "../gate/ranks.ts";
@@ -4917,7 +4915,6 @@ test("records state without guard fields loads and adopts the current wall guard
   const before = readState(repo.layout.state);
   delete before.core.records!.job!.guard;
   writeState(repo.layout.state, before);
-  assert.equal(readState(repo.layout.state).core.records?.restartAt, undefined);
   assert.equal(readState(repo.layout.state).core.records?.job?.guard, undefined);
   const later = harness(repo, gate, { units, now: new Date(+start + 23 * RECORDS_SILENCE_MS) });
   await cycle(later);
@@ -5017,117 +5014,50 @@ test("the first ordinary records unit loss survives a controller restart and pol
   assert.ok(units.running(unit));
 });
 
-const RECORDER_CONFIG = "tooling/gate/tsconfig.tooling-types.json";
-const ADDED_BINDING = "runtime/node/crypto/bindings.node.mjs";
-const OTHER_MODULE = "runtime/node/crypto/other.node.mjs";
-const ADDED_PROJECT_ROOT = "tooling/bench/compile-feed-yield.test.ts";
-const EXCLUDED_PROJECT_ROOT = "tooling/bench/excluded.test.ts";
-const OUTSIDE_PROJECT_ROOT = "docs/compile-feed-yield.test.ts";
-const OLD_PROJECT_ROOT = "tooling/bench/retired.test.ts";
-// The crypto binding added in 96e7a02f7c began with these two local imports and Node's crypto.
-const BINDING_SOURCE = 'import "../internal/bindings.node.mjs";\nimport "../stream/bindings.node.mjs";\nimport crypto from "node:crypto";\nexport default crypto;\n';
-const RECORDER_FIXTURE = {
-  "tooling/records/record-pending.ts": 'import "./lib.ts";\n',
-  "tooling/records/lib.ts": 'import "./recipe.ts";\nimport {fileInput,moduleMembers,projectConfig} from "../gate/reader-inputs/main.ts";\nfileInput(new URL("../gate/tsconfig.tooling-types.json", import.meta.url));\nmoduleMembers(new URL("../../runtime/node/", import.meta.url), "bindings.node.mjs");\nprojectConfig(new URL("../tsconfig.json", import.meta.url), "type-check");\n',
-  "tooling/records/recipe.ts": "export {};\n",
-  "tooling/gate/reader-inputs/main.ts": "export const fileInput = (url: URL) => url;\nexport const moduleMembers = (url: URL, member: string) => ({url, member});\nexport const projectConfig = (url: URL, role: string) => ({url, role});\n",
-  [RECORDER_CONFIG]: "{}\n",
-  "tooling/tsconfig.json": '{"extends":"../tsconfig.base.json","include":["**/*.ts","**/*.mjs"],"exclude":["**/node_modules/**","bench/excluded.test.ts"]}\n',
-  "tsconfig.base.json": '{"compilerOptions":{"types":[],"allowJs":true,"checkJs":true,"noEmit":true}}\n',
-  [OLD_PROJECT_ROOT]: "export {};\n",
-  "runtime/node/internal/bindings.node.mjs": "export {};\n",
-  "runtime/node/stream/bindings.node.mjs": "export {};\n",
-};
+test("completed records families land independently while the last family is held", async t => {
+  const repo = diskRepository(t), gate = fakeGate(repo), units = stubUnits(), queue = stubQueue();
+  const start = new Date("2026-11-06T09:00:00Z");
+  const original = harness(repo, gate, { units, queue, now: start });
+  const commit = repo.commit(NEW_CASE, "a pending case");
+  assert.equal(await cycle(original), "core");
+  const unit = recordsUnitName("core"), run = readState(repo.layout.state).core.records!.run!;
+  const main = repo.commit({ "tooling/records/record-pending.ts": "export {};\n" }, "recorder code changes on main");
+  const writeFamily = (kind: string, record: string) => {
+    const file = familyDeltaPath(run, kind);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, serializeDelta({ version: 1, commit, headers: {},
+      rows: [{ kind, key: "case", case: "case", record, before: null, after: "{}\n", sources: "case" }] }));
+  };
+  const landing = (kind: string, record: string) => {
+    const submitted = readState(repo.layout.state).record_families?.[familyDeltaPath(run, kind)]?.submitted;
+    assert.ok(submitted);
+    repo.git.run(["merge", "--ff-only", "-q", submitted]);
+    assert.equal(repo.git.run(["show", `refs/heads/main:${record}`]), "{}");
+    queue.answers.set(submitted, answer("landed", "LANDED", submitted));
+    return submitted;
+  };
+  writeFamily("outcomes", "results/outcomes.json");
+  assert.equal(await cycle(original), "records");
+  assert.equal(repo.git.run(["rev-parse", `${queue.submitted[0]!.commit}^`]), main);
+  const first = landing("outcomes", "results/outcomes.json");
+  assert.equal(new Git(repo.layout.records.core, repo.git.env).commit("HEAD"), commit);
+  assert.ok(units.running(unit));
 
-for (const scenario of ["transitive module", "green raced the boundary", "declared bytes", "added binding", "added project root"] as const) test(`records yield at a declared tooling change and resume on a matching green pin (${scenario})`, async t => {
-  const repo = diskRepository(t), gate = fakeGate(repo);
-  const entry = "tooling/records/record-pending.ts";
-  const changed: Record<string, string> = scenario === "declared bytes" ? { [RECORDER_CONFIG]: '{"compilerOptions":{}}\n' }
-    : scenario === "added binding" ? { [ADDED_BINDING]: BINDING_SOURCE }
-    : scenario === "added project root" ? { [ADDED_PROJECT_ROOT]: "export {};\n" }
-    : { "tooling/records/recipe.ts": "export const fixed = true;\n" };
-  const racing = scenario === "green raced the boundary";
-  const old = repo.commit({ ...NEW_CASE, ...RECORDER_FIXTURE }, "old recorder");
-  let main = "";
-  const fx = harness(repo, gate, { recorder(tree, pin, run, part, measured) {
-    assert.equal(measured, old);
-    const git = new Git(tree, repo.git.env);
-    const checkpoint = recordsCheckpoint(git, entry);
-    if (scenario !== "added project root") {
-      for (const unrelated of [EXCLUDED_PROJECT_ROOT, OUTSIDE_PROJECT_ROOT, OTHER_MODULE]) {
-        repo.commit({ [unrelated]: "export {};\n" }, "an unmatched source lands");
-        assert.equal(checkpoint(), true, `${unrelated} is outside the declared file populations`);
-      }
-    }
-    const family = RECORD_FAMILIES["oracle-counts"].family;
-    const recorder = createRecorder({
-      first: { steps: [], part, family: { ...family, pending() {
-        newCase()(tree, pin, run, part, measured);
-        main = repo.commit(changed, "declared recorder input changed");
-        return [];
-      }, refresh: undefined } },
-      second: { steps: [], part, family: { ...family, pending() { assert.fail("stale recorder entered the next family"); } } },
-    }, undefined, { checkpoint });
-    const status = recorder.recordPending(tree, ["first", "second"]);
-    assert.equal(status, RECORDING_SUPERSEDED);
-    return { status, output: "" };
-  } });
-  assert.equal(await cycle(fx), "core");
-  const unit = recordsUnitName("core");
-  if (racing) {
-    // Let the newer green finish after the boundary is reached but while the
-    // old unit still owns its tree and before the controller sees its receipt.
-    const spec = fx.units.specs[0]!;
-    recordJob(spec.cwd, parseOptions(spec.command.slice(2)).record!, fx.recorder, fx.now);
-    assert.equal(await cycle(fx), "core");
-    assert.equal(verified(repo), main);
-    assert.equal(fx.units.specs.length, 1);
-    fx.units.finish(unit, () => {});
-  } else recordIn(fx);
-  assert.equal(await cycle(fx), "core");
-  const current = readState(repo.layout.state).core.records!;
-  assert.equal(current.commit, main);
-  assert.equal(current.outcome, "recording");
-  assert.equal(JSON.parse(readFileSync(join(dirname(current.pin!), "provenance.json"), "utf8")).sha, main);
-  assert.equal(fx.submitted.length, 0, "the stale run's partial delta was never applied");
-  assert.equal(gate.measured.filter(run => run.commit === main && run.label === "core").length, racing ? 2 : 1);
-});
-
-for (const changed of [RECORDER_CONFIG, ADDED_BINDING, OTHER_MODULE, ADDED_PROJECT_ROOT, EXCLUDED_PROJECT_ROOT, OUTSIDE_PROJECT_ROOT, OLD_PROJECT_ROOT]) test(`an adopted recorder's terminal delta after main changes ${changed}`, async t => {
-  const repo = diskRepository(t), gate = fakeGate(repo), units = stubUnits();
-  const entry = "tooling/records/record-pending.ts";
-  const old = repo.commit({ ...NEW_CASE, ...RECORDER_FIXTURE }, "old recorder");
-  const before = harness(repo, gate, { units, recorder: newCase() });
-  assert.equal(await cycle(before), "core");
-  const legacy = readState(repo.layout.state);
-  delete legacy.core.records!.job!.guard;
-  writeState(repo.layout.state, legacy);
-  const body = changed === RECORDER_CONFIG ? '{"compilerOptions":{}}\n' : changed === OLD_PROJECT_ROOT ? null
-    : changed === ADDED_BINDING || changed === OTHER_MODULE ? BINDING_SOURCE : "export {};\n";
-  const main = repo.commit({ [changed]: body }, "new main");
-  recordIn(before);
-  const after = detached(harness(repo, gate, { units }), main);
-  after.recordsToolingChanged = (tree, measured, tip) => pinnedModuleChanges(new Git(tree, repo.git.env), measured, entry)(tip)?.path;
-  if ([OTHER_MODULE, EXCLUDED_PROJECT_ROOT, OUTSIDE_PROJECT_ROOT].includes(changed)) {
-    assert.equal(await cycle(after), "records");
-    const records = readState(repo.layout.state).core.records!;
-    assert.equal(records.outcome, "submitted");
-    assert.equal(records.commit, old);
-    assert.equal(repo.git.run(["rev-parse", `${records.submitted}^`]), main);
-    return;
-  }
-  const abandoned = cycle(after);
-  await waitFor("the fresh main proof to start", () => units.running(TEST_MEASUREMENT));
-  const pending = readState(repo.layout.state);
-  assert.deepEqual([pending.core.records?.commit, pending.core.records?.outcome, pending.core.records?.restartAt], [old, "stale", main]);
-  assert.ok(pending.core.records!.result.includes(`${changed} changed`));
-  assert.equal(after.submitted.length, 0);
-  units.finish(TEST_MEASUREMENT, () => runMeasurementJob(pending.measurement!, main, after.gate));
-  assert.equal(await cycle(after), "core");
-  const restarted = readState(repo.layout.state).core.records!;
-  assert.equal(restarted.commit, main);
-  assert.equal(restarted.outcome, "recording");
-  void abandoned;
+  writeFamily("typescript", "results/typescript.json");
+  const restarted = harness(repo, gate, { units, queue, now: start });
+  assert.equal(await cycle(restarted), "records");
+  assert.equal(repo.git.run(["rev-parse", `${queue.submitted[1]!.commit}^`]), first);
+  landing("typescript", "results/typescript.json");
+  const late = new Date(+start + RECORDS_SILENCE_MS);
+  const watching = detached(harness(repo, gate, { units, queue, now: late }), commit);
+  // A core measurement is in progress when the older recording hits its silence bound.
+  finishGreenCore(repo, watching, repo.git.run(["rev-parse", "refs/heads/main"]));
+  assert.equal(await cycle(watching), "idle");
+  assert.equal(await cycle(watching), "idle");
+  const state = readState(repo.layout.state);
+  assert.equal(state.core.records?.outcome, "held");
+  assert.deepEqual(Object.values(state.record_families ?? {}).map(one => one.outcome), ["landed", "landed"]);
+  assert.equal(queue.submitted.length, 2);
 });
 
 test("a records unit gone without an outcome is started once more in a tree set up afresh, and then it is a task", async t => {
@@ -7650,7 +7580,7 @@ test("the recorder runs in the gate's canonical environment, in a temporary fold
   const launch=recorderNode(repo,"99.1.0",(request,output)=>{
     assert.equal(request.run,join(run,"records"));
     assert.equal(request.discardTemporary,true,"the records command gives its temporary to the candidate owner");
-    assert.deepEqual(request.owned,{NTS_BIN:"pin",NTS_CHECKERS:"1",NTS_MEMORY_PRIORITY:"full-check",[ACCEPTED_BASE]:commit,[RECORDS_CHECKPOINT_ENV]:"1"});
+    assert.deepEqual(request.owned,{NTS_BIN:"pin",NTS_CHECKERS:"1",NTS_MEMORY_PRIORITY:"full-check",[ACCEPTED_BASE]:commit,[RECORDS_FAMILY_DELTAS_ENV]:"1"});
     const temporary=join(request.run,"tmp");
     mkdirSync(temporary,{recursive:true});
     output(JSON.stringify({canonical:true,tmp:temporary,there:existsSync(temporary),bin:request.owned.NTS_BIN,argv:request.command.slice(2)}));

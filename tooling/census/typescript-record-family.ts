@@ -9,7 +9,8 @@ const TYPESCRIPT_CASES=dataDirectory(new URL('../../tests/typescript/',import.me
 const SOURCE_ROOT=fileURLToPath(new URL('../..',import.meta.url));
 const read=(root:string,file:string)=>readFileSync(join(root,file),'utf8');
 const label=(transition:OutcomeTransition)=>improves(transition)?'improved':'refuses differently';
-import {selectTypescript} from './suites/typescript.ts';
+import {selectTypescript,TYPESCRIPT_ORACLE_INPUTS} from './suites/typescript.ts';
+import {harnessInputs} from './project.ts';
 import {parseTypeScriptRecord,pendingCases,compareTypeScriptObservation,mergeTypeScriptRecord,parseObservation} from './typescript-record.ts';
 import {BACKENDS,typescriptRecord} from '../records/record-paths.ts';
 
@@ -24,6 +25,8 @@ rows:(_file,text)=>lineRows(text).rows,
  validate:(row,bad)=>validateLine(row,lineRows,bad),
  lineHeader:true,
 audit:(file,before,after,pending)=>auditLines(file,before,after,pending,{rows:lineRows,accepted:(before,after)=>{const value=(line:string)=>JSON.parse(line.split('\t')[1]!);const was=parseObservation(value(before)),now=parseObservation(value(after)),change=compareTypeScriptObservation(was,now);return acceptedChange(change)?`${JSON.stringify(was)} -> ${JSON.stringify(now)} (${label(change)})`:null;}}),
+harnessInputs:[...harnessInputs(), ...[new URL('./conformance262.ts',import.meta.url), ...TYPESCRIPT_ORACLE_INPUTS]
+  .map(input=>relative(SOURCE_ROOT,fileURLToPath(input)))],
 sourceDigests:(root,names)=>digestSources(root,names.map(name=>({name,paths:[name],except:null}))),
 
 };

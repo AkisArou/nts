@@ -182,13 +182,15 @@ export type LandingOutcome = "submitted" | "failed" | "landed" | "nothing" | "gi
 
 /**
  * Where a part's records run stands: `recording` while its unit records,
- * started or started once more; then as its records commit stands
- * (LandingOutcome). It is `nothing` too when the recorder recorded nothing,
+ * started or started once more; `recorded` when its families each own their
+ * publication; or as its records commit stands (LandingOutcome).
+ * It is `nothing` too when the recorder recorded nothing,
  * `failed` when the recorder or its start went wrong past saving, and
  * `given-up` when its unit ended without an outcome as often as it is started,
- * `held` when a watchdog stopped it, and `stale` when its tooling was superseded.
+ * `held` when a watchdog stopped it. Older state may contain `stale` from
+ * when a tooling change on main ended the run.
  */
-export type RecordsRunOutcome = "recording" | "held" | "stale" | LandingOutcome;
+export type RecordsRunOutcome = "recording" | "recorded" | "held" | "stale" | LandingOutcome;
 
 /**
  * A part's last records run, and what came of it. It records in the part's
@@ -206,6 +208,8 @@ export type RecordsRun = {
   run?: string;
   /** The records unit that records them (background.ts), while it runs and after. */
   job?: Job;
+  /** The record family for a publication made apart from its recorder. */
+  family?: string;
   /** The records commit in the landing queue, or null while none is. */
   submitted: string | null;
   result: string;
@@ -223,9 +227,9 @@ export type RecordsRun = {
   settled?: string;
   /** Where it stands, typed; `result` says the same in words. */
   outcome?: RecordsRunOutcome;
-  /** A superseded recorder can resume from a green run at or beyond this main. */
-  restartAt?: string;
 };
+
+export type FamilyPublication = RecordsRun & { part: Part; family: string; run: string; delta: string };
 
 /**
  * How a night's benchmarks ended: `record`, nts-bench kept a run record;
@@ -407,6 +411,8 @@ export type State = {
   };
   culprits: Culprit[];
   withheld_records?: WithheldRecord[];
+  /** A completed family owns its landing even after its recording unit ends. */
+  record_families?: Record<string, FamilyPublication>;
   bisects?: BisectRequest[];
   reds?: Red[];
   probes: ProbeRecord[];

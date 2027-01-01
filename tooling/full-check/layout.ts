@@ -26,6 +26,8 @@ export type Layout = {
    * what it builds in its own `target/`.
    */
   records: Readonly<Record<'core'|'wide', string>>;
+  /** Main's tree for applying completed families while their recorder is still running. */
+  recordsPublish: string;
   /**
    * The nightly benchmarks' tree: the benchmarks unit measures there at
    * verified, and the controller publishes the run's record there on main.
@@ -64,6 +66,7 @@ export function layout(cache = join(homedir(), ".cache")): Layout {
     controllerReceipt: join(home, "controller-selection.json"),
     measurementCode: join(home, "measurement-code"),
     records: { core: join(home, "records", "core"), wide: join(home, "records", "wide") },
+    recordsPublish: join(home, "records", "publish"),
     bench: join(home, "bench"),
     benchTarget: join(home, "bench-target"),
     runs: join(home, "runs"),

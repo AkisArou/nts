@@ -32,6 +32,12 @@ const referenceInputs=[
   ['../typescript-oracle-capture.ts',fileInput(new URL('../typescript-oracle-capture.ts',import.meta.url))],
 ] as const;
 
+export const TYPESCRIPT_FIXTURE_OPTIONS = identityInputs.fixtureOptions;
+const suiteInput = new URL(import.meta.url);
+
+/** The source files used in typescriptOracleIdentity, for record replay. */
+export const TYPESCRIPT_ORACLE_INPUTS = [suiteInput, ...Object.values(identityInputs), ...referenceInputs.map(([, input]) => input)];
+
 /** A raw checkpoint measures this source oracle, not only the nts binary. */
 export function typescriptOracleIdentity(observed = {
   oracle: () => oracleIdentity(oracleToolchainLocation()),
@@ -43,12 +49,12 @@ export function typescriptOracleIdentity(observed = {
       roots: [ORACLE_FILE],
       producer: "pinned transpileModule",
       harness: harnessHashOf("ts"),
-      suiteSha256: observed.hash(new URL(import.meta.url)),
+      suiteSha256: observed.hash(suiteInput),
       oracleSha256: observed.hash(identityInputs.oracle),
       preparationSha256: observed.hash(identityInputs.preparation),
       referenceSources: referenceInputs.map(([path,input])=>[path,observed.hash(input)]),
       workspaceSha256: observed.hash(identityInputs.workspace),
-      fixtureOptionsSha256: observed.hash(identityInputs.fixtureOptions),
+      fixtureOptionsSha256: observed.hash(TYPESCRIPT_FIXTURE_OPTIONS),
     },
   };
 }

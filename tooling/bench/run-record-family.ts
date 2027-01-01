@@ -5,6 +5,7 @@ import {digestSources,type RecordFamily} from '../records/recorder-core.ts';
 import {auditLines,lineRows,changedLines,validateLine,mergeLines} from '../records/recorder-format.ts';
 import {acceptedChange,improves,type OutcomeTransition} from '../conformance/outcome-transition.ts';
 const SOURCE_ROOT=fileURLToPath(new URL('../..',import.meta.url));
+const runRecorder = new URL('../differential/check-consumers.ts',import.meta.url);
 const read=(root:string,file:string)=>readFileSync(join(root,file),'utf8');
 const label=(transition:OutcomeTransition)=>improves(transition)?'improved':'refuses differently';
 import {benchmarkCases} from './case-inputs.ts';
@@ -13,7 +14,10 @@ import {BENCH_AGREE_BACKENDS,parseRunRecord,pendingRuns,runsRecord,parseBenchmar
 export const runFamily:RecordFamily={
 pending:root=>BENCH_AGREE_BACKENDS.flatMap(backend=>{const record=runsRecord(backend);return pendingRuns(existsSync(join(root,record))?parseRunRecord(read(root,record)):null,benchmarkCases(root)).map(name=>({name,record}));}),
  files:()=>BENCH_AGREE_BACKENDS.map(runsRecord),records:()=>BENCH_AGREE_BACKENDS.map(runsRecord),
- runs:()=>[[relative(SOURCE_ROOT,fileURLToPath(new URL('../differential/check-consumers.ts',import.meta.url))),'benchmarks','--record-pending']],
+ runs:()=>[[relative(SOURCE_ROOT,fileURLToPath(runRecorder)),'benchmarks','--record-pending']],
+ harnessInputs:[runRecorder,new URL('./run-recording.ts',import.meta.url),new URL('./run-outcomes.ts',import.meta.url),
+   new URL('../differential/check-command.ts',import.meta.url),new URL('../differential/check-report.ts',import.meta.url)]
+   .map(input=>relative(SOURCE_ROOT,fileURLToPath(input))),
  merge:(_file,text,rows,header)=>mergeLines(text,rows,header,(text,updates)=>mergeRunRecord(text,new Map(updates.map(one=>[one.path,one.value])))),
 rows:(_file,text)=>lineRows(text).rows,
  changes:(kind,file,before,after)=>changedLines(kind,file,before,after,lineRows),

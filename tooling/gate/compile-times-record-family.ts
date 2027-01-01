@@ -6,6 +6,7 @@ import {digestSources,type RecordFamily} from '../records/recorder-core.ts';
 import {wholeRow} from '../records/recorder-format.ts';
 
 const SOURCE_ROOT=fileURLToPath(new URL('../..',import.meta.url));
+const compileRecorder = new URL('./compile-counter-calibrate.ts',import.meta.url);
 const read=(root:string,file:string)=>readFileSync(join(root,file),'utf8');
 import {ARMS,COMPILE_ARMS,compileTimeModules,readCounterTable,calibrationEntries,tableLines,withCalibrationEntries,withTableLines,type CompileArm} from './compile-counter.ts';
 function compileTimeArm(record: string): CompileArm | null {
@@ -74,7 +75,9 @@ function unpairedCompileTimes(root: string, before: ReadonlyMap<string, string |
 export const compileTimesFamily:RecordFamily={
 pending:root=>ARMS.flatMap(arm=>{const {table,calibration}=COMPILE_ARMS[arm],recorded=readCounterTable(read(root,table),arm).rows;return compileTimeModules(root).filter(name=>!recorded.has(name)).flatMap(name=>[{name,record:table},{name,record:calibration}]);}),
  files:()=>COMPILE_TIME_RECORDS,records:()=>COMPILE_TIME_RECORDS,
- runs:pending=>{const runs=new Map<string,string[]>();for(const one of pending){const arm=compileTimeArm(one.record);if(arm)runs.set(`${arm}\0${one.name}`,[relative(SOURCE_ROOT,fileURLToPath(new URL('./compile-counter-calibrate.ts',import.meta.url))),'--arm',arm,'--module',one.name,'--record']);}return [...runs.keys()].sort().map(key=>runs.get(key)!);},
+ runs:pending=>{const runs=new Map<string,string[]>();for(const one of pending){const arm=compileTimeArm(one.record);if(arm)runs.set(`${arm}\0${one.name}`,[relative(SOURCE_ROOT,fileURLToPath(compileRecorder)),'--arm',arm,'--module',one.name,'--record']);}return [...runs.keys()].sort().map(key=>runs.get(key)!);},
+ harnessInputs:[compileRecorder,new URL('./compile-counter.ts',import.meta.url),new URL('./cputime.mjs',import.meta.url)]
+   .map(input=>relative(SOURCE_ROOT,fileURLToPath(input))),
  unreadableRows:true,
  afterRuns:unpairedCompileTimes,audit:auditCompileTimes,
  rows:(file,text)=>new Map([...compileRows(file,text)].map(([name,line])=>[name,{name,line}])),

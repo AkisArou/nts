@@ -19,8 +19,18 @@
 // This module is the format alone, so the full check can read a delta without
 // loading the recorders; record-pending.ts writes and applies it.
 
+import { join } from "node:path";
+
 /** The delta's file in a run's folder: where the full check's call (`--after <part> <run>`) leaves it. */
 export const DELTA_FILE = "record-pending.delta.json";
+
+export const FAMILY_DELTAS = "record-pending.families";
+
+export function familyDeltaPath(run: string, family: string): string {
+  return join(run, FAMILY_DELTAS, family, DELTA_FILE);
+}
+
+export const isFamilyName = (name: string): boolean => /^[a-z][a-z0-9-]*$/.test(name);
 
 export type DeltaRow = {
   /** The recorder kind that wrote it (record-pending.ts's KINDS). */

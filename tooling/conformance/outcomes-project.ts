@@ -18,6 +18,9 @@ import type {OracleFilesystem} from "../differential/oracle-filesystem.ts";
 
 export const OUTCOMES = fileURLToPath(dataDirectory(new URL("../../tests/outcomes/",import.meta.url)));
 export const OUTCOME_ORACLE_PRELOADS=Object.freeze([fileURLToPath(new URL('./outcomes-node-preload.ts',import.meta.url))]);
+const OUTCOME_OPTIONS=fileURLToPath(new URL("../../tsconfig.fixtures.json",import.meta.url));
+const OUTCOME_HARNESS=fileURLToPath(new URL("./outcomes-harness.ts",import.meta.url));
+export const OUTCOME_HARNESS_INPUTS=[fileURLToPath(import.meta.url),OUTCOME_OPTIONS,OUTCOME_HARNESS,...OUTCOME_ORACLE_PRELOADS];
 
 /**
  * How a fixture reaches the runtime's own sources: `@nts/runtime/<path>` is
@@ -96,14 +99,14 @@ export function materialise(scratch: string, name: string, sources: string, mode
   writeFileSync(
     join(dir, "tsconfig.json"),
     `${JSON.stringify({
-      extends: fileURLToPath(new URL("../../tsconfig.fixtures.json",import.meta.url)),
+      extends: OUTCOME_OPTIONS,
       compilerOptions: { ...options, paths: { [`${RUNTIME_SPECIFIER}*`]: [`${RUNTIME_ROOT}/*`] } },
       include: ["src"],
     }, null, 2)}\n`,
   );
   if (mode === "build") {
     const main = join(dir, "src/main.ts");
-    writeFileSync(main, `${read(fileURLToPath(new URL("./outcomes-harness.ts",import.meta.url)))}\n${readFileSync(main, "utf8")}`);
+    writeFileSync(main, `${read(OUTCOME_HARNESS)}\n${readFileSync(main, "utf8")}`);
   }
   return dir;
 }

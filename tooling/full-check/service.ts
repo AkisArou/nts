@@ -29,7 +29,7 @@ import { adoptServiceEnvironment } from "../gate/service-environment.ts";
 import { sharedCheckout } from "../landing/git.ts";
 import { Pool, POOL_HOME, pruneLines } from "../landing/pool.ts";
 import { prepareTree } from "../landing/service.ts";
-import { boundBackground, look, newJob, pinnedModuleChanges, readOutcome, start, startAgain, systemdUnits, writeOutcome, type Job, type Outcome, type Seen, type Units, type UnitSpec, type WaitedUnitSpec } from "./background.ts";
+import { boundBackground, look, newJob, readOutcome, start, startAgain, systemdUnits, writeOutcome, type Job, type Outcome, type Seen, type Units, type UnitSpec, type WaitedUnitSpec } from "./background.ts";
 import { admitController, CONTROLLER_FAILURES, countWithController, prepareMeasurementCode, readControllerSelection, runSupervisor, type ControllerSelection } from "./controller.ts";
 import { pruneNodeCompileCache } from "./node-cache-retention.ts";
 import { count as countMachine, countLines, countSurvey, gather, stopSlices as stopCountedSlices, type CountInput, type CountResult, type Stoppable } from "./count.ts";
@@ -49,10 +49,9 @@ import { landedTimes, landingQueue, submitTo, type LandingAnswer, type LandingQu
 import { describeStartFailure, LANDING_HOME, Queue, readLandedSpan, type StartFailure } from "../landing/queue.ts";
 import { applyAt, applyRecords, recordAt, recordsMessage, runPin, type Applier, type Recorder } from "./records.ts";
 import { ACCEPTED_BASE } from "../gate/accepted-revision-data.ts";
-import { appliedIn, countsText, DELTA_FILE, parseDelta } from "../records/delta.ts";
+import { appliedIn, countsText, DELTA_FILE, FAMILY_DELTAS, familyDeltaPath, isFamilyName, parseDelta } from "../records/delta.ts";
 import { listedIn, type Listed } from "../records/pending.ts";
-import { RECORDER_IDLE_SECONDS, RECORDS_CHECKPOINT_ENV } from "../records/recorder-command.ts";
-import { RECORDING_SUPERSEDED } from "../records/recorder-core.ts";
+import { RECORDER_IDLE_SECONDS, RECORDS_FAMILY_DELTAS_ENV } from "../records/recorder-command.ts";
 import { newTest262Fails, newTest262FailsTask, writeNewFails } from "../records/test262-fails.ts";
 import { ghIn, issueComment, landingSpanLabel, makeRevert, reopenIssue, revertIssueScope, scopedRevertPaths, selectRecordRevert, standDownComment, standDownLine, taskLine, type Finding, type StandDown } from "./revert.ts";
 import { filterWithheldRecords, landedWithheldRecords, withheldRecordProof, withholdRecords } from "./withheld-records.ts";
@@ -60,7 +59,7 @@ import { issuesNamed } from "../tasks/links.ts";
 import { benchmarkVerdict, benchWithLock, measureJob, publishAt, publishRecord, recoverLostBenchmark, type BenchmarkResult, type MeasureJob, type MeasureOutcome, type Publisher } from "./bench.ts";
 import { BENCH_SESSION_STOP_MS, expireMeasurementBudget, readMeasurementUnit, stopBenchmarkMeasurement } from "./bench-session.ts";
 import { coreGapWait, DEFAULT_SCHEDULE, dueNightly, lastNightly, nextNightly, parseTimes, wideDecision, wideMemoryWaiter, WIDE_MIN_GAP_MS, WIDE_OFF, type Schedule } from "./schedule.ts";
-import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, bisectDue, type BisectRequest, type Red, type ToolingCoverage, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
+import { layout as defaultLayout, PARTS, heldCulpritSearch, probeKey, readCount, readState, writeCount, writeState, answerTask, newTask, retainTaskHistory, type ActiveMeasurement, type ProbeMeasurement, type TaskAnswer, type BenchOutcome, type BenchPublication, type BenchRun, type CoreConfirmation, type CountRecord, type Culprit, type CulpritAction, type Doing, type FamilyPublication, type Layout, type Measuring, type Part, type PartState, type RecordsRun, type RecordsRunOutcome, type RunRecord, type Searching, bisectDue, type BisectRequest, type Red, type ToolingCoverage, type State, type WidePassEvidence, type WithheldRecord } from "./state.ts";
 import { BENCH_UNIT, COUNT_DISPATCH_UNIT, COUNT_LOCK_FD, lowPriority, MEASUREMENT_UNIT, recordsUnitName } from "./unit.ts";
 import { acceptCounts, countApprovalFault, NATIVE_COUNTS, nativeCountsStatus, nativeCountsText, snapshotOf, unusableBase, type NativeCountsStatus } from "./counts.ts";
 import { COUNT_BACKENDS, absorbedCountApprovals, checkCountAcceptances, countApprovalKey, readCountAcceptancesAt, readSnapshots } from "../records/native-counts.ts";
@@ -108,8 +107,6 @@ export type Effects = {
   checkout: (tree: string, commit: string) => void;
   /** main's own record-pending.ts --apply in a part's records tree at main (records.ts). */
   applier: Applier;
-  /** Declared recorder module changed between the pinned tree and the application base. */
-  recordsToolingChanged?: (tree: string, measured: string, main: string) => string | undefined;
   /** main's own run-record.ts publish of a night's run record, in the bench tree at main (bench.ts). */
   publisher: Publisher;
   /** Where pins live (pin.ts's PINS). */
@@ -280,7 +277,7 @@ async function scheduleCycle(fx: Effects, state: State): Promise<Part | "records
   const benchmark=benchmarkBusy(fx,state);
   const busy = fx.queue.busy() ?? fx.memoryWaiter();
   const wideLast = state.wide.last_run;
-  const wide = wideOff ? WIDE_OFF : wideDecision({ schedule: fx.schedule, last: recordsRestartOwed(fx.git, state.wide, verified) ? { ...wideLast!, commit: state.wide.records!.commit } : wideLast,
+  const wide = wideOff ? WIDE_OFF : wideDecision({ schedule: fx.schedule, last: wideLast,
     verified, now, since: state.wide.since, busy, hardBusy:benchmark });
   if ((state.wide.waiting ?? null) !== wide.waiting) {
     if (wide.waiting) fx.log(`wide steps waiting: ${wide.waiting}`);
@@ -402,7 +399,7 @@ function coreCommit(fx: Effects, state: State, main: string, verified: string | 
 function coreOwed(fx: Effects, state: State, main: string, verified: string | null, now: Date): boolean {
   // A core measured in parts has cost its time already: it does not wait for the cadence.
   const last = state.core.last_run, waits = existsSync(partsReceipt(fx.layout, main)) ? null : coreCadenceWait(fx, state, main, now);
-  return (main !== last?.commit && !waits) || (last !== undefined && (recordsRestartOwed(fx.git, state.core, main) || (last.verdict === "held" && now.getTime() - Date.parse(last.at) >= HELD_RETRY_MS) ||
+  return (main !== last?.commit && !waits) || (last !== undefined && ((last.verdict === "held" && now.getTime() - Date.parse(last.at) >= HELD_RETRY_MS) ||
     (last.approval_evidence_retry === true && coreApprovalEvidenceReady(fx, main, verified))));
 }
 
@@ -2271,14 +2268,6 @@ function recordsGuardFor(runs: string, state: State): NonNullable<Job["guard"]> 
 /** Whether the full check still follows a part's records: their delta was applied on main, and nothing has settled them. */
 const following = (records: RecordsRun | undefined): records is RecordsRun & { delta: string } => !!records?.delta && !records.settled;
 
-/** A newer green can finish while the stale unit still owns the part. Ask for a
- * new green proof in that case, since its original compiler was not kept. */
-function recordsRestartOwed(git: Git, part: PartState, tip: string | null): boolean {
-  const { records, last_run: last } = part;
-  return !!tip && records?.outcome === "stale" && !!records.restartAt && last?.commit === tip && last.verdict === "green" &&
-    !!last.listed && !!(last.listed.pending || last.listed.accepted || last.listed.refresh) && git.isAncestor(records.restartAt, tip);
-}
-
 /**
  * After a part's green run that listed rows to record: the run's compiler kept
  * as a pin now, before the next core run builds over it, and the part's
@@ -2289,7 +2278,6 @@ function recordsRestartOwed(git: Git, part: PartState, tip: string | null): bool
 async function writeRecords(fx: Effects, state: State, part: Part, commit: string, run: string, listed: Listed): Promise<void> {
   const previous = state[part].records;
   if (previous?.commit === commit) return;
-  if (previous?.outcome === "stale" && previous.restartAt && !fx.git.isAncestor(previous.restartAt, commit)) return;
   if (!listed.pending.length && !listed.accepted.length && !listed.refresh.length) return;
   // The gate can run for hours after the cycle first followed this landing.
   // Refresh through the same owner before deciding whether its rows still wait.
@@ -2443,6 +2431,7 @@ async function followRecording(fx: Effects, state: State, part: Part, records: R
   // The synchronous manager query can span the wall deadline. Judge a vanished
   // attempt at the time its absence was observed.
   const now = fx.now();
+  if (seen.state !== "running") discoverCompletedFamilies(fx, state, part);
   if (holdRecording(fx, state, part, records, seen, now) || seen.state === "running" || monitorOnly) return false;
   if (seen.state === "lost") {
     if (seen.again) {
@@ -2459,26 +2448,6 @@ async function followRecording(fx: Effects, state: State, part: Part, records: R
   }
   records.job.ended = now.toISOString();
   const main = fx.git.run(["rev-parse", "refs/heads/main"]);
-  let stale = seen.outcome.status === RECORDING_SUPERSEDED ? "recorder tooling changed on main at a family boundary" : undefined;
-  if (!stale && existsSync(join(records.run, DELTA_FILE))) {
-    try {
-      const path = fx.recordsToolingChanged?.(fx.layout.records[part], records.commit, main);
-      if (path) stale = `recorder input ${path} changed on main before the delta could be applied`;
-    } catch (error) {
-      settleRecordsHeld(fx, state, part, records, `could not check recorder tooling on main (${message(error)})`, now);
-      return false;
-    }
-  }
-  if (stale) {
-    records.settled = records.job.ended;
-    records.outcome = "stale";
-    records.restartAt = main;
-    records.result = `${stale}; resuming after a green run at ${short(main)} or newer; see ${join(records.run, RECORDER_LOG)}`;
-    durableRecord(join(records.run, RECORDS_DISPOSITION), { outcome: records.outcome, at: records.settled, reason: stale });
-    fx.log(`records of the ${part} rows at ${short(records.commit)}: ${records.result}`);
-    writeState(fx.layout.state, state);
-    return false;
-  }
   writeState(fx.layout.state, state);
   return recorded(fx, state, part, records, seen.outcome, main);
 }
@@ -2497,6 +2466,14 @@ async function recorded(fx: Effects, state: State, part: Part, records: RecordsR
     const delta = join(run, DELTA_FILE), parsed = existsSync(delta) ? parseDelta(readFileSync(delta, "utf8")) : null, rows = parsed ? parsed.rows.length : null;
     // A test262 case that runs now and fails is recorded, and never silently:
     // its rows are named, with their full list beside the run, for issues.
+    const publications = Object.values(state.record_families ?? {}).filter(family => family.run === run);
+    if (!rows && publications.length) {
+      records.settled = fx.now().toISOString();
+      records.result = `${publications.length} completed record families`;
+      records.outcome = outcome.status === 0 ? "recorded" : "failed";
+      if (outcome.status !== 0) task(fx, state, `- record-pending.ts at ${short(commit)} exited ${outcome.status}; see ${run}.`);
+      return false;
+    }
     const fails = parsed ? newTest262Fails(parsed) : [];
     if (fails.length) {
       const list = join(run, TEST262_NEW_FAILS);
@@ -2541,6 +2518,9 @@ export function recordJob(tree: string, job: RecordJob, recorder: Recorder, now 
   writeOutcome<RecordsOutcome>(job.outcome, { status: recorded.status, files: recorded.files, refused: recorded.refused, startedAt }, now());
 }
 
+const recordsRef = (records: RecordsRun, commit: string) =>
+  `refs/full-check/records/${short(records.commit)}${records.family ? `-${short(commit)}` : ""}`;
+
 /**
  * A part's delta applied on `main`, the newest, by main's own
  * record-pending.ts --apply in the part's records tree, and what applied
@@ -2553,7 +2533,7 @@ async function applyAndSubmit(fx: Effects, state: State, part: Part, records: Re
   Object.assign(records, { attempts: attempt, base: main, submitted: null });
   delete records.answer;
   try {
-    const dir = fx.layout.records[part], tree = new Git(dir, fx.git.env);
+    const dir = records.family ? fx.layout.recordsPublish : fx.layout.records[part], tree = new Git(dir, fx.git.env);
     const filter = part === "core" && state.withheld_records?.length
       ? filterWithheldRecords(fx.git, main, records.commit, parseDelta(readFileSync(records.delta, "utf8")), state.withheld_records)
       : undefined;
@@ -2571,7 +2551,7 @@ async function applyAndSubmit(fx: Effects, state: State, part: Part, records: Re
       return {...result, output: result.output + report};
     }, (output, files) => {
       const ownerFixes = filter?.eligible.flatMap(({hold, ownerFix}) => ownerFix && files.includes(hold.shard) ? [ownerFix] : []);
-      return recordsMessage({ commit: records.commit, part, run, pin: records.pin, main, attempt, output, ownerFixes });
+      return recordsMessage({ commit: records.commit, part, family: records.family, run: records.run ?? run, pin: records.pin, main, attempt, output, ownerFixes });
     }));
     if (applied.refused.length) task(fx, state, `- record-pending.ts --apply on main ${short(main)} wrote outside the records (${applied.refused.join(", ")}); see ${log}.`);
     const counts = appliedIn(applied.output), said = (counts ? countsText(counts) : `see ${log}`) +
@@ -2585,7 +2565,12 @@ async function applyAndSubmit(fx: Effects, state: State, part: Part, records: Re
       records.outcome = "nothing";
     } else {
       // Reachable until it lands: the queue holds a commit, not a branch.
-      fx.git.run(["update-ref", `refs/full-check/records/${short(records.commit)}`, applied.commit]);
+      fx.git.run(["update-ref", recordsRef(records, applied.commit), applied.commit]);
+      if (records.family) {
+        records.submitted = applied.commit;
+        records.result = `${said}; submitting from main ${short(main)}`;
+        writeState(fx.layout.state, state);
+      }
       const submitted = await submitTo(fx.queue, applied.commit, { first: false });
       records.submitted = submitted.submitted ? applied.commit : null;
       records.result = `${said} on main ${short(main)} (attempt ${attempt}): ${submitted.line}`;
@@ -2691,6 +2676,62 @@ async function followLanding(fx: Effects, state: State, landing: Landing, follow
   return true;
 }
 
+/** Adopt atomic receipts even if the recorder has stopped before writing its outcome. */
+function discoverCompletedFamilies(fx: Effects, state: State, part: Part): void {
+  const records = state[part].records;
+  if (!records?.run) return;
+  const directory = join(records.run, FAMILY_DELTAS);
+  if (!existsSync(directory)) return;
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const family = entry.name;
+    if (!entry.isDirectory() || !isFamilyName(family)) continue;
+    const delta = familyDeltaPath(records.run, family);
+    if (state.record_families?.[delta] || !existsSync(delta)) continue;
+    const publication: FamilyPublication = {
+      part, family, delta, run: records.run, commit: records.commit, pin: records.pin,
+      at: fx.now().toISOString(), submitted: null, result: "recorded",
+    };
+    (state.record_families ??= {})[delta] = publication;
+    try {
+      const measured = parseDelta(readFileSync(delta, "utf8"));
+      if (measured.commit !== records.commit || !measured.rows.length || measured.rows.some(row => row.kind !== family)) {
+        throw new Error("its commit or family does not match the recording");
+      }
+      const fails = newTest262Fails(measured);
+      if (fails.length) {
+        const list = join(dirname(delta), TEST262_NEW_FAILS);
+        writeNewFails(fails, list);
+        task(fx, state, newTest262FailsTask(fails, records.commit, list)!);
+      }
+    } catch (error) {
+      publication.result = `failed to read ${delta}: ${message(error)}`;
+      publication.settled = fx.now().toISOString();
+      publication.outcome = "failed";
+      fx.log(`records: ${publication.result}`);
+    }
+    writeState(fx.layout.state, state);
+  }
+}
+
+/** Queue receipts while the unit records or is being held. */
+async function followCompletedFamilies(fx: Effects, state: State, monitorOnly: boolean): Promise<boolean> {
+  for (const part of PARTS) discoverCompletedFamilies(fx, state, part);
+  const activeRuns = new Set(PARTS.map(part => state[part].records?.run));
+  const publications = state.record_families ?? {};
+  for (const [file, publication] of Object.entries(publications)) {
+    if (publication.settled && !activeRuns.has(publication.run)) delete publications[file];
+  }
+  let applied = false;
+  for (const publication of Object.values(publications)) {
+    if (publication.settled) continue;
+    if (!publication.attempts) {
+      await applyAndSubmit(fx, state, publication.part, publication, fx.git.run(["rev-parse", "refs/heads/main"]));
+      applied = true;
+    } else if (await followRecordsLanding(fx, state, publication.part, publication, monitorOnly ? "settle-only" : "all")) applied = true;
+  }
+  return applied;
+}
+
 /**
  * Each part's records unit while it records (followRecording), and each
  * part's records commit as the landing check answers it (followLanding): its
@@ -2698,7 +2739,7 @@ async function followLanding(fx: Effects, state: State, landing: Landing, follow
  * applied a delta.
  */
 async function followRecords(fx: Effects, state: State, monitorOnly = false): Promise<boolean> {
-  let again = false;
+  let again = await followCompletedFamilies(fx, state, monitorOnly);
   for (const part of PARTS) {
     const records = state[part].records;
     if (!monitorOnly && records?.outcome === "recording" && records.run && !records.job) {
@@ -2716,9 +2757,9 @@ async function followRecords(fx: Effects, state: State, monitorOnly = false): Pr
 }
 
 /** One part's records landing, followed both at cycle entry and after a run. */
-function followRecordsLanding(fx: Effects, state: State, part: Part, records: RecordsRun & { delta: string }): Promise<boolean> {
+function followRecordsLanding(fx: Effects, state: State, part: Part, records: RecordsRun & { delta: string }, mode: "all" | "settle-only" = "all"): Promise<boolean> {
   return followLanding(fx, state, records, {
-    named: submitted => `records ${submitted ? short(submitted) : "(none submitted)"} of the ${part} rows at ${short(records.commit)}`,
+    named: submitted => `records ${submitted ? short(submitted) : "(none submitted)"} of the ${part}${records.family ? " " + records.family : ""} rows at ${short(records.commit)}`,
     source: records.delta,
     again: main => `their delta is applied again on main ${short(main)}`,
     not: "not applied again",
@@ -2726,7 +2767,7 @@ function followRecordsLanding(fx: Effects, state: State, part: Part, records: Re
     given: result => `- The full check's ${part} records of ${short(records.commit)} did not land: ${result}. Their rows stay pending for the next records run; see ${dirname(records.delta)}.`,
     remake: main => applyAndSubmit(fx, state, part, records, main),
     ...(part === "core" && {landed: answer => settleWithheldRecords(fx, state, records, answer)}),
-  });
+  }, mode);
 }
 
 function settleWithheldRecords(fx: Effects, state: State, records: RecordsRun & {delta: string}, answer: LandingAnswer): void {
@@ -3510,6 +3551,9 @@ function housekeeping(fx: Effects, state: State): void {
   if (main) {
     const retained = new Set(state.culprits.filter(c => c.revert).map(c => culpritRef(c.commit)));
     if (bench && !bench.settled) retained.add(benchmarkRef(bench));
+    for (const family of Object.values(state.record_families ?? {})) {
+      if (!family.settled && family.submitted) retained.add(recordsRef(family, family.submitted));
+    }
     dropLandedRefs(fx, main, now, retained);
   }
   pushVerified(fx, state);
@@ -3563,7 +3607,7 @@ export function recordPending(tree: string, pin: string, run: string, part: Part
     r = candidateCommand(selected.node, {
       // Its jobs reserve their memory in the machine's ledger at the full
       // check's priority, below a landing check's and an agent's.
-      tree, run: join(run, 'records'), owned: { ...options.owned,NTS_BIN: pin, NTS_CHECKERS: '1', NTS_MEMORY_PRIORITY: 'full-check', [ACCEPTED_BASE]: commit, [RECORDS_CHECKPOINT_ENV]: '1' },
+      tree, run: join(run, 'records'), owned: { ...options.owned,NTS_BIN: pin, NTS_CHECKERS: '1', NTS_MEMORY_PRIORITY: 'full-check', [ACCEPTED_BASE]: commit, [RECORDS_FAMILY_DELTAS_ENV]: '1' },
       command: [selected.node, script, "--after", part, run], discardTemporary: true,
     }, selected.env, { output: out });
   } finally { closeSync(out); }
@@ -3647,7 +3691,6 @@ function production(options: { schedule: Schedule }, code: string, handoff: Abor
     node: tree => nodeToolchain(nodePin(tree), launcherEnvironment(process.env)).node,
     checkout: (tree, commit) => prepareTree(sharedCheckout(ROOT), tree, commit),
     applier: (tree, delta, log) => applyRecords(tree, delta, log),
-    recordsToolingChanged: (tree, measured, main) => pinnedModuleChanges(new Git(tree, git.env), measured, RECORDER_ENTRY)(main)?.path,
     publisher: (tree, record, log) => publishRecord(tree, record, log),
     pins: process.env.NTS_PINS ?? join(homedir(), ".cache/nts-pins"),
     push: commit => {

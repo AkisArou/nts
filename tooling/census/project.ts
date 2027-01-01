@@ -10,7 +10,7 @@ import {cacheLocation} from '../gate/cache-capabilities.ts';
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, normalize, resolve } from "node:path";
+import { dirname, join, normalize, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -22,6 +22,11 @@ function harnessSource(asset:URL):string{
   harnessFiles.set(path,createHash('sha256').update(source).digest('hex'));return source;
 }
 export function harnessObservations(){return [...harnessFiles].map(([path,value])=>({kind:'file' as const,path,value}));}
+
+/** Relative to the repository whose cases are being measured or applied. */
+export function harnessInputs(): string[] {
+  return [fileURLToPath(import.meta.url), ...harnessFiles.keys()].map(path => relative(join(HERE, "../.."), path));
+}
 
 /** The lowerable stand-in for the harness entries every non-raw test receives. */
 export const HARNESS = harnessSource(new URL('./harness.ts', import.meta.url));
@@ -151,12 +156,12 @@ export function negativePhaseOf(source: string): string | undefined {
  * A list-valued front-matter key, in either YAML spelling test262 uses: flow
  * (`key: [a, b]`) or block (`key:` then `- a` lines).
  */
-function frontmatterList(source, key) {
+function frontmatterList(source: string, key: string): string[] {
   const meta = FRONTMATTER.exec(source)?.[1] ?? "";
   const flow = new RegExp(`^\\s*${key}:\\s*\\[([^\\]]*)\\]`, "m").exec(meta);
-  if (flow) return flow[1].split(",").map((f) => f.trim()).filter(Boolean);
+  if (flow?.[1] !== undefined) return flow[1].split(",").map((f) => f.trim()).filter(Boolean);
   const block = new RegExp(`^\\s*${key}:\\s*\\n((?:\\s*-\\s*\\S+\\s*\\n?)+)`, "m").exec(meta);
-  return block ? [...block[1].matchAll(/-\s*(\S+)/g)].map((m) => m[1]) : [];
+  return [...(block?.[1] ?? "").matchAll(/-\s*(\S+)/g)].map((m) => m[1]!);
 }
 
 /** The body of a test262 file: its source without the front matter. */

@@ -141,10 +141,10 @@ export function applyRecords(tree: string, delta: string, log: string, options: 
  * one run's rows: a landed records commit is known by its subject on main
  * (service.ts's dropLandedRefs).
  */
-export function recordsMessage(records: { commit: string; part: Part; run: string; pin?: string; main: string; attempt: number; output: string; ownerFixes?: readonly OracleOwnerFix[] }): string {
+export function recordsMessage(records: { commit: string; part: Part; family?: string; run: string; pin?: string; main: string; attempt: number; output: string; ownerFixes?: readonly OracleOwnerFix[] }): string {
   const counts = appliedIn(records.output);
   return [
-    `records: the pending and accepted rows at ${records.commit.slice(0, 12)}`,
+    `records: the pending and accepted ${records.family ? records.family + " " : ""}rows at ${records.commit.slice(0, 12)}`,
     "",
     `tooling/records/record-pending.ts recorded them at ${records.commit.slice(0, 12)}${records.pin ? ` with the run's pin (${records.pin})` : ""}`,
     `after the full check's green ${records.part} run, and main's own record-pending.ts --apply`,

@@ -1268,8 +1268,9 @@ if (keepRecord && checkFile && mayRecord && !undelivered.size &&
   }
   const text = readFileSync(checkFile, "utf8");
   if (!poolInterrupted && !evidence.failures.length && !evidence.instruments.length) {
-    if (recordUpdates.size) keepRecord(relative(ROOT, resolve(ROOT, checkFile)), TYPESCRIPT ? mergeTypeScriptRecord(text, recordUpdates) : mergeTest262Record(text, recordUpdates));
-    keepRecord.complete();
+    const record = relative(ROOT, resolve(ROOT, checkFile));
+    if (recordUpdates.size) keepRecord(record, TYPESCRIPT ? mergeTypeScriptRecord(text, recordUpdates) : mergeTest262Record(text, recordUpdates));
+    keepRecord.complete(record);
   }
 }
 console.log(out.join("\n"));

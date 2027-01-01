@@ -67,6 +67,10 @@ export const isRefreshLine = (line: string): boolean => REFRESH.test(line);
 /** Whether `line` is one a check prints for the records, by its words alone: what a landing reports, not what is recorded. */
 export const isListedLine = (line: string): boolean => PENDING.test(line) || isRefreshLine(line) || /\b(?:improved|refuses differently), record pending: \S/.test(line);
 
+/** The record a check named in one of its notices. */
+export const listedRecord = (line: string): string | undefined =>
+  PENDING.exec(line)?.[2] ?? ACCEPTED.exec(line)?.[3] ?? REFRESH.exec(line)?.[3];
+
 /** A case a check listed for the records, and the record that holds (or will hold) its row. */
 export interface ListedCase { name: string; record: string }
 /** A native refresh names its owning family as well as its case and record. */

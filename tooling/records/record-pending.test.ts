@@ -12,8 +12,8 @@ import {findPending} from './record-pending.ts';
 import {oracleRefreshes} from '../differential/oracle-record-family.ts';
 import type {BenchmarkDigests} from '../bench/compile-record-family.ts';
 import {createRecorder,type Runner} from './recorder-core.ts';
-import {measuredWriter} from './measured.ts';
-import { appliedIn, DELTA_FILE, parseDelta, serializeDelta, type Delta } from "./delta.ts";
+import {measuredWriter,readMeasuredRecords} from './measured.ts';
+import { appliedIn, DELTA_FILE, familyDeltaPath, parseDelta, serializeDelta, type Delta } from "./delta.ts";
 import { improvedLine, pendingLine, refusesDifferentlyLine } from "./pending.ts";
 import { mergeTest262Record } from "../census/test262-record.ts";
 import { STEPS } from "../gate/step-table.mjs";
@@ -712,6 +712,41 @@ test("a compile-time delta carries each module's table line and evidence entry, 
   assert.ok(errors.some(line => line.includes(`it comes without its row in ${COMPILE_ARMS.nogc.calibration}`)), errors.join("\n"));
 });
 
+test("a changed compile counter defers both rows of its calibration and leaves TypeScript free to apply", async t => {
+  const root = tree(t), main = testScratch(t, "counter-main"), file = join(testScratch(t, "counter-run"), DELTA_FILE);
+  const counter = "tooling/gate/compile-counter.ts";
+  write(root, counter, "// pinned counter\n");
+  cpSync(root, main, { recursive: true });
+  assert.equal(recordPending(root, ["compile-times", "typescript"], recorders(root).run, () => {}, new Map(), file), 0);
+  const delta = parseDelta(readFileSync(file, "utf8"));
+  assert.equal(delta.rows.filter(row => row.kind === "compile-times").length, 4);
+  const otherRows = delta.rows.length - 4;
+  assert.ok(otherRows > 0);
+  write(main, counter, "// changed counter\n");
+  assert.deepEqual((await applied(main, delta)).counts, { applied: otherRows, already: 0, skipped: 4 });
+  write(main, counter, "// pinned counter\n");
+  assert.deepEqual((await applied(main, delta)).counts, { applied: 4, already: otherRows, skipped: 0 });
+});
+
+test("the producers and reference capture participate in their own family's case identity", t => {
+  const root = tree(t);
+  const cases = [
+    { kind: "dex", name: "tests/programs/new", input: "tooling/android/dex-record.ts" },
+    { kind: "benchmark-runs", name: "benchmarks/cases/new", input: "tooling/bench/run-outcomes.ts" },
+    { kind: "typescript", name: "tests/typescript/family/new.ts", input: "tooling/census/typescript-oracle-capture.ts" },
+  ];
+  for (const { input } of cases) write(root, input, "// pinned\n");
+  const before = sourceDigests(root, cases);
+  for (const { kind, name, input } of cases) {
+    write(root, input, "// main changed\n");
+    const after = sourceDigests(root, cases);
+    const key = `${kind}\0${name}`;
+    assert.ok(before.get(key));
+    assert.deepEqual([...before.keys()].filter(candidate => before.get(candidate) !== after.get(candidate)), [key]);
+    write(root, input, "// pinned\n");
+  }
+});
+
 test("--apply refuses a delta it cannot read, or one that names a record no recorder writes, before writing anything", async t => {
   const root = tree(t), before = files(root), scratch = testScratch(t, "record-pending-apply");
   const file = (name: string, text: string) => { const path = join(scratch, name); writeFileSync(path, text); return path; };
@@ -834,8 +869,11 @@ for (const {changed, integrityStatus} of [
 ]) test(`completed comparisons are reused and only unmeasured pending cases run (main changed: ${changed}, integrity exit: ${integrityStatus})`, async t => {
   const root = tree(t), main = testScratch(t, "measured-main"), run = testScratch(t, "measured-run");
   cpSync(root, main, { recursive: true });
-  const put = (step: string, file: string, text: string) =>
-    measuredWriter({ NTS_GATE_STEP: step, NTS_GATE_RUN_DIR: run })!(file, text);
+  const put = (step: string, file: string, text: string) => {
+    const writer = measuredWriter({ NTS_GATE_STEP: step, NTS_GATE_RUN_DIR: run })!;
+    writer(file, text);
+    writer.complete(step === "outcomes" ? undefined : file);
+  };
   const old = "tests/typescript/family/recorded.ts", pending = "tests/typescript/family/new.ts";
   const outcome = "tests/outcomes/new/outcome.json";
   const pass = new Map<string, TypeScriptObservation>([[old, { kind: "pass" }], [pending, { kind: "pass" }]]);
@@ -867,4 +905,50 @@ for (const {changed, integrityStatus} of [
   if (changed) write(main, pending, readFileSync(join(main, pending), "utf8") + "// landed change\n");
   assert.deepEqual((await applied(main, delta)).counts, { applied: changed ? 3 : 4, already: 0, skipped: changed ? 1 : 0 });
   assert.equal(findPending(main, "typescript").some(row => row.record === "results/typescript/c/cases.tsv"), changed);
+});
+
+test("a test262 step reuses only directories with their own completed comparison", t => {
+  const run = testScratch(t, "test262-completions"), step = "test262-rest-cases";
+  const first = "results/test262/c/annexb.tsv", later = "results/test262/c/harness.tsv";
+  const writer = measuredWriter({ NTS_GATE_STEP: step, NTS_GATE_RUN_DIR: run })!;
+  writeFileSync(join(run, "summary.json"), JSON.stringify({ steps: [{ name: step, verdict: "PASS" }] }));
+  writer(first, "first candidate");
+  writer.complete(first);
+  writer(later, "later candidate");
+  writer.complete(); // An older step-wide receipt cannot finish the later directory.
+  const read = () => [...readMeasuredRecords(run, [step], [first, later])];
+  assert.deepEqual(read(), [[first, "first candidate"]]);
+  writer.complete(later);
+  assert.deepEqual(read(), [[first, "first candidate"], [later, "later candidate"]]);
+});
+
+test("only each completed family gets a receipt, and a harness edit only defers its rows", async t => {
+  const root = tree(t), main = testScratch(t, "moving-main"), run = testScratch(t, "family-receipts");
+  const harness = "tooling/conformance/outcomes-harness.ts";
+  write(root, harness, "// measured harness\n");
+  cpSync(root, main, { recursive: true });
+  const ts = "results/typescript/c/cases.tsv", pending = "tests/typescript/family/new.ts";
+  const outcome = "tests/outcomes/new/outcome.json";
+  const recording = createRecorder(RECORD_FAMILIES, undefined, { familyDeltas: run });
+  const receipt = (kind: string) => familyDeltaPath(run, kind);
+  assert.throws(() => recording.recordPending(root, ["typescript", "outcomes", "oracle-counts"], (_args, _, kind) => {
+    if (kind === "typescript") {
+      rewrite(root, ts, text => mergeTypeScriptRecord(text, new Map([[pending, { kind: "pass" }]])));
+    } else if (kind === "outcomes") {
+      assert.ok(existsSync(receipt("typescript")));
+      write(root, outcome, stored("agrees", node));
+    } else {
+      assert.ok(existsSync(receipt("outcomes")));
+      throw new Error("remaining family interrupted");
+    }
+    return 0;
+  }), /remaining family interrupted/);
+  assert.equal(existsSync(receipt("oracle-counts")), false);
+  assert.equal(existsSync(join(run, DELTA_FILE)), false);
+  write(main, harness, "// a different harness landed\n");
+  const applyFamily = (kind: string) => applied(main, parseDelta(readFileSync(receipt(kind), "utf8")));
+  assert.deepEqual((await applyFamily("typescript")).counts, { applied: 1, already: 0, skipped: 0 });
+  assert.deepEqual((await applyFamily("outcomes")).counts, { applied: 0, already: 0, skipped: 1 });
+  write(main, harness, "// measured harness\n");
+  assert.deepEqual((await applyFamily("outcomes")).counts, { applied: 1, already: 0, skipped: 0 });
 });
