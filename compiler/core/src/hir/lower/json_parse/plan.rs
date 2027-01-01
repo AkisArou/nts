@@ -2,7 +2,7 @@
 //! readers that takes. A type this has no plan for is refused by name.
 
 use nts_semantic_schema::{
-    JsText, LiteralValue, MemberKind, NodeId, PropertyKey, TypeId, TypeKind,
+    JsText, LiteralValue, MemberKind, NodeId, PropertyKey, TupleElementKind, TypeId, TypeKind,
 };
 
 use super::{STRING, Shape, observers, untyped::container_reader};
@@ -36,6 +36,14 @@ pub(super) enum Read {
         reader: String,
         have: HirType,
     },
+    Tuple {
+        reader: String,
+        have: HirType,
+    },
+    Tagged {
+        key: String,
+        arms: Vec<(Literals, Read)>,
+    },
     /// A dictionary by its reader, whose entries are `have`.
     Table {
         reader: String,
@@ -65,11 +73,20 @@ impl Eq for Number {}
 
 impl Literals {
     /// Each one as the program writes it.
-    fn spelled(&self) -> Vec<String> {
+    pub(super) fn spelled(&self) -> Vec<String> {
         match self {
             Self::Numbers(values) => values.iter().map(|value| value.0.to_string()).collect(),
             Self::Strings(values) => values.iter().map(super::spelling::string_literal).collect(),
             Self::Truth(value) => vec![value.to_string()],
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Numbers(a), Self::Numbers(b)) => a.iter().any(|value| b.contains(value)),
+            (Self::Strings(a), Self::Strings(b)) => a.iter().any(|value| b.contains(value)),
+            (Self::Truth(a), Self::Truth(b)) => a == b,
+            _ => false,
         }
     }
 }
@@ -82,8 +99,10 @@ impl Read {
             Self::String => "a string".to_owned(),
             Self::Literals(values) => listed(values.spelled()),
             Self::Null => "null".to_owned(),
-            Self::Object { .. } | Self::Table { .. } => "an object".to_owned(),
-            Self::Array { .. } => "an array".to_owned(),
+            Self::Object { .. } | Self::Table { .. } | Self::Tagged { .. } => {
+                "an object".to_owned()
+            }
+            Self::Array { .. } | Self::Tuple { .. } => "an array".to_owned(),
             Self::Untyped => "a value".to_owned(),
             Self::Container => "an object or an array".to_owned(),
             Self::OneOf(reads) => listed(reads.iter().map(Self::expected).collect()),
@@ -103,7 +122,12 @@ impl Read {
             Self::Null => "null".to_owned(),
             Self::Object { reader, .. }
             | Self::Array { reader, .. }
+            | Self::Tuple { reader, .. }
             | Self::Table { reader, .. } => reader.clone(),
+            Self::Tagged { key, arms } => {
+                let readers: Vec<String> = arms.iter().map(|(_, read)| read.key()).collect();
+                format!("tagged {}: {}", named(key), readers.join(" | "))
+            }
             Self::Untyped => "unknown".to_owned(),
             Self::Container => "object".to_owned(),
             Self::OneOf(reads) => {
@@ -142,7 +166,7 @@ impl Slot {
 }
 
 /// `a, b or c`.
-fn listed(mut every: Vec<String>) -> String {
+pub(super) fn listed(mut every: Vec<String>) -> String {
     match every.pop() {
         Some(last) if every.is_empty() => last,
         Some(last) => format!("{} or {last}", every.join(", ")),
@@ -170,6 +194,12 @@ pub(super) struct Member {
     pub ty: HirType,
     pub slot: Slot,
     pub required: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Position {
+    pub ty: HirType,
+    pub slot: Slot,
 }
 
 /// Which values of one kind a type admits.
@@ -256,10 +286,7 @@ impl FuncBuilder<'_> {
             }
             TypeKind::Literal(LiteralValue::Number(value)) => into.numbers.admit(Number(*value)),
             TypeKind::Literal(LiteralValue::String(value)) => into.strings.admit(value.clone()),
-            TypeKind::Array(_) => into.arrays.push(ty),
-            TypeKind::Tuple(_) => {
-                return Err("a tuple, whose length this reader does not check".to_owned());
-            }
+            TypeKind::Array(_) | TypeKind::Tuple(_) => into.arrays.push(ty),
             TypeKind::Object { .. } => match self.represent(ty) {
                 Some(HirType::Managed(ManagedType::Array(_))) => into.arrays.push(ty),
                 _ => into.objects.push(ty),
@@ -315,11 +342,7 @@ impl FuncBuilder<'_> {
             match kinds.objects.as_slice() {
                 [] => {}
                 [object] => reads.push(self.read_plan_named(at, *object, open)?),
-                _ => {
-                    return Err(
-                        "a union of object types, which this reader does not tell apart".to_owned(),
-                    );
-                }
+                objects => reads.push(self.read_plan_tagged(at, objects, open)?),
             }
             match kinds.arrays.as_slice() {
                 [] => {}
@@ -523,6 +546,12 @@ impl FuncBuilder<'_> {
         ty: TypeId,
         open: &mut Vec<TypeId>,
     ) -> Result<Read, String> {
+        if matches!(
+            self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind),
+            Some(TypeKind::Tuple(_))
+        ) {
+            return self.read_plan_tuple(at, ty, open);
+        }
         let Some(HirType::Managed(ManagedType::Array(have))) = self.represent(ty) else {
             return Err("an array with no array representation".to_owned());
         };
@@ -558,6 +587,131 @@ impl FuncBuilder<'_> {
             reader,
             have: *have,
         })
+    }
+
+    fn read_plan_tuple(
+        &mut self,
+        at: NodeId,
+        ty: TypeId,
+        open: &mut Vec<TypeId>,
+    ) -> Result<Read, String> {
+        let TypeKind::Tuple(tuple) = &self.snapshot.types[ty.0 as usize].kind else {
+            return Err("a tuple whose positions the checker did not record".to_owned());
+        };
+        if tuple
+            .element_flags
+            .iter()
+            .any(|flag| *flag != TupleElementKind::Required)
+        {
+            return Err("a tuple whose type does not fix its length".to_owned());
+        }
+        let have = self.represent(ty).ok_or("a tuple with no representation")?;
+        let types = match &have {
+            HirType::Managed(ManagedType::Array(slot)) => {
+                vec![(**slot).clone(); tuple.elements.len()]
+            }
+            HirType::Managed(ManagedType::Object(_)) => self
+                .layout_of(at, ty)
+                .map_err(|why| why.message)?
+                .fields
+                .into_iter()
+                .map(|field| field.ty)
+                .collect(),
+            _ => return Err(format!("a tuple held as {have:?}")),
+        };
+        if open.contains(&ty) {
+            return Err("a recursive type, whose depth the type does not bound".to_owned());
+        }
+        open.push(ty);
+        let positions = tuple
+            .elements
+            .iter()
+            .zip(types)
+            .enumerate()
+            .map(|(index, (&item, ty))| {
+                let slot = self
+                    .read_plan(at, item, &ty, open)
+                    .map_err(|why| format!("{why}, in tuple position {index}"))?;
+                Ok(Position { ty, slot })
+            })
+            .collect::<Result<Vec<_>, String>>();
+        open.pop();
+        let reader = format!("Tuple{}>#jsonRead", ty.0);
+        self.request_json_reader(
+            reader.clone(),
+            Shape::Tuple {
+                positions: positions?,
+                have: have.clone(),
+            },
+            at,
+        );
+        Ok(Read::Tuple { reader, have })
+    }
+
+    fn read_plan_tagged(
+        &mut self,
+        at: NodeId,
+        objects: &[TypeId],
+        open: &mut Vec<TypeId>,
+    ) -> Result<Read, String> {
+        let (key, tags) = self
+            .json_discriminator(objects)
+            .ok_or("a union of object types, which this reader does not tell apart")?;
+        let arms = tags
+            .into_iter()
+            .zip(objects)
+            .map(|(tag, &ty)| Ok((tag, self.read_plan_named(at, ty, open)?)))
+            .collect::<Result<_, String>>()?;
+        Ok(Read::Tagged { key, arms })
+    }
+
+    /// Pick one required field whose literal values name exactly one arm.
+    fn json_discriminator(&self, objects: &[TypeId]) -> Option<(String, Vec<Literals>)> {
+        let properties = |ty: TypeId| match &self.snapshot.types.get(ty.0 as usize)?.kind {
+            TypeKind::Object { properties } => Some(properties),
+            _ => None,
+        };
+        for candidate in properties(*objects.first()?)? {
+            let PropertyKey::Name(key) = &candidate.name else {
+                continue;
+            };
+            if u16::try_from(key.encode_utf16().count()).is_err() {
+                continue;
+            }
+            let tags = objects
+                .iter()
+                .map(|&ty| {
+                    let property = properties(ty)?.iter().find(|p| p.name == candidate.name)?;
+                    if property.optional || property.kind != MemberKind::Field {
+                        return None;
+                    }
+                    let mut kinds = Kinds::default();
+                    self.json_kinds(property.ty, &mut kinds).ok()?;
+                    if kinds.null
+                        || kinds.any
+                        || kinds.container
+                        || !kinds.objects.is_empty()
+                        || !kinds.arrays.is_empty()
+                        || self.read_admits(property.ty, Absence::Undefined)
+                    {
+                        return None;
+                    }
+                    match scalar_reads(&kinds).as_slice() {
+                        [Read::Literals(values)] => Some(values.clone()),
+                        _ => None,
+                    }
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(tags) = tags
+                && tags
+                    .iter()
+                    .enumerate()
+                    .all(|(i, a)| tags[..i].iter().all(|b| !a.overlaps(b)))
+            {
+                return Some((key.clone(), tags));
+            }
+        }
+        None
     }
 
     /// Whether every value of `ty` is held as the untyped tree holds it: a

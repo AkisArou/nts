@@ -44,6 +44,7 @@
 //! in the order the layout lists them, and a text that has not is a mismatch
 //! too. No other type pays for the check.
 
+mod members;
 mod observers;
 pub(super) mod places;
 mod plan;
@@ -60,7 +61,7 @@ use super::{
 };
 use crate::hir::ArrayFill;
 pub(super) use observers::{Observers, may_be_held_as};
-use plan::{Literals, Member, Read, Slot};
+use plan::{Literals, Member, Position, Read, Slot};
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
 
@@ -143,6 +144,10 @@ enum Shape {
     },
     Array {
         element: Slot,
+        have: HirType,
+    },
+    Tuple {
+        positions: Vec<Position>,
         have: HirType,
     },
     Table {
@@ -285,6 +290,13 @@ impl FuncBuilder<'_> {
                 true,
             ),
             (Read::Table { reader, have }, false) => (reader.clone(), table_of(have), true),
+            (
+                Read::Tuple {
+                    reader,
+                    have: HirType::Managed(ty),
+                },
+                false,
+            ) => (reader.clone(), ty.clone(), true),
             _ => {
                 let reader = format!("JSON<{} as {have:?}>#jsonRead", slot.key());
                 self.request_json_reader(
@@ -424,6 +436,7 @@ impl FuncBuilder<'_> {
             }
             Shape::Table { have, .. } => HirType::Managed(table_of(have)),
             Shape::Root { have, .. } => have.clone(),
+            Shape::Tuple { have, .. } => have.clone(),
         };
         let tape_ty = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
         let failure_ty = HirType::Managed(ManagedType::Array(Box::new(STRING)));
@@ -468,6 +481,9 @@ impl FuncBuilder<'_> {
             Shape::Untyped { .. } => returns_null,
             Shape::Array { element, have } => {
                 self.read_array_body(context, at, element, have, &returns, &origin)
+            }
+            Shape::Tuple { positions, have } => {
+                self.read_tuple_body(context, at, positions, have, &origin)
             }
         };
         self.terminate(Terminator::Return(Some(value)));
@@ -595,19 +611,7 @@ impl FuncBuilder<'_> {
             let (missing, present) = (self.new_block(), self.new_block());
             self.read_branch(absent, missing, present);
             self.switch_to(missing);
-            let key = self.push(
-                OpKind::ConstString(member.key.clone().into()),
-                STRING,
-                origin.clone(),
-            );
-            let message = self.runtime_call(
-                "nts_json_missing",
-                vec![context.text, context.tape, at, key],
-                STRING,
-                origin.clone(),
-            );
-            self.read_store_failure(context, message, origin);
-            self.read_give_up(context, origin);
+            self.read_missing(context, at, &member.key, origin);
             self.switch_to(present);
         }
     }
@@ -863,8 +867,8 @@ impl FuncBuilder<'_> {
             Read::Literals(Literals::Truth(true)) => &[Kind::True],
             Read::Literals(Literals::Truth(false)) => &[Kind::False],
             Read::Bool => &[Kind::True, Kind::False],
-            Read::Object { .. } | Read::Table { .. } => &[Kind::Object],
-            Read::Array { .. } => &[Kind::Array],
+            Read::Object { .. } | Read::Table { .. } | Read::Tagged { .. } => &[Kind::Object],
+            Read::Array { .. } | Read::Tuple { .. } => &[Kind::Array],
             Read::Container => &[Kind::Object, Kind::Array],
             Read::Null | Read::Untyped | Read::OneOf(_) => &[Kind::Null],
         };
@@ -951,6 +955,12 @@ impl FuncBuilder<'_> {
             Read::Table { reader, have } => {
                 let ty = HirType::Managed(table_of(have));
                 self.read_nested(context, at, reader, ty, origin)
+            }
+            Read::Tuple { reader, have } => {
+                self.read_nested(context, at, reader, have.clone(), origin)
+            }
+            Read::Tagged { key, arms } => {
+                self.read_tagged(context, (at, kind), key, arms, expected, origin)
             }
         }
     }
