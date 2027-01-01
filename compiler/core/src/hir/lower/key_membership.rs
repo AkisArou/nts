@@ -603,7 +603,7 @@ impl FuncBuilder<'_> {
         } = inquiry;
         Ok(match asked {
             Asked::Text => Kinds::Listed(self.kinds_of_object(id, object, reach, *question)),
-            Asked::Read | Asked::Write(_) => {
+            Asked::Read | Asked::ReadFixed(_) | Asked::Write(_) => {
                 unreachable!("a field access is lowered by the answer registry")
             }
             Asked::Symbol(symbol) => {
@@ -644,7 +644,11 @@ impl FuncBuilder<'_> {
         }
         let text = match &inquiry.asked {
             Asked::Name(name) => Some(self.text(id, name)),
-            Asked::Text | Asked::Read | Asked::Write(_) | Asked::Symbol(_) => text,
+            Asked::Text
+            | Asked::Read
+            | Asked::ReadFixed(_)
+            | Asked::Write(_)
+            | Asked::Symbol(_) => text,
         };
         let otherwise = |builder: &mut Self| builder.of_no_known_kind(id, object, text, question);
         match kinds {

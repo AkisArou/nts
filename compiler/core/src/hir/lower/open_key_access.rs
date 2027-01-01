@@ -21,6 +21,12 @@ struct Shape {
     keys: Keys,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FixedSlot {
+    owners: Vec<TypeId>,
+    index: u32,
+}
+
 struct Slot<'a> {
     index: u32,
     field: &'a Field,
@@ -44,6 +50,93 @@ impl JsonAccess {
 }
 
 impl FuncBuilder<'_> {
+    /// The key is known, so each layout can supply its slot during lowering.
+    pub(super) fn read_fixed_union_field(
+        &mut self,
+        at: NodeId,
+        (receiver, object): (NodeId, ValueId),
+        name: &str,
+    ) -> Option<ValueId> {
+        let reach = self.reach_of(receiver, object);
+        if reach == Reach::Any {
+            return None;
+        }
+        let key = super::PropertyKey::Name(name.to_owned());
+        let shapes = self
+            .open_key_shapes(at, object, &reach)
+            .into_iter()
+            .map(|shape| self.fixed_slot(at, shape, &key, name))
+            .collect::<Option<Vec<_>>>()?;
+        if shapes.is_empty() {
+            return None;
+        }
+        let inquiry = Inquiry {
+            question: Question::Member,
+            asked: Asked::ReadFixed(shapes),
+            reach,
+        };
+        Some(self.call_an_answer(at, &inquiry, object, []))
+    }
+
+    fn fixed_slot(
+        &mut self,
+        at: NodeId,
+        shape: Kind<Shape>,
+        key: &super::PropertyKey,
+        name: &str,
+    ) -> Option<Kind<FixedSlot>> {
+        let Kind {
+            classes,
+            test,
+            keys: shape,
+        } = shape;
+        if shape.keys.has(name) != Has::Constant(true) {
+            return None;
+        }
+        let layout = self.layout_of(at, shape.owners[0]).ok()?;
+        let index = layout.index_of_key(key)?;
+        Some(Kind {
+            classes,
+            test,
+            keys: FixedSlot {
+                owners: shape.owners,
+                index,
+            },
+        })
+    }
+
+    pub(super) fn read_fixed_field(
+        &mut self,
+        at: NodeId,
+        object: ValueId,
+        shapes: Vec<Kind<FixedSlot>>,
+    ) -> Result<ValueId, Diagnostic> {
+        self.over_kinds(
+            at,
+            object,
+            HirType::Erased,
+            shapes,
+            |builder, shape| {
+                let owner = shape.owners[0];
+                let layout = builder.layout_of(at, owner)?;
+                let object = builder.open_key_object(at, object, owner);
+                let slot = Slot {
+                    index: shape.index,
+                    field: &layout.fields[shape.index as usize],
+                    has: Has::Constant(true),
+                };
+                Ok(builder.read_open_slot(at, &shape.owners, object, &slot))
+            },
+            |builder| {
+                builder.stop_by_name(
+                    "a read of a mixed union field on an object with no known layout",
+                    &builder.origin(at),
+                );
+                Ok(None)
+            },
+        )
+    }
+
     /// The open string-key form. A written name, a closed set of names, a
     /// dictionary and an array each already have their own access.
     pub(super) fn open_key_nodes(&self, at: NodeId) -> Option<(NodeId, NodeId)> {

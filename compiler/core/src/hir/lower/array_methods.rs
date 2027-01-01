@@ -246,6 +246,9 @@ impl FuncBuilder<'_> {
         if let Some(access) = self.closed_access(id) {
             return self.lower_closed_read(&access, None);
         }
+        if self.indexes_a_mixed_discriminant(id) {
+            return self.lower_property_access(id);
+        }
         let (array, index, guard) = self.element_access_parts(id)?;
         if let Some(guard) = guard {
             let key = access::index_key(self, id, index);
@@ -537,6 +540,16 @@ impl FuncBuilder<'_> {
             return Ok(self.push(OpKind::Convert(read), declared, origin));
         }
         Ok(read)
+    }
+
+    fn indexes_a_mixed_discriminant(&self, at: NodeId) -> bool {
+        self.member_reference(at).is_some_and(|member| {
+            self.type_of(member.receiver) == Some(HirType::Erased)
+                && self.checked_expression_key(member.key).is_some_and(|key| {
+                    key.public_name()
+                        .is_some_and(|name| self.mixed_discriminant_receiver(at, name).is_some())
+                })
+        })
     }
 
     /// Keep a numeric read in its slot representation unless its consumer

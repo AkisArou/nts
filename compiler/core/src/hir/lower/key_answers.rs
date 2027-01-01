@@ -13,7 +13,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::layout_keys::Reach;
+use super::layout_keys::{Kind, Reach};
+use super::open_key_access::FixedSlot;
 use super::own_key_calls::Question;
 use super::{
     Callee, Copy, Diagnostic, Facts, Func, FuncBuilder, HirType, LayoutCollector, Lowered,
@@ -28,6 +29,8 @@ pub(super) enum Asked {
     Text,
     /// Read the stored field the text names.
     Read,
+    /// Read a statically named field stored at its own slot in each layout.
+    ReadFixed(Vec<Kind<FixedSlot>>),
     /// Store in the field the text names.
     Write(HirType),
     /// The name the source writes.
@@ -43,7 +46,7 @@ impl Asked {
 
     fn result(&self) -> HirType {
         match self {
-            Self::Read => HirType::Erased,
+            Self::Read | Self::ReadFixed(_) => HirType::Erased,
             _ => HirType::Bool,
         }
     }
@@ -51,6 +54,7 @@ impl Asked {
     fn prefix(&self) -> &'static str {
         match self {
             Self::Write(_) => "¢storeKey",
+            Self::ReadFixed(_) => READ_FIELD,
             _ => NAME,
         }
     }
@@ -92,11 +96,16 @@ pub(super) struct Registry(Rc<RefCell<Vec<Rc<Answer>>>>);
 /// written, so what follows calls while bodies are still being lowered knows it
 /// by its name.
 pub(super) fn is_an_answer(name: &str) -> bool {
-    name.starts_with(NAME)
+    name.starts_with(NAME) || is_fixed_field_answer(name)
+}
+
+pub(super) fn is_fixed_field_answer(name: &str) -> bool {
+    name.starts_with(READ_FIELD)
 }
 
 /// No name a program declares starts with it.
 const NAME: &str = "¢has";
+const READ_FIELD: &str = "¢readField";
 
 impl FuncBuilder<'_> {
     fn contract_of(&self, inquiry: &Inquiry, object: ValueId) -> Contract {
@@ -234,7 +243,7 @@ fn write(builder: &mut FuncBuilder<'_>, answer: &Answer) -> Result<Func, Diagnos
     }
     let result = inquiry.asked.result();
     builder.returns = result.clone();
-    let value = match inquiry.asked {
+    let value = match &inquiry.asked {
         Asked::Read | Asked::Write(_) => builder.access_open_key(
             answer.site,
             values[0],
@@ -242,6 +251,9 @@ fn write(builder: &mut FuncBuilder<'_>, answer: &Answer) -> Result<Func, Diagnos
             &inquiry.reach,
             values.get(2).copied(),
         )?,
+        Asked::ReadFixed(shapes) => {
+            builder.read_fixed_field(answer.site, values[0], shapes.clone())?
+        }
         _ => builder.answer_here(answer.site, values[0], inquiry, values.get(1).copied())?,
     };
     if !builder.is_terminated() {

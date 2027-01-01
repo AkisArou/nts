@@ -1090,7 +1090,13 @@ impl FuncBuilder<'_> {
         read: ValueId,
     ) -> Result<ValueId, Diagnostic> {
         // What binds a name of a pattern says how the name holds it.
-        if self.kind_of(at) == Some(syntax::BINDING_ELEMENT) || !self.reads_an_unset_member(at) {
+        if self.kind_of(at) == Some(syntax::BINDING_ELEMENT) {
+            return Ok(read);
+        }
+        let tagged_union_field = matches!(&self.values[read.0 as usize].kind,
+            OpKind::Call { callee: super::Callee::Direct(name), .. }
+                if super::key_answers::is_fixed_field_answer(name));
+        if !tagged_union_field && !self.reads_an_unset_member(at) {
             return Ok(read);
         }
         super::claimed_reads::narrowed(self, at, read)
@@ -1099,7 +1105,7 @@ impl FuncBuilder<'_> {
     /// `value.member` at `at`, where the arms of the union `value` is one of
     /// keep the member tagged for the `undefined` it can be, or as the plain
     /// value it is in every other. The answer is tagged.
-    pub(super) fn field_of_either(
+    pub(super) fn field_with_unset_arms(
         &mut self,
         at: NodeId,
         value: ValueId,

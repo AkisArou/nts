@@ -13,6 +13,7 @@ use super::{
 };
 use crate::hir::instantiate::mentions_a_parameter;
 use crate::hir::tags;
+use nts_semantic_schema::LiteralValue;
 
 #[derive(Debug)]
 pub(super) struct Pending {
@@ -1059,6 +1060,57 @@ impl FuncBuilder<'_> {
             slots.push((FieldArm { ty: member, field }, ty));
         }
         Some(slots)
+    }
+
+    /// The mixed representation case after the shared and uniform open loads.
+    pub(super) fn field_of_either(
+        &mut self,
+        at: NodeId,
+        object: ValueId,
+        member: &str,
+    ) -> Option<ValueId> {
+        self.field_with_unset_arms(at, object, member).or_else(|| {
+            let receiver = self.mixed_discriminant_receiver(at, member)?;
+            self.read_fixed_union_field(at, (receiver, object), member)
+        })
+    }
+
+    pub(super) fn mixed_discriminant_receiver(&self, at: NodeId, name: &str) -> Option<NodeId> {
+        let receiver = self.children(at).first().copied()?;
+        let members = self.members_read_through(receiver)?;
+        let key = self.access_key(at, name)?;
+        (key.public_name() == Some(name) && self.has_mixed_literal_tags(&members, &key))
+            .then_some(receiver)
+    }
+
+    fn has_mixed_literal_tags(&self, members: &[TypeId], key: &super::PropertyKey) -> bool {
+        let (mut text, mut number) = (false, false);
+        for &member in members {
+            let Some(property) = super::interfaces::property(self.snapshot, member, key) else {
+                return false;
+            };
+            let parts = self.parts_of(property.ty);
+            if property.optional
+                || property.kind != super::MemberKind::Field
+                || parts.admit_an_absence()
+                || parts.present.is_empty()
+            {
+                return false;
+            }
+            for part in parts.present {
+                match self
+                    .snapshot
+                    .types
+                    .get(part.0 as usize)
+                    .map(|record| &record.kind)
+                {
+                    Some(TypeKind::Literal(LiteralValue::String(_))) => text = true,
+                    Some(TypeKind::Literal(LiteralValue::Number(_))) => number = true,
+                    _ => return false,
+                }
+            }
+        }
+        members.len() >= 2 && text && number
     }
 
     /// A known identity proves the receiver, not reference storage. Until that

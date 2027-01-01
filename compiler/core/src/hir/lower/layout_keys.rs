@@ -71,7 +71,7 @@ impl Keys {
 
 /// One kind of object: the test its descriptor passes, and what is known of its
 /// keys.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Kind<T> {
     pub(super) classes: Vec<TypeId>,
     pub(super) test: ClassTest,

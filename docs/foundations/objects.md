@@ -299,6 +299,13 @@ typed references.
 The design, its measurements and its alternatives (Go's itabs, Java's
 itables) are in [the interfaces notebook](../records/notebooks/interfaces-by-shape.md).
 
+**A union discriminant** uses a direct shared load where all of its layouts
+agree on the field's location and representation. For a required discriminant
+of string and number literals stored differently across layouts, the compiler
+resolves the slot in each layout and shares the read among sites with that
+layout set. The read selects the layout, loads the field at its stored type,
+and returns the value in the union's tagged representation.
+
 ## A field named by a run-time key
 
 `table[key]` on a fixed-layout object. A literal union, `keyof` an interface,
