@@ -242,9 +242,9 @@ itables) are in [the interfaces notebook](../records/notebooks/interfaces-by-sha
 
 ## A field named by a run-time key
 
-`table[key]`, where the object has a fixed layout and the key's type lists its
-names: a `Record<"a" | "b", V>`, `keyof` an interface, an enum, or
-`get<T, K extends keyof T>(o: T, k: K): T[K]`.
+`table[key]` on a fixed-layout object. A literal union, `keyof` an interface,
+an enum, or `K extends keyof T` lists the possible names. A key typed `string`
+uses the names of the receiver's actual layout.
 
 - **The key becomes a position, and each position has its own ordinary access.**
   `OpKind::KeyIndex` answers where the key stands in the list of names, or -1.
@@ -257,18 +257,17 @@ names: a `Record<"a" | "b", V>`, `keyof` an interface, an enum, or
   compared with what the slot holds, so the cost does not grow with the list.
   The JVM switches on the string's hash. A numeric enum's key is compared as a
   number.
-- **Long lists of several field types are one function.** Arms over fields of
-  one type fold to one indexed load or store, as long for thirty names as for
-  two, and stay where they are. Arms of more than one form over more than eight
-  names, repeated at two places or more, are one function those places call
-  (`hir::keyed_arms`).
+- **Repeated closed-key arms can share one function.** The native optimizer can
+  fold homogeneous arms to an indexed load or store. Arms of more than one form
+  over more than eight names, repeated at two places or more, are one function
+  those places call (`hir::keyed_arms`).
 - **A write evaluates the object and the key once,** before the right side:
   `t[k] += 1` and `t[k] ??= v` read and write through one position.
 - **A generic copy holds `T[K]` as what holds every field it may be:** unboxed
   where the fields agree, a tagged value where they do not. A container of a
   mixed `T[K]` is refused, because a caller that knows the key lays it out
   differently.
-- **A key outside the list** arrives only through an assertion. Where the object
+- **A key outside its type's list** arrives only through an assertion. Where the object
   has nothing under it the read is `undefined`, and where the use has no room
   for `undefined` it stops by name. Where the object has a value under it (a
   method, a private field, a field of a wider class, a member of
@@ -282,7 +281,14 @@ names: a `Record<"a" | "b", V>`, `keyof` an interface, an enum, or
   not name, and the object does not say so. A write stops by name too: a fixed
   layout has no room for a new property.
 
-A key typed `string` lists nothing and is refused.
+An open string key uses the same layout dispatch and shared functions as the
+membership queries below. The selected data slot keeps its own storage type.
+A read joins the field values and `undefined` for a missing key, using the
+ordinary tagged representation when the result includes a scalar and
+`undefined` or the fields have different representations. Optional fields use
+the recorded presence bit. A write checks the selected field's value contract
+and stops by name when it cannot store the value or the property is absent.
+A name whose value needs an accessor or a method also stops by name.
 
 ## Whether an object has a run-time key
 
@@ -834,6 +840,7 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 - `generic-classes`
 - `instanceof`
 - `keyed-lookup`
+- `open-keyed-lookup`
 - `objects`
 
 ### functions

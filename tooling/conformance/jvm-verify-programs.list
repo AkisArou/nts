@@ -100,3 +100,5 @@
 ../../tests/programs/a-capturing-literal-at-a-shared-interface/tsconfig.json
 ../../tests/programs/an-async-method-an-object-literal-writes/tsconfig.json
 ../../tests/programs/an-async-method-an-object-literal-writes-control/tsconfig.json
+../../tests/programs/a-field-read-by-an-open-string-key/tsconfig.json
+../../tests/programs/a-field-read-by-an-open-string-key-control/tsconfig.json
