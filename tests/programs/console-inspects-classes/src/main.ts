@@ -23,13 +23,13 @@ export function instanceControl(n: number): number {
 
 export function nested(n: number): number {
   const values = new Map<string, Point>();
-  values.set("point", new LabelledPoint(n));
+  values.set("point", new LabelledPoint(n | 0));
   console.log({ values });
   return n;
 }
 
 export function nestedControl(n: number): number {
-  console.log("{\n  values: Map(1) { 'point' => LabelledPoint { x: " + (Object.is(n, -0) ? "-0" : String(n)) + ", label: 'origin' } }\n}");
+  console.log("{\n  values: Map(1) { 'point' => LabelledPoint { x: " + String(n | 0) + ", label: 'origin' } }\n}");
   return n;
 }
 

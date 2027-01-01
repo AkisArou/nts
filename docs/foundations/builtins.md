@@ -576,8 +576,12 @@ supplies the value's kind and display name, its own keys in JavaScript order,
 and the ordinary typed read for each data property. A property entry includes
 its key kind, enumerability, and whether it is data or an accessor. Optional
 keys consult the object's presence bits. A parsed object that records its own
-keys supplies that order through the same walk. A sequence supplies its
-length, the presence of each index, and its typed element read.
+keys supplies that order through the same walk. An array supplies its length,
+the presence of each index, and its typed element read. A Map or Set uses the
+table's live-entry cursor and preserves insertion order through deletion and
+reinsertion. Class descriptions supply the constructor's display name, including
+when a class reaches the walk through a base type. An error supplies the
+name and message of its stack header.
 
 The description is executable. Its walk supplies one child at a time to the
 formatter, using a typed entry for each scalar and the child's walk for a
@@ -588,9 +592,9 @@ references. Key and value spelling, indentation, and line breaking belong to
 the shared TypeScript formatter in `runtime/node/util`.
 
 Inspection adds no per-object state. A layout's walk is emitted only where a
-reachable call needs it. The plain-object and array walks are selected by
-`console.log`. Console calls that only print primitives retain their direct
-spelling and output path.
+reachable call needs it. `console.log` selects the descriptions for plain
+objects, arrays, maps, sets, class instances and errors. Console calls that
+only print primitives retain their direct spelling and output path.
 
 ### Target decisions
 
