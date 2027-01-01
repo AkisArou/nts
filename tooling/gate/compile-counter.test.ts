@@ -474,7 +474,7 @@ test("the counted deadline kills a workload that ignores TERM", async t => {
   }
   const { dir, binary } = nativeCounterFixture(t, "counter-deadline");
   const {child, measurement} = spawnCounted(binary, ["ignore-term"],
-    {counterFile: join(dir, "stubborn.perf"), timeoutMs: 10_000});
+    {counterFile: join(dir, "stubborn.perf"), timeoutMs: TEST_HANG_MS});
   let marker = "", stderr = "";
   assert.ok(child.stdout && child.stderr);
   child.stdout.on("data", (chunk: Buffer) => { marker += chunk.toString(); });
@@ -482,6 +482,8 @@ test("the counted deadline kills a workload that ignores TERM", async t => {
   await waitFor("the TERM-ignoring workload's PID", () => /^\d+\n$/.test(marker),
     {stopped: () => child.signalCode || child.exitCode !== null ? stderr || "counter closed" : undefined});
   const pid = Number(marker);
+  assert.equal(child.spawnfile, "timeout");
+  assert.equal(child.kill("SIGALRM"), true, "expire GNU timeout after the workload is ready");
   const row = await measurement;
   assert.ok(row.signal === "SIGKILL" || row.status === 137, JSON.stringify(row));
   await waitFor("the TERM-ignoring workload's exit after SIGKILL", () => !readProcessStat(pid)?.live);

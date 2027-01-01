@@ -31,7 +31,7 @@ import {hostEnvironment} from './host-environment.ts';
 import {copyModuleClosure} from "./module-closure-fixture.ts";
 import {oracleWorkspaceFixture} from "../differential/oracle-workspace-fixture.ts";
 import {removable} from "./run-temporary.ts";
-import {spawnTest} from "./test-wait.ts";
+import {spawnTest, TEST_HANG_MS } from "./test-wait.ts";
 import {startTestUnit, testUserManager } from "./test-unit.ts";
 import {userManager} from "./user-manager.ts";
 import {newTestScratch} from "./test-scratch.ts";
@@ -94,7 +94,7 @@ test("an inner gate run whose reading has no room for it waits in its own line, 
   // seconds rather than its default ninety.
   // In the tooling run's slice, so a test stopped before its own cleanup
   // stops the run with it.
-  const { child, ended } = startTestUnit([...toolingSliceArgs(process.env,"agent"), `--unit=${unit}`, "--collect", "--quiet", "--pipe", "-p", "LimitCORE=0", "-p", "TimeoutStopSec=5s",
+  const { child, ended } = startTestUnit([...toolingSliceArgs(process.env,"agent"), `--unit=${unit}`, "--collect", "--quiet", "--pipe", "-p", "LimitCORE=0", "-p", `TimeoutStopSec=${TEST_HANG_MS}ms`,
     `--working-directory=${f.root}`, ...setenv, ...fixedMembersUnitCommand([process.execPath, join(f.gate, "run.mjs")])], {env:fixtureEnvironment(t)});
   // The event, not a timer: the run says it waits, or it ends.
   const waiting = await new Promise<boolean>(resolve => {

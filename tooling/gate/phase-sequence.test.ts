@@ -22,13 +22,14 @@ const phases=new URL('./phase-sequence.ts',import.meta.url).href;
 /** A sequence whose closer the test holds, and whose escalation timers it counts. */
 function sequence(effects:Partial<PhaseEffects>={}){
   const held:{closer?:CommandCloser}={},timers={armed:0,fired:0};
+  let expire:()=>void;
   const own=new PhaseSequence('test',{register:(_name,closer)=>{held.closer=closer;return()=>{held.closer=undefined;};},
-    arm:(callback,milliseconds)=>{
+    arm:callback=>{
       timers.armed++;let live=true;
-      const timer=setTimeout(()=>{live=false;timers.armed--;timers.fired++;callback();},milliseconds);
-      return()=>{if(live){live=false;timers.armed--;clearTimeout(timer);}};
+      expire=()=>{assert.equal(live,true,'the escalation is still armed');live=false;timers.armed--;timers.fired++;callback();};
+      return()=>{if(live){live=false;timers.armed--;}};
     },...effects});
-  return {own,held,timers};
+  return {own,held,timers,expire:()=>expire()};
 }
 /** A node child that says it is ready, then does what `body` says on
  * SIGTERM/SIGINT/SIGHUP; a message port keeps it alive until then. */
@@ -78,8 +79,8 @@ for(const signal of ['SIGTERM','SIGINT','SIGHUP'] as const)test(`a ${signal} rea
 
 test('a phase that drains within the grace gets no SIGKILL, and nothing stays armed after its close',async t=>{
   const root=testScratch(t,'phase-drain'),ready=join(root,'ready');
-  const {own,held,timers}=sequence({graceMs:5000});
-  const [command,args]=child(ready,`process.on('SIGTERM',()=>setTimeout(()=>process.exit(7),1000))`);
+  const {own,held,timers}=sequence();
+  const [command,args]=child(ready,`process.on('SIGTERM',()=>process.exit(7))`);
   const result=own.run(command,args,{env:testEnvironment()});
   await waitFor('the phase to start',()=>existsSync(ready));
   held.closer!.cancel!({kind:'signal',signal:'SIGTERM'});
@@ -91,12 +92,25 @@ test('a phase that drains within the grace gets no SIGKILL, and nothing stays ar
 
 test('a stopped phase whose leader ends first keeps its grace: the close waits for the members still draining',async t=>{
   const root=testScratch(t,'phase-members'),ready=join(root,'ready'),drained=join(root,'drained');
-  const {own,held,timers}=sequence({graceMs:5000});
-  const [node,args]=child(ready,`process.on('SIGTERM',()=>setTimeout(()=>{fs.writeFileSync(${JSON.stringify(drained)},'drained');process.exit(0);},1000))`);
-  // The shell leader dies by the SIGTERM at once; its member, in the same group, drains for a second.
+  const release=join(root,'release');
+  let leader!:ChildProcess;
+  const {own,held,timers}=sequence({spawn:(command,args,options)=>leader=spawn(command,args,options)});
+  const [node,args]=child(ready,`process.on('SIGTERM',()=>{
+    const drain=()=>{if(fs.existsSync(${JSON.stringify(release)})){fs.writeFileSync(${JSON.stringify(drained)},'drained');process.exit(0);}};
+    fs.watch(${JSON.stringify(root)},drain);
+    drain();
+  })`);
+  // The test releases the group member only after the shell leader closes.
   const result=own.run('sh',['-c','"$@" & wait','leader',node,...args],{env:testEnvironment()});
+  let settled=false;
+  void result.then(()=>{settled=true;});
+  const closed=once(leader,'close');
   await waitFor('the member to start',()=>existsSync(ready));
   held.closer!.cancel!({kind:'signal',signal:'SIGTERM'});
+  try{
+    await closed;
+    assert.equal(settled,false,'the phase still owns its draining member');
+  }finally{writeFileSync(release,'');}
   const ended=await result;
   assert.equal(ended.signal,'SIGTERM','the leader ended by the stop');
   assert.equal(existsSync(drained),true,'the phase ended only once its member had drained');
@@ -107,11 +121,14 @@ test('a stopped phase whose leader ends first keeps its grace: the close waits f
 test('a phase that outlives the grace is killed, and only its own group',async t=>{
   const root=testScratch(t,'phase-escalate'),ready=join(root,'ready');
   const groups:ReturnType<typeof ownedProcessGroup>[]=[];
-  const {own,held,timers}=sequence({graceMs:300,group:(spawned:ChildProcess)=>{const group=ownedProcessGroup(spawned);groups.push(group);return group;}});
-  const [command,args]=child(ready,`process.on('SIGTERM',()=>{})`);
+  const seen=join(root,'stopped');
+  const {own,held,timers,expire}=sequence({group:(spawned:ChildProcess)=>{const group=ownedProcessGroup(spawned);groups.push(group);return group;}});
+  const [command,args]=child(ready,`process.on('SIGTERM',()=>fs.writeFileSync(${JSON.stringify(seen)},'stopped'))`);
   const result=own.run(command,args,{env:testEnvironment()});
   await waitFor('the phase to start',()=>existsSync(ready));
   held.closer!.cancel!({kind:'signal',signal:'SIGTERM'});
+  await waitFor('the phase to observe SIGTERM and stay alive',()=>existsSync(seen));
+  expire();
   const ended=await result;
   assert.deepEqual([ended.signal,ended.stopped],['SIGKILL','SIGTERM']);
   assert.deepEqual([timers.armed,timers.fired],[0,1]);

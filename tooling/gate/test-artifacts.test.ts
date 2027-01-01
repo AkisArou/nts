@@ -189,10 +189,10 @@ pub fn documented() -> u8 { 7 }
       const exited=()=>child.exitCode!==null||child.signalCode!==null;
       const closed=new Promise(resolve=>child.once("close",resolve));
       try{
-        await waitFor(`the live ${producer}`,()=>existsSync(live)&&readFileSync(live,"utf8")!=="",{timeoutMs:300_000,stopped:()=>exited()?output:undefined});
+        await waitFor(`the live ${producer}`,()=>existsSync(live)&&readFileSync(live,"utf8")!=="",{stopped:()=>exited()?output:undefined});
         const pid=Number(readFileSync(live,"utf8"));
         child.kill("SIGTERM");
-        await waitFor(`the step ending after its SIGTERM (${producer})`,exited,{timeoutMs:180_000});
+        await waitFor(`the step ending after its SIGTERM (${producer})`,exited);
         assert.equal(child.exitCode,143,output);
         assert.notEqual(readProcessStat(pid,liveProcessStat,unreadableIsAbsent)?.live,true,`the step ended before its ${producer}\n${output}`);
         assert.doesNotMatch(output,/not closed/,output);

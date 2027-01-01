@@ -8,7 +8,7 @@ import { lockStateFile, versionedRecord } from './state-file.ts';
 import { fixtureEnvironment } from './test-environment.ts';
 import { testScratch } from './test-scratch.ts';
 import { startTestUnit, testUserManager } from './test-unit.ts';
-import { spawnTest, waitFor } from './test-wait.ts';
+import { spawnTest, TEST_HANG_MS, waitFor } from './test-wait.ts';
 
 const commandEntry = new URL('../differential/command-entry/main.ts', import.meta.url).href;
 
@@ -24,7 +24,7 @@ function startLockUnit(t: TestContext, name: string, script: string, settings: r
   const env = fixtureEnvironment(t);
   const run = startTestUnit(['--unit='+unit, '--collect', '--wait', '--pipe', '--quiet',
     '-p', 'CPUAffinity=0-3 6-31', '-p', 'LimitCORE=0',
-    '-p', 'TimeoutStopSec=45s', ...settings, process.execPath, script], {env});
+    '-p', `TimeoutStopSec=${TEST_HANG_MS}ms`, ...settings, process.execPath, script], {env});
   t.after(() => { testUserManager('systemctl', ['stop', unit], {env}); });
   return {...run, stop(args: readonly string[] = ['stop', '--no-block']) {
     const sent = testUserManager('systemctl', [...args, unit], {env, once: true});
@@ -73,7 +73,7 @@ runAsCommand(import.meta.url, async () => {
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), next);
 });
 
-test('a unit stop interrupts a command-duration lock before TimeoutStopSec', async t => {
+test('a unit stop interrupts a command-duration lock and exits 143', async t => {
   const root = testScratch(t, 'held-file-lock-stop');
   const ready = join(root, 'held-command-ready'), script = join(root, 'hold-command.ts');
   const fifo = stopBarrier(t, root);
@@ -92,9 +92,6 @@ runAsCommand(import.meta.url, async () => {
   const run = startLockUnit(t, 'held-file-lock-stop', script);
   await waitFor('the locked command to start', () => existsSync(ready), {stopped: run.stopped});
   run.stop();
-  let terminal: Awaited<typeof run.ended> | undefined;
-  void run.ended.then(result => { terminal = result; }, () => {});
-  await waitFor('the held lock to stop', () => terminal !== undefined, {timeoutMs: 10_000});
   const result = await run.ended;
   assert.deepEqual([result.status, result.signal], [143, null], result.stdout+result.stderr);
 });

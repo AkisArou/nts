@@ -110,7 +110,7 @@ test('acquisition retains a receipt identity even when its first sample follows 
 });
 
 
-test('future-version and malformed creation receipts refuse every memory observation by name without waiting',{timeout:10_000},t=>{
+test('future-version and malformed creation receipts refuse every memory observation by name',t=>{
   const root=testScratch(t,'members-invalid-receipt'),receipt=join(root,'target/gate-scope-owner.json');
   const memory=ownMemory(join(root,'memory'),{memberScopes:[receipt]});
   const env=fixtureEnvironment(t,{...memory,NTS_GATE_RUN_DIR:join(root,'run')});

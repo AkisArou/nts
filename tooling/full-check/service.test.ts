@@ -71,7 +71,7 @@ import { Queue, SERVICE_UNIT, liveQueueEffects, readLandedSpan, type QueueEffect
 import {admitLive, enterLine, leaveLine, lineDir, readLine, waiterOrder, type Waiter} from '../gate/live-admission.ts';
 import {gateEnvironment} from "../gate/canonical-environment.ts";
 import {hostObservations} from "../gate/host-observations.ts";
-import { waitFor, waitForPublishedFile } from "../gate/test-wait.ts";
+import { TEST_HANG_MS, waitFor, waitForPublishedFile } from "../gate/test-wait.ts";
 import { gateCpus, inheritedCpus } from "../gate/affinity.ts";
 import { generatedJavaScript } from "../gate/generated-javascript.ts";
 import { fixtureToolingSlice } from "../gate/tooling-slice-fixture.ts";
@@ -501,7 +501,7 @@ test("readiness published between arming the watch and checking the file is obse
   });
   syncBuiltinESMExports();
   try {
-    const waiting = waitForPublishedFile("the readiness record", file, { timeoutMs: 1_000 });
+    const waiting = waitForPublishedFile("the readiness record", file);
     const checkedOnArm = checkedPublication;
     await waiting;
     assert.equal(checkedOnArm, true);
@@ -584,7 +584,7 @@ runAsCommand(import.meta.url, async () => {
       mkdirSync(p.memory.NTS_GATE_COSTS_DIR, { recursive: true });
       const invoked = spawnSync(process.execPath, [
         fileURLToPath(new URL(${JSON.stringify(new URL("./measure-command.ts", import.meta.url).href)})),
-        "60", "none", "none", run, slice, options.rank, "full-check-" + label, "--history=" + p.memory.NTS_GATE_COSTS_DIR,
+        ${JSON.stringify(String(TEST_HANG_MS / 1000))}, "none", "none", run, slice, options.rank, "full-check-" + label, "--history=" + p.memory.NTS_GATE_COSTS_DIR,
         process.execPath, p.payloadScript, p.ready, p.go, p.done,
       ], { env: { ...p.env, ...p.memory }, stdio: "inherit" });
       if (invoked.status === 0) durableRecord(join(run, "summary.json"), {
@@ -603,7 +603,7 @@ runAsCommand(import.meta.url, async () => {
   const live = systemdUnits(rank => p.properties[rank], p.env);
   const units = { ...live, start(spec) {
     if (spec.name !== p.worker) throw Error("unexpected start: " + spec.name);
-    return live.start({ ...spec, properties: ["RuntimeMaxSec=90"], command: [
+    return live.start({ ...spec, properties: [${JSON.stringify(`RuntimeMaxSec=${TEST_HANG_MS}ms`)}], command: [
       ...spec.command.slice(0, -3), process.execPath, script, "worker", packet, spec.command.at(-1),
     ] });
   } };
@@ -638,11 +638,11 @@ runAsCommand(import.meta.url, async () => {
 `));
   const launch = (role: string) => {
     const error = units.start({ name: controller, cwd: repo.root, command: [process.execPath, driver, role, packet], log,
-      properties: ["RuntimeMaxSec=90", "KillMode=control-group"] });
+      properties: [`RuntimeMaxSec=${TEST_HANG_MS}ms`, "KillMode=control-group"] });
     assert.equal(error, null);
   };
   const until = (what: string, file: string) =>
-    waitForPublishedFile(what, file, { timeoutMs: 30_000, stopped: () => units.running(controller) ? undefined : readFileSync(log, "utf8") });
+    waitForPublishedFile(what, file, { stopped: () => units.running(controller) ? undefined : readFileSync(log, "utf8") });
   launch("initial");
   await until("the core payload to reach its measurement scope", ready);
   const payload = JSON.parse(readFileSync(ready, "utf8")) as { scope: string };
@@ -665,10 +665,10 @@ runAsCommand(import.meta.url, async () => {
   }
   const killed = ctl("kill", "--kill-whom=main", "--signal=SIGKILL", controller + ".service");
   assert.equal(killed.status, 0, killed.stderr);
-  await waitFor("the killed controller to be gone", () => !units.running(controller), { timeoutMs: 30_000 });
+  await waitFor("the killed controller to be gone", () => !units.running(controller));
   if (!independent) {
     await waitFor("the old boundary to stop the measurement scope", () =>
-      ctl("show", payload.scope, "--property=ActiveState", "--value").stdout.trim() === "inactive", { timeoutMs: 30_000 });
+      ctl("show", payload.scope, "--property=ActiveState", "--value").stdout.trim() === "inactive");
     assert.equal(existsSync(done), false);
     assert.equal(readState(layout.state).core.last_run, undefined);
     assert.equal(repo.git(["rev-parse", "verified"]), code);
@@ -682,11 +682,11 @@ runAsCommand(import.meta.url, async () => {
     const measuredSlice = progress()!.group.split("/").at(-1)!;
     const stopped = ctl("stop", measuredSlice);
     assert.equal(stopped.status, 0, stopped.stderr);
-    await waitFor("the measurement unit to publish its interrupted outcome", () => !units.running(worker), { timeoutMs: 30_000 });
+    await waitFor("the measurement unit to publish its interrupted outcome", () => !units.running(worker));
     assert.equal(existsSync(active!.job.outcome), true, "the worker recorded the result of stopping the slice");
     assert.equal(ctl("show", payload.scope, "--property=ActiveState", "--value").stdout.trim(), "inactive");
     launch("restart");
-    await waitFor("the restarted controller to record the interruption", () => existsSync(applied), { timeoutMs: 30_000 });
+    await waitFor("the restarted controller to record the interruption", () => existsSync(applied));
     const final = readState(layout.state);
     assert.equal(readFileSync(applied, "utf8"), "core");
     assert.equal(final.core.last_run?.verdict, "held", JSON.stringify(final.core.last_run));
@@ -711,7 +711,7 @@ runAsCommand(import.meta.url, async () => {
   assert.equal(readFileSync(join(layout.home, "starts"), "utf8").trim(), candidate);
 
   durableBytes(go, "finish the original core");
-  await waitFor("the restarted controller to apply the original verdict", () => existsSync(applied), { timeoutMs: 30_000 });
+  await waitFor("the restarted controller to apply the original verdict", () => existsSync(applied));
   assert.equal(readFileSync(applied, "utf8"), "core");
   assert.equal(existsSync(done), true);
   assert.equal(repo.git(["rev-parse", "verified"]), candidate);

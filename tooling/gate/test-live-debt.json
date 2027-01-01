@@ -24,8 +24,7 @@
     "date": 1
   },
   "tooling/census/worker-memory.test.ts": {
-    "live-observation": 8,
-    "deadline": 5
+    "live-observation": 8
   },
   "tooling/census/worker-memory.ts": {
     "date": 1
@@ -56,9 +55,6 @@
   },
   "tooling/full-check/measure.ts": {
     "date": 2
-  },
-  "tooling/full-check/service.test.ts": {
-    "deadline": 7
   },
   "tooling/full-check/service.ts": {
     "date": 8
@@ -93,15 +89,6 @@
   "tooling/gate/compile-counter-calibrate.ts": {
     "date": 1
   },
-  "tooling/gate/compile-counter.test.ts": {
-    "deadline": 1
-  },
-  "tooling/gate/file-lock.test.ts": {
-    "deadline": 1
-  },
-  "tooling/gate/inner.test.ts": {
-    "deadline": 1
-  },
   "tooling/gate/integrity-case-identity.test.ts": {
     "live-observation": 1
   },
@@ -126,7 +113,6 @@
     "date": 1
   },
   "tooling/gate/run-temporary-lifetime.test.ts": {
-    "deadline": 1,
     "live-observation": 6
   },
   "tooling/gate/run-temporary.test.ts": {
@@ -146,9 +132,6 @@
   },
   "tooling/gate/step-scheduling.test.ts": {
     "live-observation": 1
-  },
-  "tooling/gate/test-artifacts.test.ts": {
-    "deadline": 11
   },
   "tooling/gate/test-timing.test.ts": {
     "deadline": 1

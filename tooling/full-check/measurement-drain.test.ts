@@ -11,7 +11,7 @@ import {hostEnvironment} from '../gate/host-environment.ts';
 import {hostObservations} from '../gate/host-observations.ts';
 import {ownMemory} from '../gate/test-memory.ts';
 import {ACCEPTED_BASE} from '../gate/accepted-revision-data.ts';
-import { waitFor } from '../gate/test-wait.ts';
+import { waitFor, TEST_HANG_MS } from '../gate/test-wait.ts';
 import {nodeInstallation} from '../gate/toolchain-fixture.ts';
 import {newToolingSlice,stopToolingSlice,toolingSliceArgs} from '../gate/tooling-slice.ts';
 import {fixtureToolingSlice} from '../gate/tooling-slice-fixture.ts';
@@ -74,7 +74,7 @@ runAsCommand(import.meta.url,async()=>{
 });`));
   const unit='nts-test-controller-active-'+randomUUID();let output='';
   const {child,ended,stopped:unitStopped}=startTestUnit(['--wait','--pipe','--collect','--unit='+unit,
-    '-p','KillMode=control-group','-p','TimeoutStopSec=120s',
+    '-p','KillMode=control-group','-p',`TimeoutStopSec=${TEST_HANG_MS}ms`,
     '-p','LimitCORE=0','-p','CPUWeight=20',
     '--','taskset','-c','0-3,6-31',process.execPath,file],{env:repo.env});
   child.stdout.on('data',bytes=>output+=bytes);child.stderr.on('data',bytes=>output+=bytes);

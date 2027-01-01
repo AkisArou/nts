@@ -25,7 +25,7 @@ test('the differential oracle project has zero pinned TypeScript diagnostics',as
   const {compiler}=verifyToolchain(oracleToolchainLocation());
   const result=await activeCommand(compiler,['--project',project,'--noEmit',
     '--tsBuildInfoFile',join(output,'check.tsbuildinfo'),'--pretty','false'],
-  {cwd:dirname(project),env:fixtureEnvironment(t),idleMs:120_000,cpuBudgetSeconds:120,maxBuffer:32*2**20});
+  {cwd:dirname(project),env:fixtureEnvironment(t),cpuBudgetSeconds:120,maxBuffer:32*2**20});
   assert.equal(result.signal,null,result.stderr);
   assert.ok(!result.error&&!result.hung&&!result.runaway,result.out);
   assert.equal(result.status,0,result.stdout+result.stderr);

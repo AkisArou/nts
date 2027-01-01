@@ -621,22 +621,11 @@ test("only a worker-subtree OOM establishes a memory-cap verdict", () => {
   assert.throws(() => memoryCause(before, { oom: 2, kills: 5 }, 7, 7), /counters went backwards/);
 });
 
-// The idle-pressure handshake's hang guards, both inside node's test timeout:
-// its stages share IDLE_PRESSURE_HANG_MS, and releasing every party and the
-// pool's settling share what remains of the case's bound, which leaves a
-// margin for cleanup. A stage that never arrives fails by its name first.
-const IDLE_PRESSURE_HANG_MS = TEST_HANG_MS / 2;
-const IDLE_PRESSURE_CASE_MS = TEST_HANG_MS - 30_000;
-// The own-limit control's pool settles in about a second; this bounds a pool
-// that never stops its worker, well inside the test's own timeout.
-const OWN_LIMIT_SETTLE_MS = 20_000;
-
 // The holder's row releases a token that the test takes to keep the holder idle.
 // That grant starts the trigger. The idle kill report returns the hold and
 // releases the trigger. The withheld-report control skips that last handoff.
-type IdlePressureControl = { reportHangMs?: number; withholdReport?: boolean; reportFailure?: Error };
+type IdlePressureControl = { withholdReport?: boolean; reportFailure?: Error };
 async function idlePressureCase(t: { after: (fn: () => unknown) => void }, control: IdlePressureControl = {}) {
-  const caseGuard = hangDeadline(IDLE_PRESSURE_CASE_MS), stages = hangDeadline(IDLE_PRESSURE_HANG_MS);
   const gate = await gatePool(2);
   const directory = scratch();
   const cleanup: { returnHold?: () => Promise<void>; withheldReport?: string } = {};
@@ -647,10 +636,10 @@ async function idlePressureCase(t: { after: (fn: () => unknown) => void }, contr
     }
   });
   const memory = new MemoryRun({ budgetBytes: 768 * 2 ** 20, id: "idle-pressure-control" });
-  return { memory, gate, cleanup, outcome: idlePressureRun(directory, memory, gate, cleanup, { caseGuard, stages }, control) };
+  return { memory, gate, cleanup, outcome: idlePressureRun(directory, memory, gate, cleanup, control) };
 }
 
-async function idlePressureRun(directory: string, memory: MemoryRun, gate: Awaited<ReturnType<typeof gatePool>>, cleanup: { returnHold?: () => Promise<void>; withheldReport?: string }, { caseGuard, stages }: { caseGuard: HangDeadline; stages: HangDeadline }, { reportHangMs, withholdReport, reportFailure }: IdlePressureControl) {
+async function idlePressureRun(directory: string, memory: MemoryRun, gate: Awaited<ReturnType<typeof gatePool>>, cleanup: { returnHold?: () => Promise<void>; withheldReport?: string }, { withholdReport, reportFailure }: IdlePressureControl) {
   const holdStop = new AbortController();
   let hold: Promise<(() => void) | null> | undefined, returning: Promise<void> | undefined;
   let holdGranted = false, holdClosed = false, idleReported = false, holderKilled = false;
@@ -709,8 +698,13 @@ async function idlePressureRun(directory: string, memory: MemoryRun, gate: Await
   }).then(summary => { settled = { summary }; }, error => { settled = { error }; });
   const outcome = () => settled === undefined ? undefined : "error" in settled ? `the pool failed: ${(settled.error as Error)?.stack ?? settled.error}` : "the pool finished without it";
   try {
+    const stages = hangDeadline(TEST_HANG_MS);
     await waitFor("the idle holder's completed row and the test's hold token", () => holdGranted, { deadline: stages, stopped: outcome });
-    await waitFor("the resident pool's idle-worker pressure report", () => idleReported, reportHangMs === undefined ? { deadline: stages, stopped: outcome } : { timeoutMs: Math.min(reportHangMs, stages.remaining()), stopped: outcome });
+    await waitFor("the resident pool's idle-worker pressure report", () => idleReported, {
+      deadline: stages,
+      stopped: () => cleanup.withheldReport ? "the fixture withheld the report" : outcome(),
+    });
+    await waitFor("the resident pool to settle", () => settled !== undefined, { deadline: stages });
   } catch (missing) {
     // Release every party, so none of them outlives this named failure.
     memory.close();
@@ -719,7 +713,7 @@ async function idlePressureRun(directory: string, memory: MemoryRun, gate: Await
     await returnHold();
     // Its own expiry is reported beside the stage's name, never instead of it.
     let unsettled: unknown;
-    try { await waitFor("the released resident pool to settle", () => settled !== undefined, { deadline: caseGuard }); }
+    try { await waitFor("the released resident pool to settle", () => settled !== undefined); }
     catch (error) { unsettled = error; }
     if (settled && "error" in settled) throw settled.error;
     throw new Error(`${(missing as Error).message}\nreports:\n${reports.join("\n")}\npool: ${unsettled === undefined ? outcome() : (unsettled as Error).message}`, { cause: missing });
@@ -731,7 +725,7 @@ async function idlePressureRun(directory: string, memory: MemoryRun, gate: Await
   return { summary: done.summary, rows, reports, holdClosed };
 }
 
-test("aggregate pressure restarts an idle worker without losing or replaying its completed case", { timeout: TEST_HANG_MS }, async t => {
+test("aggregate pressure restarts an idle worker without losing or replaying its completed case", async t => {
   const { memory, gate, outcome } = await idlePressureCase(t);
   const { summary, rows, reports, holdClosed } = await outcome;
   assert.deepEqual(rows.map(row => [row.path, row.bucket]).sort(), [["after", "strict-pass"], ["idle-holder", "strict-pass"], ["idle-trigger", "strict-pass"]]);
@@ -750,9 +744,9 @@ test("aggregate pressure restarts an idle worker without losing or replaying its
   assert.equal(holdClosed,true,"the fixture idle hold returned and joined its real token");
 });
 
-test("a withheld idle-worker pressure report fails the aggregate-pressure case by its name, holding nothing", { timeout: TEST_HANG_MS }, async t => {
-  const { memory, gate, cleanup, outcome } = await idlePressureCase(t, { reportHangMs: 10_000, withholdReport: true });
-  await assert.rejects(outcome, /(?:test hung waiting for|test fixture stopped while waiting for) the resident pool's idle-worker pressure report/);
+test("a withheld idle-worker pressure report fails the aggregate-pressure case by its name, holding nothing", async t => {
+  const { memory, gate, cleanup, outcome } = await idlePressureCase(t, { withholdReport: true });
+  await assert.rejects(outcome, /test fixture stopped while waiting for the resident pool's idle-worker pressure report: the fixture withheld the report/);
   assert.match(cleanup.withheldReport ?? "", /^resident pressure: idle worker .* killed by aggregate-pressure;/);
   assert.equal(existsSync(join(CGROUP, memory.group)), false, "every party was released and the pool's cgroups removed");
   await gate.settled();
@@ -1523,7 +1517,7 @@ test('a case offered to a worker OOM-killed while idle, before its close is obse
  assert.equal(existsSync(join(CGROUP,actual.group)),false);
 });
 
-test('an idle own-limit OOM counted without a kill stops its worker before a case is offered, and fails by name',{timeout:TEST_HANG_MS},async t=>{
+test('an idle own-limit OOM counted without a kill stops its worker before a case is offered, and fails by name',async t=>{
  const directory=scratch();t.after(()=>rmSync(directory,{recursive:true,force:true}));
  const actual=new MemoryRun({budgetBytes:192*2**20,id:'idle-oom-offer'}),rows:any[]=[],groups:string[]=[];
  let generations=0,attachments=0,moved=false;
@@ -1545,14 +1539,12 @@ test('an idle own-limit OOM counted without a kill stops its worker before a cas
  let failure:unknown,settled=false;
  void runMemoryWorkers({paths:['quiet-first','quiet-second'],jobs:1,memory,workerBytes:96*2**20,token:gate.token,
   args:index=>[fixture,directory,String(index)],onRow:row=>rows.push(row)}).then(()=>{settled=true;},error=>{failure=error;settled=true;});
- // The pool settles within a second once it stops the worker; a pool that
- // leaves it alive waits for a close that never comes. Fail that by name,
- // then close the run, whose stopped scopes bring the close, so the
- // failure holds no worker, token or slice past its bound.
- try{await waitFor('the pool to settle after its idle worker\'s own-limit OOM',()=>settled,{timeoutMs:OWN_LIMIT_SETTLE_MS});}
+ // A pool that leaves the worker alive waits for a close that never comes.
+ // On a hang, close the run to release the worker, token and slice.
+ try{await waitFor('the pool to settle after its idle worker\'s own-limit OOM',()=>settled);}
  catch(missing){
   actual.close();let unsettled:unknown;
-  try{await waitFor('the pool to settle after the test closed its run',()=>settled,{timeoutMs:OWN_LIMIT_SETTLE_MS});}catch(error){unsettled=error;}
+  try{await waitFor('the pool to settle after the test closed its run',()=>settled);}catch(error){unsettled=error;}
   throw new Error(`${(missing as Error).message}${unsettled===undefined?'':`\n${(unsettled as Error).message}`}`,{cause:missing});
  }
  assert.match(String((failure as Error)?.message),/resident instrument failure: idle worker 0 reached its own limit without an in-flight case/);

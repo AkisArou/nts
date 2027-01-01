@@ -18,10 +18,11 @@ import { buildLauncher, launchEnvironment } from "./launcher.ts";
 import { LAUNCH_PROTOCOL } from "./launch-cell.ts";
 import { dirname, join } from "node:path";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import {activeCommand, COMPILE_CPU_BOUND_SECONDS, liveCommandObservations} from "../gate/active-command.ts";
+import {activeCommand, COMPILE_CPU_BOUND_SECONDS} from "../gate/active-command.ts";
 import {assertObservedGroupEmpty, type ProcessGroupBirth} from "../gate/process-group.ts";
 import {processIdentity} from "../gate/live-admission.ts";
 import {testScratch} from "../gate/test-scratch.ts";
+import {TEST_HANG_MS} from "../gate/test-wait.ts";
 function receipt() {
   return {
     command: ["probe"],
@@ -148,19 +149,22 @@ test("inactivity becomes a timeout cell for the optional build", async t => {
 
 test("the optional build's elapsed bound drains a live checker and permits another build", async t => {
   const cwd = testScratch(t, "optional-build-elapsed");
+  const deadline = new AbortController();
+  const timer = t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  const control = commandObservationFixture();
   let birth: ProcessGroupBirth | undefined;
   const supervise: typeof activeCommand = async (command, args, options) => {
-    const live = liveCommandObservations(options.env);
     return activeCommand(command, args, {
       ...options,
+      onActivity() { deadline.abort(); },
       observations: {
-        ...live,
+        ...control.observations,
         watch(watch) {
           const identity = processIdentity(watch.group);
           assert.ok(identity);
           assert.equal(identity.start, String(watch.started));
           birth = { version: 1, pid: watch.group, started: watch.started, boot: identity.boot };
-          return live.watch(watch);
+          return control.observations.watch(watch);
         },
       },
     });
@@ -170,13 +174,18 @@ test("the optional build's elapsed bound drains a live checker and permits anoth
     require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(checker)}],
       { stdio: ["pipe", "inherit", "inherit"] });
   `;
-  const budget = { elapsedMs: 2000, idleMs: 60_000 };
+  const budget = { elapsedMs: 2000, idleMs: TEST_HANG_MS };
   const stopped = await buildCommand(process.execPath, ["-e", parent], cwd, { budget, supervise });
+  assert.equal(timer.mock.callCount(), 1);
+  assert.deepEqual(timer.mock.calls[0]?.arguments, [budget.elapsedMs]);
+  timer.mock.restore();
   assert.match(stopped.stdout, /checker-ready/);
   assert.equal(buildFailure(stopped).status, "TIMED_OUT");
   assert.equal(buildFailure(stopped).reason, "timed out building: elapsed bound of 2 s reached");
   assertObservedGroupEmpty(birth);
-  const next = await buildCommand(process.execPath, ["-e", 'console.log("next built")'], cwd, { budget });
+  const next = await buildCommand(process.execPath, ["-e", 'console.log("next built")'], cwd, {
+    budget: { elapsedMs: TEST_HANG_MS, idleMs: TEST_HANG_MS },
+  });
   assert.equal(next.status, 0, next.stderr);
   assert.equal(next.stdout, "next built\n");
   assert.equal(next.timeout, undefined);
@@ -184,7 +193,7 @@ test("the optional build's elapsed bound drains a live checker and permits anoth
 
 test("an optional build that keeps making progress past the idle window completes", async t => {
   const cwd = testScratch(t, "optional-build-progress");
-  const budget = { elapsedMs: 5000, idleMs: 300 };
+  const budget = { elapsedMs: TEST_HANG_MS, idleMs: 300 };
   const control = commandObservationFixture();
   const release = join(cwd, "release");
   const child = `

@@ -21,7 +21,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {historyFile,writeCostHistory} from "./step-scheduling.ts";
 import { lineView, lockLine, WAITERS_DIR } from "./live-admission.ts";
 import { admitJob } from "./job-admission.ts";
-import { spawnTest, waitFor } from "./test-wait.ts";
+import { spawnTest, waitFor, TEST_HANG_MS } from "./test-wait.ts";
 import { parseLineStatus } from "./admit.ts";
 import { newTestScratch } from "./test-scratch.ts";
 import { ownMemory } from "./test-memory.ts";
@@ -56,7 +56,7 @@ function fixture(t: TestContext, availableKiB = 20 * GiB_KIB) {
     units.push(unit);
     const setenv = Object.entries({ ...env, ...extra }).filter((pair): pair is [string, string] => pair[1] !== undefined).map(([key, value]) => `--setenv=${key}=${value}`);
     return ["--user", ...toolingSliceArgs(process.env,"agent"), `--unit=${unit}`, "--collect", "--wait", "--pipe", "--quiet",
-      "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31", "--property=TimeoutStopSec=5s", ...setenv, ...fixedMembersUnitCommand(command)];
+      "--property=LimitCORE=0", "--property=CPUAffinity=0-3 6-31", `--property=TimeoutStopSec=${TEST_HANG_MS}ms`, ...setenv, ...fixedMembersUnitCommand(command)];
   };
   const withLock = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
     spawnTestUnit(unitArgs(["sh", WITH_LOCK, ...args], extra).slice(1), {}, `with-lock.sh ${args.join(" ")}`);

@@ -366,7 +366,7 @@ test("private run scratch closes beside a same-rank unreadable outsider and refu
 async function drainChild(child:ChildProcess|undefined):Promise<void>{
   if(!child||child.exitCode!==null||child.signalCode!==null)return;
   const exited=once(child,'exit');child.stdin?.end();
-  try{await waitFor('non-dumpable outsider exit',()=>child.exitCode!==null||child.signalCode!==null,{timeoutMs:10_000});}
+  try{await waitFor('non-dumpable outsider exit',()=>child.exitCode!==null||child.signalCode!==null);}
   catch{child.kill('SIGKILL');}
   await exited;
 }

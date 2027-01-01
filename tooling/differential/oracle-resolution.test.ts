@@ -113,7 +113,7 @@ test('a run holder survives the completed preparation helper process group',asyn
   // The fixture wrapper owns and drains its command pipes. The test parent
   // owns no asynchronous program pipes while waiting for that wrapper.
   const activeURL=pathToFileURL(join(here,'../gate/active-command.ts')).href;
-  const wrapper=`import {activeCommand} from ${JSON.stringify(activeURL)};const run=await activeCommand(process.execPath,['--input-type=module','-e',${JSON.stringify(source)}],{cwd:${JSON.stringify(root)},env:${testEnvironmentHandoff()},cpuBudgetSeconds:30,idleMs:30000,maxBuffer:2**20});if(run.status!==0)throw Error(run.stderr);console.log(run.stdout);`;
+  const wrapper=`import {activeCommand} from ${JSON.stringify(activeURL)};const run=await activeCommand(process.execPath,['--input-type=module','-e',${JSON.stringify(source)}],{cwd:${JSON.stringify(root)},env:${testEnvironmentHandoff()},cpuBudgetSeconds:30,maxBuffer:2**20});if(run.status!==0)throw Error(run.stderr);console.log(run.stdout);`;
   const run=spawnSync(process.execPath,['--input-type=module','-e',wrapper],{env:fixtureEnvironment(t),encoding:'utf8'});
   assert.equal(run.status,0,run.stderr);const session=JSON.parse(run.stdout) as NodeResolutionSession;
   try{checkNodeResolutionSession(session,session.options);const result=await queryNodeResolutions(session,[{specifier:'node:fs',parentURL:import.meta.url,mode:'esm',conditions:session.conditions.esm,importAttributes:{}}]);assert.ok(result.answers[0]!.ok);}

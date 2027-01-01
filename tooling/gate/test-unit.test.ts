@@ -109,7 +109,7 @@ for(const [kind,ranked] of [['start-only',true],['start-only',false],['waited se
   const member=`nts-test-unit-member-${randomUUID()}.${kind==='scope'?'scope':'service'}`;
   const sliceArgs=ranked?toolingSliceArgs({},'agent'):[];
   const prefix=ranked?['taskset','-c',gateCpus(inheritedCpus())]:['taskset','-c','0-3,6-31'];
-  const serviceArgs=kind==='waited service'?['--wait','--pipe','-p','CPUAffinity=0-3 6-31','-p','LimitCORE=0','-p','TimeoutStopSec=45s']:
+  const serviceArgs=kind==='waited service'?['--wait','--pipe','-p','CPUAffinity=0-3 6-31','-p','LimitCORE=0','-p',`TimeoutStopSec=${TEST_HANG_MS}ms`]:
     kind==='scope'?['--scope']:['-p','LimitCORE=0'];
   const payload=`import {watch,writeFileSync} from 'node:fs';
 const [root,ready]=process.argv.slice(1);
