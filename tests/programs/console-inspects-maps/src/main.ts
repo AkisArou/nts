@@ -69,3 +69,15 @@ export function emptyControl(): number {
   console.log("Map(0) {}");
   return 0;
 }
+
+export function wrappedNullable(n: number): number {
+  const values = new Map<string, string | null>();
+  values.set("key", n > 0 ? "text" : null);
+  console.log(values as unknown);
+  return n;
+}
+
+export function wrappedNullableControl(n: number): number {
+  console.log(n > 0 ? "Map(1) { 'key' => 'text' }" : "Map(1) { 'key' => null }");
+  return n;
+}

@@ -280,6 +280,18 @@ impl FuncBuilder<'_> {
             let depth = self.inspect_number(0.0, site);
             let original = nts_semantic_schema::walk::through_value_wrappers(self.snapshot, site)
                 .unwrap_or(site);
+            let source = if original == site {
+                source
+            } else {
+                // A type-only wrapper can hide the child types without changing
+                // the aggregate's storage. Keep the inner absence contract.
+                self.snapshot
+                    .node_types
+                    .get(&original)
+                    .copied()
+                    .filter(|&inner| self.represent(inner).as_ref() == Some(&ty))
+                    .or(source)
+            };
             let absent = self.absence_at_excluding(original, &ty, false);
             let absent = if absent == Absent::Impossible && original != site {
                 self.absence_at_excluding(site, &ty, false)
