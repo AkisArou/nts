@@ -74,6 +74,7 @@ pub fn provides(helper: &str) -> bool {
         || ops::json_external(helper, false).is_some()
         || ops::inline(helper).is_some()
 }
+mod loop_helpers;
 pub mod split;
 mod split_faces;
 pub mod types;
@@ -196,12 +197,16 @@ fn foreign_classes_refused(program: &JvmProgram<'_>) -> Vec<Diagnostic> {
 /// Emit into a named package.
 #[must_use]
 pub fn emit_into(package: &str, program: &Program) -> Emitted {
-    let (emitted, too_long) =
-        emit_program(package, &JvmProgram::new(program), &FxHashSet::default());
+    let outlined = loop_helpers::outline(program);
+    let empty = FxHashSet::default();
+    let (program, helpers) = outlined
+        .as_ref()
+        .map_or((program, &empty), |(program, names)| (program, names));
+    let (emitted, too_long) = emit_program(package, &JvmProgram::new(program), helpers);
     if too_long.is_empty() {
         return emitted;
     }
-    split_and_emit(package, program, &too_long).unwrap_or(emitted)
+    split_and_emit(package, program, &too_long, helpers).unwrap_or(emitted)
 }
 
 /// The functions whose bodies came out past the class file's method-size
@@ -212,7 +217,12 @@ pub fn emit_into(package: &str, program: &Program) -> Emitted {
 /// itself) starts again from the program as lowered with half the run
 /// budget. A function no split helps keeps its decline, `None` when no
 /// function could be split at all.
-fn split_and_emit(package: &str, program: &Program, too_long: &[String]) -> Option<Emitted> {
+fn split_and_emit(
+    package: &str,
+    program: &Program,
+    too_long: &[String],
+    outlined: &FxHashSet<String>,
+) -> Option<Emitted> {
     let mut budget = split::FIRST_BUDGET;
     let mut emitted = None;
     for _ in 0..split::TRIES {
@@ -222,7 +232,7 @@ fn split_and_emit(package: &str, program: &Program, too_long: &[String]) -> Opti
             .map(|func| nts_codegen_common::symbols::jvm_member_name(&func.name))
             .collect();
         let mut split_program = program.clone();
-        let mut helpers: FxHashSet<String> = FxHashSet::default();
+        let mut helpers = outlined.clone();
         let mut added = Vec::new();
         for func in &mut split_program.funcs {
             if !too_long.contains(&func.name) {

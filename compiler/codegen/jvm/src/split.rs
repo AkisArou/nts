@@ -258,18 +258,36 @@ fn helper(func: &Func, name: String, run: &[ValueId], boundary: &Cut) -> Func {
         ops.push(id);
     }
     let result = boundary.live_out.map(|value| renumbered[&value]);
-    Func {
+    helper_function(
+        func,
         name,
         params,
-        return_type: boundary.live_out.map_or(HirType::Void, |value| {
-            func.values[value.0 as usize].ty.clone()
-        }),
+        boundary
+            .live_out
+            .map_or(HirType::Void, |value| func.value(value).ty.clone()),
         values,
-        blocks: vec![Block {
+        vec![Block {
             params: Vec::new(),
             ops,
             terminator: Terminator::Return(result),
         }],
+    )
+}
+
+pub(super) fn helper_function(
+    func: &Func,
+    name: String,
+    params: Vec<Param>,
+    return_type: HirType,
+    values: Vec<Op>,
+    blocks: Vec<Block>,
+) -> Func {
+    Func {
+        name,
+        params,
+        return_type,
+        values,
+        blocks,
         origin: func.origin.clone(),
         exported: false,
         raises: func.raises,
