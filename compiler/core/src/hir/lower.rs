@@ -848,7 +848,7 @@ fn naming(
     naming.gate_holder = raising.gate_holder;
     naming.raising_then = throwing.bodily;
     naming.presence_keys = presence_keys(snapshot, &probe);
-    naming.omitted_keys = omitted_keys(snapshot, &naming.presence_keys);
+    naming.omitted_keys = omitted_keys(snapshot, &naming.presence_keys, &probe);
     naming.added_keys = std::rc::Rc::new(added_keys(snapshot, &probe));
     naming.throwing = throwing.any;
     naming.generators = generators;

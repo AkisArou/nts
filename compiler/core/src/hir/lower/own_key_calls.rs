@@ -46,6 +46,32 @@ fn asked_by(method: &str) -> Option<Question> {
 }
 
 impl FuncBuilder<'_> {
+    /// Whether a call may ask an error about this name. The constructor need
+    /// only retain the presence of a non-enumerable key where it is observed.
+    pub(super) fn an_error_is_asked_for(&self, name: &str) -> bool {
+        (0..=u32::MAX).zip(&self.snapshot.nodes).any(|(at, _)| {
+            let Some(call) = self
+                .key_call(NodeId(at))
+                .filter(|call| call.question == Question::Own)
+            else {
+                return false;
+            };
+            if self
+                .checked_expression_key(call.key)
+                .is_some_and(|key| !key.is_name(name))
+            {
+                return false;
+            }
+            match self.type_of(call.receiver) {
+                Some(HirType::Managed(ManagedType::Object(ty))) => {
+                    self.hierarchy.names_an_error(ty) || self.hierarchy.cast_faces.contains(&ty)
+                }
+                Some(HirType::Erased) | None => true,
+                _ => false,
+            }
+        })
+    }
+
     pub(super) fn key_call(&self, id: NodeId) -> Option<OwnKeyCall> {
         let site = self.call_site(id)?;
         let arguments = site.arguments(self);
@@ -153,6 +179,9 @@ impl FuncBuilder<'_> {
 /// would fill past that keeps the names it had, and asking it for one of the
 /// others stops by name.
 pub(super) fn questioned_keys(probe: &FuncBuilder, keys: &mut FxHashSet<String>) {
+    if !keys.contains("cause") && probe.an_error_is_asked_for("cause") {
+        keys.insert("cause".to_owned());
+    }
     let snapshot = probe.snapshot;
     let mut asked: Vec<NodeId> = Vec::new();
     for id in (0..snapshot.nodes.len()).filter_map(|at| u32::try_from(at).ok().map(NodeId)) {

@@ -1365,7 +1365,11 @@ impl FuncBuilder<'_> {
     /// cost `callback-field` one counted operation against a floor of zero.
     fn presence_bit_of(&self, object: ValueId, field: u32) -> Option<u32> {
         let (ty, name) = self.property_at(object, field)?;
-        if !self.keeps_presence(&name) || self.declares(ty, &name) != Declares::Optionally {
+        let error_cause =
+            name.is_name(crate::hir::builtin::CAUSE_FIELD) && self.hierarchy.is_an_error(ty);
+        if !self.keeps_presence(&name)
+            || !error_cause && self.declares(ty, &name) != Declares::Optionally
+        {
             return None;
         }
         match self.presence_of_key(ty, &name)? {

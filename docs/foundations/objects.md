@@ -111,8 +111,10 @@ prints the result ([cli](../reference/cli.md#inspecting)).
   A use that needs the array itself, or a walk whose shape or key mutations
   require a materialized snapshot, uses the array path. `Object.keys(o).length`
   counts the present keys directly.
-- **An error's own keys** are its classes' fields. `message`, `cause`, `errors`
-  and `stack` are its own and not enumerable. `name` is inherited, and is a key
+- **An error's enumerable keys** are its classes' fields. `message`, `cause`,
+  `errors` and `stack` are non-enumerable. Construction installs `message` for
+  a non-undefined message argument and `cause` when the options supply one.
+  Membership reads their presence from the error. `name` is inherited, and is a key
   where a class declares it, at the field's place, or where a constructor always
   assigns `this.name`, after that class's fields. Both are read from the program,
   so nothing is recorded in the object (`hir/lower/error_keys.rs`). Refused by

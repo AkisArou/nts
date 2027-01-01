@@ -302,6 +302,9 @@ impl FuncBuilder<'_> {
             };
             self.field_set(error, at, value, &origin);
         }
+        if self.error_message_is_asked() {
+            self.mark_own_error_message(error, None, &origin);
+        }
         Ok(error)
     }
 
@@ -721,7 +724,7 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    /// Remember the own message only where it can shadow a prototype getter.
+    /// Remember an own message where its presence can be observed.
     /// The backing field remains a string even when the property is absent.
     fn mark_own_error_message(
         &mut self,
@@ -732,6 +735,11 @@ impl FuncBuilder<'_> {
         let HirType::Managed(ManagedType::Object(ty)) = self.values[receiver.0 as usize].ty else {
             return;
         };
+        if self.error_message_is_asked() {
+            self.printers.record_error_message_owner(ty);
+            self.record_supplied_error_message(receiver, undefined, origin);
+            return;
+        }
         let classes = self.printers.message_getter_classes(self.hierarchy, ty);
         if classes.is_empty() {
             return;
@@ -789,6 +797,33 @@ impl FuncBuilder<'_> {
             args: Vec::new(),
         });
         self.switch_to(done);
+    }
+
+    fn record_supplied_error_message(
+        &mut self,
+        receiver: ValueId,
+        undefined: Option<ValueId>,
+        origin: &Origin,
+    ) {
+        let done = undefined.map(|undefined| {
+            let (write, done) = (self.new_block(), self.new_block());
+            self.branch_empty(undefined, done, write);
+            self.switch_to(write);
+            done
+        });
+        self.call_runtime(
+            "nts_presence_set_error_message",
+            vec![receiver],
+            HirType::Void,
+            origin,
+        );
+        if let Some(done) = done {
+            self.terminate(Terminator::Jump {
+                target: done,
+                args: Vec::new(),
+            });
+            self.switch_to(done);
+        }
     }
 
     /// The provided error class this type descends from, if any.

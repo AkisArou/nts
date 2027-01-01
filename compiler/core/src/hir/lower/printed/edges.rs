@@ -322,6 +322,10 @@ impl Plan {
         self.error_message_owners.borrow().clone()
     }
 
+    pub(in crate::hir::lower) fn record_error_message_owner(&self, ty: TypeId) {
+        self.error_message_owners.borrow_mut().insert(ty);
+    }
+
     pub(in crate::hir::lower) fn has_setter_only_descendant(
         &self,
         hierarchy: &Hierarchy,

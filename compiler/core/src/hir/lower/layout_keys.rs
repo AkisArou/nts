@@ -35,6 +35,8 @@ pub(super) struct Keys {
     pub(super) always: Vec<String>,
     /// Those an object may have, and does not say.
     pub(super) unsure: Vec<String>,
+    /// Non-enumerable Error keys with their own presence checks.
+    pub(super) special: Vec<(String, Has)>,
     /// Any other name may be one more of `unsure`.
     pub(super) open: bool,
 }
@@ -44,11 +46,15 @@ pub(super) struct Keys {
 pub(super) enum Has {
     Constant(bool),
     Bit(u32),
+    ErrorMessage(TypeId),
     Unsure,
 }
 
 impl Keys {
     pub(super) fn has(&self, name: &str) -> Has {
+        if let Some((_, answer)) = self.special.iter().find(|(key, _)| key == name) {
+            return *answer;
+        }
         if let Some(at) = self.recorded.iter().position(|key| key == name) {
             Has::Bit(u32::try_from(at).map_or(u32::MAX, |at| at.saturating_add(self.first_bit)))
         } else if self.always.iter().any(|key| key == name) {
@@ -360,24 +366,33 @@ impl FuncBuilder<'_> {
             keys.add(inherited, BTreeSet::new());
             return keys;
         }
+        let special = if question == Question::Own {
+            self.error_own_keys(class, layout).into()
+        } else {
+            Vec::new()
+        };
+        if question == Question::Member {
+            inherited.extend(["message".to_owned(), "name".to_owned()]);
+        }
         let Ok(own) = self.keys_of_an_error(class, layout, own) else {
             return Keys {
                 open: true,
+                always: inherited.into_iter().collect(),
+                special,
                 ..Keys::default()
             };
         };
         let mut keys = self.keys_of_fields(&[class], layout, &own);
+        keys.special = special;
         let mut unsure = BTreeSet::new();
         if question != Question::Enumerable {
             inherited.insert("stack".to_owned());
             for name in members_of_an_error().filter(|name| *name != "stack") {
                 match question {
                     // `Error.prototype` has a `name` and a `message`.
-                    Question::Member if matches!(name, "name" | "message") => {
-                        inherited.insert(name.to_owned());
-                    }
+                    Question::Member if matches!(name, "name" | "message") => {}
                     // An error has a `message` or a `cause` that it was given.
-                    _ if name != "name" => {
+                    _ if name != "name" && !keys.special.iter().any(|(key, _)| key == name) => {
                         unsure.insert(name.to_owned());
                     }
                     _ => {}

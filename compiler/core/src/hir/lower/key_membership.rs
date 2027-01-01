@@ -323,7 +323,7 @@ impl FuncBuilder<'_> {
         self.bool_join(own, inherited, true, &origin)
     }
 
-    pub(super) fn in_on_a_json_object(
+    pub(super) fn in_by_name(
         &mut self,
         id: NodeId,
         (key_node, node): (NodeId, NodeId),
@@ -703,13 +703,17 @@ impl FuncBuilder<'_> {
         let mut found: Vec<Kind<Has>> = Vec::new();
         for kind in self.kinds_of_object(id, object, reach, question) {
             let mut has = kind.keys.has(name);
+            let special = kind.keys.special.iter().any(|(key, _)| key == name);
             // Its type says that it is there, whatever its bit is kept for.
-            if required && matches!(has, Has::Bit(_)) {
+            if !special && required && matches!(has, Has::Bit(_)) {
                 has = Has::Constant(true);
             }
             // A field that some statement writes after the object was made, or
             // an error's `message`: its type says it is there.
-            if has == Has::Unsure && kind.classes.iter().any(|ty| self.has_a_field(*ty, name)) {
+            if !special
+                && has == Has::Unsure
+                && kind.classes.iter().any(|ty| self.has_a_field(*ty, name))
+            {
                 has = Has::Constant(true);
             }
             match found
@@ -865,6 +869,24 @@ impl FuncBuilder<'_> {
                 );
                 self.presence_bit(id, object, index)
             }
+            Has::ErrorMessage(owner) => {
+                let origin = self.origin(id);
+                let object = if self.values[object.0 as usize].ty == HirType::Erased {
+                    self.push(
+                        OpKind::unerase(object),
+                        HirType::Managed(ManagedType::Object(owner)),
+                        origin.clone(),
+                    )
+                } else {
+                    object
+                };
+                self.call_runtime(
+                    "nts_presence_has_error_message",
+                    vec![object],
+                    HirType::Bool,
+                    &origin,
+                )
+            }
             Has::Unsure => {
                 let always = self.truth(id, true);
                 self.stop_when(id, always, NOT_RECORDED);
@@ -904,6 +926,7 @@ impl FuncBuilder<'_> {
             .iter()
             .chain(&keys.always)
             .chain(&keys.unsure)
+            .chain(keys.special.iter().map(|(name, _)| name))
             .map(String::as_str)
             .collect();
         if names.is_empty() && !keys.open {
@@ -913,6 +936,35 @@ impl FuncBuilder<'_> {
         let recorded = count(keys.recorded.len());
         let sure = recorded + count(keys.always.len());
         let position = self.place_among(id, text, names);
+        if keys.special.is_empty() {
+            return self.look_up_position(id, object, keys, position, (recorded, sure));
+        }
+        let join = self.new_block();
+        let answer = self.push_block_param(join, HirType::Bool, self.origin(id));
+        let first = sure + count(keys.unsure.len());
+        for (index, (_, special)) in (first..).zip(&keys.special) {
+            let is_key = self.compare_position(id, BinOp::Eq, position, index);
+            let (there, other) = (self.new_block(), self.new_block());
+            self.branch_empty(is_key, there, other);
+            self.switch_to(there);
+            let result = self.said(id, object, *special);
+            self.answer_with(join, result);
+            self.switch_to(other);
+        }
+        let result = self.look_up_position(id, object, keys, position, (recorded, sure))?;
+        self.answer_with(join, result);
+        self.switch_to(join);
+        Ok(answer)
+    }
+
+    fn look_up_position(
+        &mut self,
+        id: NodeId,
+        object: ValueId,
+        keys: &Keys,
+        position: ValueId,
+        (recorded, sure): (i128, i128),
+    ) -> Result<ValueId, Diagnostic> {
         if keys.open {
             let other = self.compare_position(id, BinOp::Lt, position, 0);
             self.stop_when(id, other, NOT_RECORDED);

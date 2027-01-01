@@ -24,6 +24,7 @@ use super::{
     error_copies::is_an_error_type,
     field_initialization::{exposes_receiver, parameter_property, unconditional_write},
     instance_type_of, is_static_member,
+    layout_keys::Has,
     object_layouts::declares_a_class,
     parameters_of, provided, syntax,
 };
@@ -46,6 +47,7 @@ pub(super) fn members_of_an_error() -> impl Iterator<Item = &'static str> {
 /// The writes of a program that may give an error a key.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ErrorWrites {
+    pub(super) message_asked: OnceCell<bool>,
     /// The classes whose constructor always assigns `this.name`, before
     /// anything else can see the object.
     constructed: FxHashSet<NodeId>,
@@ -295,6 +297,36 @@ fn named_by_its_constructor(probe: &FuncBuilder, target: NodeId) -> Option<NodeI
 }
 
 impl FuncBuilder<'_> {
+    pub(super) fn error_message_is_asked(&self) -> bool {
+        *self
+            .added_keys
+            .errors
+            .message_asked
+            .get_or_init(|| self.an_error_is_asked_for("message"))
+    }
+
+    /// The non-enumerable keys whose presence the error's constructor records.
+    pub(super) fn error_own_keys(&self, owner: TypeId, layout: &Layout) -> [(String, Has); 2] {
+        use crate::hir::presence::{self, Presence};
+        let message = if self.error_message_is_asked()
+            && !self.may_be_changed(owner, "message")
+            && self.keys_an_error_class_gives(owner).is_ok()
+        {
+            Has::ErrorMessage(owner)
+        } else {
+            Has::Unsure
+        };
+        let cause = match presence::of(
+            layout,
+            |key| self.keeps_presence(key),
+            &PropertyKey::Name("cause".to_owned()),
+        ) {
+            Presence::Bit(bit) => Has::Bit(bit),
+            _ => Has::Unsure,
+        };
+        [("message".to_owned(), message), ("cause".to_owned(), cause)]
+    }
+
     /// `enumerable`, the public fields of `owner`'s layout, as the keys an
     /// object of it has: itself for what is no error, and the reason where the
     /// program does not say which keys an error has.

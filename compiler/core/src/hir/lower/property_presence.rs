@@ -343,6 +343,7 @@ fn keys_a_spread_may_leave(probe: &FuncBuilder, keys: &mut rustc_hash::FxHashSet
 pub(super) fn omitted_keys(
     snapshot: &SemanticSnapshot,
     presence_keys: &rustc_hash::FxHashSet<String>,
+    probe: &FuncBuilder<'_>,
 ) -> rustc_hash::FxHashSet<String> {
     let mut omitted = rustc_hash::FxHashSet::default();
     for record in &snapshot.types {
@@ -357,6 +358,13 @@ pub(super) fn omitted_keys(
                 .filter(|name| presence_keys.contains(*name))
                 .map(str::to_owned),
         );
+    }
+    // The native checker can describe a provided Error by its storage fields.
+    // InstallErrorCause still installs this property only when supplied.
+    if presence_keys.contains(crate::hir::builtin::CAUSE_FIELD)
+        && probe.an_error_is_asked_for(crate::hir::builtin::CAUSE_FIELD)
+    {
+        omitted.insert(crate::hir::builtin::CAUSE_FIELD.to_owned());
     }
     omitted
 }
@@ -1296,8 +1304,11 @@ impl FuncBuilder<'_> {
         {
             return self.in_by_the_tag(id, rhs, &key);
         }
-        if !brand && !self.json_record_owners(ty).is_empty() {
-            return self.in_on_a_json_object(id, (lhs, rhs), &key);
+        if !brand
+            && (key == "message" && self.hierarchy.names_an_error(ty)
+                || !self.json_record_owners(ty).is_empty())
+        {
+            return self.in_by_name(id, (lhs, rhs), &key);
         }
         // TypeScript's `object`, which is what every one of these sites narrows
         // to: `value !== null && typeof value === "object" && "message" in value`
