@@ -133,7 +133,8 @@ impl FuncBuilder<'_> {
     /// a receiver whose type the run settles.
     pub(super) fn key_question_can_raise(&self, at: NodeId) -> bool {
         self.key_question(at).is_some_and(|(receiver, key)| {
-            let nullable = self.key_call(at).is_some_and(|call| call.borrowed)
+            let nullable = (self.key_call(at).is_some_and(|call| call.borrowed)
+                || self.in_on_a_function(receiver))
                 && self
                     .absences_of(receiver)
                     .is_none_or(|absent| !absent.is_empty());

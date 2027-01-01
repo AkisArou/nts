@@ -369,8 +369,13 @@ spellings, and `k in o`. All of them are one question with one lowering
   one out as its own, so naming it in two copies would make their layouts one.
 - **What the object does not record stops by name:** a getter that only some of
   the literals of one layout write, a property a copy left behind, a key past the
-  room for presence bits. A function or a class, whose own names no layout
-  lists, is refused.
+  room for presence bits.
+- **A function's declaration determines its keys.** Authored functions own
+  `length` and `name`, and ordinary and generator functions also own
+  `prototype`. A class without statics or heritage has those same three
+  own keys. A computed string searches the same names that a literal key
+  tests at compile time. `in` also searches the inherited names. A function
+  held by its signature stops by name when the answer depends on its kind.
 - **A key the source writes** folds to a constant or a presence bit, as its type
   says. A kind of object the type is wrong about, such as a wider literal behind
   an interface, is tested for first, and only where the program has one.

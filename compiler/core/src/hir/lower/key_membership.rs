@@ -28,7 +28,9 @@ use super::{
 use crate::hir::features::{RealmKey, RealmObject, compiler_realm_object};
 use crate::hir::key_names::KeyNames;
 use crate::hir::tags;
-use nts_semantic_schema::{DeclarationModifiers, WellKnownSymbol, syntax};
+use nts_semantic_schema::WellKnownSymbol;
+
+mod function_keys;
 
 /// A key, evaluated and not yet converted to a property key.
 #[derive(Debug, Clone)]
@@ -94,10 +96,15 @@ impl FuncBuilder<'_> {
         receiver_node: NodeId,
     ) -> Option<Result<ValueId, Diagnostic>> {
         let call = self.key_call(id).filter(|call| !call.borrowed)?;
+        let subject = Subject {
+            node: receiver_node,
+            value: receiver,
+        };
+        if self.function_keys(subject).is_some() {
+            return Some(self.ask_of(id, subject, call));
+        }
         let asked = match &self.values[receiver.0 as usize].ty {
-            HirType::Managed(ManagedType::Object(ty)) => {
-                self.lists_its_keys(*ty) || self.function_has_prototype(*ty).is_some()
-            }
+            HirType::Managed(ManagedType::Object(ty)) => self.lists_its_keys(*ty),
             HirType::Managed(
                 ManagedType::Table(_, _)
                 | ManagedType::Array(_)
@@ -114,10 +121,6 @@ impl FuncBuilder<'_> {
         if !asked || self.may_declare_itself(receiver_node, receiver, method) {
             return None;
         }
-        let subject = Subject {
-            node: receiver_node,
-            value: receiver,
-        };
         Some(self.ask_of(id, subject, call))
     }
 
@@ -174,13 +177,15 @@ impl FuncBuilder<'_> {
         }
         if call.borrowed
             && matches!(self.values[subject.value.0 as usize].ty,
-                HirType::Managed(ManagedType::Object(ty))
-                    if crate::hir::is_closure_type(ty) && self.function_has_prototype(ty).is_none())
+                HirType::Managed(ManagedType::Object(ty)) if crate::hir::is_closure_type(ty))
+            && self.function_keys(subject).is_none()
         {
             return Err(self.no_list_of_keys(id, subject));
         }
         let key = self.evaluated_key(call.key)?;
-        if call.borrowed && self.values[subject.value.0 as usize].ty != HirType::Erased {
+        if (call.borrowed || self.function_keys(subject).is_some())
+            && self.values[subject.value.0 as usize].ty != HirType::Erased
+        {
             self.require_there(id, subject)?;
         }
         self.answer_question(id, subject, call.key, key, call.question)
@@ -342,14 +347,8 @@ impl FuncBuilder<'_> {
         key: Key,
         question: Question,
     ) -> Result<ValueId, Diagnostic> {
-        if let HirType::Managed(ManagedType::Object(ty)) = self.values[subject.value.0 as usize].ty
-            && let Some(prototype) = self.function_has_prototype(ty)
-            && let Key::Name(name) = &key
-            && question != Question::Member
-        {
-            let own = question == Question::Own
-                && (matches!(name.as_str(), "length" | "name") || prototype && name == "prototype");
-            return Ok(self.truth(id, own));
+        if let Some(function) = self.function_keys(subject) {
+            return self.answer_function_key(id, subject, key, question, function);
         }
         match self.values[subject.value.0 as usize].ty.clone() {
             HirType::Managed(ManagedType::Object(ty)) if self.lists_its_keys(ty) => match key {
@@ -391,31 +390,6 @@ impl FuncBuilder<'_> {
                 self.element_or_member(id, subject, key, question)
             }
             _ => Err(self.no_list_of_keys(id, subject)),
-        }
-    }
-
-    /// The authored callable's layout identifies its declaration. Its captures
-    /// are implementation fields and never JavaScript own properties.
-    fn function_has_prototype(&self, ty: TypeId) -> Option<bool> {
-        use super::ClosureSource;
-        if !crate::hir::is_closure_type(ty) {
-            return None;
-        }
-        let closure = self.closures.get(super::closure_index(ty))?;
-        match closure.source {
-            ClosureSource::Authored
-            | ClosureSource::Function
-            | ClosureSource::Method { value: true } => {
-                let modifiers = self.node(closure.node).modifiers;
-                let generator = modifiers.contains(DeclarationModifiers::GENERATOR);
-                let ordinary = matches!(
-                    self.kind_of(closure.node),
-                    Some(syntax::FUNCTION_DECLARATION | syntax::FUNCTION_EXPRESSION)
-                ) && !modifiers.contains(DeclarationModifiers::ASYNC);
-                Some(generator || ordinary)
-            }
-            ClosureSource::Bound => Some(false),
-            _ => None,
         }
     }
 

@@ -1198,6 +1198,9 @@ impl FuncBuilder<'_> {
         if let Some(answer) = self.lower_in_by_receiver(id, lhs, rhs)? {
             return Ok(answer);
         }
+        if self.private_name_key(lhs).is_none() && self.in_on_a_function(rhs) {
+            return self.lower_in_by_a_computed_key(id, (lhs, rhs));
+        }
         // **Which spelling the key was written in**, which decides whether a
         // `#private` member can answer it. `#m in o` is the ergonomic brand
         // check; `"#m" in o` asks for a string-keyed property of that name, and
