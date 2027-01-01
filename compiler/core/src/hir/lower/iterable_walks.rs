@@ -8,6 +8,7 @@ use super::{
     OpKind, Origin, PatternScope, PropertyKey, Step, SymbolId, TypeId, TypeKind, UnOp, ValueId,
     abstract_generator_kind, describe, syntax,
 };
+use nts_semantic_schema::VariableKind;
 
 /// A table walk's cursor: `nts_map_next`'s `int32_t`, below `NTS_MAX_LENGTH`
 /// (`runtime::SIGNATURES` and the header beside the helper). Started, tested
@@ -1794,13 +1795,119 @@ impl FuncBuilder<'_> {
     /// does for a name.
     fn head_pattern_scope(&self, pattern: NodeId) -> PatternScope {
         match self.ancestor(pattern, syntax::VARIABLE_DECLARATION) {
-            Some(declaration)
-                if self.declaration_kind(declaration) == nts_semantic_schema::VariableKind::Var
-                    && self.is_module_scope(declaration) =>
-            {
-                PatternScope::Module
-            }
+            Some(declaration) if self.is_walk_var_declaration(declaration) => PatternScope::WalkVar,
             _ => PatternScope::Local,
+        }
+    }
+
+    pub(super) fn is_walk_var_declaration(&self, at: NodeId) -> bool {
+        let declaration = if self.kind_of(at) == Some(syntax::BINDING_ELEMENT) {
+            self.ancestor(at, syntax::VARIABLE_DECLARATION)
+        } else {
+            Some(at)
+        };
+        declaration.is_some_and(|at| {
+            self.kind_of(at) == Some(syntax::VARIABLE_DECLARATION)
+                && self.declaration_kind(at) == VariableKind::Var
+                && super::initialization::head_source_of(self, at).is_some()
+        })
+    }
+
+    pub(super) fn is_walk_var(&self, symbol: u32) -> bool {
+        // Compiler-created bindings have no source declaration.
+        self.snapshot
+            .symbols
+            .get(symbol as usize)
+            .is_some_and(|record| {
+                record
+                    .declarations
+                    .iter()
+                    .any(|&at| self.is_walk_var_declaration(at))
+            })
+    }
+
+    /// The identifiers a walk writes into its enclosing function or module.
+    fn walk_var_names(&self, walk: NodeId) -> Vec<NodeId> {
+        let Some((_, [head, _, _])) = for_each_parts(self, walk) else {
+            return Vec::new();
+        };
+        let Some(declaration) = self
+            .children(head)
+            .first()
+            .copied()
+            .filter(|&at| self.is_walk_var_declaration(at))
+        else {
+            return Vec::new();
+        };
+        let Some([Some(name), ..]) = self.child_slots::<4>(declaration) else {
+            return Vec::new();
+        };
+        if self.kind_of(name) == Some(syntax::IDENTIFIER) {
+            return vec![name];
+        }
+        let mut names = Vec::new();
+        self.pattern_names(name, &mut names);
+        names
+    }
+
+    pub(super) fn note_walk_var_writes(&self, walk: NodeId, written: &mut Vec<u32>) {
+        for name in self.walk_var_names(walk) {
+            if let Some(symbol) = self.node(name).symbol
+                && self.bindings.contains_key(&symbol.0)
+                && !written.contains(&symbol.0)
+            {
+                written.push(symbol.0);
+            }
+        }
+    }
+
+    pub(super) fn walk_var_storage(&self, symbol: u32) -> Option<HirType> {
+        let value = *self.bindings.get(&symbol)?;
+        (self.values[value.0 as usize].ty == HirType::Erased && self.is_walk_var(symbol))
+            .then_some(HirType::Erased)
+    }
+
+    /// Create the function's bindings before evaluating its statements. A walk
+    /// may never run, and its source can itself read the hoisted name.
+    pub(super) fn hoist_walk_vars(&mut self, body: NodeId) {
+        let Some(owner) = self.syntactic_parent(body) else {
+            return;
+        };
+        if !(super::names_a_body(self.kind_of(owner))
+            || self.kind_of(owner) == Some(syntax::CONSTRUCTOR))
+        {
+            return;
+        }
+        let mut pending = self.children(body);
+        while let Some(at) = pending.pop() {
+            let kind = self.kind_of(at);
+            if (super::names_a_body(kind) && !super::initialization::inline_executor(self, at))
+                || kind == Some(syntax::CONSTRUCTOR)
+                || kind.is_some_and(super::declares_a_class)
+            {
+                continue;
+            }
+            if matches!(
+                kind,
+                Some(syntax::FOR_IN_STATEMENT | syntax::FOR_OF_STATEMENT)
+            ) {
+                self.hoist_walk_head(at);
+            }
+            pending.extend(self.node(at).children.iter().rev().copied());
+        }
+    }
+
+    fn hoist_walk_head(&mut self, walk: NodeId) {
+        for name in self.walk_var_names(walk) {
+            if let Some(symbol) = self.node(name).symbol
+                && !self.bindings.contains_key(&symbol.0)
+                && !self.is_a_global(symbol.0)
+            {
+                let origin = self.origin(name);
+                let initial = self.push(OpKind::ConstUndefined, HirType::Erased, origin);
+                let binding = self.open_cell(symbol.0, initial, name);
+                self.bindings.insert(symbol.0, binding);
+            }
         }
     }
 
@@ -2010,6 +2117,7 @@ impl FuncBuilder<'_> {
         self.declared_by_the_head(head, &mut declared);
         self.declared_symbols(body, &mut declared);
         carried.retain(|symbol| Some(*symbol) == index || !declared.contains(symbol));
+        self.note_walk_var_writes(id, &mut carried);
         carried
     }
 

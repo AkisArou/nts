@@ -199,3 +199,4 @@
 ../../tests/programs/bigint-array-byte-control/tsconfig.json
 ../../tests/programs/bigint-view-union-destructure/tsconfig.json
 ../../tests/programs/bigint-view-erased-destructure/tsconfig.json
+../../tests/programs/a-var-keeps-the-last-walk-element/tsconfig.json

@@ -15,6 +15,7 @@ use super::{
 #[derive(Clone, Copy)]
 pub(super) enum PatternScope {
     Local,
+    WalkVar,
     Module,
     ModuleEffects,
 }
@@ -1319,6 +1320,10 @@ impl FuncBuilder<'_> {
         scope: PatternScope,
     ) -> Result<(), Diagnostic> {
         self.require_array_destination(value, at, at)?;
+        if matches!(scope, PatternScope::WalkVar) {
+            let place = self.place_for_symbol(at, SymbolId(symbol))?;
+            return self.write_place(at, &place, value);
+        }
         if matches!(scope, PatternScope::Module)
             && let Some(global) = self.module.variables.get(&symbol).copied()
         {

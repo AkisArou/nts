@@ -273,6 +273,12 @@ impl FuncBuilder<'_> {
         {
             into.push(symbol);
         }
+        if matches!(
+            self.kind_of(root),
+            Some(syntax::FOR_IN_STATEMENT | syntax::FOR_OF_STATEMENT)
+        ) {
+            self.note_walk_var_writes(root, into);
+        }
 
         for child in &self.node(root).children {
             self.assigned_symbols(*child, into);
@@ -460,15 +466,20 @@ impl FuncBuilder<'_> {
                 into.extend(
                     names
                         .into_iter()
-                        .filter_map(|name| self.node(name).symbol.map(|symbol| symbol.0)),
+                        .filter_map(|name| self.lexically_declared_symbol(name)),
                 );
-            } else if let Some(symbol) = self.node(*name).symbol {
-                into.push(symbol.0);
+            } else if let Some(symbol) = self.lexically_declared_symbol(*name) {
+                into.push(symbol);
             }
         }
         for child in &self.node(root).children {
             self.declared_symbols(*child, into);
         }
+    }
+
+    fn lexically_declared_symbol(&self, name: NodeId) -> Option<u32> {
+        let symbol = self.node(name).symbol?.0;
+        (!(self.bindings.contains_key(&symbol) && self.is_walk_var(symbol))).then_some(symbol)
     }
 
     /// `while (c) { .. }`.

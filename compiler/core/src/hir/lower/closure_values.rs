@@ -121,6 +121,14 @@ impl FuncBuilder<'_> {
     /// a storage there is no type the cell could be. Anything else is the
     /// mention's type, which a declared name's every mention shares.
     pub(super) fn cell_holds(&self, symbol: u32, at: NodeId) -> Option<HirType> {
+        if self.is_walk_var(symbol)
+            && self.snapshot.symbols[symbol as usize]
+                .declarations
+                .iter()
+                .all(|&declaration| self.kind_of(declaration) != Some(syntax::PARAMETER))
+        {
+            return Some(HirType::Erased);
+        }
         if let Some(storage) = self.javascript_binding_storage(symbol) {
             return Some(storage);
         }

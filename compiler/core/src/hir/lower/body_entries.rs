@@ -875,6 +875,7 @@ impl FuncBuilder<'_> {
     }
 
     pub(super) fn lower_block(&mut self, id: NodeId) -> Result<(), Diagnostic> {
+        self.hoist_walk_vars(id);
         // A narrowing an `if` in this list left for the statements after it ends
         // with the list. See [`Self::narrowed_past_an_if`] for the invalid HIR that
         // says so: the unerase lives where the `if` was, and a read outside the

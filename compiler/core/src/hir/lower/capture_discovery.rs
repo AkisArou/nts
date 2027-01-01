@@ -770,8 +770,9 @@ fn captures_of(
             );
             break;
         }
-        let mut by_reference = assigned.contains(&symbol.0) || below || readiness_only;
-        if by_reference {
+        let walk_var = probe.is_walk_var(symbol.0);
+        let mut by_reference = walk_var || assigned.contains(&symbol.0) || below || readiness_only;
+        if by_reference && !walk_var {
             match probe.rebinding_refusal(record, symbol.0, below, id) {
                 Rebinding::Refused(message) => {
                     info.refusal = Some(message);
@@ -792,7 +793,7 @@ fn captures_of(
             name: record.name.to_string(),
             at: *read,
             by_reference,
-            forward: below || readiness_only,
+            forward: (below && !walk_var) || readiness_only,
         });
     }
     info

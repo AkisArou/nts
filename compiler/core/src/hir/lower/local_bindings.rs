@@ -340,6 +340,12 @@ impl FuncBuilder<'_> {
         if let Some(parameter) = self.catch_parameter_named(declaration, name) {
             return self.place_for_symbol(name, parameter).map(Some);
         }
+        if let Some(symbol) = self.node(name).symbol
+            && self.bindings.contains_key(&symbol.0)
+            && self.is_walk_var(symbol.0)
+        {
+            return self.place_for_symbol(name, symbol).map(Some);
+        }
         Ok(self
             .node(name)
             .symbol
@@ -987,6 +993,14 @@ impl FuncBuilder<'_> {
         let value = self.read_cell(symbol.0, bound, id)?.unwrap_or(bound);
         if self.unassigned_read(id).is_some() {
             return Ok(value);
+        }
+        if self.values[value.0 as usize].ty == HirType::Erased && self.is_walk_var(symbol.0) {
+            if claimed_reads::keeps_an_absence(self, id, None)
+                || self.destination_admits_undefined(id)
+            {
+                return Ok(value);
+            }
+            return claimed_reads::narrowed(self, id, value);
         }
         self.narrowed_name(id, symbol, value)
     }

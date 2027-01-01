@@ -303,7 +303,8 @@ impl FuncBuilder<'_> {
             return Ok(edge);
         }
         if let Some(storage) = self
-            .javascript_binding_storage(symbol)
+            .walk_var_storage(symbol)
+            .or_else(|| self.javascript_binding_storage(symbol))
             .or_else(|| self.evolving_storage(symbol))
         {
             if let HirType::Managed(ManagedType::Object(at)) = storage {

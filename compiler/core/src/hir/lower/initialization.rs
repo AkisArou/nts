@@ -521,7 +521,7 @@ fn syntax_parent(probe: &FuncBuilder, at: NodeId) -> Option<NodeId> {
         .find(|at| probe.kind_of(*at).is_some())
 }
 
-fn head_source_of(probe: &FuncBuilder, declaration: NodeId) -> Option<NodeId> {
+pub(super) fn head_source_of(probe: &FuncBuilder, declaration: NodeId) -> Option<NodeId> {
     let list = probe.ancestor(declaration, syntax::VARIABLE_DECLARATION_LIST)?;
     let parent = syntax_parent(probe, list)?;
     if !matches!(
