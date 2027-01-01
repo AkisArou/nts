@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::fields::constants::{Constants, group};
 use super::reachable::Roots;
 use super::simplify::{substitute, substitute_terminator};
 use super::slot_effects::{self, Around, Effect, SlotEffects, effect};
@@ -244,6 +245,8 @@ pub fn reads_once(func: &mut Func) -> usize {
 struct Settled<'p> {
     storage: super::fields::StorageGroups<'p>,
     unsettled: FxHashSet<usize>,
+    constant_reads: FxHashSet<(usize, ValueId)>,
+    constants: Vec<(usize, ValueId, OpKind)>,
 }
 
 impl<'p> Settled<'p> {
@@ -254,41 +257,56 @@ impl<'p> Settled<'p> {
             .collect();
         let storage = super::fields::StorageGroups::build(program);
         let exposure = super::exposure::analyze(&storage, &outward);
-        let mut unsettled: FxHashSet<usize> = exposure
+        let exposed: FxHashSet<_> = exposure
             .fields
             .iter()
             .filter_map(|&(layout, field)| storage.of(layout, field))
             .collect();
-        for func in &program.funcs {
+        let mut unsettled = exposed.clone();
+        let mut constants = Constants::default();
+        for (index, func) in program.funcs.iter().enumerate() {
             let receiver = func
                 .initializes_receiver
                 .then(|| parameter(func, 0))
                 .flatten();
-            for &op in func.blocks.iter().flat_map(|block| &block.ops) {
-                match &func.values[op.0 as usize].kind {
-                    OpKind::FieldSet { object, field, .. } if Some(*object) != receiver => {
-                        unsettled.extend(group(
-                            &storage,
-                            &func.values[object.0 as usize].ty,
-                            *field,
-                        ));
-                    }
-                    OpKind::OpenFieldSet { arms, .. } => {
-                        for arm in arms {
-                            let ty = HirType::Managed(ManagedType::Object(arm.ty));
-                            unsettled.extend(group(&storage, &ty, arm.field));
-                        }
-                    }
-                    _ => {}
-                }
+            for (at, block) in func.blocks.iter().enumerate() {
+                let fresh = receiver.filter(|_| at == 0);
+                constants.observe(&storage, func, index, block, fresh, |kind| {
+                    record_unsettled(&storage, func, kind, receiver, &mut unsettled);
+                });
             }
         }
-        Self { storage, unsettled }
+        let constant_groups = constants.known_groups(&storage, &exposed, roots);
+        let constants = constants.replacements(&constant_groups, program);
+        let constant_reads = constants.iter().map(|&(func, id, _)| (func, id)).collect();
+        Self {
+            storage,
+            unsettled,
+            constant_reads,
+            constants,
+        }
     }
 }
 
-fn group(storage: &super::fields::StorageGroups<'_>, ty: &HirType, field: u32) -> Option<usize> {
-    storage.of(storage.layouts.of(ty)?, field)
+fn record_unsettled(
+    storage: &super::fields::StorageGroups<'_>,
+    func: &Func,
+    kind: &OpKind,
+    receiver: Option<ValueId>,
+    unsettled: &mut FxHashSet<usize>,
+) {
+    match kind {
+        OpKind::FieldSet { object, field, .. } if Some(*object) != receiver => {
+            unsettled.extend(group(storage, &func.value(*object).ty, *field));
+        }
+        OpKind::OpenFieldSet { arms, .. } => {
+            for arm in arms {
+                let ty = HirType::Managed(ManagedType::Object(arm.ty));
+                unsettled.extend(group(storage, &ty, arm.field));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The value `Param(index)` defines, where one is placed.
@@ -335,34 +353,56 @@ fn parameter(func: &Func, index: u32) -> Option<ValueId> {
 /// in place with nothing reading them, as [`reads_once`] leaves its own.
 ///
 /// Before ownership, so the counts are placed on the program this leaves.
-pub(super) fn settled_reads_once(program: &mut Program, roots: Roots<'_>) -> usize {
-    // Which slots are settled is a question about the whole program, asked
-    // only once some function reads a string field: a program that reads
-    // none does not pay for the answer.
-    let plans: Vec<Vec<Plan>> = {
+pub(super) fn settled_reads(program: &mut Program, roots: Roots<'_>) -> (usize, Vec<usize>) {
+    // Ask for whole-program slot facts only when there is a field read.
+    let (plans, constants): (Vec<_>, _) = {
         let settled = OnceCell::new();
         let around = Around::of(program);
-        program
+        let plans = program
             .funcs
             .iter()
-            .map(|func| {
+            .enumerate()
+            .map(|(index, func)| {
                 if reads_a_string_field(func) {
                     plan(
+                        index,
                         func,
                         settled.get_or_init(|| Settled::of(program, roots)),
                         around,
                     )
                 } else {
+                    if settled.get().is_none()
+                        && func
+                            .values
+                            .iter()
+                            .any(|op| matches!(op.kind, OpKind::FieldGet { .. }))
+                    {
+                        settled.get_or_init(|| Settled::of(program, roots));
+                    }
                     Vec::new()
                 }
             })
-            .collect()
+            .collect();
+        (
+            plans,
+            settled
+                .into_inner()
+                .map_or_else(Vec::new, |facts| facts.constants),
+        )
     };
-    plans
+    let deduplicated = plans
         .into_iter()
         .zip(&mut program.funcs)
         .map(|(plans, func)| apply(func, plans))
-        .sum()
+        .sum();
+    let mut changed = Vec::new();
+    for (func, id, constant) in constants {
+        program.funcs[func].values[id.0 as usize].kind = constant;
+        if changed.last() != Some(&func) {
+            changed.push(func);
+        }
+    }
+    (deduplicated, changed)
 }
 
 /// One read made once: where the kept read is (a new one at the end of a
@@ -422,7 +462,7 @@ fn reads_a_string_field(func: &Func) -> bool {
 /// A settled read's identity: its object, its field and the type it reads.
 type Key = (ValueId, u32, HirType);
 
-fn plan(func: &Func, settled: &Settled<'_>, around: Around) -> Vec<Plan> {
+fn plan(index: usize, func: &Func, settled: &Settled<'_>, around: Around) -> Vec<Plan> {
     let receiver_layout = if func.initializes_receiver {
         let Some(layout) = parameter(func, 0).and_then(|receiver| {
             settled
@@ -440,7 +480,7 @@ fn plan(func: &Func, settled: &Settled<'_>, around: Around) -> Vec<Plan> {
     if suspends {
         return Vec::new();
     }
-    let planner = Planner::new(func, settled, receiver_layout, around);
+    let planner = Planner::new(index, func, settled, receiver_layout, around);
     if !placed(func).any(|op| planner.candidate(op).is_some()) {
         return Vec::new();
     }
@@ -462,6 +502,7 @@ fn placed(func: &Func) -> impl Iterator<Item = ValueId> + '_ {
 /// What planning one function reads: its dominators, where each value is
 /// defined, and which reads are settled.
 struct Planner<'f> {
+    index: usize,
     func: &'f Func,
     settled: &'f Settled<'f>,
     receiver_layout: Option<usize>,
@@ -473,6 +514,7 @@ struct Planner<'f> {
 
 impl<'f> Planner<'f> {
     fn new(
+        index: usize,
         func: &'f Func,
         settled: &'f Settled<'f>,
         receiver_layout: Option<usize>,
@@ -488,6 +530,7 @@ impl<'f> Planner<'f> {
             }
         }
         Self {
+            index,
             func,
             settled,
             receiver_layout,
@@ -515,8 +558,10 @@ impl<'f> Planner<'f> {
         let receiver_slot = self
             .receiver_layout
             .and_then(|layout| storage.of(layout, field));
-        (!self.settled.unsettled.contains(&slot) && receiver_slot != Some(slot))
-            .then(|| (object, field, value.ty.clone()))
+        (!self.settled.unsettled.contains(&slot)
+            && !self.settled.constant_reads.contains(&(self.index, op))
+            && receiver_slot != Some(slot))
+        .then(|| (object, field, value.ty.clone()))
     }
 
     fn dominates(&self, over: BlockId, under: BlockId) -> bool {
@@ -1085,6 +1130,80 @@ mod tests {
             params: Vec::new(),
             ops: ops.iter().copied().map(ValueId).collect(),
             terminator,
+        }
+    }
+
+    #[test]
+    fn a_native_helper_that_can_reach_an_object_prevents_constant_reads() {
+        use crate::hir::{Callee, Field, Layout, TypeId};
+
+        let ty = TypeId(1);
+        let object = HirType::Managed(ManagedType::Object(ty));
+        let layout = Layout {
+            types: vec![ty],
+            name: "Record".to_owned(),
+            fields: vec![Field {
+                name: "flag".into(),
+                ty: HirType::Bool,
+                written: None,
+                declared_by: None,
+                readonly: false,
+            }],
+            methods: std::collections::BTreeMap::new(),
+            interfaces: Vec::new(),
+            base: None,
+        };
+        for reaches_object in [false, true] {
+            let allocation = ValueId(0);
+            let operations = vec![
+                op(
+                    OpKind::ObjectNew {
+                        frame: false,
+                        region: None,
+                    },
+                    object.clone(),
+                ),
+                op(OpKind::ConstBool(true), HirType::Bool),
+                op(
+                    OpKind::FieldSet {
+                        object: allocation,
+                        field: 0,
+                        value: ValueId(1),
+                    },
+                    HirType::Void,
+                ),
+                op(
+                    OpKind::Call {
+                        callee: Callee::External("host_callback".to_owned()),
+                        args: if reaches_object {
+                            vec![allocation]
+                        } else {
+                            Vec::new()
+                        },
+                        frame: None,
+                    },
+                    HirType::Void,
+                ),
+                op(
+                    OpKind::FieldGet {
+                        object: allocation,
+                        field: 0,
+                    },
+                    HirType::Bool,
+                ),
+            ];
+            let func = bare(
+                "probe",
+                operations,
+                vec![block(&[0, 1, 2, 3, 4], Terminator::Return(None))],
+            );
+            let program = Program {
+                layouts: vec![layout.clone()],
+                funcs: vec![func],
+                ..Program::default()
+            };
+            let facts = Settled::of(&program, Roots::EveryExport);
+            assert_eq!(facts.constants.is_empty(), reaches_object);
         }
     }
 

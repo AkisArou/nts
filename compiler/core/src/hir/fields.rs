@@ -33,6 +33,8 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+pub(super) mod constants;
+
 use super::facts::Facts;
 use super::flow::Analysis;
 use super::{Field, HirType, ManagedType, OpKind, Program, PropertyKey};

@@ -271,6 +271,52 @@ pub fn decided_branches(program: &mut super::Program) -> usize {
     program.funcs.iter_mut().map(decide).sum()
 }
 
+/// Fold the tag of a literal just substituted for a read, then let the
+/// ordinary constant comparisons take the branch it decides.
+pub(super) fn after_constant_reads(func: &mut Func) -> usize {
+    let mut folded = 0;
+    for index in 0..func.values.len() {
+        let kind = match func.values[index].kind {
+            OpKind::TagOf { value } => {
+                let tag = match func.value(value).kind {
+                    OpKind::ConstNull => super::tags::NULL,
+                    OpKind::ConstUndefined => super::tags::UNDEFINED,
+                    _ => continue,
+                };
+                OpKind::ConstInt(i128::from(tag))
+            }
+            OpKind::Binary {
+                op: op @ (BinOp::Eq | BinOp::Ne),
+                lhs,
+                rhs,
+            } => {
+                let Some(equal) = literal_double_equality(func, lhs, rhs) else {
+                    continue;
+                };
+                OpKind::ConstBool(equal == (op == BinOp::Eq))
+            }
+            _ => continue,
+        };
+        func.values[index].kind = kind;
+        folded += 1;
+    }
+    let analysis = super::flow::analyze(func);
+    folded + fold(func, &analysis) + decide_primitive_dispatch(func)
+}
+
+fn literal_double_equality(func: &Func, lhs: ValueId, rhs: ValueId) -> Option<bool> {
+    let (left, right) = (func.value(lhs), func.value(rhs));
+    match (&left.kind, &right.kind) {
+        (OpKind::ConstFloat(a), OpKind::ConstFloat(b))
+            if left.ty == HirType::NUMBER && right.ty == HirType::NUMBER =>
+        {
+            // Ordered equality makes NaN unequal and the two zeros equal.
+            Some(a.partial_cmp(b) == Some(std::cmp::Ordering::Equal))
+        }
+        _ => None,
+    }
+}
+
 fn decide(func: &mut Func) -> usize {
     decide_with(func, false)
 }

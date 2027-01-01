@@ -643,8 +643,10 @@ export function read(): number {
 }
 "#;
 
+// A second value makes the control observe actual record storage.
 const RECORD_CONTROL: &str = r"
 const kept: { own: number } = makeReceiver();
+kept.own = 2;
 
 export function readsTheRecord(n: number): number {
   return n > 0 ? kept.own : held.own;
