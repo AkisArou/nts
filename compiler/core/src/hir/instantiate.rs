@@ -51,8 +51,9 @@
 //! never made; past any of those the template keeps the refusal it has today.
 
 use nts_semantic_schema::{
-    IndexSignature, NodeId, NodeKind, PropertyRecord, SemanticSnapshot, SignatureId,
+    IndexSignature, MemberKind, NodeId, NodeKind, PropertyRecord, SemanticSnapshot, SignatureId,
     SignatureRecord, SymbolId, TupleElementKind, TupleType, TypeId, TypeKind, TypeRecord, syntax,
+    walk,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{OnceCell, RefCell};
@@ -1042,6 +1043,7 @@ struct LookupIndex {
     functions: FxHashMap<(Option<SymbolId>, SignatureId), TypeId>,
     unions: FxHashMap<(Option<SymbolId>, Vec<UnionMember>), TypeId>,
     composites: FxHashMap<(Option<SymbolId>, CompositeBucket), Vec<TypeId>>,
+    literal_methods: FxHashMap<NodeId, Vec<TypeId>>,
     /// The records [`respelled`] chooses from.
     holding_arrays: FxHashMap<(Option<SymbolId>, usize), Vec<TypeId>>,
 }
@@ -1068,6 +1070,11 @@ impl LookupIndex {
         }
         for (at, record) in snapshot.types.iter().enumerate() {
             let id = TypeId(u32::try_from(at).unwrap_or(u32::MAX));
+            if is_anonymous_record(snapshot, id, record)
+                && let Some(method) = literal_method(snapshot, &record.kind)
+            {
+                index.literal_methods.entry(method).or_default().push(id);
+            }
             if let Some(size) = size_holding_an_array(snapshot, &record.kind) {
                 index
                     .holding_arrays
@@ -1153,6 +1160,23 @@ impl LookupIndex {
                         .types
                         .get(id.0 as usize)
                         .is_some_and(|record| record.kind == *wanted)
+                })
+                .or_else(|| {
+                    if symbol.is_some() {
+                        return None;
+                    }
+                    let method = literal_method(snapshot, wanted)?;
+                    self.literal_methods
+                        .get(&method)?
+                        .iter()
+                        .copied()
+                        .find(|&id| {
+                            same_literal_record(
+                                snapshot,
+                                wanted,
+                                &snapshot.types[id.0 as usize].kind,
+                            )
+                        })
                 })
                 .or_else(|| {
                     let size = size_holding_an_array(snapshot, wanted)?;
@@ -1833,6 +1857,65 @@ pub(super) fn mentions_a_parameter(snapshot: &SemanticSnapshot, ty: TypeId) -> b
     !found.is_empty()
 }
 
+fn literal_method(snapshot: &SemanticSnapshot, kind: &TypeKind) -> Option<NodeId> {
+    let TypeKind::Object { properties } = kind else {
+        return None;
+    };
+    properties.iter().find_map(|property| {
+        if property.kind != MemberKind::Method {
+            return None;
+        }
+        let declaration = property.declaration?;
+        let parent = walk::parent(snapshot, declaration)?;
+        (snapshot.nodes[parent.0 as usize].kind
+            == NodeKind::Syntax(syntax::OBJECT_LITERAL_EXPRESSION))
+        .then_some(declaration)
+    })
+}
+
+/// A checker instantiation can give a literal method a fresh function type
+/// even when its signature is unchanged. Reuse the literal's checker record
+/// so the copy and its callers agree on the owner of the members and captures.
+fn same_literal_record(snapshot: &SemanticSnapshot, wanted: &TypeKind, found: &TypeKind) -> bool {
+    let (TypeKind::Object { properties: wanted }, TypeKind::Object { properties: found }) =
+        (wanted, found)
+    else {
+        return false;
+    };
+    wanted.len() == found.len()
+        && wanted.iter().zip(found).all(|(want, have)| {
+            want == have
+                || (want.kind == MemberKind::Method
+                    && want.kind == have.kind
+                    && want.name == have.name
+                    && want.declaration == have.declaration
+                    && want.readonly == have.readonly
+                    && want.optional == have.optional
+                    && want.own == have.own
+                    && same_method_type(snapshot, want.ty, have.ty))
+        })
+}
+
+fn same_method_type(snapshot: &SemanticSnapshot, want: TypeId, have: TypeId) -> bool {
+    let (Some(want), Some(have)) = (
+        snapshot.types.get(want.0 as usize),
+        snapshot.types.get(have.0 as usize),
+    ) else {
+        return false;
+    };
+    let (TypeKind::Function(want_sig), TypeKind::Function(have_sig)) = (&want.kind, &have.kind)
+    else {
+        return false;
+    };
+    want.symbol == have.symbol
+        && snapshot
+            .signatures
+            .get(want_sig.0 as usize)
+            .is_some_and(|signature| {
+                snapshot.signatures.get(have_sig.0 as usize) == Some(signature)
+            })
+}
+
 /// An existing record equal to `wanted`, with the same declaring symbol.
 fn find_record(
     snapshot: &SemanticSnapshot,
@@ -1844,6 +1927,18 @@ fn find_record(
         .iter()
         .position(|record| record.symbol == symbol && record.kind == *wanted)
         .map(|at| TypeId(u32::try_from(at).unwrap_or(u32::MAX)))
+        .or_else(|| {
+            if symbol.is_some() {
+                return None;
+            }
+            literal_method(snapshot, wanted)?;
+            snapshot.types.iter().enumerate().find_map(|(at, record)| {
+                let id = TypeId(u32::try_from(at).unwrap_or(u32::MAX));
+                (is_anonymous_record(snapshot, id, record)
+                    && same_literal_record(snapshot, wanted, &record.kind))
+                .then_some(id)
+            })
+        })
         .or_else(|| {
             size_holding_an_array(snapshot, wanted)?;
             let records = snapshot.types.iter().enumerate();

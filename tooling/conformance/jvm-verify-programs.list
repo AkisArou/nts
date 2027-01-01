@@ -167,3 +167,5 @@
 ../../tests/programs/a-for-await-of-null-and-promises/tsconfig.json
 ../../tests/programs/a-for-await-of-records-without-done/tsconfig.json
 ../../tests/programs/a-union-with-a-mixed-discriminant/tsconfig.json
+../../tests/programs/a-generic-literal-with-a-capturing-getter/tsconfig.json
+../../tests/programs/a-generic-literal-with-a-capturing-getter-control/tsconfig.json
