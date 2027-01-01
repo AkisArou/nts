@@ -71,3 +71,4 @@
 ../../tests/programs/a-json-parse-into-wider-types/tsconfig.json
 ../../tests/programs/a-json-parse-whose-keys-the-program-lists/tsconfig.json
 ../../tests/programs/a-json-parse-written-into-a-typed-place/tsconfig.json
+../../tests/programs/absolute-value-of-the-smallest-int32/tsconfig.json

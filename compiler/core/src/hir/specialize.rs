@@ -189,6 +189,13 @@ pub fn specialize(
         }
     }
 
+    let pinned = pinned_widths(func, analysis, &mut classes, count);
+    let unsigned = unsigned_classes(func, analysis, &mut classes, count);
+    let is_signed = |root| match pinned.get(&root).copied().flatten() {
+        Some((_, signed)) => signed,
+        None => !unsigned.contains(&root),
+    };
+
     // A class is only as good as its worst member, and needs the widest
     // representation any member asked for.
     let mut verdict: FxHashMap<u32, Option<u8>> = FxHashMap::default();
@@ -204,14 +211,19 @@ pub fn specialize(
             continue;
         }
         let root = classes.find(u32::try_from(index).unwrap_or(0));
+        let own = match own {
+            Some(32) if is_signed(root) => {
+                Some(signed_operation_width(&func.values[index].kind, analysis))
+            }
+            _ => *own,
+        };
         let slot = verdict.entry(root).or_insert(Some(32));
         *slot = match (*slot, own) {
-            (Some(a), Some(b)) => Some(a.max(*b)),
+            (Some(a), Some(b)) => Some(a.max(b)),
             _ => None,
         };
     }
 
-    let pinned = pinned_widths(func, analysis, &mut classes, count);
     refuse_classes_that_disagree_with_a_pinned_member(&pinned, &mut verdict);
 
     // A class with no arithmetic in it has nothing to make faster. Specializing
@@ -250,8 +262,6 @@ pub fn specialize(
         }
     }
 
-    let unsigned = unsigned_classes(func, analysis, &mut classes, count);
-
     let mut report = Report::default();
     for (index, member_eligible) in eligible.iter().enumerate().take(count) {
         let id = ValueId(u32::try_from(index).unwrap_or(0));
@@ -283,10 +293,7 @@ pub fn specialize(
         report.specialized += 1;
         func.values[index].ty = HirType::Int {
             bits,
-            signed: match pinned.get(&root).copied().flatten() {
-                Some((_, signed)) => signed,
-                None => !unsigned.contains(&root),
-            },
+            signed: is_signed(root),
         };
         // A float constant that is provably whole is an integer constant. Left
         // as a float it would be converted back on every use.
@@ -730,6 +737,26 @@ fn width_of(
         _ => width(id)?,
     };
     Some(widest)
+}
+
+/// The width of an operation initially eligible for 32 bits whose class
+/// requires signed arithmetic. Reinterpreting a uint32 operand as an int32
+/// changes the sign of a remainder or can make a negation overflow. The
+/// wrapping add, subtract and multiply only observe the low bits.
+fn signed_operation_width(kind: &OpKind, analysis: &Analysis) -> u8 {
+    let fits = |value| analysis.is_within(value, I32_MIN, I32_MAX);
+    match *kind {
+        OpKind::Binary {
+            op: BinOp::Rem,
+            lhs,
+            rhs,
+        } if !fits(lhs) || !fits(rhs) => 64,
+        OpKind::Unary {
+            op: UnOp::Neg,
+            operand,
+        } if !fits(operand) => 64,
+        _ => 32,
+    }
 }
 
 /// One side an integer and the other a double: the one `==` [`usual_conversion`]
