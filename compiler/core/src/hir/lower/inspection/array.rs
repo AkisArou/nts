@@ -29,12 +29,32 @@ impl FuncBuilder<'_> {
         let length = self.push(OpKind::Length(array), HirType::NUMBER, origin.clone());
         let zero = self.inspect_number(0.0, site);
         let empty = self.inspect_bin(site, BinOp::Eq, length, zero, HirType::Bool);
+        let empty = if frame.hidden {
+            self.inspect_bool(false, site)
+        } else {
+            empty
+        };
         let identity = self.inspect_enter(frame, array, empty, super::Format::Array)?;
         let output = self.inspect_output(site);
         let children = self.inspect_deeper(frame);
         let scan =
             self.inspect_array_entries(children, (array, length), (element, source), output)?;
         let has_remaining = self.inspect_array_tail(site, output, length, scan)?;
+        if frame.hidden {
+            return self.inspect_call(
+                site,
+                "inspectHiddenArrayLeave",
+                vec![
+                    frame.state,
+                    identity,
+                    frame.depth,
+                    output,
+                    scan.numeric,
+                    has_remaining,
+                    length,
+                ],
+            );
+        }
         let yes = self.inspect_bool(true, site);
         self.inspect_call(
             site,

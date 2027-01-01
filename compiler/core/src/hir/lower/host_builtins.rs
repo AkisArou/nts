@@ -1,5 +1,7 @@
 //! Lower console inspection and timers into the supplied runtime operations.
 
+mod format;
+
 use super::{
     Absent, BinOp, Branch, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
     TypeKind, ValueId, syntax,
@@ -37,10 +39,8 @@ impl FuncBuilder<'_> {
     /// newline by `nts_console_write`.
     ///
     /// The spelling is `String(v)` with two corrections, `-0` and `10n`.
-    /// An aggregate uses the inspection walk for its layout. A first argument
-    /// that can hold a `%` directive when others follow it is refused,
-    /// which node substitutes from them (`console.log("%d items", n)`). A
-    /// literal with no `%` is spelled as written.
+    /// An aggregate uses the inspection walk for its layout. Directives are
+    /// planned from the first argument when there are operands to substitute.
     ///
     /// Written with the program's other output in the order it happens, and
     /// with no promise about output the program makes some other way, such as
@@ -51,8 +51,11 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
         method: ConsoleMethod,
     ) -> Result<ValueId, Diagnostic> {
-        let text = HirType::Managed(ManagedType::String);
         let inspect = method == ConsoleMethod::Log;
+        if inspect && let Some(line) = self.lower_console_format(id, arguments)? {
+            return Ok(self.write_console_line(id, method, line));
+        }
+        let text = HirType::Managed(ManagedType::String);
         let walk_arguments = inspect && arguments.len() > 1 && self.console_walks(arguments);
         if arguments.len() > 1
             && let Some(first) = arguments.first()
@@ -83,10 +86,8 @@ impl FuncBuilder<'_> {
             };
             let spelled = if spelled {
                 value
-            } else if inspect && let Some(formatted) = self.inspect_aggregate(*argument, value) {
-                formatted?
             } else {
-                self.inspected(*argument, value)?
+                self.console_top(*argument, value, inspect)?
             };
             if at > 0 {
                 let origin = self.origin(*argument);
@@ -100,17 +101,34 @@ impl FuncBuilder<'_> {
             Some(line) => line,
             None => self.push(OpKind::ConstString("".into()), text, origin.clone()),
         };
+        Ok(self.write_console_line(id, method, line))
+    }
+
+    fn console_top(
+        &mut self,
+        argument: NodeId,
+        value: ValueId,
+        inspect: bool,
+    ) -> Result<ValueId, Diagnostic> {
+        if inspect && let Some(formatted) = self.inspect_aggregate(argument, value) {
+            return formatted;
+        }
+        self.inspected(argument, value)
+    }
+
+    fn write_console_line(&mut self, id: NodeId, method: ConsoleMethod, line: ValueId) -> ValueId {
+        let origin = self.origin(id);
         let stream = self.push(
             OpKind::ConstBool(method == ConsoleMethod::Stderr),
             HirType::Bool,
             origin.clone(),
         );
-        Ok(self.runtime_call(
+        self.runtime_call(
             "nts_console_write",
             vec![line, stream],
             HirType::Void,
             origin,
-        ))
+        )
     }
 
     /// A written absence has its spelling already. Every other argument keeps

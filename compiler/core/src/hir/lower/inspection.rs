@@ -158,6 +158,7 @@ struct Walk {
     shape: Shape,
     state: HirType,
     site: NodeId,
+    hidden: bool,
 }
 
 #[derive(Clone, Default)]
@@ -168,6 +169,7 @@ struct Frame {
     site: NodeId,
     state: ValueId,
     depth: ValueId,
+    hidden: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -200,6 +202,15 @@ impl FuncBuilder<'_> {
                         _ => false,
                     })
             })
+    }
+
+    pub(super) fn inspect_quoted_argument(
+        &mut self,
+        site: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let depth = self.inspect_number(0.0, site);
+        self.inspect_call(site, "inspectString", vec![value, depth])
     }
 
     fn inspect_entry(&self, name: &str) -> Option<NodeId> {
@@ -256,6 +267,15 @@ impl FuncBuilder<'_> {
         site: NodeId,
         value: ValueId,
     ) -> Option<Result<ValueId, Diagnostic>> {
+        self.inspect_aggregate_at_depth(site, value, None)
+    }
+
+    pub(super) fn inspect_aggregate_at_depth(
+        &mut self,
+        site: NodeId,
+        value: ValueId,
+        max_depth: Option<u8>,
+    ) -> Option<Result<ValueId, Diagnostic>> {
         let source = self.snapshot.node_types.get(&site).copied();
         let value = match self.values[value.0 as usize].kind {
             OpKind::Erase {
@@ -286,7 +306,12 @@ impl FuncBuilder<'_> {
             return Some(self.inspect_call(site, "inspectEmptyCollection", vec![name]));
         }
         Some((|| {
-            let state = self.inspect_call(site, "inspectCreate", vec![])?;
+            let state = if let Some(maximum) = max_depth {
+                let maximum = self.inspect_number(f64::from(maximum), site);
+                self.inspect_call(site, "inspectCreateAtDepth", vec![maximum])?
+            } else {
+                self.inspect_call(site, "inspectCreate", vec![])?
+            };
             let depth = self.inspect_number(0.0, site);
             let original = nts_semantic_schema::walk::through_value_wrappers(self.snapshot, site)
                 .unwrap_or(site);
@@ -308,7 +333,17 @@ impl FuncBuilder<'_> {
             } else {
                 absent
             };
-            self.inspect_child(Frame { site, state, depth }, value, source, absent)
+            self.inspect_child(
+                Frame {
+                    site,
+                    state,
+                    depth,
+                    hidden: max_depth == Some(4),
+                },
+                value,
+                source,
+                absent,
+            )
         })())
     }
 
@@ -579,10 +614,9 @@ impl FuncBuilder<'_> {
         let state = self.values[frame.state.0 as usize].ty.clone();
         let name = {
             let mut walks = self.inspections.0.borrow_mut();
-            if let Some(walk) = walks
-                .iter()
-                .find(|walk| walk.shape == shape && walk.state == state)
-            {
+            if let Some(walk) = walks.iter().find(|walk| {
+                walk.shape == shape && walk.state == state && walk.hidden == frame.hidden
+            }) {
                 walk.name.clone()
             } else {
                 let name = format!("¢inspect{}", walks.len());
@@ -591,6 +625,7 @@ impl FuncBuilder<'_> {
                     shape,
                     state,
                     site: frame.site,
+                    hidden: frame.hidden,
                 });
                 name
             }
@@ -795,6 +830,7 @@ fn write(builder: &mut FuncBuilder<'_>, walk: &Walk) -> Result<Func, Diagnostic>
         site: walk.site,
         state: values[1],
         depth: values[2],
+        hidden: walk.hidden,
     };
     builder.returns = TEXT;
     let answer = match &walk.shape.held {

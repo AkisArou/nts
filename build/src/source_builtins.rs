@@ -507,9 +507,22 @@ fn inspects_aggregate(snapshot: &SemanticSnapshot, site: NodeId) -> bool {
     let Some(arguments) = walk::child(snapshot, site, "arguments") else {
         return false;
     };
-    walk::children(snapshot, arguments)
-        .into_iter()
-        .any(|argument| {
+    let arguments = walk::children(snapshot, arguments);
+    let quoted = arguments.len() > 1
+        && arguments.first().is_some_and(|&first| {
+            let first = walk::through_value_wrappers(snapshot, first).unwrap_or(first);
+            snapshot.nodes[first.0 as usize]
+                .text
+                .as_ref()
+                .is_some_and(|text| {
+                    let units = text.utf16();
+                    units
+                        .windows(2)
+                        .any(|pair| pair[0] == u16::from(b'%') && matches!(pair[1], 79 | 111))
+                })
+        });
+    quoted
+        || arguments.into_iter().any(|argument| {
             let value = walk::through_value_wrappers(snapshot, argument).unwrap_or(argument);
             if snapshot.node_types.get(&value).is_some_and(|ty| {
                 matches!(

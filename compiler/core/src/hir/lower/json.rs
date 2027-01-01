@@ -553,6 +553,55 @@ impl FuncBuilder<'_> {
         self.json_indented(id, written, gap)
     }
 
+    /// Console's %j uses the same typed writer over an already-evaluated
+    /// value. It renders a missing JSON result as the word "undefined".
+    pub(super) fn json_console_argument(
+        &mut self,
+        site: NodeId,
+        value: ValueId,
+        spelled_absence: bool,
+    ) -> Result<ValueId, Diagnostic> {
+        if spelled_absence {
+            return Ok(value);
+        }
+        let source = self
+            .snapshot
+            .node_types
+            .get(&site)
+            .copied()
+            .ok_or_else(|| self.unsupported(site, "a %j operand without a checked type"))?;
+        let origin = self.origin(site);
+        let empty = self.push(OpKind::ConstString("".into()), STRING, origin.clone());
+        if self.json_states_no_text(source) {
+            return Ok(self.push(OpKind::ConstString("undefined".into()), STRING, origin));
+        }
+        let have = self.values[value.0 as usize].ty.clone();
+        let plan = self
+            .json_plan(site, site, &have, source, &mut Gap::Compact)
+            .map_err(|why| self.unsupported(site, &format!("a %j operand of {why}")))?;
+        let walk = plan.walks().then(|| self.json_walk_state(&origin));
+        let cx = Cx {
+            origin,
+            walk,
+            indent: None,
+        };
+        let value = self.json_settled(value, &plan, &cx);
+        let written = if plan.omittable() {
+            let omitted = self.json_is_omitted(value, &plan, &cx);
+            self.json_either(
+                empty,
+                omitted,
+                &cx,
+                |this, out| this.json_text(out, "undefined", &cx),
+                |this, out| this.json_write_held(out, value, &plan, Undefined::Tested, &cx),
+            )
+        } else {
+            self.json_write_held(empty, value, &plan, Undefined::Tested, &cx)
+        };
+        self.guard_refusal(site, written)?;
+        self.json_console_walk_failure(site, written, &cx)
+    }
+
     /// Append `value`, which is there, written as `how` says, onto `out`: the
     /// string that follows, in the block the builder is left in.
     fn json_write(&mut self, out: ValueId, value: ValueId, how: &Value, cx: &Cx) -> ValueId {

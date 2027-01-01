@@ -317,6 +317,51 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
+    /// Only JSON's circular-structure TypeError becomes a console diagnostic.
+    pub(super) fn json_console_walk_failure(
+        &mut self,
+        site: NodeId,
+        written: ValueId,
+        cx: &Cx,
+    ) -> Result<ValueId, Diagnostic> {
+        let Some(state) = cx.walk else {
+            return Ok(written);
+        };
+        let first = self.json_number(0.0, cx);
+        let failure = self.json_slot(state, first, cx);
+        let failed = self.json_has_tag(failure, tags::STRING, cx);
+        let (error, join) = (self.new_block(), self.new_block());
+        self.json_branch(failed, (error, Vec::new()), (join, vec![written]));
+        self.switch_to(error);
+        let message = self.push(OpKind::unerase(failure), STRING, cx.origin.clone());
+        let prefix = self.push(
+            OpKind::ConstString("Converting circular structure to JSON".into()),
+            STRING,
+            cx.origin.clone(),
+        );
+        let offset = self.json_number(0.0, cx);
+        let circular = self.call_runtime(
+            "nts_str_starts_with_at",
+            vec![message, prefix, offset],
+            HirType::Bool,
+            &cx.origin,
+        );
+        let (cycle, throws) = (self.new_block(), self.new_block());
+        self.json_branch(circular, (cycle, Vec::new()), (throws, Vec::new()));
+        self.switch_to(throws);
+        self.throw_provided_error_text(site, "TypeError", message)?;
+        self.switch_to(cycle);
+        let rendered = self.push(
+            OpKind::ConstString("[Circular]".into()),
+            STRING,
+            cx.origin.clone(),
+        );
+        self.json_jump(join, vec![rendered]);
+        let result = self.push_block_param(join, STRING, cx.origin.clone());
+        self.switch_to(join);
+        Ok(result)
+    }
+
     /// Stop by name where `cond` holds.
     pub(super) fn json_stops_where(&mut self, cond: ValueId, what: &str, cx: &Cx) {
         let (stops, passes) = (self.new_block(), self.new_block());

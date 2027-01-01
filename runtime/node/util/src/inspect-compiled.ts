@@ -217,3 +217,22 @@ export function inspectDetachedBufferLeave(
 ): string {
   return inspectNamedLeave(state, identity, depth, ["(detached)", "[byteLength]: 0"], name);
 }
+
+export function inspectCreateAtDepth(depth: number): Inspection {
+  const state = inspectCreate();
+  state.depth = depth;
+  return state;
+}
+
+export function inspectHiddenArrayLeave(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  output: string[],
+  padStart: boolean,
+  hasMore: boolean,
+  length: number,
+): string {
+  output.push("[length]: " + length);
+  return inspectLeave(state, identity, depth, output, true, padStart, hasMore);
+}
