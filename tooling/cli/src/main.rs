@@ -3753,6 +3753,8 @@ fn render(ty: &HirType) -> String {
                 ("generator", nts_core::hir::SYNTHETIC_GENERATOR_FRAMES)
             } else if id.0 >= nts_core::hir::SYNTHETIC_FRAMES {
                 ("frame", nts_core::hir::SYNTHETIC_FRAMES)
+            } else if nts_core::hir::is_json_record(*id) {
+                ("json-record", nts_core::hir::SYNTHETIC_TYPE_FLOOR)
             } else {
                 ("cell", nts_core::hir::SYNTHETIC_CELLS)
             };

@@ -68,6 +68,7 @@ pub(super) fn expand_layout_tests(program: &mut Program) {
                         .copied()
                         .find(|ty| program.plain_records.contains(ty)),
                 );
+                sharing.extend(json_records.get(&at).into_iter().flatten().copied());
                 sharing
             });
         }

@@ -1116,72 +1116,22 @@ impl FuncBuilder<'_> {
         members: &[Member],
         cx: &Cx,
     ) -> ValueId {
-        let Some(record) = self.json_record(site, object, &cx.origin) else {
-            return self.json_object_body(out, object, members, cx);
-        };
-        let empty = self.json_is_null(record, cx);
-        self.json_either(
-            out,
-            empty,
-            cx,
-            |this, out| this.json_object_body(out, object, members, cx),
-            |this, out| {
-                this.json_keyed_body(out, record, &walk::any_plan(), cx, |this, key| {
-                    this.json_record_member(record, object, key, members, cx)
-                })
+        let cases = self.json_record_cases(site, object, site);
+        self.over_json_records(
+            object,
+            cases,
+            &STRING,
+            &cx.origin,
+            |this, record, object, owner, layout| {
+                Ok(
+                    this.json_keyed_body(out, record, &walk::any_plan(), cx, |this, key, _| {
+                        this.json_record_value((object, owner, layout), record, key, &cx.origin)
+                    }),
+                )
             },
+            |this| Ok(this.json_object_body(out, object, members, cx)),
         )
-    }
-
-    fn json_record_member(
-        &mut self,
-        record: ValueId,
-        object: ValueId,
-        key: ValueId,
-        members: &[Member],
-        cx: &Cx,
-    ) -> ValueId {
-        let key_text = self.push(OpKind::unerase(key), STRING, cx.origin.clone());
-        let done = self.new_block();
-        let held = self.push_block_param(done, HirType::Erased, cx.origin.clone());
-        for member in members {
-            let name = self.push(
-                OpKind::ConstString(member.name.as_str().into()),
-                STRING,
-                cx.origin.clone(),
-            );
-            let matches = self.json_binary(BinOp::Eq, key_text, name, cx);
-            let (declared, other) = (self.new_block(), self.new_block());
-            self.json_branch(matches, (declared, Vec::new()), (other, Vec::new()));
-            self.switch_to(declared);
-            let field = self.push(
-                OpKind::FieldGet {
-                    object,
-                    field: member.field,
-                },
-                member.ty.clone(),
-                cx.origin.clone(),
-            );
-            let value = self.json_settled(field, &member.plan, cx);
-            let absent = match member.plan.held {
-                Held::Present | Held::Erased { .. } => Absent::Impossible,
-                Held::OrNull => Absent::Null,
-                Held::OrUndefined | Held::OrEither => Absent::Undefined,
-            };
-            let value = self.json_erase(value, absent, cx);
-            self.json_jump(done, vec![value]);
-            self.switch_to(other);
-        }
-        let value = self.keyed_call(
-            "nts_map_get",
-            &walk::table(),
-            vec![record, key],
-            HirType::Erased,
-            cx.origin.clone(),
-        );
-        self.json_jump(done, vec![value]);
-        self.switch_to(done);
-        held
+        .expect("writing a planned object is infallible")
     }
 
     fn json_object_body(

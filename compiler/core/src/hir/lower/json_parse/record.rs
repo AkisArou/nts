@@ -3,7 +3,8 @@
 
 use super::{Keys, Member, Reading};
 use crate::hir::lower::{
-    FuncBuilder, HirType, ManagedType, NodeId, OpKind, Origin, TypeId, ValueId, json_parse::STRING,
+    Absent, BinOp, ClassTest, Diagnostic, FuncBuilder, HirType, Layout, ManagedType, NodeId,
+    OpKind, Origin, TypeId, ValueId, json_parse::STRING,
 };
 use crate::hir::{Field, json_record_type};
 use nts_semantic_schema::PropertyKey;
@@ -148,36 +149,81 @@ impl FuncBuilder<'_> {
         answer
     }
 
-    /// Read the ordered record only for objects that can come from an observed
-    /// parse. A null record leaves the observer on its ordinary layout path.
     pub(in crate::hir::lower) fn json_record(
         &mut self,
         site: NodeId,
         object: ValueId,
         origin: &Origin,
     ) -> Option<ValueId> {
-        use crate::hir::{Absent, ClassTest};
+        let cases = self.json_record_cases(site, object, site);
+        if cases.is_empty() {
+            return None;
+        }
+        let answer = self
+            .over_json_records(
+                object,
+                cases,
+                &record_type(),
+                origin,
+                |_, record, _, _, _| Ok(record),
+                |lower| Ok(lower.push(OpKind::ConstNull, record_type(), origin.clone())),
+            )
+            .expect("reading a record is infallible");
+        Some(answer)
+    }
 
-        let HirType::Managed(ManagedType::Object(face)) = self.values[object.0 as usize].ty else {
-            return None;
+    /// The concrete layouts that can supply an ordered record to this use.
+    pub(in crate::hir::lower) fn json_record_cases(
+        &mut self,
+        site: NodeId,
+        object: ValueId,
+        operand: NodeId,
+    ) -> Vec<(TypeId, Layout)> {
+        let face = match self.values[object.0 as usize].ty {
+            HirType::Managed(ManagedType::Object(face)) => Some(face),
+            HirType::Erased => self.snapshot.node_types.get(&operand).copied(),
+            _ => None,
         };
+        let Some(face) = face else { return Vec::new() };
         if self.known_allocation(object).is_some() {
-            return None;
+            return Vec::new();
         }
-        let owners = self.json_record_owners(face);
-        let mut layouts = Vec::new();
-        for ty in owners {
-            if let Ok(base) = self.layout_of(site, ty) {
-                layouts.push(self.json_record_layout(ty, base));
-            }
+        self.json_record_owners(face)
+            .into_iter()
+            .filter_map(|ty| self.layout_of(site, ty).ok().map(|layout| (ty, layout)))
+            .collect()
+    }
+
+    /// Read an object's recorded keys where its concrete layout carries them,
+    /// or use the observer's ordinary layout path. The observer sees the same
+    /// concrete layout for the record and for its live declared values.
+    pub(in crate::hir::lower) fn over_json_records(
+        &mut self,
+        object: ValueId,
+        cases: Vec<(TypeId, Layout)>,
+        ty: &HirType,
+        origin: &Origin,
+        mut read: impl FnMut(
+            &mut Self,
+            ValueId,
+            ValueId,
+            TypeId,
+            &Layout,
+        ) -> Result<ValueId, Diagnostic>,
+        fallback: impl FnOnce(&mut Self) -> Result<ValueId, Diagnostic>,
+    ) -> Result<ValueId, Diagnostic> {
+        if cases.is_empty() {
+            return fallback(self);
         }
-        if layouts.is_empty() {
-            return None;
-        }
-        let erased = self.erased(object, Absent::Impossible, origin);
+        let erased = if self.values[object.0 as usize].ty == HirType::Erased {
+            object
+        } else {
+            self.erased(object, Absent::Impossible, origin)
+        };
         let done = self.new_block();
-        let answer = self.push_block_param(done, record_type(), origin.clone());
-        for (ty, field) in layouts {
+        let answer = self.push_block_param(done, ty.clone(), origin.clone());
+        for (owner, base) in cases {
+            let (ty, field) = self.json_record_layout(owner, base.clone());
             let extended = self.push(
                 OpKind::InstanceOf {
                     value: erased,
@@ -203,12 +249,84 @@ impl FuncBuilder<'_> {
                 record_type(),
                 origin.clone(),
             );
-            self.read_jump(done, vec![record]);
+            let concrete = self.push(
+                OpKind::Convert(held),
+                HirType::Managed(ManagedType::Object(owner)),
+                origin.clone(),
+            );
+            let value = read(self, record, concrete, owner, &base)?;
+            self.read_jump(done, vec![value]);
             self.switch_to(next);
         }
-        let none = self.push(OpKind::ConstNull, record_type(), origin.clone());
-        self.read_jump(done, vec![none]);
+        let ordinary = fallback(self)?;
+        self.read_jump(done, vec![ordinary]);
         self.switch_to(done);
-        Some(answer)
+        Ok(answer)
+    }
+
+    /// The record's own string keys in JavaScript enumeration order.
+    pub(in crate::hir::lower) fn json_record_keys(
+        &mut self,
+        record: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
+        self.runtime_call(
+            "nts_map_keys_str",
+            vec![record],
+            HirType::Managed(ManagedType::Array(Box::new(STRING))),
+            origin.clone(),
+        )
+    }
+
+    /// The value at a recorded key. Declared members are read live from their
+    /// ordinary slots. The dictionary owns only the undeclared values.
+    pub(in crate::hir::lower) fn json_record_value(
+        &mut self,
+        (object, owner, layout): (ValueId, TypeId, &Layout),
+        record: ValueId,
+        key: ValueId,
+        origin: &Origin,
+    ) -> ValueId {
+        let done = self.new_block();
+        let answer = self.push_block_param(done, HirType::Erased, origin.clone());
+        for (index, field) in layout.fields.iter().enumerate() {
+            let Some(name) = field.name.public_name() else {
+                continue;
+            };
+            let name = self.push(OpKind::ConstString(name.into()), STRING, origin.clone());
+            let matches = self.read_compare(BinOp::Eq, key, name, origin);
+            let (declared, other) = (self.new_block(), self.new_block());
+            self.read_branch(matches, declared, other);
+            self.switch_to(declared);
+            let value = self.push(
+                OpKind::FieldGet {
+                    object,
+                    field: u32::try_from(index).expect("field index"),
+                },
+                field.ty.clone(),
+                origin.clone(),
+            );
+            let absent = self
+                .declared_type_of(owner, &field.name)
+                .map_or(Absent::Impossible, |ty| self.parts_of(ty).absent());
+            let value = if field.ty == HirType::Erased {
+                value
+            } else {
+                self.erased(value, absent, origin)
+            };
+            self.read_jump(done, vec![value]);
+            self.switch_to(other);
+        }
+        let key = self.erased(key, Absent::Impossible, origin);
+        let value = self.keyed_call(
+            "nts_map_get",
+            &record_type(),
+            vec![record, key],
+            HirType::Erased,
+            origin.clone(),
+        );
+        self.read_jump(done, vec![value]);
+        self.switch_to(done);
+        answer
     }
 }

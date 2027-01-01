@@ -677,11 +677,11 @@ impl FuncBuilder<'_> {
         element: &Plan,
         cx: &Cx,
     ) -> ValueId {
-        self.json_keyed_body(out, entries, element, cx, |lower, key| {
+        self.json_keyed_body(out, entries, element, cx, |lower, _, erased_key| {
             lower.keyed_call(
                 "nts_map_get",
                 &table(),
-                vec![entries, key],
+                vec![entries, erased_key],
                 HirType::Erased,
                 cx.origin.clone(),
             )
@@ -694,15 +694,10 @@ impl FuncBuilder<'_> {
         entries: ValueId,
         element: &Plan,
         cx: &Cx,
-        read: impl FnOnce(&mut Self, ValueId) -> ValueId,
+        read: impl FnOnce(&mut Self, ValueId, ValueId) -> ValueId,
     ) -> ValueId {
         let opened = self.json_text(out, "{", cx);
-        let keys = self.runtime_call(
-            "nts_map_keys_str",
-            vec![entries],
-            HirType::Managed(ManagedType::Array(Box::new(STRING))),
-            cx.origin.clone(),
-        );
+        let keys = self.json_record_keys(entries, &cx.origin);
         let length = self.push(OpKind::Length(keys), HirType::NUMBER, cx.origin.clone());
         let zero = self.json_number(0.0, cx);
         let nothing = self.push(OpKind::ConstBool(false), HirType::Bool, cx.origin.clone());
@@ -728,7 +723,7 @@ impl FuncBuilder<'_> {
             cx.origin.clone(),
         );
         let erased_key = self.json_erase(key, Absent::Impossible, cx);
-        let value = read(self, erased_key);
+        let value = read(self, key, erased_key);
         let next = self.json_add(at, 1.0, cx);
         self.json_sort_an_entry(
             value,

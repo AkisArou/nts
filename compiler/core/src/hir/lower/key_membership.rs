@@ -233,6 +233,57 @@ impl FuncBuilder<'_> {
         key: Key,
         question: Question,
     ) -> Result<ValueId, Diagnostic> {
+        if !matches!(key, Key::Symbol(_) | Key::AnySymbol) {
+            let cases = self.json_record_cases(id, subject.value, subject.node);
+            if !cases.is_empty() {
+                let origin = self.origin(id);
+                return self.over_json_records(
+                    subject.value,
+                    cases,
+                    &HirType::Bool,
+                    &origin,
+                    |lower, record, _, _, _| {
+                        let key = lower.key_value(key_node, key.clone())?;
+                        let action = if question == Question::Member {
+                            property_keys::Action::In
+                        } else {
+                            property_keys::Action::Has
+                        };
+                        property_keys::apply(lower, id, record, key, action)
+                    },
+                    |lower| {
+                        lower.answer_layout_question(id, subject, key_node, key.clone(), question)
+                    },
+                );
+            }
+        }
+        self.answer_layout_question(id, subject, key_node, key, question)
+    }
+
+    pub(super) fn in_on_a_json_object(
+        &mut self,
+        id: NodeId,
+        (key_node, node): (NodeId, NodeId),
+        key: &str,
+    ) -> Result<ValueId, Diagnostic> {
+        let value = self.lower_expression(node)?;
+        self.answer_question(
+            id,
+            Subject { node, value },
+            key_node,
+            Key::Name(key.to_owned()),
+            Question::Member,
+        )
+    }
+
+    fn answer_layout_question(
+        &mut self,
+        id: NodeId,
+        subject: Subject,
+        key_node: NodeId,
+        key: Key,
+        question: Question,
+    ) -> Result<ValueId, Diagnostic> {
         match self.values[subject.value.0 as usize].ty.clone() {
             HirType::Managed(ManagedType::Object(ty)) if self.lists_its_keys(ty) => match key {
                 Key::Name(name) if question != Question::Member => {

@@ -1293,6 +1293,9 @@ impl FuncBuilder<'_> {
         {
             return self.in_by_the_tag(id, rhs, &key);
         }
+        if !brand && !self.json_record_owners(ty).is_empty() {
+            return self.in_on_a_json_object(id, (lhs, rhs), &key);
+        }
         // TypeScript's `object`, which is what every one of these sites narrows
         // to: `value !== null && typeof value === "object" && "message" in value`
         // is how a program duck-types an `unknown`, and it is 67 sites in

@@ -104,6 +104,10 @@ impl FuncBuilder<'_> {
         reads_values: bool,
     ) -> Option<OwnKeys> {
         let own = self.own_keys(id, argument, object).ok()?;
+        if self.known_allocation(object).is_none() && !self.json_record_owners(own.owner).is_empty()
+        {
+            return None;
+        }
         if !self.held_with_other_keys(id, object, &own).ok()?.is_empty() {
             return None;
         }

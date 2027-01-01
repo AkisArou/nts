@@ -169,27 +169,139 @@ impl FuncBuilder<'_> {
             return Err(self.unsupported(id, &format!("{what} answering something not an array")));
         };
         let origin = self.origin(id);
-        self.over_own_keys((id, argument), object, what, &ty, |lower, object, own| {
-            let OwnKeys {
-                owner,
-                layout,
-                keys,
-            } = own;
-            lower.array_of_own_keys(object, keys, ty.clone(), &origin, |lower, from, name| {
-                let read = lower.own_value(
+        let cases = self.json_record_cases(id, object, argument);
+        self.over_json_records(
+            object,
+            cases,
+            &ty,
+            &origin,
+            |lower, record, object, owner, layout| {
+                lower.json_record_column(
                     id,
-                    object,
-                    (owner, &layout),
-                    (from, &name),
-                    (what, &element),
-                )?;
-                if pairs {
-                    lower.object_entry(id, &element, &name, read)
-                } else {
-                    lower.coerce(read, &element, id)
-                }
-            })
-        })
+                    (object, owner, layout),
+                    record,
+                    (&ty, &element, pairs),
+                    &origin,
+                )
+            },
+            |lower| {
+                lower.over_own_keys((id, argument), object, what, &ty, |lower, object, own| {
+                    let OwnKeys {
+                        owner,
+                        layout,
+                        keys,
+                    } = own;
+                    lower.array_of_own_keys(
+                        object,
+                        keys,
+                        ty.clone(),
+                        &origin,
+                        |lower, from, name| {
+                            let read = lower.own_value(
+                                id,
+                                object,
+                                (owner, &layout),
+                                (from, &name),
+                                (what, &element),
+                            )?;
+                            if pairs {
+                                lower.object_entry(id, &element, &name, read)
+                            } else {
+                                lower.coerce(read, &element, id)
+                            }
+                        },
+                    )
+                })
+            },
+        )
+    }
+
+    fn json_record_column(
+        &mut self,
+        id: NodeId,
+        object: (ValueId, TypeId, &Layout),
+        record: ValueId,
+        (ty, element, pairs): (&HirType, &HirType, bool),
+        origin: &Origin,
+    ) -> Result<ValueId, Diagnostic> {
+        let keys = self.json_record_keys(record, origin);
+        let length = self.push(OpKind::Length(keys), HirType::NUMBER, origin.clone());
+        let array = self.push(
+            OpKind::ArrayNew {
+                length,
+                fill: ArrayFill::Holes,
+                region: None,
+            },
+            ty.clone(),
+            origin.clone(),
+        );
+        let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+        let head = self.new_block();
+        let index = self.push_block_param(head, HirType::NUMBER, origin.clone());
+        let (body, done) = (self.new_block(), self.new_block());
+        self.terminate(Terminator::Jump {
+            target: head,
+            args: vec![zero],
+        });
+        self.switch_to(head);
+        let more = self.push(
+            OpKind::Binary {
+                op: BinOp::Lt,
+                lhs: index,
+                rhs: length,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+        self.terminate(Terminator::Branch {
+            cond: more,
+            then_target: body,
+            then_args: Vec::new(),
+            else_target: done,
+            else_args: Vec::new(),
+        });
+        self.switch_to(body);
+        let key = self.push(
+            OpKind::ArrayGet {
+                array: keys,
+                index,
+                checked: false,
+            },
+            HirType::Managed(ManagedType::String),
+            origin.clone(),
+        );
+        let value = self.json_record_value(object, record, key, origin);
+        let value = if pairs {
+            self.pair_of(id, element, [key, value], None)?
+        } else {
+            self.out_of_a_table(value, None, element, id)?
+        };
+        self.push(
+            OpKind::ArraySet {
+                array,
+                index,
+                value,
+                checked: false,
+            },
+            HirType::Void,
+            origin.clone(),
+        );
+        let one = self.push(OpKind::ConstFloat(1.0), HirType::NUMBER, origin.clone());
+        let next = self.push(
+            OpKind::Binary {
+                op: BinOp::Add,
+                lhs: index,
+                rhs: one,
+            },
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        self.terminate(Terminator::Jump {
+            target: head,
+            args: vec![next],
+        });
+        self.switch_to(done);
+        Ok(array)
     }
 
     /// The value `object`, laid out as `owner`, holds at its own key `name`.
@@ -1016,70 +1128,37 @@ impl FuncBuilder<'_> {
             return self.array_own_column(id, (table, &held), Column::Keys, &ty);
         }
         let origin = self.origin(id);
-        let ordered = self.json_record(id, table, &origin);
-        let fallback = |lower: &mut Self| {
-            lower.over_own_keys(
-                (id, argument),
-                table,
-                "`Object.keys`",
-                &ty,
-                |lower, object, own| {
-                    lower.array_of_own_keys(
-                        object,
-                        own.keys,
-                        ty.clone(),
-                        &origin,
-                        |lower, _, name| {
-                            Ok(lower.push(
-                                OpKind::ConstString(name.into()),
-                                element.clone(),
-                                origin.clone(),
-                            ))
-                        },
-                    )
-                },
-            )
-        };
-        let Some(record) = ordered else {
-            return fallback(self);
-        };
-        let absent = self.push(
-            OpKind::ConstNull,
-            super::json_parse::record_type(),
-            origin.clone(),
-        );
-        let ordinary = self.push(
-            OpKind::Binary {
-                op: crate::hir::BinOp::Eq,
-                lhs: record,
-                rhs: absent,
+        let cases = self.json_record_cases(id, table, argument);
+        self.over_json_records(
+            table,
+            cases,
+            &ty,
+            &origin,
+            |lower, record, _, _, _| Ok(lower.json_record_keys(record, &origin)),
+            |lower| {
+                lower.over_own_keys(
+                    (id, argument),
+                    table,
+                    "`Object.keys`",
+                    &ty,
+                    |lower, object, own| {
+                        lower.array_of_own_keys(
+                            object,
+                            own.keys,
+                            ty.clone(),
+                            &origin,
+                            |lower, _, name| {
+                                Ok(lower.push(
+                                    OpKind::ConstString(name.into()),
+                                    element.clone(),
+                                    origin.clone(),
+                                ))
+                            },
+                        )
+                    },
+                )
             },
-            HirType::Bool,
-            origin.clone(),
-        );
-        let (layout, own, done) = (self.new_block(), self.new_block(), self.new_block());
-        self.terminate(Terminator::Branch {
-            cond: ordinary,
-            then_target: layout,
-            then_args: Vec::new(),
-            else_target: own,
-            else_args: Vec::new(),
-        });
-        self.switch_to(own);
-        let keys = self.runtime_call("nts_map_keys_str", vec![record], ty.clone(), origin.clone());
-        self.terminate(Terminator::Jump {
-            target: done,
-            args: vec![keys],
-        });
-        self.switch_to(layout);
-        let keys = fallback(self)?;
-        self.terminate(Terminator::Jump {
-            target: done,
-            args: vec![keys],
-        });
-        let keys = self.push_block_param(done, ty, origin);
-        self.switch_to(done);
-        Ok(keys)
+        )
     }
 
     /// The producer of a discriminated JSON union chooses the concrete
