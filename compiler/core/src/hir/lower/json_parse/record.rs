@@ -463,9 +463,9 @@ impl FuncBuilder<'_> {
                 origin.clone(),
             );
             let matches = self.read_compare(BinOp::Eq, position, ordinal, origin);
-            let (matched, other) = (self.new_block(), self.new_block());
-            self.read_branch(matches, matched, other);
-            self.switch_to(matched);
+            let (slot, other) = (self.new_block(), self.new_block());
+            self.read_branch(matches, slot, other);
+            self.switch_to(slot);
             let value = self.push(
                 OpKind::FieldGet {
                     object,

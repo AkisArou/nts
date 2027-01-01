@@ -122,8 +122,7 @@ impl FuncBuilder<'_> {
                 &HirType::NUMBER,
                 &origin,
                 |lower, record, _, _, _| {
-                    let keys = lower.json_record_keys(record, &origin);
-                    Ok(lower.push(OpKind::Length(keys), HirType::NUMBER, origin.clone()))
+                    Ok(lower.push(OpKind::Length(record), HirType::NUMBER, origin.clone()))
                 },
                 |lower| {
                     lower.over_own_keys(
