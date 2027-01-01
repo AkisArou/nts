@@ -83,6 +83,7 @@ pub mod liveness;
 pub mod loops;
 mod member_key;
 pub mod memory;
+mod narrowed_dictionaries;
 pub mod obligations;
 pub mod outcomes;
 pub mod possibly_undefined;
@@ -1251,6 +1252,9 @@ pub enum Licence {
     /// The same of an array whose slots nothing reads. Only a backend that
     /// holds arrays of unlike slots in unlike classes tests it.
     Class,
+    /// A declaration narrows the value to dictionary storage. Preparation
+    /// proves the storage at this read or tests it before using the payload.
+    NarrowedDictionary { null: bool, undefined: bool },
 }
 
 /// A parameter a bridge receives as a boxed record's pointer: its index among
@@ -10081,6 +10085,7 @@ fn prepare_early(
         dce::prune_unreachable_blocks(&mut program);
         pruned += reachable::prune(&mut program, options.roots);
     }
+    narrowed_dictionaries::guard(&mut program);
     // Before a reader can be copied into its caller, which reads by its name.
     let open_json = json_trees::builds_one(&program);
     // Before the first analysis of calls, to which the shared arms are a

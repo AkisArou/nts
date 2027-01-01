@@ -614,9 +614,12 @@ fn unproved(func: &mut Func, claim: ValueId) {
     let tag = claimed_tag(&ty).expect("lowering claims only a tagged representation");
     let absent = match licence {
         Licence::RepresentationClaim { absent } | Licence::StoredClaim { absent } => absent,
-        Licence::Proved | Licence::Slots | Licence::Fills | Licence::Copies | Licence::Class => {
-            unreachable!("a resolved claim")
-        }
+        Licence::Proved
+        | Licence::Slots
+        | Licence::Fills
+        | Licence::Copies
+        | Licence::Class
+        | Licence::NarrowedDictionary { .. } => unreachable!("a resolved claim"),
     };
     if matches!(licence, Licence::StoredClaim { .. }) {
         if let Some(at) = position_of(func, claim) {

@@ -177,3 +177,9 @@
 ../../tests/programs/a-written-key-on-generic-this/tsconfig.json
 ../../tests/programs/console-inspects-sets/tsconfig.json
 ../../tests/programs/an-array-cleared-through-a-stored-function-or-splice/tsconfig.json
+../../tests/outcomes/a-dictionary-guard-over-a-layout/tsconfig.json
+../../tests/outcomes/a-dictionary-assertion-function-over-a-layout/tsconfig.json
+../../tests/outcomes/a-dictionary-guard-method-over-a-layout/tsconfig.json
+../../tests/outcomes/a-dictionary-guard-over-a-union-with-a-layout/tsconfig.json
+../../tests/outcomes/a-false-dictionary-guard-over-an-array/tsconfig.json
+../../tests/outcomes/a-false-dictionary-guard-over-a-map/tsconfig.json

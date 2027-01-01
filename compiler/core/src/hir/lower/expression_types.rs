@@ -2,6 +2,9 @@
 
 #[cfg(test)]
 use super::view_class_tests;
+use nts_semantic_schema::{SemanticSnapshot, SignatureRecord, SymbolId, walk};
+use rustc_hash::FxHashSet;
+
 use super::{
     Absent, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, Program, TypeId,
     TypeKind, ValueId, ViewClass, assertions, declares_a_class, interfaces, named,
@@ -81,6 +84,122 @@ fn declared_view_class(probe: &FuncBuilder<'_>, ty: TypeId) -> Option<NodeId> {
         Some(HirType::Managed(ManagedType::View(_)))
     )
     .then_some(declaration)
+}
+
+/// The checker records the predicate type on the selected signature. Use the
+/// written subject when its declaration is available. The binding is shared
+/// by a captured name and its original declaration; the read itself is later
+/// checked using its own SSA value.
+fn dictionary_predicate_inputs(snapshot: &SemanticSnapshot) -> FxHashSet<SymbolId> {
+    let mut bindings = FxHashSet::default();
+    for (&node, target) in &snapshot.call_targets {
+        let Some(signature) = snapshot.signatures.get(target.signature.0 as usize) else {
+            continue;
+        };
+        let Some(narrowed) = signature
+            .type_predicate
+            .as_ref()
+            .and_then(|predicate| predicate.narrowed_to)
+        else {
+            continue;
+        };
+        if !dictionary_arm(snapshot, narrowed) {
+            continue;
+        }
+        let Some(site) = super::call_site::CallSite::from_snapshot(snapshot, node) else {
+            continue;
+        };
+        let arguments = site.arguments_in(snapshot);
+        match predicate_subject(snapshot, target.callee, signature) {
+            Some(Subject::Parameter(index)) => {
+                bindings.extend(
+                    arguments
+                        .get(index)
+                        .and_then(|&arg| referenced_binding(snapshot, arg)),
+                );
+            }
+            Some(Subject::Receiver) => {
+                bindings.extend(receiver_binding(snapshot, site.callee));
+            }
+            None => {
+                // Inferred predicates and declarations outside the snapshot
+                // still narrow one of the invocation's bindings.
+                bindings.extend(
+                    arguments
+                        .into_iter()
+                        .filter_map(|arg| referenced_binding(snapshot, arg)),
+                );
+                bindings.extend(receiver_binding(snapshot, site.callee));
+            }
+        }
+    }
+    bindings
+}
+
+fn dictionary_arm(snapshot: &SemanticSnapshot, ty: TypeId) -> bool {
+    match snapshot.types.get(ty.0 as usize).map(|record| &record.kind) {
+        Some(TypeKind::Union(arms)) => arms.iter().any(|&arm| dictionary_arm(snapshot, arm)),
+        _ => matches!(
+            super::representation(snapshot, ty),
+            Some(HirType::Managed(ManagedType::Table(..)))
+        ),
+    }
+}
+
+enum Subject {
+    Parameter(usize),
+    Receiver,
+}
+
+fn predicate_subject(
+    snapshot: &SemanticSnapshot,
+    declaration: Option<NodeId>,
+    signature: &SignatureRecord,
+) -> Option<Subject> {
+    let predicate = walk::child(snapshot, declaration?, "type")?;
+    if walk::kind_of(snapshot, predicate) != Some(syntax::TYPE_PREDICATE) {
+        return None;
+    }
+    let subject = walk::child(snapshot, predicate, "parameterName")?;
+    if let Some(name) = walk::text_of(snapshot, subject)
+        && name != "this"
+    {
+        return signature
+            .parameters
+            .iter()
+            .position(|parameter| parameter.name == name)
+            .map(Subject::Parameter);
+    }
+    Some(Subject::Receiver)
+}
+
+fn referenced_binding(snapshot: &SemanticSnapshot, id: NodeId) -> Option<SymbolId> {
+    let node = walk::through_value_wrappers(snapshot, id)?;
+    snapshot
+        .nodes
+        .get(node.0 as usize)?
+        .symbol
+        .map(|symbol| walk::denoted(snapshot, symbol))
+        .or_else(|| receiver_binding(snapshot, node))
+}
+
+fn receiver_binding(snapshot: &SemanticSnapshot, id: NodeId) -> Option<SymbolId> {
+    if !matches!(
+        super::probe_kind(snapshot, id),
+        Some(syntax::PROPERTY_ACCESS_EXPRESSION | syntax::ELEMENT_ACCESS_EXPRESSION)
+    ) {
+        return None;
+    }
+    // A named property can carry its member symbol, and a computed element
+    // can still name the binding of its receiver.
+    let children = walk::children(snapshot, id);
+    let receiver = *children.first()?;
+    let receiver = walk::through_value_wrappers(snapshot, receiver)?;
+    snapshot
+        .nodes
+        .get(receiver.0 as usize)?
+        .symbol
+        .map(|symbol| walk::denoted(snapshot, symbol))
 }
 
 impl FuncBuilder<'_> {
@@ -431,7 +550,35 @@ impl FuncBuilder<'_> {
                 &format!("an `unknown` narrowed to {want:?}, which it cannot be read back as"),
             ));
         }
-        self.read_narrowed_representation(id, value, want)
+        self.read_checker_narrowing(id, value, want)
+    }
+
+    fn read_checker_narrowing(
+        &mut self,
+        id: NodeId,
+        value: ValueId,
+        want: HirType,
+    ) -> Result<ValueId, Diagnostic> {
+        let read = self.read_narrowed_representation(id, value, want)?;
+        if matches!(
+            self.values[read.0 as usize].ty,
+            HirType::Managed(ManagedType::Table(..))
+        ) && self
+            .declared_type_of_a_read(id)
+            .is_some_and(|ty| self.can_hold_a_non_table(ty))
+            && self.has_dictionary_predicate(id)
+            && let OpKind::Unerase { licence, .. } = &self.values[read.0 as usize].kind
+            && *licence == crate::hir::Licence::Proved
+        {
+            let allowed = self.absences_of(id).unwrap_or_default();
+            if let OpKind::Unerase { licence, .. } = &mut self.values[read.0 as usize].kind {
+                *licence = crate::hir::Licence::NarrowedDictionary {
+                    null: allowed.contains(&crate::hir::tags::NULL),
+                    undefined: allowed.contains(&crate::hir::tags::UNDEFINED),
+                };
+            }
+        }
+        Ok(read)
     }
 
     pub(super) fn read_narrowed_representation(
@@ -519,6 +666,31 @@ impl FuncBuilder<'_> {
             wrong,
             &format!("a value read as {named}, which it is not"),
         );
+    }
+
+    fn has_dictionary_predicate(&self, id: NodeId) -> bool {
+        referenced_binding(self.snapshot, id).is_some_and(|binding| {
+            self.snapshot
+                .dictionary_predicate_inputs
+                .get_or_init(|| dictionary_predicate_inputs(self.snapshot))
+                .contains(&binding)
+        })
+    }
+
+    fn can_hold_a_non_table(&self, ty: TypeId) -> bool {
+        match self
+            .snapshot
+            .types
+            .get(ty.0 as usize)
+            .map(|record| &record.kind)
+        {
+            Some(TypeKind::Union(arms)) => arms.iter().any(|&arm| self.can_hold_a_non_table(arm)),
+            _ if super::absence_of_member(self.snapshot, ty).is_some() => false,
+            _ => !matches!(
+                self.represent(ty),
+                Some(HirType::Managed(ManagedType::Table(..)))
+            ),
+        }
     }
 
     /// Whether every arm of this node's union type is the given class or below

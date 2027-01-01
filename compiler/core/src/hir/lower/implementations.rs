@@ -34,6 +34,8 @@ pub(super) struct LoweringSnapshot<'a> {
     /// (`dictionary_member_names`). Built in one pass over the types on the
     /// first question; reading them per question rescanned every type.
     dictionary_members: OnceLock<FxHashMap<SymbolId, Vec<String>>>,
+    /// Bindings a selected dictionary predicate can narrow.
+    pub(super) dictionary_predicate_inputs: OnceLock<FxHashSet<SymbolId>>,
     /// What each body with an unwritten generic result returns, read once
     /// however many calls ask (`generic_results`).
     pub(super) returned: std::cell::RefCell<FxHashMap<NodeId, super::generic_results::Returned>>,
@@ -94,6 +96,7 @@ impl<'a> LoweringSnapshot<'a> {
                 .iter()
                 .any(|source| super::parameters::javascript_path(&source.uri)),
             dictionary_members: OnceLock::new(),
+            dictionary_predicate_inputs: OnceLock::new(),
             returned: std::cell::RefCell::default(),
             generic_ands: std::cell::OnceCell::new(),
             unresolved_falsy: std::cell::OnceCell::new(),

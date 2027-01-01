@@ -14,7 +14,7 @@ use nts_core::hir::{self, Callee, OpKind, Options};
 use nts_frontend_ts::Frontend;
 
 /// The calls of the two container tests in the prepared `program`.
-fn container_tests(program: &str) -> usize {
+fn prepare(program: &str, roots: hir::reachable::Roots<'_>) -> hir::Program {
     let tsconfig = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/programs")
         .join(program)
@@ -25,14 +25,18 @@ fn container_tests(program: &str) -> usize {
         .with_checkers(std::num::NonZeroU16::MIN)
         .snapshot(&tsconfig)
         .expect("snapshot should succeed");
-    let options = Options::new(
+    let mut options = Options::new(
         nts_core::hir::backend::Backend::C,
         nts_core::hir::EntryUnwind::Terminal,
     );
-    let prepared = hir::prepare_with(&snapshot, &options)
+    options.roots = roots;
+    hir::prepare_with(&snapshot, &options)
         .expect("prepared HIR verifies")
-        .program;
-    prepared
+        .program
+}
+
+fn container_tests(program: &str) -> usize {
+    prepare(program, hir::reachable::Roots::EveryExport)
         .funcs
         .iter()
         .flat_map(|func| {
@@ -75,4 +79,34 @@ fn a_typed_parse_counts_by_what_it_builds() {
         container_tests("a-dictionary-stop-with-an-unobserved-typed-object-parse"),
         0
     );
+}
+
+#[test]
+fn a_dictionary_guard_checks_only_the_kinds_that_reach_its_reader() {
+    let count = |export: &str| {
+        let names = [export.to_owned()];
+        let program = prepare(
+            "a-dictionary-guard-reads-only-json",
+            hir::reachable::Roots::Declared(&names),
+        );
+        assert!(
+            program
+                .funcs
+                .iter()
+                .any(|func| func.name.starts_with("weight"))
+        );
+        program
+            .funcs
+            .iter()
+            .filter(|func| func.name.starts_with("weight"))
+            .flat_map(hir::Func::placed)
+            .filter(|op| {
+                matches!(&op.kind,
+            OpKind::Call { callee: Callee::External(name), .. } if name == "nts_is_table")
+            })
+            .count()
+    };
+    assert_eq!(count("onlyParsed"), 0);
+    assert_eq!(count("onlyBuiltins"), 0);
+    assert_eq!(count("withAnAuthoredInput"), 1);
 }
