@@ -1011,21 +1011,70 @@ impl FuncBuilder<'_> {
             return self.array_own_column(id, (table, &held), Column::Keys, &ty);
         }
         let origin = self.origin(id);
-        self.over_own_keys(
-            (id, argument),
-            table,
-            "`Object.keys`",
-            &ty,
-            |lower, object, own| {
-                lower.array_of_own_keys(object, own.keys, ty.clone(), &origin, |lower, _, name| {
-                    Ok(lower.push(
-                        OpKind::ConstString(name.into()),
-                        element.clone(),
-                        origin.clone(),
-                    ))
-                })
+        let ordered = self.json_record(id, table, &origin);
+        let fallback = |lower: &mut Self| {
+            lower.over_own_keys(
+                (id, argument),
+                table,
+                "`Object.keys`",
+                &ty,
+                |lower, object, own| {
+                    lower.array_of_own_keys(
+                        object,
+                        own.keys,
+                        ty.clone(),
+                        &origin,
+                        |lower, _, name| {
+                            Ok(lower.push(
+                                OpKind::ConstString(name.into()),
+                                element.clone(),
+                                origin.clone(),
+                            ))
+                        },
+                    )
+                },
+            )
+        };
+        let Some(record) = ordered else {
+            return fallback(self);
+        };
+        let absent = self.push(
+            OpKind::ConstNull,
+            super::json_parse::record_type(),
+            origin.clone(),
+        );
+        let ordinary = self.push(
+            OpKind::Binary {
+                op: crate::hir::BinOp::Eq,
+                lhs: record,
+                rhs: absent,
             },
-        )
+            HirType::Bool,
+            origin.clone(),
+        );
+        let (layout, own, done) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(Terminator::Branch {
+            cond: ordinary,
+            then_target: layout,
+            then_args: Vec::new(),
+            else_target: own,
+            else_args: Vec::new(),
+        });
+        self.switch_to(own);
+        let keys = self.runtime_call("nts_map_keys_str", vec![record], ty.clone(), origin.clone());
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![keys],
+        });
+        self.switch_to(layout);
+        let keys = fallback(self)?;
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![keys],
+        });
+        let keys = self.push_block_param(done, ty, origin);
+        self.switch_to(done);
+        Ok(keys)
     }
 
     /// `Object.assign(target, ...sources)`, where all of them are dictionaries.

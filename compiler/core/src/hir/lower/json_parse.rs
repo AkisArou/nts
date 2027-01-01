@@ -48,6 +48,7 @@ mod members;
 mod observers;
 pub(super) mod places;
 mod plan;
+mod record;
 mod recursive;
 mod spelling;
 mod untyped;
@@ -60,9 +61,10 @@ use super::{
     BinOp, Callee, Facts, FuncBuilder, HirType, LayoutCollector, Lowered, LoweringSnapshot,
     ManagedType, NO_FOREIGN, OpKind, Param, ParamShape, Shared, Terminator, ValueId,
 };
-use crate::hir::ArrayFill;
+use crate::hir::{ArrayFill, BlockId};
 pub(super) use observers::{Observers, may_be_held_as};
 use plan::{Literals, Member, Planning, Position, Read, Slot};
+pub(super) use record::record_type;
 use recursive::{Machine, WorkStack};
 use std::sync::Arc;
 
@@ -76,10 +78,6 @@ const ENTRY: f64 = 3.0;
 /// The status, the tape's first element, a [`Shape::Root`] reader leaves for a
 /// mismatch. The scan leaves 1 for a text that is JSON.
 const MISMATCHED: f64 = 2.0;
-
-/// Why a key of an object whose keys the program lists is refused.
-const UNDECLARED: &str = "is not one the type declares, and the program lists this object's keys";
-const OUT_OF_ORDER: &str = "is out of the type's order, and the program lists this object's keys";
 
 /// A dictionary whose entries are held as `value`.
 fn table_of(value: &HirType) -> ManagedType {
@@ -190,6 +188,13 @@ fn json_param(name: &str, ty: &HirType, origin: &Origin) -> Param {
         known: Facts::TOP,
         written: None,
     }
+}
+
+#[derive(Clone, Copy)]
+enum Keys {
+    Ignore,
+    LayoutOrder(BlockId),
+    Record(ValueId),
 }
 
 /// What a reader reads from: the text, its tape, the entry, and the cell a
@@ -593,8 +598,10 @@ impl FuncBuilder<'_> {
         (members, listed): (&[Member], bool),
         origin: &Origin,
     ) -> ValueId {
-        let (found, zero) = self.read_object_positions(context, at, members, listed, origin);
-        self.read_members((context, zero), ty, members, &found, origin)
+        let (object, found, zero) =
+            self.open_json_object(context, (at, ty), members, listed, origin);
+        self.read_members((context, zero), object, members, &found, origin);
+        object
     }
 
     fn read_object_positions(
@@ -602,9 +609,13 @@ impl FuncBuilder<'_> {
         context: Reading,
         at: ValueId,
         members: &[Member],
-        listed: bool,
+        key_mode: Keys,
         origin: &Origin,
     ) -> (Vec<ValueId>, ValueId) {
+        let different = match key_mode {
+            Keys::LayoutOrder(target) => Some(target),
+            Keys::Ignore | Keys::Record(_) => None,
+        };
         let kind = self.tape_entry(context.tape, at, 0.0, origin);
         let is_object = self.read_is(kind, f64::from(Kind::Object as i32), origin);
         let (walk, wrong) = (self.new_block(), self.new_block());
@@ -627,7 +638,7 @@ impl FuncBuilder<'_> {
             .collect();
         // The field of the last key met, where the order is checked.
         let head_last =
-            listed.then(|| self.push_block_param(head, HirType::NUMBER, origin.clone()));
+            different.map(|_| self.push_block_param(head, HirType::NUMBER, origin.clone()));
         let mut args = vec![first, zero];
         args.extend(members.iter().map(|_| minus_one));
         args.extend(head_last.map(|_| minus_one));
@@ -664,15 +675,13 @@ impl FuncBuilder<'_> {
             let (matched, otherwise) = (self.new_block(), self.new_block());
             self.read_branch(is, matched, otherwise);
             self.switch_to(matched);
-            let last = head_last.map(|last| {
-                self.read_key_order(
-                    context,
-                    (at, head_j),
-                    member,
-                    (head_found[index], last),
-                    origin,
-                )
+            let last = head_last.zip(different).map(|(last, different)| {
+                self.read_key_order(different, member, (head_found[index], last), origin)
             });
+            if let Keys::Record(record) = key_mode {
+                let declared = self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
+                self.insert_json_entry(context, head_j, record, &record_type(), declared, origin);
+            }
             let expect = self.read_number(ordinal_of + 1.0, origin);
             let mut args = vec![next, expect];
             args.extend(
@@ -685,10 +694,13 @@ impl FuncBuilder<'_> {
             self.read_jump(head, args);
             self.switch_to(otherwise);
         }
-        if listed {
-            self.read_refused_key(context, (at, head_j), UNDECLARED, origin);
+        if let Some(different) = different {
+            self.read_jump(different, Vec::new());
         } else {
-            // An undeclared key: skipped, all of it, in one step.
+            if let Keys::Record(record) = key_mode {
+                let value = self.read_untyped_at((context.text, context.tape), value_at, origin);
+                self.insert_json_entry(context, head_j, record, &record_type(), value, origin);
+            }
             let mut args = vec![next, head_expect];
             args.extend(head_found.iter().copied());
             self.read_jump(head, args);
@@ -725,13 +737,11 @@ impl FuncBuilder<'_> {
     fn read_members(
         &mut self,
         (context, zero): (Reading, ValueId),
-        ty: TypeId,
+        object: ValueId,
         members: &[Member],
         found: &[ValueId],
         origin: &Origin,
-    ) -> ValueId {
-        let object_ty = HirType::Managed(ManagedType::Object(ty));
-        let object = self.allocate(object_ty, origin);
+    ) {
         for (member, found) in members.iter().zip(found) {
             let after = self.new_block();
             if !member.required {
@@ -745,7 +755,6 @@ impl FuncBuilder<'_> {
             self.read_jump(after, Vec::new());
             self.switch_to(after);
         }
-        object
     }
 
     /// Test, in a type whose keys the program lists, that `member`'s key comes
@@ -754,8 +763,7 @@ impl FuncBuilder<'_> {
     /// array index is listed before the others wherever it stands.
     fn read_key_order(
         &mut self,
-        context: Reading,
-        entries: (ValueId, ValueId),
+        different: BlockId,
         member: &Member,
         (found, last): (ValueId, ValueId),
         origin: &Origin,
@@ -774,37 +782,12 @@ impl FuncBuilder<'_> {
         self.read_jump(met, vec![last]);
         self.switch_to(first);
         let late = self.read_compare(BinOp::Lt, field, last, origin);
-        let (wrong, right) = (self.new_block(), self.new_block());
-        self.read_branch(late, wrong, right);
-        self.switch_to(wrong);
-        self.read_refused_key(context, entries, OUT_OF_ORDER, origin);
+        let right = self.new_block();
+        self.read_branch(late, different, right);
         self.switch_to(right);
         self.read_jump(met, vec![field]);
         self.switch_to(met);
         after
-    }
-
-    /// A mismatch in the object at `at`: its key at `key`, and why.
-    fn read_refused_key(
-        &mut self,
-        context: Reading,
-        (at, key): (ValueId, ValueId),
-        why: &str,
-        origin: &Origin,
-    ) {
-        let why = self.push(
-            OpKind::ConstString(why.to_owned().into()),
-            STRING,
-            origin.clone(),
-        );
-        let message = self.runtime_call(
-            "nts_json_refused_key",
-            vec![context.text, context.tape, at, key, why],
-            STRING,
-            origin.clone(),
-        );
-        self.read_store_failure(context, message, origin);
-        self.read_give_up(context, origin);
     }
 
     /// A dictionary's entries, each read and set in the text's order.

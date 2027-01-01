@@ -3043,7 +3043,21 @@ impl Layout {
 /// program would have to declare a million types before one collided -- and a
 /// dump can tell the two apart, which matters because `obj#4294967295` reads
 /// like a bug where `closure#0` reads like what it is.
-pub const SYNTHETIC_TYPE_FLOOR: u32 = u32::MAX - (1 << 20);
+pub const SYNTHETIC_TYPE_FLOOR: u32 = SYNTHETIC_CELLS - (1 << 20);
+
+/// The layout of a parsed object whose own keys differ from its static layout.
+pub fn json_record_type(base: TypeId) -> TypeId {
+    let id = SYNTHETIC_TYPE_FLOOR + base.0;
+    assert!(
+        id < SYNTHETIC_CELLS,
+        "too many checked types for JSON record ids"
+    );
+    TypeId(id)
+}
+
+pub fn is_json_record(ty: TypeId) -> bool {
+    (SYNTHETIC_TYPE_FLOOR..SYNTHETIC_CELLS).contains(&ty.0)
+}
 
 /// The synthetic space, in named parts.
 ///
@@ -3057,7 +3071,7 @@ pub const SYNTHETIC_TYPE_FLOOR: u32 = u32::MAX - (1 << 20);
 /// answers `"object"`, and the three places that decide a tag see a `TypeId`
 /// and no program to look it up in. So the space is partitioned rather than
 /// merely arranged.
-pub const SYNTHETIC_CELLS: u32 = SYNTHETIC_TYPE_FLOOR;
+pub const SYNTHETIC_CELLS: u32 = u32::MAX - (1 << 20);
 
 /// Managed environments for members whose receiver carries their captures.
 pub const SYNTHETIC_MEMBER_ENVIRONMENTS: u32 = SYNTHETIC_CELLS + (1 << 16);
@@ -3081,7 +3095,7 @@ pub fn is_member_environment(ty: TypeId) -> bool {
 /// and a counted one released after the settle would leave every reader a
 /// freed object. Boxed, the payload is an ordinary reference, and the handle
 /// is dropped by the box's descriptor like any counted field.
-pub const HANDLE_BOX_GOBJECT: u32 = SYNTHETIC_TYPE_FLOOR + (1 << 18) - 1;
+pub const HANDLE_BOX_GOBJECT: u32 = SYNTHETIC_CELLS + (1 << 18) - 1;
 
 /// The same box for an Objective-C object, the family's next: a promise holds
 /// an `NSObject` handle in one, released with `objc_release` when it dies.
@@ -3163,8 +3177,8 @@ pub fn objc_state_type(index: usize) -> TypeId {
     );
     TypeId(id)
 }
-pub const SYNTHETIC_FRAMES: u32 = SYNTHETIC_TYPE_FLOOR + (1 << 18);
-pub const SYNTHETIC_CLOSURES: u32 = SYNTHETIC_TYPE_FLOOR + (1 << 19);
+pub const SYNTHETIC_FRAMES: u32 = SYNTHETIC_CELLS + (1 << 18);
+pub const SYNTHETIC_CLOSURES: u32 = SYNTHETIC_CELLS + (1 << 19);
 
 /// The upper half of the closures' space, for a **class used as a value**.
 ///

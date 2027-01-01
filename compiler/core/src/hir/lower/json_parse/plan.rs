@@ -487,6 +487,9 @@ impl FuncBuilder<'_> {
             .collect::<Result<_, _>>();
         plan.open.pop();
         let name = plan.name(ty, || format!("{}#jsonRead{}", layout.name, ty.0));
+        if listed {
+            self.request_inner_untyped(at);
+        }
         self.planned_json_reader(
             at,
             plan,

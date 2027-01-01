@@ -13,6 +13,7 @@ use crate::hir::lower::FuncBuilder;
 #[derive(Debug, Default)]
 pub(in crate::hir::lower) struct Observers {
     sites: Vec<Observer>,
+    pub(super) parsed: Vec<TypeId>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,10 +104,53 @@ pub(super) fn observers(snapshot: &SemanticSnapshot, probe: &FuncBuilder<'_>) ->
         }
     }
     export_observers(snapshot, &mut sites);
-    let mut found = Observers { sites };
+    let mut found = Observers {
+        sites,
+        parsed: parsed_objects(snapshot, probe),
+    };
     let casts = casts_to_a_dictionary(snapshot, probe, &found);
     found.sites.extend(casts);
     found
+}
+
+/// Object types that a typed parse can produce, including nested values.
+fn parsed_objects(snapshot: &SemanticSnapshot, probe: &FuncBuilder<'_>) -> Vec<TypeId> {
+    let mut pending = (0..snapshot.nodes.len())
+        .filter_map(|index| u32::try_from(index).ok())
+        .filter_map(|index| super::typed_parse(probe, NodeId(index)))
+        .collect::<Vec<_>>();
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut objects = Vec::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let Some(record) = snapshot.types.get(ty.0 as usize) else {
+            continue;
+        };
+        match &record.kind {
+            TypeKind::Object { properties } => {
+                if super::plain_object(probe, ty) {
+                    objects.push(ty);
+                }
+                pending.extend(properties.iter().map(|property| property.ty));
+                pending.extend(
+                    snapshot
+                        .index_signatures
+                        .get(&ty)
+                        .into_iter()
+                        .flatten()
+                        .map(|s| s.value),
+                );
+            }
+            TypeKind::Array(element) => pending.push(*element),
+            TypeKind::Tuple(tuple) => pending.extend(&tuple.elements),
+            TypeKind::Union(members) => pending.extend(members),
+            _ => {}
+        }
+    }
+    objects.sort_unstable();
+    objects
 }
 
 /// The operands of `value as Record<string, V>`, where `found` lists a

@@ -169,9 +169,8 @@ impl FuncBuilder<'_> {
                 listed,
             } => {
                 let _ = self.layout_of(site, *ty);
-                let (found, zero) =
-                    self.read_object_positions(context, at, members, *listed, origin);
-                let object = self.allocate(opening.returns(), origin);
+                let (object, found, zero) =
+                    self.open_json_object(context, (at, *ty), members, *listed, origin);
                 let parent = self.read_hold(object, &HirType::Erased, origin);
                 for (index, (member, at)) in members.iter().zip(found).enumerate().rev() {
                     let code = opening.first_store + u32::try_from(index).expect("field index");
