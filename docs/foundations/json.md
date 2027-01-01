@@ -125,9 +125,10 @@ exist.
   layout while the text's keys fit it. On the first difference the reader
   builds an ordered key record and allocates an extended layout with a slot
   for it. The record holds the actual keys and the values of undeclared keys.
-  Declared values stay in their typed slots, which observers read live. An
-  optional member can be absent, a repeated key keeps its first position and
-  its last value, and array indices come first in ascending order. Observers
+  Declared values stay in their typed slots, which observers read live.
+  Optional members and members admitting `undefined` may be absent. A repeated
+  key keeps its first position and last value. Array indices come first in
+  ascending order. Observers
   use the record where the object has one and the layout otherwise. An
   unobserved type emits no record, layout extension or order check.
 - **What lists keys** is own-key reflection (`Object.keys` and its family,
@@ -184,7 +185,8 @@ generated parsers.
   written into. The whole text is checked first. An observable order or
   undeclared key that differs from the layout uses an ordered record. A
   dictionary cast to an interface stops by name.
-  [Log](../records/notebooks/decisions-log.md#a-parses-type-is-its-places-12-31).
+  [Parse type](../records/notebooks/decisions-log.md#a-parses-type-is-its-places-12-31)
+  [Key records](../records/notebooks/decisions-log.md#observed-json-keeps-the-texts-keys-01-01).
 - An untyped `JSON.parse` is the compiler's own parser, and the TypeScript JSON
   parser is the test oracle (G9; 10-28,
   [log](../records/notebooks/decisions-log.md#builtins-and-globals-10-28)).

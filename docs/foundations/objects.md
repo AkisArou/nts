@@ -768,10 +768,12 @@ and [objects](../records/notebooks/studies/primitives-objects.md) studies.
 - **A run-time key chooses between ordinary accesses.** No operation loads a
   field at a computed offset, so no analysis has a second kind of field access
   to know ([A field named by a run-time key](#a-field-named-by-a-run-time-key)).
-- **An object carries no table of its own keys.** Its descriptor already says
-  what made it, so a question about a run-time key costs code where it is asked
-  and no object pays for it
-  ([Whether an object has a run-time key](#whether-an-object-has-a-run-time-key)).
+- **A fixed-layout object answers own-key questions from its descriptor.**
+  An observed JSON object whose text differs from that layout carries an
+  ordered record in an extended layout. The record owns undeclared values
+  and the ordinary slots hold declared values.
+  [Run-time keys](#whether-an-object-has-a-run-time-key)
+  [JSON readers](json.md#reading-jsonparse).
 - **Nothing is fixed:** a representation that loses a benchmark row is replaced
   outright ([log](../records/notebooks/decisions-log.md#the-bar)).
 - **The bounds rule:** every index is proved in range or checked, and a read

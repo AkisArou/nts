@@ -7322,3 +7322,18 @@ no object, tuple or `T[]`, so reading one as such stops by name. An empty array 
 nothing of another kind and is not stopped.
 
 See [JSON](../../foundations/json.md#decisions).
+
+
+### Observed JSON keeps the text's keys (01-01)
+
+For #1977, the ordinary reader checks order on its slot-position walk where
+keys are observable. The first difference takes the path that builds the
+ordered record. Matching objects keep the ordinary layout. An extended
+layout owns the record alongside the typed slots, so key observers read live
+declared values and the record retains undeclared values. Unobserved typed
+reads use the regular walk.
+
+The coordinator assigned structured console inspection separately. It can
+use the same ordered record as the other observers.
+
+See [JSON](../../foundations/json.md#decisions).
