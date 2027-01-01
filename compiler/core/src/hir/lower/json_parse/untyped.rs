@@ -385,7 +385,7 @@ impl FuncBuilder<'_> {
         )
     }
 
-    fn allocate_json_array(
+    pub(super) fn allocate_json_array(
         &mut self,
         length: ValueId,
         element: HirType,

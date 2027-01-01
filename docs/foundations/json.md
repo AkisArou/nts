@@ -97,7 +97,16 @@ exist.
   escape. A string of a set of literals is compared in the text, and the
   program's own constant is the answer. A union of several JSON kinds is read
   by the value's own kind, and an `any` or `unknown` member is the untyped tree
-  of its value.
+  of its value. A tuple checks its length and reads each position into the
+  tuple's own layout. A union of objects with disjoint literal values for a
+  required field reads that field's last occurrence to select the arm before
+  reading its members.
+- **Recursive types use a heap stack.** A reader validates each container's
+  shape, allocates its final layout and queues the stores that fill it. An
+  array or dictionary leaves one continuation for its next entry. The reader
+  fills children before proceeding to their next sibling, so the machine
+  stack does not grow with the text's depth. A type whose reader graph is
+  acyclic uses direct readers.
 - **A mismatch is a `TypeError` naming the JSON path**:
   `JSON.parse as Row: $.rows[3].id: expected a number, found a string`, or
   `...: missing the property "id"`. Readers never raise: they answer null with
@@ -105,12 +114,13 @@ exist.
   function the program wrote.
 - **Admitted types,** at the top and as members: `number`, `string`,
   `boolean`, `null`, literals and enums, plain objects, arrays,
-  `Record<string, V>`, optional members, `any`, `unknown` and `object`, and a
-  union of these that a value's own kind tells apart. A type held as the
-  untyped tree holds it, however deep, is read as the tree. Refused by name,
-  but where the place holds any value (below): a class, methods and accessors,
-  tuples, a union of two object or two array types, `Map`, `Date`, `bigint`,
-  and a recursive type, whose depth the type does not bound.
+  `Record<string, V>`, fixed-length tuples, optional members, `any`, `unknown`
+  and `object`. Unions can use distinct JSON kinds or a required literal
+  field to distinguish their object arms. Refused by name, except where
+  the place holds any value (below): a class, methods and accessors, tuples
+  of variable length, an object union without a discriminator, a union of
+  two array types, `Map`, `Date`, `bigint` and recursive aliases whose
+  collection cycle has no representable layout.
 - **Key order and undeclared keys.** A layout keeps neither, and most programs
   never ask. Where the program can list the keys of an object of some type,
   that type's reader also checks that the text has the declared keys only, in
@@ -150,7 +160,8 @@ exist.
   array of erased values for an array, and the scalars as themselves. A heap
   stack holds open containers, and the dictionary keeps JavaScript's key
   order. The program narrows the answer as it does any `unknown`. A place whose
-  union no reader reads (`Point | Date`, two object types) takes the tree too,
+  union no reader reads (`Point | Date`, two object types without a
+  discriminator) takes the tree too,
   since it holds any value with its tag. A dictionary is no other object type,
   and an array of tagged values no `T[]` or tuple: one a parse built, typed or
   not, stops the program by name where it is read as an interface, a class, a

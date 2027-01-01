@@ -48,6 +48,7 @@ mod members;
 mod observers;
 pub(super) mod places;
 mod plan;
+mod recursive;
 mod spelling;
 mod untyped;
 pub(in crate::hir) use untyped::{is_open_json, reads_an_open_json};
@@ -61,7 +62,9 @@ use super::{
 };
 use crate::hir::ArrayFill;
 pub(super) use observers::{Observers, may_be_held_as};
-use plan::{Literals, Member, Position, Read, Slot};
+use plan::{Literals, Member, Planning, Position, Read, Slot};
+use recursive::{Machine, WorkStack};
+use std::sync::Arc;
 
 const STRING: HirType = HirType::Managed(ManagedType::String);
 
@@ -160,6 +163,16 @@ enum Shape {
         value: Slot,
         have: HirType,
     },
+    /// The driver of a recursive reader and the opening step for a container.
+    Recursive {
+        root: Slot,
+        have: HirType,
+        machine: Arc<Machine>,
+    },
+    Open {
+        machine: Arc<Machine>,
+        step: usize,
+    },
     /// A reader of values whose type the program does not name ([`untyped`]):
     /// of the text's, or of the one at an entry.
     Untyped {
@@ -191,6 +204,7 @@ struct Reading {
     /// The whole text's reader, whose answer may be any value: the tape's
     /// status says that there was a mismatch.
     root: bool,
+    stack: Option<WorkStack>,
 }
 
 /// Build every reader the lowered bodies named, once each.
@@ -247,7 +261,7 @@ impl FuncBuilder<'_> {
                 ),
             ));
         };
-        let slot = match self.read_plan(id, target, &have, &mut Vec::new()) {
+        let (slot, plan) = match self.plan_json_read(id, target, &have) {
             Ok(slot) => slot,
             // A place that holds any value tells its kinds apart by itself.
             Err(_) if have == HirType::Erased || self.held_as_the_tree(target, &mut Vec::new()) => {
@@ -280,6 +294,80 @@ impl FuncBuilder<'_> {
             HirType::Managed(ManagedType::Array(Box::new(STRING))),
             origin.clone(),
         );
+        let (reader, ty, nulls) = self.name_json_read(id, slot, &have, plan);
+        let head = self.read_number(HEAD, &origin);
+        let read = self.push(
+            OpKind::Call {
+                callee: Callee::Direct(reader),
+                args: vec![text, tape, head, failure],
+                frame: None,
+            },
+            ty,
+            origin.clone(),
+        );
+        let missing = if nulls {
+            self.read_is_null(read, &origin)
+        } else {
+            let status = self.tape_at(tape, 0.0, &origin);
+            self.read_is(status, MISMATCHED, &origin)
+        };
+        let (mismatched, matched) = (self.new_block(), self.new_block());
+        self.read_branch(missing, mismatched, matched);
+        self.switch_to(mismatched);
+        self.throw_json_mismatch(id, target, failure)?;
+        self.switch_to(matched);
+        Ok(read)
+    }
+
+    fn plan_json_read(
+        &mut self,
+        id: NodeId,
+        target: TypeId,
+        have: &HirType,
+    ) -> Result<(Slot, Planning), String> {
+        let mut plan = Planning::default();
+        let before = self.json_readers.len();
+        let direct = self.read_plan(id, target, have, &mut plan);
+        if !plan.cycle {
+            return Ok((direct?, plan));
+        }
+        self.json_readers.truncate(before);
+        let ty = self.json_type(target)?;
+        let mut plan = Planning::for_machine(format!("JSON<{} as {have:?}>#jsonWalk", ty.0));
+        let root = self.read_plan(id, target, have, &mut plan)?;
+        Ok((root, plan))
+    }
+
+    fn name_json_read(
+        &mut self,
+        id: NodeId,
+        slot: Slot,
+        have: &HirType,
+        plan: Planning,
+    ) -> (String, HirType, bool) {
+        if let Some(name) = plan.machine {
+            let machine = Arc::new(Machine::new(plan.readers));
+            self.request_json_reader(
+                name.clone(),
+                Shape::Recursive {
+                    root: slot,
+                    have: have.clone(),
+                    machine: Arc::clone(&machine),
+                },
+                id,
+            );
+            for (step, reader) in machine.names().enumerate() {
+                self.request_json_reader(
+                    reader.to_owned(),
+                    Shape::Open {
+                        machine: Arc::clone(&machine),
+                        step,
+                    },
+                    id,
+                );
+            }
+            return (name, have.clone(), false);
+        }
         let (reader, ty, nulls) = match (&slot.read, slot.null) {
             (Read::Object { reader, ty }, false) => {
                 (reader.clone(), ManagedType::Object(*ty), true)
@@ -310,28 +398,15 @@ impl FuncBuilder<'_> {
                 (reader, ManagedType::String, false)
             }
         };
-        let head = self.read_number(HEAD, &origin);
-        let read = self.push(
-            OpKind::Call {
-                callee: Callee::Direct(reader),
-                args: vec![text, tape, head, failure],
-                frame: None,
+        (
+            reader,
+            if nulls {
+                HirType::Managed(ty)
+            } else {
+                have.clone()
             },
-            if nulls { HirType::Managed(ty) } else { have },
-            origin.clone(),
-        );
-        let missing = if nulls {
-            self.read_is_null(read, &origin)
-        } else {
-            let status = self.tape_at(tape, 0.0, &origin);
-            self.read_is(status, MISMATCHED, &origin)
-        };
-        let (mismatched, matched) = (self.new_block(), self.new_block());
-        self.read_branch(missing, mismatched, matched);
-        self.switch_to(mismatched);
-        self.throw_json_mismatch(id, target, failure)?;
-        self.switch_to(matched);
-        Ok(read)
+            nulls,
+        )
     }
 
     /// The text a parse reads, where the arguments are one: a call with a
@@ -435,12 +510,14 @@ impl FuncBuilder<'_> {
                 HirType::Managed(ManagedType::Array(Box::new(have.clone())))
             }
             Shape::Table { have, .. } => HirType::Managed(table_of(have)),
-            Shape::Root { have, .. } => have.clone(),
-            Shape::Tuple { have, .. } => have.clone(),
+            Shape::Root { have, .. }
+            | Shape::Tuple { have, .. }
+            | Shape::Recursive { have, .. } => have.clone(),
+            Shape::Open { machine, step } => machine.returns(*step),
         };
         let tape_ty = HirType::Managed(ManagedType::Array(Box::new(HirType::NUMBER)));
         let failure_ty = HirType::Managed(ManagedType::Array(Box::new(STRING)));
-        let params = vec![
+        let mut params = vec![
             json_param("text", &STRING, &origin),
             json_param("tape", &tape_ty, &origin),
             json_param("at", &HirType::NUMBER, &origin),
@@ -461,7 +538,12 @@ impl FuncBuilder<'_> {
             tape,
             failure,
             returns: returns_null,
-            root: matches!(reader.shape, Shape::Root { .. }),
+            root: matches!(reader.shape, Shape::Root { .. } | Shape::Recursive { .. }),
+            stack: if matches!(reader.shape, Shape::Open { .. }) {
+                Some(self.json_stack_params(&mut params, &origin))
+            } else {
+                None
+            },
         };
         let value = match &reader.shape {
             Shape::Object {
@@ -483,7 +565,18 @@ impl FuncBuilder<'_> {
                 self.read_array_body(context, at, element, have, &returns, &origin)
             }
             Shape::Tuple { positions, have } => {
+                if let HirType::Managed(ManagedType::Object(ty)) = have {
+                    let _ = self.layout_of(reader.site, *ty);
+                }
                 self.read_tuple_body(context, at, positions, have, &origin)
+            }
+            Shape::Recursive {
+                root,
+                have,
+                machine,
+            } => self.read_recursive(context, at, (root, have), machine, reader.site, &origin),
+            Shape::Open { machine, step } => {
+                self.open_recursive(context, at, machine, *step, reader.site, &origin)
             }
         };
         self.terminate(Terminator::Return(Some(value)));
@@ -500,6 +593,18 @@ impl FuncBuilder<'_> {
         (members, listed): (&[Member], bool),
         origin: &Origin,
     ) -> ValueId {
+        let (found, zero) = self.read_object_positions(context, at, members, listed, origin);
+        self.read_members((context, zero), ty, members, &found, origin)
+    }
+
+    fn read_object_positions(
+        &mut self,
+        context: Reading,
+        at: ValueId,
+        members: &[Member],
+        listed: bool,
+        origin: &Origin,
+    ) -> (Vec<ValueId>, ValueId) {
         let kind = self.tape_entry(context.tape, at, 0.0, origin);
         let is_object = self.read_is(kind, f64::from(Kind::Object as i32), origin);
         let (walk, wrong) = (self.new_block(), self.new_block());
@@ -592,7 +697,7 @@ impl FuncBuilder<'_> {
         // done: every required member there, then each read in order.
         self.switch_to(done);
         self.read_required((context, at, zero), members, &head_found, origin);
-        self.read_members((context, zero), ty, members, &head_found, origin)
+        (head_found, zero)
     }
 
     /// Test that every member that may not be left out was found.
@@ -734,6 +839,22 @@ impl FuncBuilder<'_> {
         let value_at = self.read_add(cursor, ENTRY, origin);
         // Entries are stored with their tags, whatever type they are read at.
         let value = self.read_value(context, value_at, element, &HirType::Erased, origin);
+        self.insert_json_entry(context, cursor, table, &ty, value, origin);
+        let next = self.tape_next(context.tape, value_at, origin);
+        self.read_jump(head, vec![next]);
+        self.switch_to(done);
+        table
+    }
+
+    fn insert_json_entry(
+        &mut self,
+        context: Reading,
+        cursor: ValueId,
+        table: ValueId,
+        ty: &HirType,
+        value: ValueId,
+        origin: &Origin,
+    ) {
         let key = self.runtime_call(
             "nts_json_string",
             vec![context.text, context.tape, cursor],
@@ -743,15 +864,11 @@ impl FuncBuilder<'_> {
         let key = self.read_hold(key, &HirType::Erased, origin);
         self.keyed_call(
             "nts_map_set",
-            &ty,
+            ty,
             vec![table, key, value],
             HirType::Void,
             origin.clone(),
         );
-        let next = self.tape_next(context.tape, value_at, origin);
-        self.read_jump(head, vec![next]);
-        self.switch_to(done);
-        table
     }
 
     /// An array's elements, each read into an array of exactly their count.
@@ -1061,10 +1178,14 @@ impl FuncBuilder<'_> {
         ty: HirType,
         origin: &Origin,
     ) -> ValueId {
+        let mut args = vec![context.text, context.tape, at, context.failure];
+        if let Some(stack) = context.stack {
+            args.extend(stack.arguments());
+        }
         let value = self.push(
             OpKind::Call {
                 callee: Callee::Direct(reader.to_owned()),
-                args: vec![context.text, context.tape, at, context.failure],
+                args,
                 frame: None,
             },
             ty,

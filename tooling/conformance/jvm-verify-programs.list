@@ -79,3 +79,8 @@
 ../../tests/programs/has-own-property-of-a-signature-method/tsconfig.json
 ../../tests/programs/a-throw-into-a-suspended-generator/tsconfig.json
 ../../tests/programs/a-throw-into-a-suspended-generator-control/tsconfig.json
+../../tests/programs/a-json-parse-with-literal-unions/tsconfig.json
+../../tests/programs/a-json-parse-with-enums/tsconfig.json
+../../tests/programs/a-json-parse-with-tuples/tsconfig.json
+../../tests/programs/a-json-parse-with-tagged-objects/tsconfig.json
+../../tests/programs/a-json-parse-with-recursive-objects/tsconfig.json

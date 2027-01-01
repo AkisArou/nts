@@ -17,10 +17,29 @@ impl FuncBuilder<'_> {
         have: &HirType,
         origin: &Origin,
     ) -> ValueId {
+        let tuple = self.new_json_tuple(context, at, positions.len(), have, origin);
+        let array = matches!(have, HirType::Managed(ManagedType::Array(_)));
+        let mut cursor = self.read_add(at, ENTRY, origin);
+        for (index, position) in (0_u32..).zip(positions) {
+            let value = self.read_value(context, cursor, &position.slot, &position.ty, origin);
+            self.store_tuple_position(tuple, index, value, array, origin);
+            cursor = self.tape_next(context.tape, cursor, origin);
+        }
+        tuple
+    }
+
+    pub(super) fn new_json_tuple(
+        &mut self,
+        context: Reading,
+        at: ValueId,
+        size: usize,
+        have: &HirType,
+        origin: &Origin,
+    ) -> ValueId {
         let kind = self.tape_entry(context.tape, at, 0.0, origin);
         self.read_only(context, (at, kind), Kind::Array, "an array", origin);
         let count = self.tape_entry(context.tape, at, 2.0, origin);
-        let length = u32::try_from(positions.len()).unwrap_or(u32::MAX);
+        let length = u32::try_from(size).unwrap_or(u32::MAX);
         let matches = self.read_is(count, f64::from(length), origin);
         let (good, bad) = (self.new_block(), self.new_block());
         self.read_branch(matches, good, bad);
@@ -28,7 +47,7 @@ impl FuncBuilder<'_> {
         self.read_fail(context, at, &format!("a tuple of length {length}"), origin);
         self.switch_to(good);
         let array = matches!(have, HirType::Managed(ManagedType::Array(_)));
-        let tuple = if array {
+        if array {
             self.push(
                 OpKind::ArrayNew {
                     length: count,
@@ -40,17 +59,10 @@ impl FuncBuilder<'_> {
             )
         } else {
             self.allocate(have.clone(), origin)
-        };
-        let mut cursor = self.read_add(at, ENTRY, origin);
-        for (index, position) in (0_u32..).zip(positions) {
-            let value = self.read_value(context, cursor, &position.slot, &position.ty, origin);
-            self.store_tuple_position(tuple, index, value, array, origin);
-            cursor = self.tape_next(context.tape, cursor, origin);
         }
-        tuple
     }
 
-    fn store_tuple_position(
+    pub(super) fn store_tuple_position(
         &mut self,
         tuple: ValueId,
         index: u32,
@@ -98,7 +110,7 @@ impl FuncBuilder<'_> {
         context: Reading,
         (at, kind): (ValueId, ValueId),
         key: &str,
-        arms: &[(Literals, Read)],
+        arms: &[(Vec<Literals>, Read)],
         expected: &str,
         origin: &Origin,
     ) -> ValueId {
@@ -146,11 +158,11 @@ impl FuncBuilder<'_> {
             HirType::NUMBER,
             origin.clone(),
         );
-        let matches = self.read_is(which, 0.0, origin);
+        let is_tag = self.read_is(which, 0.0, origin);
         let value = self.read_add(cursor, ENTRY, origin);
         let next = self.tape_next(context.tape, value, origin);
         let (matched, skipped) = (self.new_block(), self.new_block());
-        self.read_branch(matches, matched, skipped);
+        self.read_branch(is_tag, matched, skipped);
         self.switch_to(matched);
         self.read_jump(head, vec![next, value]);
         self.switch_to(skipped);
@@ -169,24 +181,28 @@ impl FuncBuilder<'_> {
         &mut self,
         context: Reading,
         at: ValueId,
-        arms: &[(Literals, Read)],
+        arms: &[(Vec<Literals>, Read)],
         blocks: &[BlockId],
         origin: &Origin,
     ) {
         let kind = self.tape_entry(context.tape, at, 0.0, origin);
         let mut strings = Vec::new();
         let mut numbers = Vec::new();
-        for ((tag, _), &block) in arms.iter().zip(blocks) {
+        let tags = arms
+            .iter()
+            .zip(blocks)
+            .flat_map(|((tags, _), &block)| tags.iter().map(move |tag| (tag, block)));
+        for (tag, block) in tags {
             match tag {
                 Literals::Truth(truth) => {
                     let tag = if *truth { Kind::True } else { Kind::False };
                     self.read_tag_branch(kind, f64::from(tag as i32), block, origin);
                 }
                 Literals::Strings(values) => {
-                    strings.extend(values.iter().map(|value| (value, block)))
+                    strings.extend(values.iter().map(|value| (value, block)));
                 }
                 Literals::Numbers(values) => {
-                    numbers.extend(values.iter().map(|value| (value.0, block)))
+                    numbers.extend(values.iter().map(|value| (value.0, block)));
                 }
             }
         }
@@ -210,7 +226,12 @@ impl FuncBuilder<'_> {
             self.read_jump(other, Vec::new());
             self.switch_to(other);
         }
-        let expected = listed(arms.iter().flat_map(|(tag, _)| tag.spelled()).collect());
+        let expected = listed(
+            arms.iter()
+                .flat_map(|(tags, _)| tags)
+                .flat_map(Literals::spelled)
+                .collect(),
+        );
         self.read_fail(context, at, &expected, origin);
     }
 

@@ -42,7 +42,7 @@ pub(super) enum Read {
     },
     Tagged {
         key: String,
-        arms: Vec<(Literals, Read)>,
+        arms: Vec<(Vec<Literals>, Read)>,
     },
     /// A dictionary by its reader, whose entries are `have`.
     Table {
@@ -244,7 +244,61 @@ struct Kinds {
     arrays: Vec<TypeId>,
 }
 
+/// Readers reachable from one typed parse. The ordinary pass can name a
+/// container by its finalized element plan. A cycle needs names that can
+/// be used before its elements are planned.
+#[derive(Default)]
+pub(super) struct Planning {
+    pub readers: Vec<(String, Shape)>,
+    pub cycle: bool,
+    pub machine: Option<String>,
+    open: Vec<TypeId>,
+}
+
+impl Planning {
+    fn forward(&mut self, ty: TypeId) -> Result<Option<String>, String> {
+        let open = self.open.contains(&ty);
+        if self.machine.is_some() {
+            let name = self.name(ty, String::new);
+            if open || self.readers.iter().any(|(reader, _)| *reader == name) {
+                return Ok(Some(name));
+            }
+        } else if open {
+            self.cycle = true;
+            return Err("a recursive type, whose depth the type does not bound".to_owned());
+        }
+        Ok(None)
+    }
+
+    fn name(&self, ty: TypeId, direct: impl FnOnce() -> String) -> String {
+        self.machine.as_ref().map_or_else(direct, |machine| {
+            format!("{machine}#open{}>#jsonRead", ty.0)
+        })
+    }
+
+    pub(super) fn for_machine(name: String) -> Self {
+        Self {
+            machine: Some(name),
+            ..Self::default()
+        }
+    }
+}
+
 impl FuncBuilder<'_> {
+    fn planned_json_reader(
+        &mut self,
+        site: NodeId,
+        plan: &mut Planning,
+        name: String,
+        shape: Shape,
+    ) {
+        if plan.machine.is_some() {
+            plan.readers.push((name, shape));
+        } else {
+            self.request_json_reader(name, shape, site);
+        }
+    }
+
     /// `ty` in this copy of a generic: what a type parameter was given, and a
     /// template's own instance.
     pub(super) fn json_type(&self, ty: TypeId) -> Result<TypeId, String> {
@@ -312,18 +366,18 @@ impl FuncBuilder<'_> {
     }
 
     /// How a value of checker type `ty`, held in a slot of `have`, is read.
-    /// `open` is the object types being planned, to find a recursive one.
+    /// `plan` holds the readers being planned and detects back edges.
     pub(super) fn read_plan(
         &mut self,
         at: NodeId,
         ty: TypeId,
         have: &HirType,
-        open: &mut Vec<TypeId>,
+        plan: &mut Planning,
     ) -> Result<Slot, String> {
         let mut kinds = Kinds::default();
         self.json_kinds(ty, &mut kinds)?;
         // The whole text's own reader is another one.
-        if kinds.container || (kinds.any && !open.is_empty()) {
+        if kinds.container || (kinds.any && !plan.open.is_empty()) {
             self.request_inner_untyped(at);
         }
         if kinds.any {
@@ -341,12 +395,12 @@ impl FuncBuilder<'_> {
         } else {
             match kinds.objects.as_slice() {
                 [] => {}
-                [object] => reads.push(self.read_plan_named(at, *object, open)?),
-                objects => reads.push(self.read_plan_tagged(at, objects, open)?),
+                [object] => reads.push(self.read_plan_named(at, *object, plan)?),
+                objects => reads.push(self.read_plan_tagged(at, objects, plan)?),
             }
             match kinds.arrays.as_slice() {
                 [] => {}
-                [array] => reads.push(self.read_plan_array(at, *array, open)?),
+                [array] => reads.push(self.read_plan_array(at, *array, plan)?),
                 _ => {
                     return Err(
                         "a union of array types, which this reader does not tell apart".to_owned(),
@@ -372,15 +426,15 @@ impl FuncBuilder<'_> {
         &mut self,
         at: NodeId,
         ty: TypeId,
-        open: &mut Vec<TypeId>,
+        plan: &mut Planning,
     ) -> Result<Read, String> {
         match self.represent(ty) {
             Some(HirType::Managed(ManagedType::Object(object))) => {
-                let reader = self.read_plan_object(at, object, open)?;
+                let reader = self.read_plan_object(at, object, plan)?;
                 Ok(Read::Object { reader, ty: object })
             }
             Some(HirType::Managed(ManagedType::Table(key, have))) if *key == STRING => {
-                self.read_plan_table(at, ty, *have, open)
+                self.read_plan_table(at, ty, *have, plan)
             }
             Some(other) => Err(format!(
                 "`{}`, an object held as {other:?}",
@@ -394,18 +448,15 @@ impl FuncBuilder<'_> {
     }
 
     /// The reader of an object of plain type `ty`, planned and named.
-    pub(super) fn read_plan_object(
+    fn read_plan_object(
         &mut self,
         at: NodeId,
         ty: TypeId,
-        open: &mut Vec<TypeId>,
+        plan: &mut Planning,
     ) -> Result<String, String> {
         let described = || describe(self.snapshot, ty);
-        if open.contains(&ty) {
-            return Err(format!(
-                "a recursive type ({}), whose depth the type does not bound",
-                described()
-            ));
+        if let Some(name) = plan.forward(ty)? {
+            return Ok(name);
         }
         if assertions::is_nominal_class(self, ty) {
             return Err(format!(
@@ -429,28 +480,22 @@ impl FuncBuilder<'_> {
         };
         // Its keys are checked where the program can list them.
         let listed = self.json_keys_are_listed(ty);
-        open.push(ty);
-        let mut members = Vec::new();
-        for property in &properties {
-            let member = self.read_plan_member(at, &layout, property, listed, open);
-            match member {
-                Ok(member) => members.push(member),
-                Err(why) => {
-                    open.pop();
-                    return Err(why);
-                }
-            }
-        }
-        open.pop();
-        let name = format!("{}#jsonRead{}", layout.name, ty.0);
-        self.request_json_reader(
+        plan.open.push(ty);
+        let members = properties
+            .iter()
+            .map(|property| self.read_plan_member(at, &layout, property, listed, plan))
+            .collect::<Result<_, _>>();
+        plan.open.pop();
+        let name = plan.name(ty, || format!("{}#jsonRead{}", layout.name, ty.0));
+        self.planned_json_reader(
+            at,
+            plan,
             name.clone(),
             Shape::Object {
                 ty,
-                members,
+                members: members?,
                 listed,
             },
-            at,
         );
         Ok(name)
     }
@@ -461,7 +506,7 @@ impl FuncBuilder<'_> {
         layout: &crate::hir::Layout,
         property: &nts_semantic_schema::PropertyRecord,
         listed: bool,
-        open: &mut Vec<TypeId>,
+        plan: &mut Planning,
     ) -> Result<Member, String> {
         let PropertyKey::Name(name) = &property.name else {
             return Err("an object with a symbol or private member".to_owned());
@@ -478,7 +523,7 @@ impl FuncBuilder<'_> {
         let required =
             !property.optional && (listed || !self.read_admits(property.ty, Absence::Undefined));
         let slot = self
-            .read_plan(at, property.ty, &ty, open)
+            .read_plan(at, property.ty, &ty, plan)
             .map_err(|why| format!("{why}, in the member `{name}`"))?;
         if u16::try_from(name.encode_utf16().count()).is_err() {
             return Err(format!("an object with a key of {} units", name.len()));
@@ -509,8 +554,11 @@ impl FuncBuilder<'_> {
         at: NodeId,
         ty: TypeId,
         have: HirType,
-        open: &mut Vec<TypeId>,
+        plan: &mut Planning,
     ) -> Result<Read, String> {
+        if let Some(reader) = plan.forward(ty)? {
+            return Ok(Read::Table { reader, have });
+        }
         let value = self
             .snapshot
             .index_signatures
@@ -518,23 +566,21 @@ impl FuncBuilder<'_> {
             .and_then(|signatures| signatures.first())
             .map(|signature| signature.value)
             .ok_or("a dictionary whose entry type the checker did not record")?;
-        if open.contains(&ty) {
-            return Err("a recursive type, whose depth the type does not bound".to_owned());
-        }
-        open.push(ty);
+        plan.open.push(ty);
         let element = self
-            .read_plan(at, value, &have, open)
+            .read_plan(at, value, &have, plan)
             .map_err(|why| format!("{why}, in a dictionary's entry"));
-        open.pop();
+        plan.open.pop();
         let element = element?;
-        let reader = container_reader("Record", &element.key(), &have);
-        self.request_json_reader(
+        let reader = plan.name(ty, || container_reader("Record", &element.key(), &have));
+        self.planned_json_reader(
+            at,
+            plan,
             reader.clone(),
             Shape::Table {
                 element,
                 have: have.clone(),
             },
-            at,
         );
         Ok(Read::Table { reader, have })
     }
@@ -544,17 +590,23 @@ impl FuncBuilder<'_> {
         &mut self,
         at: NodeId,
         ty: TypeId,
-        open: &mut Vec<TypeId>,
+        plan: &mut Planning,
     ) -> Result<Read, String> {
         if matches!(
             self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind),
             Some(TypeKind::Tuple(_))
         ) {
-            return self.read_plan_tuple(at, ty, open);
+            return self.read_plan_tuple(at, ty, plan);
         }
         let Some(HirType::Managed(ManagedType::Array(have))) = self.represent(ty) else {
             return Err("an array with no array representation".to_owned());
         };
+        if let Some(reader) = plan.forward(ty)? {
+            return Ok(Read::Array {
+                reader,
+                have: *have,
+            });
+        }
         let element_ty = match self.snapshot.types.get(ty.0 as usize).map(|r| &r.kind) {
             Some(TypeKind::Array(element)) => Some(*element),
             _ => self
@@ -565,23 +617,21 @@ impl FuncBuilder<'_> {
                 .copied(),
         }
         .ok_or_else(|| "an array whose element type the checker did not record".to_owned())?;
-        if open.contains(&ty) {
-            return Err("a recursive type, whose depth the type does not bound".to_owned());
-        }
-        open.push(ty);
+        plan.open.push(ty);
         let element = self
-            .read_plan(at, element_ty, &have, open)
+            .read_plan(at, element_ty, &have, plan)
             .map_err(|why| format!("{why}, in an array's element"));
-        open.pop();
+        plan.open.pop();
         let element = element?;
-        let reader = container_reader("Array", &element.key(), &have);
-        self.request_json_reader(
+        let reader = plan.name(ty, || container_reader("Array", &element.key(), &have));
+        self.planned_json_reader(
+            at,
+            plan,
             reader.clone(),
             Shape::Array {
                 element,
                 have: (*have).clone(),
             },
-            at,
         );
         Ok(Read::Array {
             reader,
@@ -593,7 +643,7 @@ impl FuncBuilder<'_> {
         &mut self,
         at: NodeId,
         ty: TypeId,
-        open: &mut Vec<TypeId>,
+        plan: &mut Planning,
     ) -> Result<Read, String> {
         let TypeKind::Tuple(tuple) = &self.snapshot.types[ty.0 as usize].kind else {
             return Err("a tuple whose positions the checker did not record".to_owned());
@@ -606,6 +656,9 @@ impl FuncBuilder<'_> {
             return Err("a tuple whose type does not fix its length".to_owned());
         }
         let have = self.represent(ty).ok_or("a tuple with no representation")?;
+        if let Some(reader) = plan.forward(ty)? {
+            return Ok(Read::Tuple { reader, have });
+        }
         let types = match &have {
             HirType::Managed(ManagedType::Array(slot)) => {
                 vec![(**slot).clone(); tuple.elements.len()]
@@ -619,10 +672,7 @@ impl FuncBuilder<'_> {
                 .collect(),
             _ => return Err(format!("a tuple held as {have:?}")),
         };
-        if open.contains(&ty) {
-            return Err("a recursive type, whose depth the type does not bound".to_owned());
-        }
-        open.push(ty);
+        plan.open.push(ty);
         let positions = tuple
             .elements
             .iter()
@@ -630,20 +680,21 @@ impl FuncBuilder<'_> {
             .enumerate()
             .map(|(index, (&item, ty))| {
                 let slot = self
-                    .read_plan(at, item, &ty, open)
+                    .read_plan(at, item, &ty, plan)
                     .map_err(|why| format!("{why}, in tuple position {index}"))?;
                 Ok(Position { ty, slot })
             })
             .collect::<Result<Vec<_>, String>>();
-        open.pop();
-        let reader = format!("Tuple{}>#jsonRead", ty.0);
-        self.request_json_reader(
+        plan.open.pop();
+        let reader = plan.name(ty, || format!("Tuple{}>#jsonRead", ty.0));
+        self.planned_json_reader(
+            at,
+            plan,
             reader.clone(),
             Shape::Tuple {
                 positions: positions?,
                 have: have.clone(),
             },
-            at,
         );
         Ok(Read::Tuple { reader, have })
     }
@@ -652,7 +703,7 @@ impl FuncBuilder<'_> {
         &mut self,
         at: NodeId,
         objects: &[TypeId],
-        open: &mut Vec<TypeId>,
+        plan: &mut Planning,
     ) -> Result<Read, String> {
         let (key, tags) = self
             .json_discriminator(objects)
@@ -660,17 +711,20 @@ impl FuncBuilder<'_> {
         let arms = tags
             .into_iter()
             .zip(objects)
-            .map(|(tag, &ty)| Ok((tag, self.read_plan_named(at, ty, open)?)))
+            .map(|(tag, &ty)| Ok((tag, self.read_plan_named(at, ty, plan)?)))
             .collect::<Result<_, String>>()?;
         Ok(Read::Tagged { key, arms })
     }
 
     /// Pick one required field whose literal values name exactly one arm.
-    fn json_discriminator(&self, objects: &[TypeId]) -> Option<(String, Vec<Literals>)> {
+    fn json_discriminator(&self, objects: &[TypeId]) -> Option<(String, Vec<Vec<Literals>>)> {
         let properties = |ty: TypeId| match &self.snapshot.types.get(ty.0 as usize)?.kind {
             TypeKind::Object { properties } => Some(properties),
             _ => None,
         };
+        if !objects.iter().all(|&ty| super::plain_object(self, ty)) {
+            return None;
+        }
         for candidate in properties(*objects.first()?)? {
             let PropertyKey::Name(key) = &candidate.name else {
                 continue;
@@ -682,36 +736,56 @@ impl FuncBuilder<'_> {
                 .iter()
                 .map(|&ty| {
                     let property = properties(ty)?.iter().find(|p| p.name == candidate.name)?;
-                    if property.optional || property.kind != MemberKind::Field {
-                        return None;
-                    }
-                    let mut kinds = Kinds::default();
-                    self.json_kinds(property.ty, &mut kinds).ok()?;
-                    if kinds.null
-                        || kinds.any
-                        || kinds.container
-                        || !kinds.objects.is_empty()
-                        || !kinds.arrays.is_empty()
-                        || self.read_admits(property.ty, Absence::Undefined)
-                    {
-                        return None;
-                    }
-                    match scalar_reads(&kinds).as_slice() {
-                        [Read::Literals(values)] => Some(values.clone()),
-                        _ => None,
-                    }
+                    self.json_tag_values(property)
                 })
                 .collect::<Option<Vec<_>>>();
             if let Some(tags) = tags
-                && tags
-                    .iter()
-                    .enumerate()
-                    .all(|(i, a)| tags[..i].iter().all(|b| !a.overlaps(b)))
+                && disjoint_tags(&tags)
             {
                 return Some((key.clone(), tags));
             }
         }
         None
+    }
+
+    fn json_tag_values(
+        &self,
+        property: &nts_semantic_schema::PropertyRecord,
+    ) -> Option<Vec<Literals>> {
+        if property.optional || property.kind != MemberKind::Field {
+            return None;
+        }
+        let mut kinds = Kinds::default();
+        self.json_kinds(property.ty, &mut kinds).ok()?;
+        if kinds.null
+            || kinds.any
+            || kinds.container
+            || !kinds.objects.is_empty()
+            || !kinds.arrays.is_empty()
+            || self.read_admits(property.ty, Absence::Undefined)
+        {
+            return None;
+        }
+        let scalars = scalar_reads(&kinds);
+        if scalars.is_empty() {
+            return None;
+        }
+        let mut tags = Vec::new();
+        for scalar in scalars {
+            match scalar {
+                Read::Literals(Literals::Strings(strings))
+                    if strings
+                        .iter()
+                        .any(|text| u16::try_from(text.encode_utf16().count()).is_err()) =>
+                {
+                    return None;
+                }
+                Read::Literals(literal) => tags.push(literal),
+                Read::Bool => tags.extend([Literals::Truth(false), Literals::Truth(true)]),
+                _ => return None,
+            }
+        }
+        Some(tags)
     }
 
     /// Whether every value of `ty` is held as the untyped tree holds it: a
@@ -765,6 +839,17 @@ impl FuncBuilder<'_> {
             _ => false,
         }
     }
+}
+
+fn disjoint_tags(tags: &[Vec<Literals>]) -> bool {
+    tags.iter().enumerate().all(|(index, arm)| {
+        arm.iter().all(|values| {
+            tags[..index]
+                .iter()
+                .flatten()
+                .all(|other| !values.overlaps(other))
+        })
+    })
 }
 
 /// How the scalars of a type are read, a literal beside its whole kind being

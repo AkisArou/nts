@@ -73,7 +73,36 @@ function listedElsewhere(n: number): string {
   return castTo(JSON.parse('{"t":1,"z":2}') as ByCast);
 }
 
+enum Level { Low = 1, High = 2 }
+interface EnumSetting { level: Level }
+interface TupleSetting { pair: [number, string] }
+type Figure = { kind: "circle"; radius: number } | { kind: "rectangle"; width: number };
+interface TaggedSetting { figure: Figure }
+interface Tree { value: number; children: Tree[] }
+
+function newShapes(n: number): string {
+  if (n === 21) {
+    const value: EnumSetting = JSON.parse('{"level":3}');
+    return String(value.level);
+  }
+  if (n === 22 || n === 23) {
+    const value: TupleSetting = JSON.parse(n === 22 ? '{"pair":[2]}' : '{"pair":[2,false]}');
+    return value.pair[1];
+  }
+  if (n < 28) {
+    let source = '{"figure":{"kind":"circle","radius":2}}';
+    if (n === 24) source = '{"figure":{"kind":"triangle","radius":2}}';
+    if (n === 25) source = '{"figure":{"radius":2}}';
+    if (n === 26) source = '{"figure":{"kind":"rectangle","width":false}}';
+    const value: TaggedSetting = JSON.parse(source);
+    return value.figure.kind;
+  }
+  const value: Tree = JSON.parse('{"value":1,"children":[{"value":false,"children":[]}]}');
+  return String(value.children.length);
+}
+
 function run(n: number): string {
+  if (n > 20) return newShapes(n);
   if (n > 16) return listedElsewhere(n);
   if (n === 0) return setting('{"mode":"off","level":2,"value":[1],"table":{"a":1},"inner":[]}');
   if (n === 1) return setting('{"mode":"dim"}');

@@ -336,7 +336,7 @@ fn a_typed_json_parse_names_what_a_wider_type_mismatches() {
         &repository()
             .join("compiler/core/tests/programs/a-json-parse-names-what-a-wider-type-mismatches"),
         "a-json-parse-names-what-a-wider-type-mismatches",
-        "    for (int n = 0; n < 21; n++) nts.gen.Program.report(n);",
+        "    for (int n = 0; n < 29; n++) nts.gen.Program.report(n);",
     ) else {
         return;
     };
@@ -362,7 +362,15 @@ fn a_typed_json_parse_names_what_a_wider_type_mismatches() {
         TypeError: JSON.parse as ByWider: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
         TypeError: JSON.parse as ByStore: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
         TypeError: JSON.parse as ByExport: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
-        TypeError: JSON.parse as ByCast: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n"
+        TypeError: JSON.parse as ByCast: $: the key \"z\" is not one the type declares, and the program lists this object's keys\n\
+        TypeError: JSON.parse as EnumSetting: $.level: expected 1 or 2, found a number\n\
+        TypeError: JSON.parse as TupleSetting: $.pair: expected a tuple of length 2, found an array\n\
+        TypeError: JSON.parse as TupleSetting: $.pair[1]: expected a string, found a boolean\n\
+        TypeError: JSON.parse as TaggedSetting: $.figure.kind: expected \"circle\" or \"rectangle\", found a string\n\
+        TypeError: JSON.parse as TaggedSetting: $.figure: missing the property \"kind\"\n\
+        TypeError: JSON.parse as TaggedSetting: $.figure.width: expected a number, found a boolean\n\
+        parsed circle\n\
+        TypeError: JSON.parse as Tree: $.children[0].value: expected a number, found a boolean\n"
     );
 }
 
