@@ -43,6 +43,8 @@ use super::{
     operands_of_terminator,
 };
 
+mod extent;
+
 pub(super) const OUT_OF_BOUNDS: &str = "nts_view_out_of_bounds";
 
 /// A declaration alone cannot make a view. Only keep a species test for a
@@ -109,16 +111,21 @@ pub(super) fn constructions(program: &Program) -> impl Iterator<Item = TypeId> +
 
 /// A constructed view starts in bounds. A method or copying constructor only
 /// tests a view again where a reachable operation can move a buffer or the host
-/// can supply one.
-pub(super) fn fold_method_validation(program: &mut Program) -> bool {
+/// can supply one. Under the same conditions, view construction can omit the
+/// alignment check when all the program's buffer producers supply whole elements.
+pub(super) fn fold_validation(program: &mut Program) -> bool {
     let checks = |kind: &OpKind| calls_runtime(kind, OUT_OF_BOUNDS);
-    if !program
+    let method_checks = program
         .funcs
         .iter()
-        .any(|func| func.values.iter().any(|value| checks(&value.kind)))
-        || can_have_invalid_view(program)
-    {
+        .any(|func| func.values.iter().any(|value| checks(&value.kind)));
+    let extent_checks = extent::checks(program);
+    if (!method_checks && extent_checks.is_empty()) || can_have_invalid_view(program) {
         return false;
+    }
+    let folded_extent = extent::fold(program, extent_checks);
+    if !method_checks {
+        return folded_extent;
     }
     for value in program.funcs.iter_mut().flat_map(|func| &mut func.values) {
         if checks(&value.kind) {

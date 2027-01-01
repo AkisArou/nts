@@ -113,6 +113,12 @@ impl FuncBuilder<'_> {
         };
         let helper = array_helpers::helper(ArrayOp::SetLength, slots)
             .ok_or_else(|| self.unsupported(id, "a length written to this array"))?;
+        let length = &self.values[value.0 as usize];
+        if crate::hir::holes::constant_length_op(length).is_none()
+            && !matches!(length.kind, OpKind::Length(_))
+        {
+            self.guard_array_length(id, value)?;
+        }
         self.runtime_call(helper, vec![array, value], HirType::Void, origin);
         Ok(())
     }

@@ -93,10 +93,53 @@ impl FuncBuilder<'_> {
                 ty,
                 HirType::Int { .. } | HirType::Float { .. } | HirType::Erased
             )
-        }) && !self.is_a_length(length)
-            && self
-                .constant_length(length)
-                .is_none_or(|length| length.fract() != 0.0 || length > ARRAY_LIMIT)
+        }) && !self.is_a_valid_array_length(length)
+    }
+
+    /// An array length is validated at a write as well as a construction.
+    pub(super) fn array_length_write_can_raise(&self, at: NodeId) -> bool {
+        let Some(target) = self.written_target(at) else {
+            return false;
+        };
+        let mut writes_length = false;
+        self.visit_assignment_targets(target, &mut |leaf| {
+            writes_length |= self.is_an_array_length_target(leaf);
+        });
+        if !writes_length {
+            return false;
+        }
+        !matches!(self.children(at).as_slice(), [lhs, op, rhs]
+            if self.kind_of(*op) == Some(syntax::EQUALS_TOKEN)
+                && self.is_an_array_length_target(self.through_parentheses(*lhs))
+                && self.is_a_valid_array_length(*rhs))
+    }
+
+    fn is_an_array_length_target(&self, node: NodeId) -> bool {
+        let children = self.children(node);
+        let [receiver, member] = children.as_slice() else {
+            return false;
+        };
+        let length = match self.kind_of(node) {
+            Some(syntax::PROPERTY_ACCESS_EXPRESSION) => {
+                self.literal_name(*member).as_deref() == Some("length")
+            }
+            Some(syntax::ELEMENT_ACCESS_EXPRESSION) => {
+                matches!(self.property_key(*member), Some(super::PropertyKey::Name(name)) if name == "length")
+            }
+            _ => false,
+        };
+        length
+            && matches!(
+                self.type_of(*receiver),
+                Some(HirType::Managed(ManagedType::Array(_)))
+            )
+    }
+
+    fn is_a_valid_array_length(&self, node: NodeId) -> bool {
+        self.is_a_length(node)
+            || self
+                .constant_length(node)
+                .is_some_and(|length| length.fract() == 0.0 && length <= ARRAY_LIMIT)
     }
 
     /// `new Uint8Array(...)` over a length, a buffer's window, or a copy.

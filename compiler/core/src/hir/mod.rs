@@ -9995,7 +9995,7 @@ fn prepare_early(
     // analyzed interprocedurally, specialized, proven and emitted, and a
     // function nothing can call should pay for none of that.
     let mut pruned = reachable::prune(&mut program, options.roots);
-    let folded_validation = views::fold_method_validation(&mut program);
+    let folded_validation = views::fold_validation(&mut program);
     let settled_species = views::settle_species_tests(&mut program);
     if folded_validation || settled_species {
         fold::decided_branches(&mut program);

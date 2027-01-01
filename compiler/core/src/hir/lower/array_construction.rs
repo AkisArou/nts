@@ -389,11 +389,11 @@ impl FuncBuilder<'_> {
         Ok(answer)
     }
 
-    fn array_from_length(
+    /// Validate the Number used to create an array or write its length.
+    pub(super) fn guard_array_length(
         &mut self,
         id: NodeId,
         length: ValueId,
-        ty: &HirType,
     ) -> Result<ValueId, Diagnostic> {
         let origin = self.origin(id);
         let number = self.coerce(length, &HirType::NUMBER, id)?;
@@ -419,6 +419,17 @@ impl FuncBuilder<'_> {
             origin.clone(),
         );
         self.refuse_when(id, invalid, "RangeError", "Invalid array length")?;
+        Ok(length)
+    }
+
+    fn array_from_length(
+        &mut self,
+        id: NodeId,
+        length: ValueId,
+        ty: &HirType,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        let length = self.guard_array_length(id, length)?;
         self.refuse_holes_that_read_as_null(id, ty)?;
         let array = self.push(
             OpKind::ArrayNew {

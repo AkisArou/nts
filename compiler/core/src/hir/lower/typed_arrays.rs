@@ -2,8 +2,8 @@
 
 use super::{
     ArrayFill, BinOp, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, MemberKey, NodeId,
-    NumericBuiltin, OpKind, Origin, SemanticSnapshot, TypeId, TypeKind, ValueId, provided, syntax,
-    type_bases,
+    NumericBuiltin, OpKind, Origin, SemanticSnapshot, Terminator, TypeId, TypeKind, UnOp, ValueId,
+    provided, syntax, type_bases,
 };
 
 /// [`representation`](super::representation), refusing a type that contains itself.
@@ -284,7 +284,7 @@ impl FuncBuilder<'_> {
             self.values[count.0 as usize].ty,
             HirType::Managed(ManagedType::Buffer)
         ) {
-            return self.lower_view_over(id, count, &arguments[1..], &shape, made_as);
+            return self.lower_view_over(id, class, count, &arguments[1..], &shape, made_as);
         }
         // `new Uint8Array([1, 2, 3])` **copies from** what it is given rather
         // than sizing to it, which is the one case below. Anything else is
@@ -334,10 +334,13 @@ impl FuncBuilder<'_> {
     /// to make two views name the same storage. Everything the representation
     /// was introduced for is reachable from here.
     ///
-    /// Three checks, and node distinguishes all three:
+    /// Offset alignment, the buffer's length, and the window's extent are
+    /// separate checks with separate messages:
     ///
     ///   * an offset that is not a multiple of the element width --
     ///     `start offset of Uint16Array should be a multiple of 2`
+    ///   * an incomplete final element in a fixed buffer viewed without an
+    ///     explicit length
     ///   * an offset past the end -- `Start offset 20 is outside the bounds`
     ///   * a length that does not fit -- `Invalid typed array length: 20`
     ///
@@ -349,6 +352,7 @@ impl FuncBuilder<'_> {
     fn lower_view_over(
         &mut self,
         id: NodeId,
+        class: &str,
         buffer: ValueId,
         rest: &[NodeId],
         shape: &ViewShape,
@@ -360,94 +364,27 @@ impl FuncBuilder<'_> {
             ref ty,
         } = shape;
         let origin = self.origin(id);
-        let offset = match rest.first() {
-            Some(node) => {
-                let value = self.lower_expression(*node)?;
-                let value = self.coerce(value, &HirType::NUMBER, id)?;
-                self.guard_buffer_length(
-                    id,
-                    value,
-                    "Start offset is outside the bounds of the buffer",
-                )?;
-                // Past this line the value is an INDEX, and every guard below
-                // is written against one. `guard_buffer_length` is the last
-                // thing that may look at the argument, because its two bounds
-                // are the only ones truncation cannot move: `<= -1` and
-                // `>= 2**53` answer the same before and after.
-                //
-                // Nothing else does. Comparing the argument cost four wrong
-                // answers, and each looked like its own bug: `(NaN, 15)` built
-                // a fifteen-element window over eight bytes because every
-                // comparison against NaN is false; offset `8.7` refused a
-                // program node accepts, because `8.7 > 8` and `8 > 8` differ;
-                // and `(0, 8.9)` and `(7.9, 1)` refused for the same reason one
-                // addition later.
-                let value = self.guarded_index(value, &origin);
-                self.guard_aligned_offset(id, value, width)?;
-                value
-            }
-            None => self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone()),
-        };
-        let byte_length = self.call_runtime(
-            "nts_buffer_byte_length",
-            vec![buffer],
-            HirType::NUMBER,
-            &origin,
-        );
-        self.guard_within(
-            id,
-            offset,
-            byte_length,
-            "Start offset is outside the bounds of the buffer",
-        )?;
-
-        let width_value = self.push(OpKind::ConstFloat(width), HirType::NUMBER, origin.clone());
+        let mut arguments = rest
+            .iter()
+            .map(|&node| (node, self.builtin_raw_argument(node, true)));
+        let offset = arguments
+            .next()
+            .map(|(node, value)| value.map(|value| (node, value)))
+            .transpose()?;
+        let length = arguments
+            .next()
+            .map(|(node, value)| value.map(|value| (node, value)))
+            .transpose()?;
+        for (_, extra) in arguments {
+            extra?;
+        }
+        let offset = self.view_offset(id, class, offset, width)?;
+        let (count, tracking) = self.view_extent(id, class, buffer, offset, length, width)?;
         let kind_value = self.push(
             OpKind::ConstFloat(f64::from(kind)),
             HirType::NUMBER,
             origin.clone(),
         );
-        let (count, tracking) = if let Some(node) = rest.get(1) {
-            {
-                let value = self.lower_expression(*node)?;
-                let value = self.coerce(value, &HirType::NUMBER, id)?;
-                self.guard_buffer_length(id, value, "Invalid typed array length")?;
-                let value = self.guarded_index(value, &origin);
-                // The window has to fit: `offset + length * width` bytes. Both
-                // operands are indices, so the sum is the one the runtime will
-                // actually lay out rather than the one the arguments spell.
-                let span = self.push(
-                    OpKind::Binary {
-                        op: BinOp::Mul,
-                        lhs: value,
-                        rhs: width_value,
-                    },
-                    HirType::NUMBER,
-                    origin.clone(),
-                );
-                let end = self.push(
-                    OpKind::Binary {
-                        op: BinOp::Add,
-                        lhs: offset,
-                        rhs: span,
-                    },
-                    HirType::NUMBER,
-                    origin.clone(),
-                );
-                self.guard_within(id, end, byte_length, "Invalid typed array length")?;
-                let fixed = self.push(OpKind::ConstBool(false), HirType::Bool, origin.clone());
-                (value, fixed)
-            }
-        } else {
-            {
-                // No length: the view is whatever remains and follows the
-                // buffer. The count the runtime is handed is ignored while
-                // `tracking` is set, so zero is the honest placeholder.
-                let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-                let tracks = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
-                (zero, tracks)
-            }
-        };
         let view = self.call_runtime(
             "nts_view_new",
             vec![buffer, offset, count, kind_value, tracking],
@@ -459,51 +396,246 @@ impl FuncBuilder<'_> {
         Ok(view)
     }
 
-    /// `new Uint16Array(buffer, 3)` is a `RangeError`: an element cannot start
-    /// half way through itself. One byte wide is always aligned, so the check
-    /// is emitted only where it can fail.
-    fn guard_aligned_offset(
+    /// Convert the offset once, then check its alignment before converting the length.
+    fn view_offset(
         &mut self,
         id: NodeId,
+        class: &str,
+        offset: Option<(NodeId, ValueId)>,
+        width: f64,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(id);
+        let Some((source, offset)) = offset else {
+            return Ok(self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin));
+        };
+        let offset = self.view_index(
+            id,
+            source,
+            offset,
+            "Start offset is outside the bounds of the buffer",
+        )?;
+        if width > 1.0 {
+            let misaligned = self.view_misaligned(offset, width, &origin);
+            let message = format!("start offset of {class} should be a multiple of {width}");
+            self.refuse_when(id, misaligned, "RangeError", &message)?;
+        }
+        Ok(offset)
+    }
+
+    fn view_index(
+        &mut self,
+        id: NodeId,
+        source: NodeId,
+        value: ValueId,
+        message: &str,
+    ) -> Result<ValueId, Diagnostic> {
+        let value = self.convert_builtin_number(
+            (id, source),
+            value,
+            super::numeric_arguments::Undefined::ToNumber,
+        )?;
+        let value = self.coerce(value, &HirType::NUMBER, id)?;
+        self.guard_buffer_length(id, value, message)?;
+        Ok(self.guarded_index(value, &self.origin(id)))
+    }
+
+    fn view_extent(
+        &mut self,
+        id: NodeId,
+        class: &str,
+        buffer: ValueId,
+        offset: ValueId,
+        length: Option<(NodeId, ValueId)>,
+        width: f64,
+    ) -> Result<(ValueId, ValueId), Diagnostic> {
+        let origin = self.origin(id);
+        let Some((source, value)) = length.filter(|&(source, value)| {
+            let op = &self.values[value.0 as usize];
+            self.undefined_argument(source).is_none()
+                && !matches!(op.kind, OpKind::ConstUndefined)
+                && op.ty != HirType::Void
+        }) else {
+            return self.tracking_view_extent(id, class, buffer, offset, width);
+        };
+        let Some(undefined) = self.builtin_argument_maybe_undefined(id, source, value)? else {
+            return self.fixed_view_extent(id, buffer, offset, (source, value), width);
+        };
+        let omitted = self.new_block();
+        let explicit = self.new_block();
+        let done = self.new_block();
+        let count = self.push_block_param(done, HirType::NUMBER, origin.clone());
+        let tracking = self.push_block_param(done, HirType::Bool, origin);
+        self.terminate(Terminator::Branch {
+            cond: undefined,
+            then_target: omitted,
+            then_args: Vec::new(),
+            else_target: explicit,
+            else_args: Vec::new(),
+        });
+        self.switch_to(omitted);
+        let (remaining, tracks) = self.tracking_view_extent(id, class, buffer, offset, width)?;
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![remaining, tracks],
+        });
+        self.switch_to(explicit);
+        let (window, fixed) = self.fixed_view_extent(id, buffer, offset, (source, value), width)?;
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: vec![window, fixed],
+        });
+        self.switch_to(done);
+        Ok((count, tracking))
+    }
+
+    fn tracking_view_extent(
+        &mut self,
+        id: NodeId,
+        class: &str,
+        buffer: ValueId,
         offset: ValueId,
         width: f64,
+    ) -> Result<(ValueId, ValueId), Diagnostic> {
+        let origin = self.origin(id);
+        let byte_length = self.call_runtime(
+            "nts_buffer_byte_length",
+            vec![buffer],
+            HirType::NUMBER,
+            &origin,
+        );
+        if width > 1.0 {
+            self.guard_tracking_extent(id, class, buffer, byte_length, width)?;
+        }
+        self.guard_within(
+            id,
+            offset,
+            byte_length,
+            "Start offset is outside the bounds of the buffer",
+        )?;
+        // The runtime derives a tracking view's count from the buffer.
+        let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
+        let tracks = self.push(OpKind::ConstBool(true), HirType::Bool, origin);
+        Ok((zero, tracks))
+    }
+
+    /// The window has to fit after its length is converted to an index.
+    fn fixed_view_extent(
+        &mut self,
+        id: NodeId,
+        buffer: ValueId,
+        offset: ValueId,
+        (source, value): (NodeId, ValueId),
+        width: f64,
+    ) -> Result<(ValueId, ValueId), Diagnostic> {
+        let origin = self.origin(id);
+        let count = self.view_index(id, source, value, "Invalid typed array length")?;
+        let byte_length = self.call_runtime(
+            "nts_buffer_byte_length",
+            vec![buffer],
+            HirType::NUMBER,
+            &origin,
+        );
+        let width_value = self.push(OpKind::ConstFloat(width), HirType::NUMBER, origin.clone());
+        let span = self.push(
+            OpKind::Binary {
+                op: BinOp::Mul,
+                lhs: count,
+                rhs: width_value,
+            },
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        let end = self.push(
+            OpKind::Binary {
+                op: BinOp::Add,
+                lhs: offset,
+                rhs: span,
+            },
+            HirType::NUMBER,
+            origin.clone(),
+        );
+        self.guard_within(id, end, byte_length, "Invalid typed array length")?;
+        let fixed = self.push(OpKind::ConstBool(false), HirType::Bool, origin);
+        Ok((count, fixed))
+    }
+
+    /// A fixed buffer must end on an element boundary when length is omitted.
+    /// A resizable buffer tracks its length in whole elements, even if it ends
+    /// with a partial one. Only inspect the resizable flag on the odd path.
+    fn guard_tracking_extent(
+        &mut self,
+        id: NodeId,
+        class: &str,
+        buffer: ValueId,
+        byte_length: ValueId,
+        width: f64,
     ) -> Result<(), Diagnostic> {
-        if width <= 1.0 {
+        if let OpKind::Call {
+            callee: Callee::External(helper),
+            args,
+            ..
+        } = &self.values[buffer.0 as usize].kind
+            && (helper == "nts_buffer_new_resizable"
+                || (helper == "nts_buffer_new"
+                    && args.first().is_some_and(|length| {
+                        matches!(self.values[length.0 as usize].kind,
+                            OpKind::ConstFloat(bytes) if bytes.trunc() % width == 0.0)
+                    })))
+        {
             return Ok(());
         }
         let origin = self.origin(id);
-        // `offset` is already an index -- see `lower_view_over`, which converts
-        // before it guards. This function used to convert again, privately,
-        // and was the only guard that had the rule right; it read as this
-        // call site's own quirk rather than as the rule, so the four guards
-        // around it went on comparing the argument. Truncating once, above,
-        // is the same fix stated where it cannot be missed.
-        let index = offset;
+        let misaligned = self.view_misaligned(byte_length, width, &origin);
+        let inspect = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: misaligned,
+            then_target: inspect,
+            then_args: Vec::new(),
+            else_target: done,
+            else_args: Vec::new(),
+        });
+        self.switch_to(inspect);
+        let resizable =
+            self.call_runtime("nts_buffer_resizable", vec![buffer], HirType::Bool, &origin);
+        let fixed = self.push(
+            OpKind::Unary {
+                op: UnOp::Not,
+                operand: resizable,
+            },
+            HirType::Bool,
+            origin,
+        );
+        let message = format!("byte length of {class} should be a multiple of {width}");
+        self.refuse_when(id, fixed, "RangeError", &message)?;
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: Vec::new(),
+        });
+        self.switch_to(done);
+        Ok(())
+    }
+
+    fn view_misaligned(&mut self, extent: ValueId, width: f64, origin: &Origin) -> ValueId {
         let width_value = self.push(OpKind::ConstFloat(width), HirType::NUMBER, origin.clone());
         let remainder = self.push(
             OpKind::Binary {
                 op: BinOp::Rem,
-                lhs: index,
+                lhs: extent,
                 rhs: width_value,
             },
             HirType::NUMBER,
             origin.clone(),
         );
         let zero = self.push(OpKind::ConstFloat(0.0), HirType::NUMBER, origin.clone());
-        let misaligned = self.push(
+        self.push(
             OpKind::Binary {
                 op: BinOp::Ne,
                 lhs: remainder,
                 rhs: zero,
             },
             HirType::Bool,
-            origin,
-        );
-        self.refuse_when(
-            id,
-            misaligned,
-            "RangeError",
-            "start offset should be a multiple of the element size",
+            origin.clone(),
         )
     }
 
