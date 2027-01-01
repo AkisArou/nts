@@ -187,7 +187,7 @@ impl FuncBuilder<'_> {
         let allocation = self.known_allocation(object);
         let owners = match allocation {
             Some(made) if crate::hir::is_json_record(made) => {
-                vec![TypeId(made.0 - crate::hir::SYNTHETIC_TYPE_FLOOR)]
+                vec![TypeId(made.0 - crate::hir::SYNTHETIC_JSON_RECORDS)]
             }
             Some(_) => return Vec::new(),
             None => self.json_record_owners(face),

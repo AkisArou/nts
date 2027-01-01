@@ -3760,7 +3760,9 @@ fn render(ty: &HirType) -> String {
             } else if id.0 >= nts_core::hir::SYNTHETIC_FRAMES {
                 ("frame", nts_core::hir::SYNTHETIC_FRAMES)
             } else if nts_core::hir::is_json_record(*id) {
-                ("json-record", nts_core::hir::SYNTHETIC_TYPE_FLOOR)
+                ("json-record", nts_core::hir::SYNTHETIC_JSON_RECORDS)
+            } else if id.0 < nts_core::hir::SYNTHETIC_JSON_RECORDS {
+                ("promise-all", nts_core::hir::SYNTHETIC_PROMISE_ALL_STATES)
             } else {
                 ("cell", nts_core::hir::SYNTHETIC_CELLS)
             };

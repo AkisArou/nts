@@ -3086,7 +3086,13 @@ impl Layout {
 /// program would have to declare a million types before one collided -- and a
 /// dump can tell the two apart, which matters because `obj#4294967295` reads
 /// like a bug where `closure#0` reads like what it is.
-pub const SYNTHETIC_TYPE_FLOOR: u32 = SYNTHETIC_CELLS - (1 << 20);
+pub const SYNTHETIC_TYPE_FLOOR: u32 = SYNTHETIC_PROMISE_ALL_STATES;
+
+/// One state layout for each `Promise.all` tuple site.
+pub const SYNTHETIC_PROMISE_ALL_STATES: u32 = SYNTHETIC_JSON_RECORDS - (1 << 18);
+
+/// The indexed band of parsed object layouts.
+pub const SYNTHETIC_JSON_RECORDS: u32 = SYNTHETIC_CELLS - (1 << 20);
 
 /// The layout of a parsed object whose own keys differ from its static layout.
 ///
@@ -3096,16 +3102,16 @@ pub const SYNTHETIC_TYPE_FLOOR: u32 = SYNTHETIC_CELLS - (1 << 20);
 #[must_use]
 pub fn json_record_type(base: TypeId) -> TypeId {
     assert!(
-        base.0 < SYNTHETIC_CELLS - SYNTHETIC_TYPE_FLOOR,
+        base.0 < SYNTHETIC_CELLS - SYNTHETIC_JSON_RECORDS,
         "too many checked types for JSON record ids"
     );
-    TypeId(SYNTHETIC_TYPE_FLOOR + base.0)
+    TypeId(SYNTHETIC_JSON_RECORDS + base.0)
 }
 
 /// Whether this is the extended layout for a parsed object's own keys.
 #[must_use]
 pub fn is_json_record(ty: TypeId) -> bool {
-    (SYNTHETIC_TYPE_FLOOR..SYNTHETIC_CELLS).contains(&ty.0)
+    (SYNTHETIC_JSON_RECORDS..SYNTHETIC_CELLS).contains(&ty.0)
 }
 
 /// The synthetic space, in named parts.

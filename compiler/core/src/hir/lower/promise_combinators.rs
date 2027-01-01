@@ -13,11 +13,12 @@
 
 use nts_semantic_schema::syntax;
 
+use crate::hir::{SYNTHETIC_JSON_RECORDS, SYNTHETIC_PROMISE_ALL_STATES};
+
 use super::{
     Absent, ArrayFill, AsyncResult, BinOp, Callee, ClosureInfo, ClosureSource, Copy, Diagnostic,
     Facts, Field, Func, FuncBuilder, HirType, Layout, LayoutCollector, Lowered, LoweringSnapshot,
     ManagedType, NodeId, OpKind, Origin, Param, ParamShape, Shared, Terminator, TypeId, ValueId,
-    closure_type,
     iterable_walks::Walk,
     promise_settlement::{PAIR, reads_as},
     table_methods::walks_pairs,
@@ -81,7 +82,13 @@ impl Gathering {
     }
 
     fn state_type(&self) -> HirType {
-        HirType::Managed(ManagedType::Object(closure_type(self.index)))
+        HirType::Managed(ManagedType::Object(self.state_id()))
+    }
+
+    fn state_id(&self) -> TypeId {
+        let id = SYNTHETIC_PROMISE_ALL_STATES + u32::try_from(self.index).unwrap_or(0);
+        debug_assert!(id < SYNTHETIC_JSON_RECORDS, "too many tuple reaction sites");
+        TypeId(id)
     }
 
     fn name(&self) -> String {
@@ -118,7 +125,7 @@ impl Gathering {
         })
         .collect();
         Layout {
-            types: vec![closure_type(self.index)],
+            types: vec![self.state_id()],
             name: self.name(),
             interfaces: Vec::new(),
             fields,

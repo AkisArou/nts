@@ -152,7 +152,7 @@ pub(super) fn erasable(builder: &FuncBuilder<'_>, lowered: &Lowered) -> Vec<Type
                 if ty.0 < SYNTHETIC_TYPE_FLOOR {
                     made.insert(ty);
                 } else if crate::hir::is_json_record(ty) {
-                    made.insert(TypeId(ty.0 - SYNTHETIC_TYPE_FLOOR));
+                    made.insert(TypeId(ty.0 - crate::hir::SYNTHETIC_JSON_RECORDS));
                 }
             }
         }
