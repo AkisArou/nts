@@ -137,3 +137,5 @@
 ../../tests/programs/an-update-of-an-inherited-static-slot-through-an-ambient-key/tsconfig.json
 ../../tests/programs/own-keys-of-function-values/tsconfig.json
 ../../tests/programs/own-message-and-cause-of-errors/tsconfig.json
+../../tests/programs/a-typed-json-object-accessed-by-an-open-key/tsconfig.json
+../../tests/programs/a-typed-json-object-accessed-by-an-open-key-control/tsconfig.json

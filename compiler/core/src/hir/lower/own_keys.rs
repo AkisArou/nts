@@ -548,7 +548,11 @@ impl FuncBuilder<'_> {
                 continue;
             }
             let last = at + 1 == ordered.len();
-            if self.added_keys.deleted.contains(name) && !last {
+            if !last
+                && self.added_keys.deleted.contains(name)
+                && (self.added_keys.layout_deleted.contains(name)
+                    || self.json_record_owners(object).is_empty())
+            {
                 return Err(format!(
                     "the property `{name}`, which the program deletes, and a write after that \
                      puts last"
@@ -576,7 +580,10 @@ impl FuncBuilder<'_> {
                      not name (`Object.defineProperty`, `Reflect.set`)"
                 ));
             }
-            if self.added_keys.assigned.contains(name) {
+            if self.added_keys.assigned.contains(name)
+                && (self.added_keys.layout_assigned.contains(name)
+                    || self.json_record_owners(object).is_empty())
+            {
                 return Err(format!(
                     "the optional property `{name}`, which the program assigns where it may \
                      be absent, and JavaScript then puts it last"

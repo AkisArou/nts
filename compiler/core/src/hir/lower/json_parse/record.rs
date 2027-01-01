@@ -438,6 +438,45 @@ impl FuncBuilder<'_> {
             impl FnOnce(&mut Self, ValueId) -> Result<ValueId, Diagnostic>,
         ),
     ) -> Result<ValueId, Diagnostic> {
+        self.over_json_key_slots(
+            layout,
+            key,
+            result,
+            origin,
+            (
+                |this: &mut Self, field: &Field, index| {
+                    let value = this.push(
+                        OpKind::FieldGet {
+                            object,
+                            field: index,
+                        },
+                        field.ty.clone(),
+                        origin.clone(),
+                    );
+                    declared(this, field, value)
+                },
+                |this: &mut Self| {
+                    let key = this.erased(key, Absent::Impossible, origin);
+                    let value = this.json_record_get(record, key, origin);
+                    extra(this, value)
+                },
+            ),
+        )
+    }
+
+    /// Resolve a text key against the declared slots before using the record.
+    /// The caller decides whether that slot needs a read, a write or neither.
+    pub(in crate::hir::lower) fn over_json_key_slots(
+        &mut self,
+        layout: &Layout,
+        key: ValueId,
+        result: &HirType,
+        origin: &Origin,
+        (mut declared, extra): (
+            impl FnMut(&mut Self, &Field, u32) -> Result<ValueId, Diagnostic>,
+            impl FnOnce(&mut Self) -> Result<ValueId, Diagnostic>,
+        ),
+    ) -> Result<ValueId, Diagnostic> {
         let done = self.new_block();
         let answer = self.push_block_param(done, result.clone(), origin.clone());
         let fields = layout
@@ -466,22 +505,16 @@ impl FuncBuilder<'_> {
             let (slot, other) = (self.new_block(), self.new_block());
             self.read_branch(matches, slot, other);
             self.switch_to(slot);
-            let value = self.push(
-                OpKind::FieldGet {
-                    object,
-                    field: u32::try_from(index).expect("field index"),
-                },
-                field.ty.clone(),
-                origin.clone(),
-            );
-            let value = declared(self, field, value)?;
-            self.read_jump(done, vec![value]);
+            let value = declared(self, field, u32::try_from(index).expect("field index"))?;
+            if !self.is_terminated() {
+                self.read_jump(done, vec![value]);
+            }
             self.switch_to(other);
         }
-        let key = self.erased(key, Absent::Impossible, origin);
-        let value = self.json_record_get(record, key, origin);
-        let value = extra(self, value)?;
-        self.read_jump(done, vec![value]);
+        let value = extra(self)?;
+        if !self.is_terminated() {
+            self.read_jump(done, vec![value]);
+        }
         self.switch_to(done);
         Ok(answer)
     }

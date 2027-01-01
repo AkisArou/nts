@@ -250,9 +250,17 @@ impl FuncBuilder<'_> {
             let place = self.place_of(*target)?;
             return property_keys::delete(self, id, &place);
         }
+        if let Some((receiver, _)) = self.open_key_nodes(*target)
+            && self
+                .read_type(receiver)
+                .is_some_and(|ty| !self.json_record_owners(ty).is_empty())
+        {
+            if self.pending_chain(*target) {
+                return self.delete_open_key_in_chain(id, *target);
+            }
+            return self.delete_open_key_at(id, *target);
+        }
         let origin = self.origin(id);
-        // A property access only. `delete o[k]` for a computed `k` is a
-        // question about a value, and the slot it names is not known here.
         if self.kind_of(*target) != Some(syntax::PROPERTY_ACCESS_EXPRESSION) {
             return Err(self.unsupported(
                 *target,
@@ -278,7 +286,44 @@ impl FuncBuilder<'_> {
                 "a `delete` of something that is not a stored field",
             ));
         };
-        self.the_absence_has_a_slot(*target, object, field)?;
+        self.clear_stored_property(*target, object, field)?;
+        if let Some((_, name)) = self.property_at(object, field)
+            && let Some(name) = name.public_name()
+        {
+            self.update_json_property(id, object, name, true, &origin);
+        }
+        Ok(self.push(OpKind::ConstBool(true), HirType::Bool, origin))
+    }
+
+    pub(super) fn delete_open_key_at(
+        &mut self,
+        id: NodeId,
+        target: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        let (object, index) = if let Some(&receiver) = self.chain_present.get(&target) {
+            let (_, key) = self
+                .open_key_nodes(target)
+                .ok_or_else(|| self.not_an_array(target))?;
+            (receiver, self.lower_expression(key)?)
+        } else {
+            let (object, index, guard) = self.element_access_parts(target)?;
+            if let Some(guard) = guard {
+                access::require_delete(self, id, &guard)?;
+            }
+            (object, index)
+        };
+        self.delete_open_json_key(target, object, index)
+    }
+
+    pub(super) fn clear_stored_property(
+        &mut self,
+        at: NodeId,
+        object: ValueId,
+        field: u32,
+    ) -> Result<(), Diagnostic> {
+        self.the_absence_has_a_slot(at, object, field)?;
+        let origin = self.origin(at);
+        let place = Place::Field { object, field };
         let absent = self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
         // `coerce_to_slot` and then `field_delete` rather than `write_place`,
         // which is the write path and would record a *write*. The coercion is
@@ -289,14 +334,9 @@ impl FuncBuilder<'_> {
         // class case carries a bit at all instead of being answered from the
         // type: `delete b.maybe` after `new Box()` makes `"maybe" in b` false,
         // and no static answer can follow that.
-        let absent = self.coerce_to_slot(id, &place, absent)?;
+        let absent = self.coerce_to_slot(at, &place, absent)?;
         self.field_delete(object, field, absent, &origin);
-        if let Some((_, name)) = self.property_at(object, field)
-            && let Some(name) = name.public_name()
-        {
-            self.update_json_property(id, object, name, true, &origin);
-        }
-        Ok(self.push(OpKind::ConstBool(true), HirType::Bool, origin))
+        Ok(())
     }
 
     /// Refuses a `delete` whose property has nowhere to record the absence.

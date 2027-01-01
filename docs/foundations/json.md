@@ -129,11 +129,15 @@ exist.
   Optional members and members admitting `undefined` may be absent. A repeated
   key keeps its first position and last value. Array indices come first in
   ascending order. Observers
-  use the record where the object has one and the layout otherwise. An
-  unobserved type emits no record, layout extension or order check.
+  use the record where the object has one and the layout otherwise. A computed
+  string key can read, replace, add or delete an undeclared property in that
+  record. A declared property is accessed through its slot, and a change to
+  its presence also updates the record's key order. An unobserved type emits
+  no record, layout extension or order check.
 - **What lists keys** is own-key reflection (`Object.keys` and its family,
   `Reflect.ownKeys`, `hasOwnProperty`, `for...in`, object spread, `in`, an
-  object pattern's rest element) and what can reach one unseen, all the way
+  object pattern's rest element, access by an open string key) and what can
+  reach one unseen, all the way
   down (`JSON.stringify`, `console`, a native call, an export's value or
   result, a store into an `any` or `unknown` place). An operand counts when its
   type is the parsed type, one a parsed object may be assigned to (every member

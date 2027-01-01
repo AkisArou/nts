@@ -218,10 +218,30 @@ impl FuncBuilder<'_> {
     /// asks which it was -- the case that makes such a chain's value
     /// unrepresentable, and that a statement never has.
     pub(super) fn chain_for_effect(&mut self, id: NodeId) -> Result<(), Diagnostic> {
+        self.chain_effect_with(id, |lower| lower.lower_expression(id))
+    }
+
+    /// The skipped arm of an optional deletion succeeds just like deletion
+    /// of an absent key. Only the present arm evaluates the key or deletes.
+    pub(super) fn delete_open_key_in_chain(
+        &mut self,
+        id: NodeId,
+        target: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        self.chain_effect_with(target, |lower| lower.delete_open_key_at(id, target))?;
+        let origin = self.origin(id);
+        Ok(self.push(OpKind::ConstBool(true), HirType::Bool, origin))
+    }
+
+    fn chain_effect_with(
+        &mut self,
+        id: NodeId,
+        operation: impl FnOnce(&mut Self) -> Result<ValueId, Diagnostic>,
+    ) -> Result<(), Diagnostic> {
         let links = self.chain_links(id);
         let join = self.new_block();
         let entry = self.bindings.clone();
-        self.chain_to_absent_target(id, &links, join)?;
+        self.chain_with_absent_target(&links, join, operation)?;
         if !self.is_terminated() {
             self.terminate(Terminator::Jump {
                 target: join,
@@ -308,8 +328,17 @@ impl FuncBuilder<'_> {
         links: &[NodeId],
         join: BlockId,
     ) -> Result<ValueId, Diagnostic> {
+        self.chain_with_absent_target(links, join, |lower| lower.lower_expression(id))
+    }
+
+    fn chain_with_absent_target(
+        &mut self,
+        links: &[NodeId],
+        join: BlockId,
+        operation: impl FnOnce(&mut Self) -> Result<ValueId, Diagnostic>,
+    ) -> Result<ValueId, Diagnostic> {
         let Some((&link, rest)) = links.split_first() else {
-            return self.lower_expression(id);
+            return operation(self);
         };
         if self.is_optional_call(link) {
             return Err(self.unsupported(link, "an optional call `f?.()` inside a longer chain"));
@@ -349,7 +378,7 @@ impl FuncBuilder<'_> {
             }
         };
         self.chain_present.insert(link, receiver);
-        let result = self.chain_to_absent_target(id, rest, join);
+        let result = self.chain_with_absent_target(rest, join, operation);
         self.chain_present.remove(&link);
         result
     }

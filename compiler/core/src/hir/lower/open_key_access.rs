@@ -7,6 +7,7 @@ use super::assertions::{self, PayloadUse, read_payload};
 use super::key_answers::{Asked, Inquiry};
 use super::layout_keys::{Has, Keys, Kind, Reach};
 use super::own_key_calls::{Question, settled_objects};
+use super::property_keys::{self, Action, OBJECT_PROTOTYPE_MEMBERS};
 use super::{
     Absent, BinOp, ClassTest, Diagnostic, Field, FuncBuilder, HirType, Layout, ManagedType, NodeId,
     OpKind, Terminator, TypeId, TypeKind, ValueId, erasable, interfaces,
@@ -24,6 +25,22 @@ struct Slot<'a> {
     index: u32,
     field: &'a Field,
     has: Has,
+}
+
+#[derive(Clone, Copy)]
+enum JsonAccess {
+    Read,
+    Write(ValueId),
+    Delete,
+}
+
+impl JsonAccess {
+    fn result(self) -> HirType {
+        match self {
+            Self::Read => HirType::Erased,
+            Self::Write(_) | Self::Delete => HirType::Bool,
+        }
+    }
 }
 
 impl FuncBuilder<'_> {
@@ -67,11 +84,7 @@ impl FuncBuilder<'_> {
         let (receiver, key) = self
             .open_key_nodes(at)
             .ok_or_else(|| self.not_an_array(at))?;
-        let text = if self.values[index.0 as usize].ty == HirType::Erased {
-            read_payload(self, key, index, TEXT, PayloadUse::ConcreteSlot)?
-        } else {
-            self.as_string(key, index)?
-        };
+        let text = self.open_key_text(key, index)?;
         let reach = self.reach_of(receiver, object);
         if self.known_allocation(object).is_some() {
             return self.access_open_key(at, object, text, &reach, stored);
@@ -91,6 +104,34 @@ impl FuncBuilder<'_> {
         at: NodeId,
         object: ValueId,
         text: ValueId,
+        reach: &Reach,
+        stored: Option<ValueId>,
+    ) -> Result<ValueId, Diagnostic> {
+        let receiver = self
+            .member_reference(at)
+            .map_or(at, |member| member.receiver);
+        let cases = self.json_record_cases(at, object, receiver);
+        if cases.is_empty() {
+            return self.access_layout_open_key(at, (object, text), reach, stored);
+        }
+        let access = stored.map_or(JsonAccess::Read, JsonAccess::Write);
+        let origin = self.origin(at);
+        self.over_json_records(
+            object,
+            cases,
+            &access.result(),
+            &origin,
+            |this, record, concrete, owner, layout| {
+                this.access_json_open_key(at, (concrete, owner, layout), (record, text), access)
+            },
+            |this| this.access_layout_open_key(at, (object, text), reach, stored),
+        )
+    }
+
+    fn access_layout_open_key(
+        &mut self,
+        at: NodeId,
+        (object, text): (ValueId, ValueId),
         reach: &Reach,
         stored: Option<ValueId>,
     ) -> Result<ValueId, Diagnostic> {
@@ -114,6 +155,190 @@ impl FuncBuilder<'_> {
                 Ok(None)
             },
         )
+    }
+
+    fn open_key_text(&mut self, key: NodeId, index: ValueId) -> Result<ValueId, Diagnostic> {
+        if self.values[index.0 as usize].ty == HirType::Erased {
+            read_payload(self, key, index, TEXT, PayloadUse::ConcreteSlot)
+        } else {
+            self.as_string(key, index)
+        }
+    }
+
+    pub(super) fn delete_open_json_key(
+        &mut self,
+        at: NodeId,
+        object: ValueId,
+        index: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let (receiver, key) = self
+            .open_key_nodes(at)
+            .ok_or_else(|| self.not_an_array(at))?;
+        let text = self.open_key_text(key, index)?;
+        let cases = self.json_record_cases(at, object, receiver);
+        let origin = self.origin(at);
+        self.over_json_records(
+            object,
+            cases,
+            &HirType::Bool,
+            &origin,
+            |this, record, concrete, owner, layout| {
+                this.access_json_open_key(
+                    at,
+                    (concrete, owner, layout),
+                    (record, text),
+                    JsonAccess::Delete,
+                )
+            },
+            |this| {
+                let inquiry = Inquiry {
+                    question: Question::Own,
+                    asked: Asked::Text,
+                    reach: this.reach_of(receiver, object),
+                };
+                let own = this.answer_here(at, object, &inquiry, Some(text))?;
+                this.stop_when(at, own, "deleting a computed property without a key record");
+                Ok(this.push(OpKind::ConstBool(true), HirType::Bool, origin.clone()))
+            },
+        )
+    }
+
+    fn access_json_open_key(
+        &mut self,
+        at: NodeId,
+        (object, owner, layout): (ValueId, TypeId, &Layout),
+        (record, text): (ValueId, ValueId),
+        access: JsonAccess,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(at);
+        self.over_json_key_slots(
+            layout,
+            text,
+            &access.result(),
+            &origin,
+            (
+                |this: &mut Self, field: &Field, index| {
+                    let slot = Slot {
+                        index,
+                        field,
+                        has: Has::Constant(true),
+                    };
+                    this.access_json_open_field(at, (object, owner, slot), (record, text), access)
+                },
+                |this: &mut Self| this.access_json_extra(at, (record, text), access),
+            ),
+        )
+    }
+
+    fn access_json_open_field(
+        &mut self,
+        at: NodeId,
+        (object, owner, slot): (ValueId, TypeId, Slot<'_>),
+        (record, text): (ValueId, ValueId),
+        access: JsonAccess,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(at);
+        let name = slot.field.name.public_name().expect("public key");
+        if matches!(access, JsonAccess::Read) {
+            if OBJECT_PROTOTYPE_MEMBERS.contains(&name) {
+                let key = self.erased(text, Absent::Impossible, &origin);
+                self.require_own_json_key(at, record, key);
+            }
+            return Ok(self.read_open_slot(at, &[owner], object, &slot));
+        }
+
+        let answer = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+        let key = self.erased(text, Absent::Impossible, &origin);
+        match access {
+            JsonAccess::Write(value) => {
+                if name == "__proto__" {
+                    self.require_own_json_key(at, record, key);
+                }
+                let reason =
+                    format!("a computed write of a value that does not fit field `{name}`");
+                match self.open_store_value(at, &[owner], &slot, value, &reason) {
+                    Ok(value) => {
+                        self.field_set(object, slot.index, value, &origin);
+                        let marker =
+                            self.push(OpKind::ConstUndefined, HirType::Erased, origin.clone());
+                        self.json_record_set(record, key, marker, &origin);
+                    }
+                    Err(_) => self.stop_by_name(&reason, &origin),
+                }
+            }
+            JsonAccess::Delete => match self.clear_stored_property(at, object, slot.index) {
+                Ok(()) => return property_keys::apply(self, at, record, key, Action::Delete),
+                Err(diagnostic) => self.stop_by_name(&diagnostic.message, &origin),
+            },
+            JsonAccess::Read => unreachable!(),
+        }
+        Ok(answer)
+    }
+
+    fn access_json_extra(
+        &mut self,
+        at: NodeId,
+        (record, text): (ValueId, ValueId),
+        access: JsonAccess,
+    ) -> Result<ValueId, Diagnostic> {
+        let origin = self.origin(at);
+        let key = self.erased(text, Absent::Impossible, &origin);
+        match access {
+            JsonAccess::Read => {
+                self.check_json_prototype_key(
+                    at,
+                    (record, text, key),
+                    OBJECT_PROTOTYPE_MEMBERS.to_vec(),
+                );
+                Ok(self.json_record_get(record, key, &origin))
+            }
+            JsonAccess::Write(value) => {
+                self.check_json_prototype_key(at, (record, text, key), vec!["__proto__"]);
+                let answer = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+                if let Ok(value) = self.coerce(value, &HirType::Erased, at) {
+                    self.json_record_set(record, key, value, &origin);
+                } else {
+                    self.stop_by_name(
+                        "a computed write of a value the JSON key record cannot hold",
+                        &origin,
+                    );
+                }
+                Ok(answer)
+            }
+            JsonAccess::Delete => property_keys::apply(self, at, record, key, Action::Delete),
+        }
+    }
+
+    fn check_json_prototype_key(
+        &mut self,
+        at: NodeId,
+        (record, text, key): (ValueId, ValueId, ValueId),
+        names: Vec<&str>,
+    ) {
+        let position = self.place_among(at, text, names);
+        let inherited = self.names_a_closed_key(at, position);
+        let (prototype, own) = (self.new_block(), self.new_block());
+        self.branch_empty(inherited, prototype, own);
+        self.switch_to(prototype);
+        self.require_own_json_key(at, record, key);
+        self.terminate(Terminator::Jump {
+            target: own,
+            args: Vec::new(),
+        });
+        self.switch_to(own);
+    }
+
+    fn require_own_json_key(&mut self, at: NodeId, record: ValueId, key: ValueId) {
+        let origin = self.origin(at);
+        let present = self.json_record_has(record, key, &origin);
+        let (own, inherited) = (self.new_block(), self.new_block());
+        self.branch_empty(present, own, inherited);
+        self.switch_to(inherited);
+        self.stop_by_name(
+            "a computed access to an inherited property of a parsed object",
+            &origin,
+        );
+        self.switch_to(own);
     }
 
     /// Membership can group receivers by their names alone. A field access
@@ -198,7 +423,7 @@ impl FuncBuilder<'_> {
             if self.open_slot_exists(at, object, &slot, missing) {
                 let answer = match stored {
                     Some(value) => self.write_open_slot(at, shape, object, &slot, value),
-                    None => self.read_open_slot(at, shape, object, &slot),
+                    None => self.read_open_slot(at, &shape.owners, object, &slot),
                 };
                 self.answer_with(join, answer);
             }
@@ -299,13 +524,13 @@ impl FuncBuilder<'_> {
     fn read_open_slot(
         &mut self,
         at: NodeId,
-        shape: &Shape,
+        owners: &[TypeId],
         object: ValueId,
         slot: &Slot<'_>,
     ) -> ValueId {
         let origin = self.origin(at);
         let representation = &slot.field.ty;
-        let mut erasure = shape.owners.iter().map(|&owner| {
+        let mut erasure = owners.iter().map(|&owner| {
             let property = interfaces::property(self.snapshot, owner, &slot.field.name);
             property.map_or((Absent::Impossible, Absent::Impossible), |property| {
                 let mut absent = self.absence_of_type(property.ty, representation, false);
@@ -372,7 +597,7 @@ impl FuncBuilder<'_> {
         let name = slot.field.name.public_name().unwrap_or_default();
         let reason = format!("a computed write of a value that does not fit field `{name}`");
         let answer = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
-        match self.open_store_value(at, shape, slot, value, &reason) {
+        match self.open_store_value(at, &shape.owners, slot, value, &reason) {
             Ok(value) => self.field_set(object, slot.index, value, &origin),
             Err(_) => self.stop_by_name(&reason, &origin),
         }
@@ -382,7 +607,7 @@ impl FuncBuilder<'_> {
     fn open_store_value(
         &mut self,
         at: NodeId,
-        shape: &Shape,
+        owners: &[TypeId],
         slot: &Slot<'_>,
         value: ValueId,
         reason: &str,
@@ -391,8 +616,7 @@ impl FuncBuilder<'_> {
         if field.readonly || field.written.is_some() {
             return Err(self.unsupported(at, reason));
         }
-        let mut types: Vec<_> = shape
-            .owners
+        let mut types: Vec<_> = owners
             .iter()
             .filter_map(|&owner| interfaces::property(self.snapshot, owner, &field.name))
             .map(|field| field.ty)

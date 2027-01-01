@@ -61,6 +61,11 @@ pub(super) fn observers(snapshot: &SemanticSnapshot, probe: &FuncBuilder<'_>) ->
         let id = NodeId(index);
         match kind {
             _ if probe.call_site(id).is_some() => call_observers(snapshot, probe, id, &mut add),
+            syntax::ELEMENT_ACCESS_EXPRESSION => {
+                if let Some((object, _)) = probe.open_key_nodes(id) {
+                    add(object, false);
+                }
+            }
             syntax::FOR_IN_STATEMENT => {
                 if let Some([_, _, Some(object), _]) = probe.child_slots::<4>(id) {
                     add(object, false);

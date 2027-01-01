@@ -30,6 +30,9 @@ use super::{
 pub(super) struct AddedKeys {
     pub(super) assigned: rustc_hash::FxHashSet<String>,
     pub(super) deleted: rustc_hash::FxHashSet<String>,
+    /// Writes and deletes that may change the key order of a fixed layout.
+    pub(super) layout_assigned: rustc_hash::FxHashSet<String>,
+    pub(super) layout_deleted: rustc_hash::FxHashSet<String>,
     pub(super) unknown: bool,
     /// Every object literal.
     pub(super) literals: Literals,
@@ -40,6 +43,13 @@ pub(super) struct AddedKeys {
 }
 
 impl AddedKeys {
+    fn assign(&mut self, name: String, can_reorder: bool) {
+        if can_reorder {
+            self.layout_assigned.insert(name.clone());
+        }
+        self.assigned.insert(name);
+    }
+
     /// The names `target`, written, may add: a property's, an element's, or
     /// any in a destructuring pattern.
     fn written_by(&mut self, probe: &FuncBuilder, target: NodeId) {
@@ -48,7 +58,7 @@ impl AddedKeys {
             Some(syntax::PROPERTY_ACCESS_EXPRESSION) => {
                 if let Some((object, name)) = probe.member_access(target) {
                     self.errors.written(probe, target, (object, &name));
-                    self.assigned.insert(name);
+                    self.assign(name, true);
                 }
             }
             Some(syntax::ELEMENT_ACCESS_EXPRESSION) => {
@@ -58,7 +68,7 @@ impl AddedKeys {
                 };
                 if let Some(name) = probe.literal_key(*key) {
                     self.errors.written(probe, target, (*object, &name));
-                    self.assigned.insert(name);
+                    self.assign(name, true);
                     return;
                 }
                 // A computed key may be any of the receiver's own: every name
@@ -77,10 +87,23 @@ impl AddedKeys {
                         TypeKind::NonPrimitive | TypeKind::UniqueSymbol => None,
                         _ => None,
                     });
+                // An open string write requires a present slot on a fixed
+                // layout. An open string delete changes only a JSON record
+                // and its object's slots, or succeeds on an absent key.
+                // Keep generic keys conservative: a copy can close the key.
+                let can_reorder = !matches!(
+                    probe
+                        .snapshot
+                        .node_types
+                        .get(key)
+                        .and_then(|ty| probe.snapshot.types.get(ty.0 as usize))
+                        .map(|key| &key.kind),
+                    Some(TypeKind::String),
+                ) || probe.open_key_nodes(target).is_none();
                 for property in properties.into_iter().flatten() {
                     if let Some(name) = property.name.public_name() {
                         self.errors.changed(probe, *object, name);
-                        self.assigned.insert(name.to_owned());
+                        self.assign(name.to_owned(), can_reorder);
                     }
                 }
             }
@@ -172,6 +195,7 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
                     deleted.written_by(probe, *operand);
                 }
                 added.deleted.extend(deleted.assigned);
+                added.layout_deleted.extend(deleted.layout_assigned);
                 added.errors.extend(deleted.errors);
             }
             _ => {
@@ -210,7 +234,7 @@ pub(super) fn added_keys(snapshot: &SemanticSnapshot, probe: &FuncBuilder) -> Ad
                                         .filter_map(|property| property.name.public_name())
                                     {
                                         added.errors.changed(probe, arguments[0], name);
-                                        added.assigned.insert(name.to_owned());
+                                        added.assign(name.to_owned(), true);
                                     }
                                 }
                                 None => added.unknown = true,
