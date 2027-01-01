@@ -85,7 +85,7 @@ use crate::origin::Origin;
 /// 66: `source_builtin_calls`, the checked source function that supplies a call through the builtin surface.
 /// 67: `source_builtin_modules`, the checked source module whose classes supply a library namespace's.
 /// 68: `TypeKind::KeyOf`, the keys of a type parameter.
-pub const SCHEMA_VERSION: u32 = 68;
+pub const SCHEMA_VERSION: u32 = 69;
 
 /// A TypeScript symbol, as the checker resolved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -192,6 +192,8 @@ pub struct SemanticSnapshot {
     /// Captured source to its owning declaration context. Diagnostic-only
     /// sources have no entry.
     pub source_contexts: FxHashMap<nts_diagnostics::SourceId, crate::DeclarationSourceId>,
+    /// JavaScript sources whose ordinary type errors the frontend suppresses.
+    pub unchecked_javascript: std::collections::BTreeSet<nts_diagnostics::SourceId>,
     /// Indexed by [`ModuleId`].
     pub modules: Vec<ModuleRecord>,
     /// Indexed by [`SymbolId`].
@@ -1875,6 +1877,9 @@ impl SemanticSnapshot {
         }
 
         self.validate_declarations()?;
+        for &nts_diagnostics::SourceId(file) in &self.unchecked_javascript {
+            check(file, "source", self.sources.len())?;
+        }
 
         for (index, node) in self.nodes.iter().enumerate() {
             if let Some(NodeId(parent)) = node.parent {
@@ -2037,6 +2042,7 @@ impl SemanticSnapshot {
             sources,
             declaration_sources,
             source_contexts,
+            unchecked_javascript,
             modules,
             symbols,
             types,
@@ -2065,6 +2071,7 @@ impl SemanticSnapshot {
         encode(&mut bytes, sources)?;
         encode(&mut bytes, declaration_sources)?;
         encode(&mut bytes, &by_key(source_contexts))?;
+        encode(&mut bytes, unchecked_javascript)?;
         encode(&mut bytes, modules)?;
         encode(&mut bytes, symbols)?;
         encode(&mut bytes, types)?;

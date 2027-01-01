@@ -1002,6 +1002,11 @@ impl FuncBuilder<'_> {
         let Some(name) = self.literal_name(member) else {
             return Err(self.unsupported(member, "a table method whose name the program computes"));
         };
+        let wider = self.widened_unchecked_map(receiver_node);
+        let receiver = wider.as_ref().map_or(receiver, |wider| {
+            self.collection_view(receiver_node, receiver, wider.clone())
+        });
+        let table = wider.as_ref().unwrap_or(table);
         let is_a_map = matches!(table, HirType::Managed(ManagedType::Map(_, _)));
         let what = if is_a_map { "Map" } else { "Set" };
 
@@ -1038,6 +1043,29 @@ impl FuncBuilder<'_> {
         }
 
         let origin = self.origin(id);
+        let args = self.table_method_arguments(receiver, table, helper, arguments, &origin)?;
+        let call = if crate::hir::tables::kind_at(helper).is_some() {
+            self.keyed_call(helper, table, args, ty, origin)
+        } else {
+            self.runtime_call(helper, args, ty, origin)
+        };
+        // A widened column is read at the tag it stores. Its value has no
+        // concrete view to restore even if the checker inferred one.
+        let widened_entry = wider.as_ref().and_then(table_entry) == Some(&HirType::Erased);
+        if helper == "nts_map_get" && !widened_entry {
+            return self.narrowed(id, call);
+        }
+        Ok(call)
+    }
+
+    fn table_method_arguments(
+        &mut self,
+        receiver: ValueId,
+        table: &HirType,
+        helper: &str,
+        arguments: &[NodeId],
+        origin: &Origin,
+    ) -> Result<Vec<ValueId>, Diagnostic> {
         // What `set` and `add` store is read back at the table's own key and
         // entry types; what the lookups pass is only compared.
         let stored: Vec<Option<HirType>> = match (helper, table) {
@@ -1056,22 +1084,11 @@ impl FuncBuilder<'_> {
         for (at, argument) in arguments.iter().enumerate() {
             let value = self.lower_expression(*argument)?;
             args.push(match stored.get(at) {
-                Some(Some(element)) => self.erased_into(value, element, *argument, &origin)?,
-                _ => self.erased_from(value, *argument, &origin),
+                Some(Some(element)) => self.erased_into(value, element, *argument, origin)?,
+                _ => self.erased_from(value, *argument, origin),
             });
         }
-        let call = if crate::hir::tables::kind_at(helper).is_some() {
-            self.keyed_call(helper, table, args, ty, origin)
-        } else {
-            self.runtime_call(helper, args, ty, origin)
-        };
-        // A `get` whose result the checker has already narrowed -- through an
-        // assertion, or a guard -- unerases here rather than staying erased for
-        // the rest of the function.
-        if helper == "nts_map_get" {
-            return self.narrowed(id, call);
-        }
-        Ok(call)
+        Ok(args)
     }
 
     /// A method call on an object, once the receiver is lowered.

@@ -1147,6 +1147,16 @@ impl<'s, S: ViewPhase> File<'s, S> {
     pub(crate) fn compiler_options(self) -> P<tsrs_core::CompilerOptions> {
         self.project.program.options()
     }
+
+    /// Whether ordinary type errors in this JavaScript file are suppressed.
+    #[must_use]
+    pub fn is_unchecked_javascript(self) -> bool {
+        let file = self.native_source();
+        matches!(file.script_kind(), ScriptKind::JS | ScriptKind::JSX)
+            && (self.compiler_options().no_check.is_true()
+                || !tsrs_ast::is_check_js_enabled_for_file(file, &self.compiler_options()))
+    }
+
     pub(crate) fn intern_string(self, bytes: &[u8]) -> crate::JsString<'s> {
         self.project.strings.intern(bytes)
     }

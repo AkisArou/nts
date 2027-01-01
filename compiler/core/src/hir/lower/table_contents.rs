@@ -15,7 +15,7 @@
 //! Every way ends in what `m.set(k, v)`, `s.add(v)` or `o[k] = v` calls
 //! (`table_methods`, `property_keys`).
 
-use nts_semantic_schema::syntax;
+use nts_semantic_schema::{SymbolId, syntax};
 
 use super::{
     Absent, ArrayFill, BinOp, Callee, Diagnostic, FuncBuilder, HirType, ManagedType, NodeId,
@@ -80,11 +80,17 @@ impl FuncBuilder<'_> {
         ty: &HirType,
         key: &HirType,
     ) -> Result<ValueId, Diagnostic> {
-        let is_a_map = matches!(ty, HirType::Managed(ManagedType::Map(_, _)));
         let contents = self.arguments_of(id).first().copied();
+        let wider = self.widened_unchecked_map(id);
+        let table_type = wider.as_ref().unwrap_or(ty);
+        let is_a_map = matches!(table_type, HirType::Managed(ManagedType::Map(_, _)));
+        let kind = wider.as_ref().map_or_else(
+            || crate::hir::tables::key_kind(key),
+            crate::hir::tables::key_kind_of_table,
+        );
         let origin = self.origin(id);
         let kind = self.push(
-            OpKind::ConstFloat(f64::from(crate::hir::tables::key_kind(key))),
+            OpKind::ConstFloat(f64::from(kind)),
             HirType::NUMBER,
             origin.clone(),
         );
@@ -101,15 +107,169 @@ impl FuncBuilder<'_> {
                 args: vec![kind],
                 frame: None,
             },
-            ty.clone(),
+            table_type.clone(),
             origin.clone(),
         );
         // No contents, and the two values that mean none.
         let Some(contents) = contents.filter(|&node| !self.is_a_written_absence(node)) else {
             return Ok(table);
         };
-        self.fill_table_from(contents, Filling { at: id, table, ty }, &origin)?;
-        Ok(table)
+        let filling = Filling {
+            at: id,
+            table,
+            ty: table_type,
+        };
+        self.fill_table_from(contents, filling, &origin)?;
+        Ok(if table_type == ty {
+            table
+        } else {
+            self.collection_view(id, table, ty.clone())
+        })
+    }
+
+    /// Recover the two inferred columns of a mixed JavaScript literal when
+    /// every use of its identity can operate on the actual tagged entries.
+    /// The allocation and each operation use the same widened view.
+    pub(super) fn widened_unchecked_map(&self, receiver: NodeId) -> Option<HirType> {
+        let receiver = self.through_parentheses(receiver);
+        if !self.in_unchecked_javascript(receiver) {
+            return None;
+        }
+        let allocation = if self.kind_of(receiver) == Some(syntax::IDENTIFIER) {
+            let symbol = self.node(receiver).symbol?;
+            self.unchecked_map_binding(symbol)?.1
+        } else {
+            receiver
+        };
+        if self.kind_of(allocation) != Some(syntax::NEW_EXPRESSION) {
+            return None;
+        }
+        let HirType::Managed(ManagedType::Map(mut key, mut value)) =
+            self.represent(*self.snapshot.node_types.get(&allocation)?)?
+        else {
+            return None;
+        };
+        let [contents] = self.arguments_of(allocation).try_into().ok()?;
+        let pairs = self.written_pairs(contents)?;
+        let mut changed = false;
+        for pair in pairs {
+            for (part, slot) in pair.into_iter().zip([&mut key, &mut value]) {
+                let Some(have) = self.read_type(part).and_then(|ty| self.represent(ty)) else {
+                    continue;
+                };
+                if **slot != HirType::Erased && super::coercion::different_value_kinds(&have, slot)
+                {
+                    **slot = HirType::Erased;
+                    changed = true;
+                }
+            }
+        }
+        (changed && self.unchecked_map_uses_fit(allocation, &value))
+            .then_some(HirType::Managed(ManagedType::Map(key, value)))
+    }
+
+    fn unchecked_map_binding(&self, symbol: SymbolId) -> Option<(NodeId, NodeId)> {
+        let [declaration] = self
+            .snapshot
+            .symbols
+            .get(symbol.0 as usize)?
+            .declarations
+            .as_slice()
+        else {
+            return None;
+        };
+        if self.kind_of(*declaration) != Some(syntax::VARIABLE_DECLARATION) {
+            return None;
+        }
+        let [Some(name), _, _, Some(initializer)] = self.child_slots::<4>(*declaration)? else {
+            return None;
+        };
+        Some((name, self.through_parentheses(initializer)))
+    }
+
+    fn unchecked_map_uses_fit(&self, allocation: NodeId, value: &HirType) -> bool {
+        let Some((at, parent)) = self.unchecked_map_use(allocation) else {
+            return false;
+        };
+        if self.kind_of(parent) != Some(syntax::VARIABLE_DECLARATION) {
+            return self.unchecked_map_observation(at, parent, value);
+        }
+        let Some(symbol) = self
+            .name_node(parent)
+            .and_then(|name| self.node(name).symbol)
+        else {
+            return false;
+        };
+        let Some((name, initializer)) = self.unchecked_map_binding(symbol) else {
+            return false;
+        };
+        initializer == allocation
+            && !self.snapshot.modules.iter().any(|module| {
+                module
+                    .exports
+                    .iter()
+                    .any(|(_, exported)| self.denoted_symbol(*exported) == symbol)
+            })
+            && self.snapshot.mentions_of(symbol).iter().all(|&use_| {
+                use_ == name
+                    || self.unchecked_map_use(use_).is_some_and(|(at, parent)| {
+                        self.unchecked_map_observation(at, parent, value)
+                    })
+            })
+    }
+
+    fn unchecked_map_use(&self, mut at: NodeId) -> Option<(NodeId, NodeId)> {
+        let mut parent = self.syntactic_parent(at)?;
+        while self.kind_of(parent) == Some(syntax::PARENTHESIZED_EXPRESSION) {
+            at = parent;
+            parent = self.syntactic_parent(at)?;
+        }
+        Some((at, parent))
+    }
+
+    fn unchecked_map_observation(&self, at: NodeId, access: NodeId, value: &HirType) -> bool {
+        let Some(member) = self.member_reference(access) else {
+            return false;
+        };
+        if member.receiver != at || member.indexed || member.optional {
+            return false;
+        }
+        let Some(name) = self.literal_name(member.key) else {
+            return false;
+        };
+        if name == "size" {
+            return true;
+        }
+        let Some((callee, call)) = self.unchecked_map_use(access) else {
+            return false;
+        };
+        if !self
+            .invocation(call)
+            .is_some_and(|site| site.callee == callee && !site.construct && !site.optional)
+        {
+            return false;
+        }
+        match name.as_str() {
+            "set" => self.unchecked_map_use(call).is_some_and(|(_, parent)| {
+                self.kind_of(parent) == Some(syntax::EXPRESSION_STATEMENT)
+            }),
+            "get" if *value == HirType::Erased => {
+                self.unchecked_map_use(call)
+                    .is_some_and(|(argument, parent)| {
+                        self.invocation(parent).is_some_and(|site| {
+                            site.arguments(self)
+                                .iter()
+                                .position(|&arg| arg == argument)
+                                .is_some_and(|at| {
+                                    self.parameter_representation(parent, at)
+                                        == Some(HirType::Erased)
+                                })
+                        })
+                    })
+            }
+            "clear" | "has" | "delete" | "get" => true,
+            _ => false,
+        }
     }
 
     /// `Object.fromEntries(entries)`: the record `o[k] = v` for each pair makes.
@@ -356,6 +516,11 @@ impl FuncBuilder<'_> {
             .then(|| self.pair_shape(contents, &element))
             .transpose()?;
         let written = self.written_halves(contents, filling.takes_pairs());
+        if self.in_unchecked_javascript(contents) {
+            for (schema, want) in written.into_iter().zip(filling.halves()) {
+                self.check_unchecked_javascript_source_type(contents, schema, want)?;
+            }
+        }
         let length = self.push(OpKind::Length(source), HirType::NUMBER, origin.clone());
         self.each_index(length, origin, |lower, index| {
             // Checked, not because it can fail but because `bounds.rs` is where
@@ -559,6 +724,9 @@ impl FuncBuilder<'_> {
         } else {
             "nts_set_add"
         };
+        for (&half, want) in halves.iter().zip(filling.halves()) {
+            self.check_unchecked_javascript_transfer(filling.at, half, want)?;
+        }
         let mut args = vec![filling.table];
         args.extend(halves);
         self.keyed_call(helper, filling.ty, args, HirType::Void, origin.clone());

@@ -178,6 +178,9 @@ impl<'p, 'r> Capture<'p, 'r> {
         }
         let context = self.intern_declaration_source(file, Some(&tree.tree))?;
         self.snapshot.source_contexts.insert(source, context);
+        if file.is_unchecked_javascript() {
+            self.snapshot.unchecked_javascript.insert(source);
+        }
         let base = arena_index(self.snapshot.nodes.len())?;
         self.snapshot
             .nodes

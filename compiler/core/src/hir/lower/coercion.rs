@@ -19,6 +19,19 @@ pub(super) fn readable_back(ty: &HirType) -> bool {
     ty != &HirType::Void && erasable(ty)
 }
 
+pub(super) fn different_value_kinds(have: &HirType, want: &HirType) -> bool {
+    if have == want || matches!(have, HirType::Erased | HirType::Never) {
+        return false;
+    }
+    let number = |ty: &HirType| matches!(ty, HirType::Float { .. } | HirType::Int { .. });
+    match (have, want) {
+        (HirType::Managed(from), HirType::Managed(to)) => {
+            std::mem::discriminant(from) != std::mem::discriminant(to)
+        }
+        _ => !(number(have) && number(want)),
+    }
+}
+
 /// Whether a base's field and a derived's are the same slot.
 ///
 /// The same question `verify::check_layouts` asks, and it has to be asked the
@@ -580,6 +593,7 @@ impl FuncBuilder<'_> {
         if let Some(why) = self.result_of_another_layout(id, have, want) {
             return Err(self.unsupported(id, &why));
         }
+        self.check_unchecked_javascript_transfer(id, value, want)?;
         self.record_arrival(have, want, id)?;
         if Self::tagged_collection_view(have, want) {
             return Ok(self.collection_view(id, value, want.clone()));
@@ -1166,6 +1180,7 @@ impl FuncBuilder<'_> {
         source: NodeId,
         origin: &Origin,
     ) -> Result<ValueId, Diagnostic> {
+        self.check_unchecked_javascript_transfer(source, value, element)?;
         if element.is_managed() {
             let have = self.values[value.0 as usize].ty.clone();
             if let Some(why) = self
@@ -1176,6 +1191,88 @@ impl FuncBuilder<'_> {
             }
         }
         Ok(self.erased_from(value, source, origin))
+    }
+
+    pub(super) fn in_unchecked_javascript(&self, at: NodeId) -> bool {
+        self.snapshot
+            .unchecked_javascript
+            .contains(&self.location(at).file)
+    }
+
+    /// Context can choose a representation for a literal, but it cannot
+    /// change the kind of value the author supplied. An unchecked transfer
+    /// must keep the actual representation or stop before a typed read.
+    pub(super) fn check_unchecked_javascript_transfer(
+        &self,
+        at: NodeId,
+        value: ValueId,
+        want: &HirType,
+    ) -> Result<(), Diagnostic> {
+        if *want == HirType::Erased || !self.in_unchecked_javascript(at) {
+            return Ok(());
+        }
+        let value = match self.values[value.0 as usize].kind {
+            OpKind::Erase { value, .. } => value,
+            _ => value,
+        };
+        let op = &self.values[value.0 as usize];
+        if matches!(op.kind, OpKind::ConstNull | OpKind::ConstUndefined) {
+            return Ok(());
+        }
+        if different_value_kinds(&op.ty, want) {
+            return Err(self.unchecked_javascript_mismatch(at, &op.ty, want));
+        }
+        if op.ty == HirType::Erased {
+            self.check_unchecked_javascript_source_type(at, self.read_type(at), want)?;
+        }
+        Ok(())
+    }
+
+    /// A union can keep its own payload safely and still be unsuitable for a
+    /// slot whose readers take a particular kind. The incoming tag alone
+    /// gives those readers no licence to unwrap it as the slot's type.
+    pub(super) fn check_unchecked_javascript_source_type(
+        &self,
+        at: NodeId,
+        schema: Option<TypeId>,
+        want: &HirType,
+    ) -> Result<(), Diagnostic> {
+        let Some(schema) = schema.filter(|_| *want != HirType::Erased) else {
+            return Ok(());
+        };
+        let Some(record) = self.snapshot.types.get(schema.0 as usize) else {
+            return Ok(());
+        };
+        let incompatible = match record.kind {
+            TypeKind::Unknown => Some(HirType::Erased),
+            TypeKind::Union(_) => self
+                .parts_of(schema)
+                .present
+                .into_iter()
+                .filter_map(|member| self.represent(member))
+                .find(|have| different_value_kinds(have, want)),
+            _ => None,
+        };
+        match incompatible {
+            Some(have) => Err(self.unchecked_javascript_mismatch(at, &have, want)),
+            None => Ok(()),
+        }
+    }
+
+    fn unchecked_javascript_mismatch(
+        &self,
+        at: NodeId,
+        have: &HirType,
+        want: &HirType,
+    ) -> Diagnostic {
+        self.unsupported(
+            at,
+            &format!(
+                "an unchecked JavaScript transfer holding {} where {} is wanted",
+                super::representation_word(have),
+                super::representation_word(want),
+            ),
+        )
     }
 
     /// Why a value of type `have`, stored where its entry is read back at

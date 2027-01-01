@@ -2870,13 +2870,54 @@ impl<'a> FuncBuilder<'a> {
         ty: HirType,
         origin: Origin,
     ) -> ValueId {
+        let declared = super::tables::key_kind_of_table(table);
+        let kind = if declared != super::tables::ERASED
+            && self
+                .snapshot
+                .unchecked_javascript
+                .contains(&origin.location.file)
+        {
+            self.unchecked_javascript_key_kind(name, &args, declared)
+        } else {
+            declared
+        };
         let kind = self.push(
-            OpKind::ConstInt(i128::from(super::tables::key_kind_of_table(table))),
+            OpKind::ConstInt(i128::from(kind)),
             super::tables::KIND_TYPE,
             origin.clone(),
         );
         args.push(kind);
         self.runtime_call(name, args, ty, origin)
+    }
+
+    /// A keyed helper may skip reading the tag only when its input proves
+    /// the kind it promises. The erased route preserves lookup semantics for
+    /// a different key kind, and lets the table use its own comparison.
+    fn unchecked_javascript_key_kind(&self, name: &str, args: &[ValueId], declared: u32) -> u32 {
+        let position = if name.starts_with("nts_map_entry_") {
+            2
+        } else {
+            1
+        };
+        let Some(key) = args.get(position) else {
+            return declared;
+        };
+        let key = &self.values[key.0 as usize];
+        let OpKind::Erase {
+            value,
+            absent: Absent::Impossible,
+            ..
+        } = key.kind
+        else {
+            return super::tables::ERASED;
+        };
+        let value = &self.values[value.0 as usize];
+        if matches!(value.kind, OpKind::ConstNull | OpKind::ConstUndefined)
+            || super::tables::key_kind(&value.ty) != declared
+        {
+            return super::tables::ERASED;
+        }
+        declared
     }
 }
 
