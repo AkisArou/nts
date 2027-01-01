@@ -36,7 +36,7 @@ import {
   isUint8ClampedArray,
   type TypedArray,
 } from "./types.ts";
-import { reduceToSingleString } from "./inspect-layout.ts";
+import { reduceArrayToSingleString, reduceToSingleString } from "./inspect-layout.ts";
 import { formatBigInt, formatInspectedString, formatNumber, inspectCollectionLabel, inspectEmptyCollection, inspectErrorHeader, inspectMapEntry, inspectRemaining, isBareInspectKey, quoteString, stylizeNoColor, type StyleType, type Stylize } from "./inspect-text.ts";
 export { formatBigInt, formatNumber, quoteString, stylizeNoColor, type StyleType, type Stylize } from "./inspect-text.ts";
 
@@ -980,8 +980,9 @@ function formatWithKeys(
   const marker = ctx.circular.get(value);
   const reference = marker === undefined ? "" : ctx.stylize(`<ref *${marker}>`, "special");
   const open = base === "" ? braces[0] : `${base} ${braces[0]}`;
-  let padStart = isArrayLike;
-  if (isArrayLike && output.length > 6) {
+  if (!isArrayLike) return reduceToSingleString(ctx, output, reference, open, braces[1], recurseTimes);
+  let padStart = true;
+  if (output.length > 6) {
     for (let index = 0; index < output.length; index++) {
       const item = value[String(index)];
       if (typeof item !== "number" && typeof item !== "bigint") {
@@ -992,8 +993,8 @@ function formatWithKeys(
   }
   const last = output.at(-1);
   const hasMore = last !== undefined && last.startsWith("... ");
-  return reduceToSingleString(ctx, output, reference, open, braces[1],
-    isArrayLike, recurseTimes, padStart, hasMore);
+  return reduceArrayToSingleString(ctx, output, reference, open, braces[1],
+    recurseTimes, padStart, hasMore);
 }
 
 /**

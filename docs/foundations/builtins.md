@@ -575,9 +575,13 @@ Each concrete layout reached by inspection has a generated description. It
 supplies the value's kind and display name, its own keys in JavaScript order,
 and the ordinary typed read for each data property. A property entry includes
 its key kind, enumerability, and whether it is data or an accessor. Optional
-keys consult the object's presence bits. A parsed object that records its own
-keys supplies that order through the same walk. An array supplies its length,
-the presence of each index, and its typed element read. A Map or Set uses the
+keys consult the object's presence bits. Inspecting an accessor prints its
+getter and setter labels without invoking either. Described symbol keys
+follow the string keys in insertion order. A parsed object that records its
+own keys supplies that order through the same walk. An array supplies its
+length, the presence of each index, and its typed element read. A typed array
+supplies its view name and elements, and an ArrayBuffer supplies its byte
+length and contents. A Map or Set uses the
 table's live-entry cursor and preserves insertion order through deletion and
 reinsertion. Class descriptions supply the constructor's display name, including
 when a class reaches the walk through a base type. An error supplies the
@@ -589,12 +593,19 @@ known aggregate. A genuinely erased value selects its entry by tag and
 layout. The formatter can stop the walk at its depth or entry limit. It uses
 the original reference identity to track ancestors and number circular
 references. Key and value spelling, indentation, and line breaking belong to
-the shared TypeScript formatter in `runtime/node/util`.
+the shared TypeScript formatter in `runtime/node/util`. When arrays group
+elements into columns, the formatter measures the displayed column widths.
 
 Inspection adds no per-object state. A layout's walk is emitted only where a
-reachable call needs it. `console.log` selects the descriptions for plain
-objects, arrays, maps, sets, class instances and errors. Console calls that
-only print primitives retain their direct spelling and output path.
+reachable call needs it. Ordinary primitive logging retains its direct
+spelling and output path.
+
+When a first string argument supplies format directives, the call evaluates
+each operand before formatting it. A literal format emits the directives
+that consume operands. A runtime format scans for directives against the
+available operands. Numeric directives use JavaScript coercion, `%j` uses
+the JSON writer, and `%s`, `%o` and `%O` select the inspection depth and
+property visibility for the operand they consume.
 
 ### Target decisions
 

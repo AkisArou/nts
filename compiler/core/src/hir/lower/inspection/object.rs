@@ -234,11 +234,10 @@ impl FuncBuilder<'_> {
                 vec![frame.state, identity, frame.depth, output, name],
             );
         }
-        let no = self.inspect_bool(false, site);
         self.inspect_call(
             site,
-            "inspectLeave",
-            vec![frame.state, identity, frame.depth, output, no, no, no],
+            "inspectObjectLeave",
+            vec![frame.state, identity, frame.depth, output],
         )
     }
     fn inspect_object_entries(

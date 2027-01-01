@@ -55,16 +55,14 @@ impl FuncBuilder<'_> {
                 ],
             );
         }
-        let yes = self.inspect_bool(true, site);
         self.inspect_call(
             site,
-            "inspectLeave",
+            "inspectArrayLeave",
             vec![
                 frame.state,
                 identity,
                 frame.depth,
                 output,
-                yes,
                 scan.numeric,
                 has_remaining,
             ],

@@ -1,7 +1,7 @@
 // The compiler supplies the reads. The same spelling and layout functions
 // also serve the JavaScript-facing util.inspect entry.
 
-import { reduceToSingleString } from "./inspect-layout.ts";
+import { reduceArrayToSingleString, reduceToSingleString } from "./inspect-layout.ts";
 import { formatInspectedString, inspectRemaining, isBareInspectKey, quoteString, stylizeNoColor } from "./inspect-text.ts";
 
 /**
@@ -44,25 +44,23 @@ export function inspectEnter(state: Inspection, identity: InspectIdentity, depth
   return "";
 }
 
-export function inspectLeave(
+export function inspectArrayLeave(
   state: Inspection,
   identity: InspectIdentity,
   depth: number,
   output: string[],
-  array: boolean,
   padStart: boolean,
   hasMore: boolean,
 ): string {
   state.seen.pop();
   const index = state.circular.indexOf(identity);
   const base = index < 0 ? "" : `<ref *${index + 1}>`;
-  const result = reduceToSingleString(
+  const result = reduceArrayToSingleString(
     { indentationLvl: depth * 2, breakLength: 80, currentDepth: state.currentDepth, compact: 3, colors: false },
     output,
     base,
-    array ? "[" : "{",
-    array ? "]" : "}",
-    array,
+    "[",
+    "]",
     depth,
     padStart,
     hasMore,
@@ -75,6 +73,15 @@ export function inspectLeave(
 
 export function inspectProperty(key: string, value: string): string {
   return `${isBareInspectKey(key) ? key : quoteString(key)}: ${value}`;
+}
+
+export function inspectObjectLeave(
+  state: Inspection,
+  identity: InspectIdentity,
+  depth: number,
+  output: string[],
+): string {
+  return inspectLabelledFinish(state, identity, depth, output, "", "{");
 }
 
 export function inspectString(value: string, depth: number): string {
@@ -103,10 +110,7 @@ function inspectLabelledFinish(
     base,
     open,
     "}",
-    false,
     depth,
-    false,
-    false,
   );
   const budget = (state.budget[depth] ?? 0) + result.length;
   state.budget[depth] = budget;
@@ -185,13 +189,12 @@ function inspectViewLayout(
   padStart: boolean,
   hasMore: boolean,
 ): string {
-  return reduceToSingleString(
+  return reduceArrayToSingleString(
     { indentationLvl: depth * 2, breakLength: 80, currentDepth: state.currentDepth, compact: 3, colors: false },
     output,
     "",
     prefix + " [",
     "]",
-    true,
     depth,
     padStart,
     hasMore,
@@ -269,7 +272,7 @@ export function inspectHiddenArrayLeave(
   length: number,
 ): string {
   output.push("[length]: " + length);
-  return inspectLeave(state, identity, depth, output, true, padStart, hasMore);
+  return inspectArrayLeave(state, identity, depth, output, padStart, hasMore);
 }
 
 export { formatScan, formatStep, formatChunk } from "./format-scan.ts";

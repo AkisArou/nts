@@ -23,20 +23,13 @@ export function reduceToSingleString(
   base: string,
   open: string,
   close: string,
-  isArrayLike: boolean,
   recurseTimes: number,
-  padStart: boolean,
-  hasMore: boolean,
+  entries: string[] = output,
 ): string {
   if (ctx.compact !== false) {
     const limit = typeof ctx.compact === "number" ? ctx.compact : 3;
-    let entries = output;
-    if (isArrayLike && output.length > 6) {
-      entries = groupArrayElements(ctx, output, padStart, hasMore);
-    }
-    // `compact: 3` means "combine a subtree less than three levels deep". A
-    // deeper one reads better stacked even when it would fit on a line, and
-    // grouping having changed the entries rules out combining them again.
+    // A subtree deeper than `compact` is easier to read stacked. Grouped
+    // entries already have their own layout.
     if (limit >= 1 && ctx.currentDepth - recurseTimes < limit && entries.length === output.length) {
       const start = output.length + ctx.indentationLvl + open.length + base.length + 10;
       if (!open.includes("\n") && isBelowBreakLength(ctx, output, start, base)) {
@@ -46,12 +39,27 @@ export function reduceToSingleString(
         }
       }
     }
-    output = entries;
   }
   const indentation = `\n${" ".repeat(ctx.indentationLvl)}`;
-  return `${base ? `${base} ` : ""}${open}${indentation}  ${output.join(
+  return `${base ? `${base} ` : ""}${open}${indentation}  ${entries.join(
     `,${indentation}  `,
   )}${indentation}${close}`;
+}
+
+export function reduceArrayToSingleString(
+  ctx: InspectLayout,
+  output: string[],
+  base: string,
+  open: string,
+  close: string,
+  recurseTimes: number,
+  padStart: boolean,
+  hasMore: boolean,
+): string {
+  const entries = ctx.compact !== false && output.length > 6
+    ? groupArrayElements(ctx, output, padStart, hasMore)
+    : output;
+  return reduceToSingleString(ctx, output, base, open, close, recurseTimes, entries);
 }
 
 /**
