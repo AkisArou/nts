@@ -39,7 +39,7 @@ pub(super) fn share(program: &mut Program) -> usize {
     let mut shared: Vec<(Func, Vec<Arms>)> = Vec::new();
     let mut known: FxHashMap<String, usize> = FxHashMap::default();
     for (at, func) in program.funcs.iter().enumerate() {
-        for (head, count) in heads(func, FEW) {
+        for (head, count) in heads(func) {
             let Some((arms, body)) = arms_at(func, at, head, count) else {
                 continue;
             };
@@ -75,10 +75,10 @@ fn content(body: &Func) -> String {
 
 /// The blocks that test a key's position against the first of a long list of
 /// names, with the length of the list.
-fn heads(func: &Func, minimum: usize) -> Vec<(BlockId, usize)> {
+fn heads(func: &Func) -> Vec<(BlockId, usize)> {
     let lists: FxHashMap<ValueId, usize> = placed(func)
         .filter_map(|id| match &func.value(id).kind {
-            OpKind::KeyIndex { names, .. } if names.names().len() > minimum => {
+            OpKind::KeyIndex { names, .. } if names.names().len() > FEW => {
                 Some((id, names.names().len()))
             }
             _ => None,
@@ -101,51 +101,6 @@ fn heads(func: &Func, minimum: usize) -> Vec<(BlockId, usize)> {
 
 fn placed(func: &Func) -> impl Iterator<Item = ValueId> + '_ {
     func.blocks.iter().flat_map(|block| &block.ops).copied()
-}
-
-/// The reads made by each dynamic key dispatch. An ordinary fixed-offset
-/// read has no dispatch region. The key's miss path is outside this region.
-pub(super) fn field_reads(func: &Func) -> impl Iterator<Item = (Vec<ValueId>, bool)> + '_ {
-    heads(func, 1).into_iter().filter_map(|(head, _)| {
-        let arms = compared_arms(func, head)?;
-        let mut complete = true;
-        let mut reads = Vec::new();
-        for arm in arms {
-            let start = reads.len();
-            reads.extend(
-                func.blocks[arm.0 as usize]
-                    .ops
-                    .iter()
-                    .copied()
-                    .filter(|&id| matches!(func.value(id).kind, OpKind::FieldGet { .. })),
-            );
-            complete &= reads.len() == start + 1;
-        }
-        Some((reads, complete))
-    })
-}
-
-/// Open keys also index prototype names. Follow the stored-field tests,
-/// which run only on the present-field path.
-fn compared_arms(func: &Func, mut block: BlockId) -> Option<Vec<BlockId>> {
-    let (position, _) = tested(func, &func.blocks[block.0 as usize])?;
-    let mut arms = Vec::new();
-    while tested(func, &func.blocks[block.0 as usize])
-        == Some((position, i128::try_from(arms.len()).ok()?))
-    {
-        let Terminator::Branch {
-            then_target,
-            else_target,
-            ..
-        } = func.blocks[block.0 as usize].terminator
-        else {
-            return None;
-        };
-        arms.push(then_target);
-        block = else_target;
-    }
-    arms.push(block);
-    Some(arms)
 }
 
 /// The value a block ends by comparing with a constant, and the constant.

@@ -24,13 +24,11 @@ class Reader {
   }
 }
 
-export function total(texts: string[], state: number, pos: number, field: number): number {
+export function total(texts: string[], state: number): number {
   let sum = 0;
   for (let i = 0; i < texts.length; i++) {
     const reader = new Reader(texts[i]!);
     reader.state = state;
-    reader.pos = pos;
-    reader.field = field;
     reader.finish();
     sum += reader.text.length;
   }

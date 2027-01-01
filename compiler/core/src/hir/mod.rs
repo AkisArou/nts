@@ -9565,23 +9565,6 @@ fn simplify_and_decide(program: &mut Program, roots: reachable::Roots<'_>) -> us
     simplified + decided
 }
 
-fn decide_constant_fields(
-    program: &mut Program,
-    roots: reachable::Roots<'_>,
-    changed: Vec<usize>,
-) -> usize {
-    let mut decisions = 0;
-    for index in changed {
-        let func = &mut program.funcs[index];
-        decisions += fold::after_constant_reads(func);
-    }
-    if decisions != 0 {
-        dce::prune_unreachable_blocks(program);
-        reachable::prune(program, roots);
-    }
-    decisions
-}
-
 fn simplify_all(program: &mut Program) -> usize {
     program.funcs.iter_mut().map(simplify::simplify).sum()
 }
@@ -10228,9 +10211,7 @@ fn prepare_early(
     // forwarding, which answers a read from its own store first, and before
     // the orphans it leaves are collected and before ownership, which places
     // the counts on what this leaves.
-    let (deduplicated, constant_fields) = cse::settled_reads(&mut program, options.roots);
-    simplified +=
-        deduplicated + decide_constant_fields(&mut program, options.roots, constant_fields);
+    simplified += cse::settled_reads_once(&mut program, options.roots);
 
     // Specialization orphans values by design — a folded constant leaves its
     // unfolded original with no readers — and the C emitter declares a local for
