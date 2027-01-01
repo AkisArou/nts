@@ -794,7 +794,7 @@ function formatByShape(ctx: Context, value: InspectableObject, recurseTimes: num
 }
 
 /** The JS value's prototype supplies the display name for the source entry. */
-function inspectConstructorName(value: InspectableObject): string {
+function inspectConstructorName(value: object): string {
   let prototype = Object.getPrototypeOf(value) as object | null;
   while (prototype !== null) {
     const constructor: unknown = Object.getOwnPropertyDescriptor(prototype, "constructor")?.value;
