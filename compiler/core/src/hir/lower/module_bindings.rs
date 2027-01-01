@@ -625,16 +625,15 @@ fn plan_module_binding(
     let declared_erased = probe.type_of(name_node) == Some(HirType::Erased);
     let erased = declared_erased || probe.javascript_binding_storage(symbol.0).is_some();
 
-    // `let x: number;` -- declared here, written later. There is nothing to
-    // fold and nothing to defer, and the storage starts at the type's zero,
-    // which is what `hir::fields` already does for a class field written in
-    // its constructor: "zero, because that is what the allocator leaves".
-    //
-    // An *erased* one is refused, and now says which of the two it is. Its
-    // initial value would have to be `undefined`, which is a tag, and there
-    // is nowhere to put one -- so this is the representation talking rather
-    // than a lowering nobody wrote yet.
-    if initializer.is_none() && declared_erased {
+    // Erased globals start with the undefined tag. A lexical declaration
+    // exposes that value when it marks the binding initialized; a var is
+    // already visible and its declaration must preserve any earlier writes.
+    // Ambient declarations do not supply a value.
+    let has_runtime_binding = matches!(
+        kind,
+        nts_semantic_schema::VariableKind::Let | nts_semantic_schema::VariableKind::Var
+    ) && probe.node(id).flags & syntax::NODE_FLAGS_AMBIENT == 0;
+    if initializer.is_none() && declared_erased && !has_runtime_binding {
         return scope.refuse_binding(symbol, no_initializer_for_an_erased_slot());
     }
 
@@ -844,11 +843,9 @@ fn plan_module_binding(
     // The global records whether it receives a runtime write. The source
     // declaration carries the corresponding disposition at its own position.
     //
-    // A declaration with no initializer needs no code — its storage is
-    // already the type's zero. One whose value folds needs none either,
-    // because the number is in `initial`. A *re*declaration always does,
-    // since `initial` is written before any statement runs and cannot
-    // express a value that arrives partway through the module.
+    // The slot already carries the initial absence, either in its payload
+    // or through assignment state. Folded values need no store either.
+    // An initializer on a redeclaration always runs at its source position.
     let needs_code = initializer.is_some() && (literal_null || constant.is_none() || redeclared);
     let global = declare_a_module_global(scope, probe, name_node, symbol, &ty, value, needs_code);
     if literal_null && let Some(&global) = scope.variables.get(&symbol.0) {

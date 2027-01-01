@@ -867,13 +867,7 @@ pub(super) fn is_an_unsettled_array(ty: &HirType) -> bool {
 /// Named `Class.field`, which is what a static *method* is already called and
 /// cannot collide with a plain declaration -- `.` is not a TypeScript
 /// identifier character, which is why `c_identifier` reserves a spelling for it.
-/// Why a binding with no initializer and an erased type has no storage.
-///
-/// One sentence, two callers: a module-scope `let` and a `static` field, which
-/// share `ModuleScope` and therefore share this rule. Its initial value would
-/// have to be `undefined`, which is a tag, and an erased slot's zero has
-/// nowhere to put one -- so this is the representation talking rather than a
-/// lowering nobody wrote.
+/// The existing refusal for an erased declaration that supplies no value.
 pub(super) fn no_initializer_for_an_erased_slot() -> String {
     "a module-scope variable with no initializer, whose type has no representation \
      for the `undefined` it starts as"
