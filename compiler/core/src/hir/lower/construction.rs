@@ -1330,6 +1330,18 @@ impl FuncBuilder<'_> {
             }
             return self.lower_new_typed_array(id, &global.name, element);
         }
+        if matches!(
+            global.name.as_str(),
+            "Float16Array" | "BigInt64Array" | "BigUint64Array"
+        ) {
+            return Err(self.unsupported(
+                id,
+                &format!(
+                    "construction of `{}` without its typed-array storage kind",
+                    global.name
+                ),
+            ));
+        }
         if super::super::builtin::is_error(&global.name) {
             let type_id = self
                 .provided_error_class(global)

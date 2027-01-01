@@ -52,6 +52,7 @@ mod summary;
 
 pub use super::regions::placement::Storage;
 pub(super) use build::Placement;
+pub(super) use build::inspection::hidden_field_readers;
 pub use census::{Census, EmissionSites, SiteSlots};
 pub(super) use cohort::Plan as CohortPlan;
 pub use cohort::Witness as CohortWitness;

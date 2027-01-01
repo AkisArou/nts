@@ -1682,6 +1682,7 @@ fn lower_indexed(
     prune_class_tests(&mut lowered.program);
     array_claims::settle(&mut lowered.program, &FuncBuilder::probe(snapshot));
     settle_widened_arrays(&mut lowered);
+    inspection::refuse_hidden_errors(&mut lowered, &shared);
     lowered.linked = super::linked_sources::LinkedSources {
         files: snapshot.linked_files.clone(),
         constants: std::mem::take(&mut lowered.arrivals.unobserved_constants),

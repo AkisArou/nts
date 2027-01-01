@@ -210,10 +210,11 @@ impl FuncBuilder<'_> {
                             | ManagedType::Map(..)
                             | ManagedType::Set(_)
                             | ManagedType::View(_)
-                            | ManagedType::Buffer,
+                            | ManagedType::Buffer
+                            | ManagedType::Date
+                            | ManagedType::RegExp,
                         )) => true,
                         Some(HirType::Managed(ManagedType::Table(key, _))) => *key == TEXT,
-                        Some(HirType::Managed(ManagedType::Date | ManagedType::RegExp)) => true,
                         Some(HirType::Managed(ManagedType::Object(owner))) => {
                             self.inspects_object(owner) || self.inspects_callable(owner)
                         }
@@ -313,9 +314,10 @@ impl FuncBuilder<'_> {
                 | ManagedType::Map(..)
                 | ManagedType::Set(_)
                 | ManagedType::View(_)
-                | ManagedType::Buffer,
+                | ManagedType::Buffer
+                | ManagedType::Date
+                | ManagedType::RegExp,
             ) => {}
-            HirType::Managed(ManagedType::Date | ManagedType::RegExp) => {}
             HirType::Managed(ManagedType::Table(key, _)) if **key == TEXT => {}
             HirType::Managed(ManagedType::Object(owner)) if self.inspects_callable(*owner) => {}
             HirType::Managed(ManagedType::Object(owner)) if self.inspects_object(*owner) => {}
@@ -876,6 +878,62 @@ pub(super) fn lower_walks(
         layouts.collect(&mut lowered.program, builder.layouts.into_layouts());
     }
     table::discard_unobserved_prototypes(&mut lowered.program, &shared.inspections);
+}
+
+pub(super) fn refuse_hidden_errors(lowered: &mut Lowered, shared: &Shared) {
+    let walks = shared.inspections.0.borrow();
+    let error_walks: rustc_hash::FxHashSet<_> = walks
+        .iter()
+        .filter_map(|walk| match walk.shape.held {
+            HirType::Managed(ManagedType::Object(owner)) if shared.hierarchy.is_an_error(owner) => {
+                Some(walk.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    if error_walks.is_empty() {
+        return;
+    }
+    let refused = crate::hir::memory::hidden_field_readers(
+        &lowered.program,
+        |name| name.starts_with("¢inspect"),
+        |name| error_walks.contains(name),
+        &["cause", "errors"],
+    );
+    if refused.is_empty() {
+        return;
+    }
+    let mut cut = rustc_hash::FxHashSet::default();
+    for ((function, value), field) in refused {
+        let function = &lowered.program.funcs[function];
+        if !cut.insert(function.name.clone()) {
+            continue;
+        }
+        let field = if field == "cause" {
+            "Error.cause"
+        } else {
+            "AggregateError.errors"
+        };
+        let message = format!(
+            "console inspection of hidden `{field}` without its managed layout is not supported by this lowering yet"
+        );
+        lowered.diagnostics.push(Diagnostic::error(
+            "NTS1001",
+            message.clone(),
+            function.value(value).origin.location,
+        ));
+        lowered
+            .program
+            .uncompiled
+            .push(crate::hir::Uncompiled::refused(
+                function.name.clone(),
+                message,
+            ));
+    }
+    lowered
+        .program
+        .funcs
+        .retain(|func| !cut.contains(&func.name));
 }
 
 fn write(

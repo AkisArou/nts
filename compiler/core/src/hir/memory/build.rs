@@ -40,6 +40,7 @@ mod runtime_effect_tests;
 #[path = "build/dispatch.rs"]
 mod dispatch;
 mod embedded;
+pub(super) mod inspection;
 
 #[path = "build/cohort.rs"]
 mod cohort;

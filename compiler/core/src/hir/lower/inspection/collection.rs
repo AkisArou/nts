@@ -1,7 +1,7 @@
 use super::super::iterable_walks::{TABLE_CURSOR, Walk};
 use super::{
     Absent, BinOp, Diagnostic, Frame, FuncBuilder, HirType, ManagedType, OpKind, Shape, TypeId,
-    ValueId, tags,
+    TypeKind, ValueId, tags,
 };
 
 impl FuncBuilder<'_> {
@@ -99,7 +99,7 @@ impl FuncBuilder<'_> {
         self.inspect_collection_entries(
             children,
             (collection, length),
-            (&walk, shape.children),
+            (&walk, shape.children, kind),
             output,
         )?;
         self.inspect_call(
@@ -113,7 +113,7 @@ impl FuncBuilder<'_> {
         &mut self,
         children: Frame,
         (collection, length): (ValueId, ValueId),
-        (walk, sources): (&Walk, [Option<TypeId>; 2]),
+        (walk, sources, kind): (&Walk, [Option<TypeId>; 2], &str),
         output: ValueId,
     ) -> Result<(), Diagnostic> {
         let site = children.site;
@@ -134,9 +134,9 @@ impl FuncBuilder<'_> {
         self.switch_to(in_range);
 
         let values = self.read_element(walk, collection, cursor, &origin)?;
-        let entry = self.inspect_collection_child(children, values[0], sources[0])?;
+        let entry = self.inspect_collection_child(children, values[0], sources[0], kind)?;
         let entry = if let Some(&value) = values.get(1) {
-            let value = self.inspect_collection_child(children, value, sources[1])?;
+            let value = self.inspect_collection_child(children, value, sources[1], kind)?;
             self.inspect_call(site, "inspectMapEntry", vec![entry, value])?
         } else {
             entry
@@ -164,8 +164,22 @@ impl FuncBuilder<'_> {
         frame: Frame,
         value: ValueId,
         source: Option<TypeId>,
+        kind: &str,
     ) -> Result<ValueId, Diagnostic> {
         let held = &self.values[value.0 as usize].ty;
+        if *held == HirType::Erased
+            && source.is_none_or(|ty| {
+                matches!(
+                    self.snapshot.types[ty.0 as usize].kind,
+                    TypeKind::Any | TypeKind::Unknown
+                )
+            })
+        {
+            return Err(self.unsupported(
+                frame.site,
+                &format!("console inspection of an erased {kind} entry without its managed layout"),
+            ));
+        }
         let absent = if tags::payload_is_a_reference(held) {
             source.map_or(Absent::Impossible, |ty| {
                 self.absence_of_type(ty, held, false)
