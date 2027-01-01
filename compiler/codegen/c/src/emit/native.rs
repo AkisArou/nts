@@ -1,5 +1,8 @@
 use super::context::Emission;
-use super::support::{FFC_HEADER, RUNTIME_HEADER, STRING_VIEW_HEADER, UNICODE_HEADER, ZMIJ_HEADER};
+use super::support::{
+    FFC_HEADER, RUNTIME_HEADER, STRING_VIEW_HEADER, TABLE_PROTOTYPE_HEADER, UNICODE_HEADER,
+    ZMIJ_HEADER,
+};
 use super::{com, gobject, header, native_memory, objc};
 use nts_codegen_common::CodeWriter;
 use nts_core::hir::native::{Convention, Function, NativeAbi};
@@ -402,6 +405,7 @@ fn runtime_declares(name: &str) -> bool {
     [
         RUNTIME_HEADER,
         UNICODE_HEADER,
+        TABLE_PROTOTYPE_HEADER,
         ZMIJ_HEADER,
         FFC_HEADER,
         STRING_VIEW_HEADER,

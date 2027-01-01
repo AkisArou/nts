@@ -155,6 +155,20 @@ pub fn reaches_json(text: &str) -> bool {
     text.contains("nts_json_tape(")
 }
 
+/// The dictionary prototype marker is needed only for a table inspected at
+/// runtime. A program that only reads or writes its entries uses the table ABI.
+pub const TABLE_PROTOTYPE_HEADER_NAME: &str = "nts_table_prototype.h";
+pub const TABLE_PROTOTYPE_HEADER: &str =
+    include_str!("../../../../../runtime/c/nts_table_prototype.h");
+pub const TABLE_PROTOTYPE_SOURCE_NAME: &str = "nts_table_prototype.c";
+pub const TABLE_PROTOTYPE_SOURCE: &str =
+    include_str!("../../../../../runtime/c/nts_table_prototype.c");
+
+#[must_use]
+pub fn reaches_table_prototype(text: &str) -> bool {
+    text.contains("nts_table_new_null_proto(") || text.contains("nts_table_has_null_proto(")
+}
+
 /// The Windows Runtime at the boundary: HSTRING, COM counts, activation.
 pub const WINRT_SOURCE_NAME: &str = "nts_winrt.c";
 pub const WINRT_SOURCE: &str = include_str!("../../../../../runtime/c/nts_winrt.c");
@@ -378,6 +392,8 @@ pub fn every_support_name() -> Vec<&'static str> {
         GTK_SOURCE_NAME,
         WINRT_SOURCE_NAME,
         JSON_SOURCE_NAME,
+        TABLE_PROTOTYPE_HEADER_NAME,
+        TABLE_PROTOTYPE_SOURCE_NAME,
         "program.h",
         NATIVE_WITNESS_NAME,
     ]);

@@ -2767,8 +2767,6 @@ NTS_ALLOCATES NtsMap *nts_set_new_f64(double kind);
 /* A table, which is a map's storage under a type of its own: see
  * `nts_desc_table`. */
 NTS_ALLOCATES NtsMap *nts_table_new(double kind);
-NTS_ALLOCATES NtsMap *nts_table_new_null_proto(double kind);
-NTS_READS_ONLY bool nts_table_has_null_proto(const NtsMap *table);
 /* An open receiver's record-key membership: -1 when it is not a record,
  * otherwise 0 or 1 from the same lookup as `nts_map_has`. The caller has
  * already applied ToPropertyKey; key is a string or a symbol. No values are

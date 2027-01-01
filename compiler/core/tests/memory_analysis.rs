@@ -4467,8 +4467,14 @@ fn an_array_read_from_a_promise_keeps_its_producers_descriptor() {
 
 /// Every declared array result, plus every helper marked as allocating.
 fn runtime_descriptor_declarations() -> Vec<(String, bool)> {
-    let header = include_str!("../../../runtime/c/nts_runtime.h");
-    let mut lines = header.lines().map(str::trim_start);
+    let headers = [
+        include_str!("../../../runtime/c/nts_runtime.h"),
+        include_str!("../../../runtime/c/nts_table_prototype.h"),
+    ];
+    let mut lines = headers
+        .into_iter()
+        .flat_map(str::lines)
+        .map(str::trim_start);
     let mut declarations = Vec::new();
     while let Some(line) = lines.next() {
         let (first, marked) = match line.split_once(' ') {
@@ -4541,6 +4547,7 @@ fn check_runtime_array_descriptors() {
         .arg(&driver)
         .arg(runtime.join("nts_runtime.c"))
         .arg(runtime.join("nts_json.c"))
+        .arg(runtime.join("nts_table_prototype.c"))
         .args(["-lm", "-o"])
         .arg(&binary)
         .output()

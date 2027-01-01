@@ -87,6 +87,7 @@ fn no_raise_contracts_cannot_reach_the_c_raise_producer() {
             "-fsyntax-only",
         ])
         .arg(root.join("runtime/c/nts_runtime.c"))
+        .arg(root.join("runtime/c/nts_table_prototype.c"))
         .output()
         .expect("clang is required to check C raising contracts");
     assert!(
@@ -221,9 +222,10 @@ fn clang_sees_a_transitive_raise_but_not_diagnostic_text() {
 /// The runtime sources that need nothing else to compile. Every reads-only
 /// helper is defined in one of them or in the header they include, except the
 /// helpers in [`OUTSIDE_THE_GRAPH`].
-const READS_ONLY_SOURCES: [&str; 4] = [
+const READS_ONLY_SOURCES: [&str; 5] = [
     "nts_runtime.c",
     "nts_json.c",
+    "nts_table_prototype.c",
     "nts_unicode.c",
     "nts_normalize.c",
 ];

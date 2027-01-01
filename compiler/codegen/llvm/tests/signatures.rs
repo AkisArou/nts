@@ -223,7 +223,7 @@ fn declared_names(dir: &std::path::Path, flags: &[String]) -> Option<Vec<String>
     // accessor and compare the memcpy intrinsic from its body.
     std::fs::write(
         dir.join("names.c"),
-        "#include \"nts_runtime.h\"\n#include \"nts_unicode.h\"\n",
+        "#include \"nts_runtime.h\"\n#include \"nts_unicode.h\"\n#include \"nts_table_prototype.h\"\n",
     )
     .ok()?;
     let ast = std::process::Command::new("clang")
@@ -258,7 +258,7 @@ fn declared_names(dir: &std::path::Path, flags: &[String]) -> Option<Vec<String>
 /// Reference every runtime function so clang has to declare it, then read the
 /// declarations back.
 fn from_clang(root: &std::path::Path, flags: &[String]) -> Option<Vec<Declared>> {
-    // **Both** headers. `nts_unicode.h` declares `nts_str_to_lower_case` and
+    // Include the optional runtime headers too. `nts_unicode.h` declares `nts_str_to_lower_case` and
     // `nts_str_to_upper_case`, and reading only `nts_runtime.h` made this
     // generator delete them on every run -- they had been added to the table by
     // hand, which is what the sortedness test above already records as having
@@ -280,6 +280,11 @@ fn from_clang(root: &std::path::Path, flags: &[String]) -> Option<Vec<Declared>>
     std::fs::copy(&header, dir.join("nts_runtime.h")).ok()?;
     std::fs::copy(&unicode, dir.join("nts_unicode.h")).ok()?;
     std::fs::copy(
+        root.join("runtime/c/nts_table_prototype.h"),
+        dir.join("nts_table_prototype.h"),
+    )
+    .ok()?;
+    std::fs::copy(
         root.join("runtime/c/nts_string_view.h"),
         dir.join("nts_string_view.h"),
     )
@@ -290,7 +295,7 @@ fn from_clang(root: &std::path::Path, flags: &[String]) -> Option<Vec<Declared>>
     }
 
     let mut source = String::from(
-        "#include \"nts_runtime.h\"\n#include \"nts_unicode.h\"\nvoid *nts_all[] = {\n",
+        "#include \"nts_runtime.h\"\n#include \"nts_unicode.h\"\n#include \"nts_table_prototype.h\"\nvoid *nts_all[] = {\n",
     );
     for name in &names {
         let _ = writeln!(source, "  (void *){name},");

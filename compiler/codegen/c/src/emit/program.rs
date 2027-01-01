@@ -14,8 +14,10 @@ use super::native::{
 use super::support::{
     GOBJECT_HEADER, GOBJECT_HEADER_NAME, GOBJECT_SOURCE, GOBJECT_SOURCE_NAME, GTK_HEADER,
     GTK_HEADER_NAME, GTK_SOURCE, GTK_SOURCE_NAME, JSON_SOURCE, JSON_SOURCE_NAME,
-    NATIVE_WITNESS_NAME, RUNTIME_HEADER_NAME, Support, UNICODE_HEADER_NAME, UnicodeNeeds,
-    WINRT_HELPERS, WINRT_SOURCE, WINRT_SOURCE_NAME, reaches_json, support_files,
+    NATIVE_WITNESS_NAME, RUNTIME_HEADER_NAME, Support, TABLE_PROTOTYPE_HEADER,
+    TABLE_PROTOTYPE_HEADER_NAME, TABLE_PROTOTYPE_SOURCE, TABLE_PROTOTYPE_SOURCE_NAME,
+    UNICODE_HEADER_NAME, UnicodeNeeds, WINRT_HELPERS, WINRT_SOURCE, WINRT_SOURCE_NAME,
+    reaches_json, reaches_table_prototype, support_files,
 };
 use super::{EntryAbi, PublishedEntries, com, dispatch_abi, header, native_memory, objc, regexp};
 use nts_codegen_common::CodeWriter;
@@ -194,6 +196,20 @@ impl Emitted {
                 contents: JSON_SOURCE,
                 compiled: true,
             });
+        }
+        if reaches_table_prototype(text) {
+            files.extend([
+                Support {
+                    name: TABLE_PROTOTYPE_HEADER_NAME,
+                    contents: TABLE_PROTOTYPE_HEADER,
+                    compiled: false,
+                },
+                Support {
+                    name: TABLE_PROTOTYPE_SOURCE_NAME,
+                    contents: TABLE_PROTOTYPE_SOURCE,
+                    compiled: true,
+                },
+            ]);
         }
         files.push(Support {
             name: "program.h",
@@ -651,6 +667,15 @@ pub fn emit_planned_for_census<'p>(
     // not <stdlib.h>, which declares `div`, a name a TypeScript program is
     // entitled to use.
     writer.line(&origin, format!("#include \"{RUNTIME_HEADER_NAME}\""));
+    if bodies
+        .iter()
+        .any(|(_, body, _, _)| reaches_table_prototype(body.text()))
+    {
+        writer.line(
+            &origin,
+            format!("#include \"{TABLE_PROTOTYPE_HEADER_NAME}\""),
+        );
+    }
     // The limit the program is built for, which the runtime it links against
     // must be built for too: a compile-time check of this unit's header and a
     // link-time one of the runtime's (`NTS_STRING_LIMIT_IS`). A program that

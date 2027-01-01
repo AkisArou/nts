@@ -434,7 +434,7 @@ fn read_only_declaration_wrapping_cannot_hide_a_helper() {
 fn the_read_only_helpers_are_the_ones_the_header_marks() {
     let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/c");
     let mut text = String::new();
-    for header in ["nts_runtime.h", "nts_unicode.h"] {
+    for header in ["nts_runtime.h", "nts_unicode.h", "nts_table_prototype.h"] {
         let Ok(declared) = std::fs::read_to_string(runtime.join(header)) else {
             return;
         };

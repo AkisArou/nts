@@ -210,10 +210,14 @@ mod tests {
 
     #[test]
     fn collection_slot_roles_agree_with_runtime_allocation_descriptors() {
-        let header = include_str!("../../../../runtime/c/nts_runtime.h");
+        let headers = [
+            include_str!("../../../../runtime/c/nts_runtime.h"),
+            include_str!("../../../../runtime/c/nts_table_prototype.h"),
+        ];
         let probe = include_str!("../../tests/runtime_array_descriptors.c");
-        let declared_allocators: BTreeSet<_> = header
-            .lines()
+        let declared_allocators: BTreeSet<_> = headers
+            .into_iter()
+            .flat_map(str::lines)
             .filter_map(|line| line.strip_prefix("NTS_ALLOCATES NtsMap *"))
             .filter_map(|declaration| declaration.split_once('(').map(|(name, _)| name))
             .collect();

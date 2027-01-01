@@ -475,13 +475,19 @@ fn run() -> Result<()> {
         file.write(out.as_std_path())
             .with_context(|| format!("writing {}", file.name))?;
     }
-    // And the typed `JSON.parse` scan, which joins a command line only for a
-    // case whose program parses (`nts_codegen_c::reaches_json`).
-    std::fs::write(
-        out.join(nts_codegen_c::JSON_SOURCE_NAME),
-        nts_codegen_c::JSON_SOURCE,
-    )
-    .with_context(|| format!("writing {}", nts_codegen_c::JSON_SOURCE_NAME))?;
+    for (name, contents) in [
+        (nts_codegen_c::JSON_SOURCE_NAME, nts_codegen_c::JSON_SOURCE),
+        (
+            nts_codegen_c::TABLE_PROTOTYPE_HEADER_NAME,
+            nts_codegen_c::TABLE_PROTOTYPE_HEADER,
+        ),
+        (
+            nts_codegen_c::TABLE_PROTOTYPE_SOURCE_NAME,
+            nts_codegen_c::TABLE_PROTOTYPE_SOURCE,
+        ),
+    ] {
+        std::fs::write(out.join(name), contents).with_context(|| format!("writing {name}"))?;
+    }
 
     if counting_run {
         let counting = Counting {
@@ -1252,6 +1258,9 @@ fn runtime_sources(out: &Utf8Path, links: Links) -> Vec<Utf8PathBuf> {
     if links.json {
         sources.push(out.join(nts_codegen_c::JSON_SOURCE_NAME));
     }
+    if links.table_prototype {
+        sources.push(out.join(nts_codegen_c::TABLE_PROTOTYPE_SOURCE_NAME));
+    }
     sources
 }
 
@@ -1263,6 +1272,8 @@ struct Links {
     unicode: nts_codegen_c::UnicodeNeeds,
     /// The typed `JSON.parse` scan (`nts_codegen_c::reaches_json`).
     json: bool,
+    /// A table inspected with its prototype identity.
+    table_prototype: bool,
 }
 
 impl Links {
@@ -1270,6 +1281,7 @@ impl Links {
         Self {
             unicode: nts_codegen_c::UnicodeNeeds::of_text(text),
             json: nts_codegen_c::reaches_json(text),
+            table_prototype: nts_codegen_c::reaches_table_prototype(text),
         }
     }
 }

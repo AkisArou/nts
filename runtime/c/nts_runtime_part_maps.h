@@ -21,20 +21,6 @@ NtsMap *nts_table_new(double kind) {
   return nts_map_alloc(&nts_desc_table, (uint32_t)kind, NTS_MAP_TAGGED);
 }
 
-/* Dictionary prototype identity uses a table-specific bit in its header. A
- * copy gets a fresh header and therefore the ordinary Object prototype. */
-enum { NTS_TABLE_NULL_PROTOTYPE = 1u };
-
-NtsMap *nts_table_new_null_proto(double kind) {
-  NtsMap *table = nts_table_new(kind);
-  table->header.flags |= NTS_TABLE_NULL_PROTOTYPE;
-  return table;
-}
-
-bool nts_table_has_null_proto(const NtsMap *table) {
-  return (table->header.flags & NTS_TABLE_NULL_PROTOTYPE) != 0;
-}
-
 /* Whether `key` is of the sort the table's kind hashes and compares.
  *
  * The kind is chosen at the constructor from the table's static key type

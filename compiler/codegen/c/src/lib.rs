@@ -27,13 +27,14 @@ pub use emit::{
     JSON_SOURCE_NAME, LoopHost, MainShape, NATIVE_WITNESS_NAME, NORMALIZE_SOURCE,
     NORMALIZE_SOURCE_NAME, Normalization, PhysicalEntry, PhysicalValue, PublishedEntries,
     RUNTIME_HEADER, RUNTIME_HEADER_NAME, RUNTIME_SOURCE, RUNTIME_SOURCE_NAME, STRING_VIEW_HEADER,
-    STRING_VIEW_HEADER_NAME, Support, UNICODE_HEADER, UNICODE_HEADER_NAME, UNICODE_SOURCE,
-    UNICODE_SOURCE_NAME, UV_HOST_HEADER, UV_HOST_HEADER_NAME, UV_HOST_SOURCE, UV_HOST_SOURCE_NAME,
-    UnicodeNeeds, WINRT_SOURCE, WINRT_SOURCE_NAME, ZMIJ_HEADER, ZMIJ_HEADER_NAME, ZMIJ_SOURCE,
-    ZMIJ_SOURCE_NAME, c_global, c_identifier, c_member, class_instance_name, emit, emit_planned,
-    every_support_name, leaves_the_program_inconsistent, main_for, object_field_name,
-    object_type_name, reaches_json, runtime_source, standalone_main, standalone_main_in_glib,
-    support_files,
+    STRING_VIEW_HEADER_NAME, Support, TABLE_PROTOTYPE_HEADER, TABLE_PROTOTYPE_HEADER_NAME,
+    TABLE_PROTOTYPE_SOURCE, TABLE_PROTOTYPE_SOURCE_NAME, UNICODE_HEADER, UNICODE_HEADER_NAME,
+    UNICODE_SOURCE, UNICODE_SOURCE_NAME, UV_HOST_HEADER, UV_HOST_HEADER_NAME, UV_HOST_SOURCE,
+    UV_HOST_SOURCE_NAME, UnicodeNeeds, WINRT_SOURCE, WINRT_SOURCE_NAME, ZMIJ_HEADER,
+    ZMIJ_HEADER_NAME, ZMIJ_SOURCE, ZMIJ_SOURCE_NAME, c_global, c_identifier, c_member,
+    class_instance_name, emit, emit_planned, every_support_name, leaves_the_program_inconsistent,
+    main_for, object_field_name, object_type_name, reaches_json, reaches_table_prototype,
+    runtime_source, standalone_main, standalone_main_in_glib, support_files,
 };
 
 #[cfg(test)]

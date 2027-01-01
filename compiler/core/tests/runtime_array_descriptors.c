@@ -1,4 +1,5 @@
 #include "nts_runtime.h"
+#include "nts_table_prototype.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -200,6 +201,7 @@ int main(int argc, NtsCommandLineChar **argv) {
   FIXED(nts_set_new, NTS_KEY_STRING);
   FIXED(nts_set_new_f64, NTS_KEY_NUMBER);
   FIXED(nts_table_new, NTS_KEY_STRING);
+  FIXED(nts_table_new_null_proto, NTS_KEY_STRING);
   check_promise_payload(strings);
   check_promise_payload(cyclic);
 
