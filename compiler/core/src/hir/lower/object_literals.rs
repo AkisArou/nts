@@ -324,25 +324,38 @@ impl FuncBuilder<'_> {
         let (member_owner, erase_afterwards) = self.literal_object_type(id, ty)?;
         self.check_the_other_members(id, member_owner)?;
         let type_id = self.as_its_own_record(id, member_owner)?;
-        let ty = HirType::Managed(ManagedType::Object(type_id));
         self.a_copy_fits_its_type(id, type_id)?;
         let layout = self.layout_of(id, type_id)?;
         let origin = self.origin(id);
-        if let Some(copy) = self.single_json_spread(id, type_id, &layout, &origin)? {
-            return Ok(if erase_afterwards {
-                self.erased(copy, Absent::Impossible, &origin)
-            } else {
-                copy
-            });
+        let object = self.build_object_literal(id, (type_id, member_owner), &layout, &origin)?;
+        if erase_afterwards {
+            return Ok(self.push(
+                OpKind::Erase {
+                    value: object,
+                    absent: Absent::Impossible,
+                    slots: Absent::Impossible,
+                },
+                HirType::Erased,
+                origin,
+            ));
         }
-        if let Some(copy) = self.lower_json_spread_literal(id, type_id, &layout, &origin)? {
-            return Ok(if erase_afterwards {
-                self.erased(copy, Absent::Impossible, &origin)
-            } else {
-                copy
-            });
+        Ok(object)
+    }
+
+    fn build_object_literal(
+        &mut self,
+        id: NodeId,
+        (type_id, member_owner): (TypeId, TypeId),
+        layout: &Layout,
+        origin: &Origin,
+    ) -> Result<ValueId, Diagnostic> {
+        if let Some(copy) = self.single_json_spread(id, type_id, layout, origin)? {
+            return Ok(copy);
         }
-        let object = self.allocate(ty, &origin);
+        if let Some(copy) = self.lower_json_spread_literal(id, type_id, layout, origin)? {
+            return Ok(copy);
+        }
+        let object = self.allocate(HirType::Managed(ManagedType::Object(type_id)), origin);
 
         // Source order, since an initializer may have effects and they happen
         // where the author wrote them. The *field index* is what puts them in
@@ -362,7 +375,7 @@ impl FuncBuilder<'_> {
             // of a table has no field list to walk, and guessing one would be a
             // struct built from nothing.
             if self.kind_of(property) == Some(syntax::SPREAD_ASSIGNMENT) {
-                self.spread_into(property, object, &layout, &origin)?;
+                self.spread_into(property, object, layout, origin)?;
                 continue;
             }
             // A method or an accessor is not storage. It was lowered as a
@@ -404,7 +417,7 @@ impl FuncBuilder<'_> {
                     .object_literal_member_key(property)?
                     .and_then(|name| layout.index_of_key(&name).map(|field| (name, field)));
                 let Some((name, field)) = occupies else {
-                    self.initialize_literal_environment(member_owner, property, object, &layout)?;
+                    self.initialize_literal_environment(member_owner, property, object, layout)?;
                     continue;
                 };
                 // **A method written for a slot is the closure that fills it.**
@@ -433,7 +446,7 @@ impl FuncBuilder<'_> {
                     let want = layout.fields[field as usize].ty.clone();
                     let value = self.lower_arrow(property)?;
                     let value = self.coerce(value, &want, property)?;
-                    self.field_set(object, field, value, &origin);
+                    self.field_set(object, field, value, origin);
                     continue;
                 }
                 return Err(self.unsupported(
@@ -454,27 +467,16 @@ impl FuncBuilder<'_> {
             };
             // Only AsyncFromSyncIterator reads this arm. Its slot can have a
             // different representation from the element stored on a yield.
-            let Some(field) = self.literal_value_slot(id, &layout, &name, field)? else {
+            let Some(field) = self.literal_value_slot(id, layout, &name, field)? else {
                 let want = layout.fields[field as usize].ty.clone();
                 let zero = self.push(crate::hir::zero_of(&want), want, origin.clone());
-                self.field_set(object, field, zero, &origin);
+                self.field_set(object, field, zero, origin);
                 continue;
             };
             let want = layout.fields[field as usize].ty.clone();
             let (_, value) = self.property_parts(property, Some(&want))?;
             let value = self.coerce(value, &want, property)?;
-            self.field_set(object, field, value, &origin);
-        }
-        if erase_afterwards {
-            return Ok(self.push(
-                OpKind::Erase {
-                    value: object,
-                    absent: Absent::Impossible,
-                    slots: Absent::Impossible,
-                },
-                HirType::Erased,
-                origin,
-            ));
+            self.field_set(object, field, value, origin);
         }
         Ok(object)
     }
