@@ -240,7 +240,7 @@ const TOOLS = {
 
 const argv = process.argv.slice(2);
 const recording = argv.includes("--record");
-// The full check's writer: every fixture, recording the pending and improved ones.
+// Measure the requested fixtures, or the whole corpus, and save pending or improved results.
 const recordingPending = argv.includes("--record-pending");
 const named = argv.filter((a) => !a.startsWith("--"));
 
@@ -249,8 +249,8 @@ if (!existsSync(NTS)) {
 }
 if (recordingPending) {
   const pin = provenanceOf(NTS);
-  if (recording || named.length > 0 || !pin?.clean || pin.applied) {
-    throw new ToolingInstrumentError("tooling-setup",`--record-pending writes claims about main: it takes no names, and ${NTS} must be a clean, unpatched pin of main (node tooling/conformance/pin.ts <rev>)`);
+  if (recording || !pin?.clean || pin.applied) {
+    throw new ToolingInstrumentError("tooling-setup",`--record-pending writes claims about main: ${NTS} must be a clean, unpatched pin of main (node tooling/conformance/pin.ts <rev>)`);
   }
 }
 await serialRun(TOOLS);
@@ -681,6 +681,7 @@ for (const name of chosen) {
 const {failures,holds,instruments}=evidence;
 if (keepRecord && !failures.length && !holds.length && !instruments.length) {
   for (const [name, now] of toRecord) keepRecord(`${fixturePath(name)}/${RECORD}`, recordText(now));
+  keepRecord.complete();
 }
 let written = recording ? chosen.filter(name => !holds.some(hold => hold.path === fixturePath(name))) : [];
 if (recordingPending && failures.length) console.log(`  not recorded: ${failures.length} fixture(s) need a person; records are written only when none does`);

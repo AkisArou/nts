@@ -16,7 +16,7 @@ import {BACKENDS,typescriptRecord} from '../records/record-paths.ts';
 export const typescriptFamily:RecordFamily={
 pending:root=>{const sources=selectTypescript(root,relative(SOURCE_ROOT,fileURLToPath(TYPESCRIPT_CASES))).map(row=>row.path);return BACKENDS.flatMap(backend=>pendingCases(parseTypeScriptRecord(read(root,typescriptRecord(backend))),sources).map(name=>({name,record:typescriptRecord(backend)})));},
  files:()=>BACKENDS.map(typescriptRecord),
- runs:pending=>BACKENDS.filter(backend=>pending.some(one=>one.record===typescriptRecord(backend))).map(backend=>[relative(SOURCE_ROOT,fileURLToPath(new URL('./conformance262.ts',import.meta.url))),'--suite','typescript','--backend',backend,'--record-pending',typescriptRecord(backend)]),
+ runs:(pending,_run,selected)=>BACKENDS.filter(backend=>pending.some(one=>one.record===typescriptRecord(backend))).map(backend=>[relative(SOURCE_ROOT,fileURLToPath(new URL('./conformance262.ts',import.meta.url))),'--suite','typescript','--backend',backend,'--record-pending',typescriptRecord(backend),...(selected ? pending.filter(one=>one.record===typescriptRecord(backend)).flatMap(one=>['--case',one.name]) : [])]),
  records:()=>BACKENDS.map(typescriptRecord),
  merge:(_file,text,rows,header)=>mergeLines(text,rows,header,(text,updates)=>mergeTypeScriptRecord(text,new Map(updates.map(one=>[one.path,one.value])))),
 rows:(_file,text)=>lineRows(text).rows,

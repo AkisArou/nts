@@ -25,6 +25,7 @@ export const COMPILER_TOOLING_TESTS: ReadonlySet<string> = new Set([
   "tooling/gate/unicode-regexp-census.test.ts",
   "tooling/gate/unicode-version.test.ts",
   "tooling/gate/verifier-worker-infrastructure.test.ts",
+  "tooling/records/pending-outcome-cli.test.ts",
 ]);
 const COMPILER_ENV = new Set(["NTS_BIN", "NTS_SUITE_BIN", "NTS_TEST262_PROTOCOL"]);
 

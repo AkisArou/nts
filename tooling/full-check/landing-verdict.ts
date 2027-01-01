@@ -1,12 +1,13 @@
 import {GNU_CPU_MEASURE,cpuByMeasure,zeroGnuTime,type GnuTime} from '../gate/step-time.ts';
 // Combine the exact commit's landing evidence with its newly measured work.
 // The caller supplies the candidate's current contract under its tree lock.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { BLOCKERS_RAW_LOG, blockerFixtureLog, coversBlockerFixtures } from "../conformance/blocker-evidence.ts";
 import { readLandingVerdict, verdictPath, type VerdictStore } from "../landing/verdict.ts";
 import type { VerdictContract } from "../gate/verdict-contract.ts";
 import type { Git } from "./git.ts";
+import { measuredDirectory, measuresRecords } from "../records/measured.ts";
 import type { Layout } from "./layout.ts";
 import type { RunRecord } from "./state.ts";
 import { verdictOf, type Measurement } from "./measure.ts";
@@ -54,8 +55,10 @@ export function measureWithLanding(options: {
   const blockerEvidence = namedBlockers && coversBlockerFixtures(blockers, namedBlockers) ? blockers : undefined;
   // Outcome receipts transfer evidence. The core's build obligation also
   // supplies current release artifacts for its consumers and the records pin.
-  plan.reused = plan.reused.filter(({ outcome }) => outcome.name !== "build" &&
-    (outcome.name !== "blockers" || !namedBlockers || blockerEvidence));
+  const candidates = (outcome: Step) => measuredDirectory(outcome.log ? dirname(outcome.log) : plan.receipt!.run, outcome.name);
+  plan.reused = plan.reused.filter(({ outcome, notices }) => outcome.name !== "build" &&
+    (outcome.name !== "blockers" || !namedBlockers || blockerEvidence) &&
+    (!measuresRecords(outcome.name) || !notices.length || existsSync(join(candidates(outcome), "complete"))));
   plan.execute = options.requested.filter(name => !plan.reused.some(step => step.outcome.name === name));
   options.log(`core landing reuse: ${plan.reused.length} checked step(s) from ${plan.receipt.landing}; executing ${plan.execute.join(" ") || "none"}`);
   if (!plan.reused.length) return options.measure(options.requested, options.lastGreen);
@@ -77,6 +80,9 @@ export function measureWithLanding(options: {
   const rows = new Map((summary.steps ?? []).map(step => [step.name, step]));
   for (const reused of plan.reused) {
     const name = reused.outcome.name, log = join(run, name + ".log");
+    if (measuresRecords(name) && existsSync(join(candidates(reused.outcome), "complete"))) {
+      cpSync(candidates(reused.outcome), measuredDirectory(run, name), { recursive: true });
+    }
     writeFileSync(log, [...reused.notices, ...reused.platforms.map(platform => platform.line)].join("\n") + "\n");
     steps[name] = "PASS";
     rows.set(name, { ...reused.outcome,cpu_measure:reused.outcome.cpu_measure??GNU_CPU_MEASURE,gnu_time:zeroGnuTime(),cpu: 0, wall: 0, log,

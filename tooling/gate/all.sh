@@ -1560,10 +1560,9 @@ test262_llvm() {
 # recorded steps. A case that runs now and has no row is listed as pending
 # (`pending: <case> is not recorded in <record> yet: <pass | fail: what it
 # threw>`), and a recorded fail that passes as improved, each naming its
-# record, and both pass. The full check's records run then measures exactly
-# the listed cases three more times from scratch on the run's pin, and records
-# only the ones every repeat agrees on, from a machine that was not degraded
-# (tooling/records/record-pending.ts's test262 kind): a flaky pass raises no
+# record, and both pass. The comparison confirms its candidate rows with two
+# fresh measurements and saves only the updates that agree with both repeats,
+# on a machine that was not degraded. A flaky pass raises no
 # record. A fail row it adds is named in a task line, because a case that went
 # from refused to failing may be a soundness loss. Each directory's totals, the
 # cases refused, not attempted or left without a verdict beside the ones that

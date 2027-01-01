@@ -7,7 +7,7 @@ import {dirname,join,relative} from 'node:path';
 import {gitArguments} from '../gate/git-arguments/main.ts';
 import {appliedLine,MalformedDelta,parseDelta,serializeDelta,type ApplyCounts,type Delta,type DeltaRow} from './delta.ts';
 import {listedIn,pendingLine} from './pending.ts';
-import {readMeasuredRecords} from './measured.ts';
+import {passedSteps,readMeasuredRecords,recordsComparisonPassed} from './measured.ts';
 import type {RecordRow} from './recorder-format.ts';
 export type Part='core'|'wide';
 export type Pending={kind:string;name:string;record:string};
@@ -29,7 +29,7 @@ export interface RecordFamily{
  pending(root:string,run:RecordRun):RecordCase[];
  files(root:string):readonly string[];
  records(row:DeltaRow):readonly string[];
- runs(pending:readonly Pending[],run:RecordRun):string[][];
+ runs(pending:readonly Pending[],run:RecordRun,selected?:boolean):string[][];
  audit(file:string,before:string|null,after:string,pending:ReadonlySet<string>,root?:string):string[];
  rows(file:string,text:string):Map<string,RecordRow>|null;
  changes(kind:string,file:string,before:string|null,after:string):Omit<DeltaRow,'sources'>[];
@@ -219,7 +219,7 @@ export function createRecorder(table:RecordTable,defaultRun:Runner=()=>{throw Er
  const partOf=(kind:string):Part=>{family(kind);return table[kind]!.part;};
  const findPending=(root:string,kind:string,run:RecordRun=NO_RUN):Pending[]=>family(kind).pending(root,run).map(one=>({kind,name:one.name,record:one.record}));
  const recordFiles=(root:string,kind:string)=>family(kind).files(root);
- const recorderRuns=(kind:string,pending:readonly Pending[],run:RecordRun=NO_RUN)=>family(kind).runs(pending,run);
+ const recorderRuns=(kind:string,pending:readonly Pending[],run:RecordRun=NO_RUN,selected=false)=>family(kind).runs(pending,run,selected);
  const auditRecord=(kind:string,file:string,before:string|null,after:string|null,pending:ReadonlySet<string>,root?:string):string[]=>{if(before===after)return [];assert.ok(after!==null,`${file} was removed`);return family(kind).audit(file,before,after,pending,root);};
  const changedRows=(kind:string,file:string,before:string|null,after:string)=>family(kind).changes(kind,file,before,after);
  const sourceDigests=(root:string,cases:readonly {kind:string;name:string}[],run:RecordRun=NO_RUN):Map<string,string|null>=>{const digests=new Map<string,string|null>();for(const [kind,group]of Map.groupBy(cases,one=>one.kind))for(const [name,digest]of family(kind).sourceDigests(root,group.map(one=>one.name),run))digests.set(`${kind}\0${name}`,digest);return digests;};
@@ -254,16 +254,13 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
   // the run first changed it, and the bytes the run last left there.
   const committedAtStart = new Map<string, boolean>(), written = new Map<string, string>(), ledger: RecordRun = { written };
   const problem = (kind: string, what: string, error: unknown) => { say(`  ${kind}: REFUSED ${what}: ${error instanceof Error ? error.message : String(error)}`); failed += 1; };
+  const passed = context.recordingRun ? passedSteps(context.recordingRun) : new Set<string>();
   for (const kind of kinds) {
     if (context.checkpoint?.() === false) return RECORDING_SUPERSEDED;
     const steps = table[kind]?.measuredSteps;
     const measured = context.recordingRun && steps
       ? readMeasuredRecords(context.recordingRun, steps, recordFiles(root, kind))
       : undefined;
-    if (measured && !measured.size) {
-      say(`${kind}: no updates from completed comparisons`);
-      continue;
-    }
     let missing: Pending[], refreshes: Pending[];
     // One family's failed question is its own problem; later families still record.
     try {
@@ -278,7 +275,7 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
         }
       }
     }
-    if (!measured && !pending.length && !changes.length) { say(`${kind}: nothing pending and no accepted change listed; not run`); continue; }
+    if (!measured?.size && !pending.length && !changes.length) { say(`${kind}: nothing pending and no accepted change listed; not run`); continue; }
     say(`${kind}: ${missing.length} pending${refreshes.length ? `, ${refreshes.length} recorded refresh(es)` : ''}${changes.length ? `, ${changes.length} accepted change(s) listed` : ''}`);
     for (const one of missing) say(`  ${pendingLine(one.name, one.record)}`);
     for (const one of refreshes) say(family(kind).refreshLine!(one));
@@ -287,11 +284,24 @@ function recordPending(root: string, kinds: readonly string[], run: Runner = def
     // observation refreshes and accepted outcome changes.
     const before = snapshot(root, kind, pending);
     for (const [file, text] of measured ?? []) storage.write(join(root, file), text);
-    for (const args of measured ? [] : recorderRuns(kind, [...pending, ...changes], ledger)) {
+    // Pending TypeScript and outcomes cases have not run at the gate. Only
+    // measure those cases, keeping the gate's successful updates in place.
+    const observed = new Map([...measured ?? []].map(([file, text]) => [file, family(kind).rows(file, text)]));
+    const extra = measured ? missing.filter(one => {
+      if (family(kind).pendingFromDelta || !recordsComparisonPassed(passed, one.record)) return false;
+      const rows = observed.get(one.record);
+      return rows !== null && !rows?.has(one.name);
+    }) : [...pending, ...changes];
+    const commands = extra.length ? recorderRuns(kind, extra, ledger, measured !== undefined) : [];
+    for (const args of commands) {
       say(`  running: node ${args.join(" ")}`);
       const status = run(args, root, kind);
-      if (status !== 0) { say(`  ${kind}: the recorder exited ${status}`); failed += 1; }
-      else family(kind).afterRun?.(args);
+      if (status !== 0) {
+        // The writers save completed comparisons. The outcomes writer can
+        // report owed integrity entries after saving; audit its rows below.
+        say(`  ${kind}: the recorder exited ${status}`);
+        failed += 1;
+      } else family(kind).afterRun?.(args);
     }
     failed += family(kind).afterRuns?.(root,before,say) ?? 0;
     const changed: Omit<DeltaRow, "sources">[] = [];

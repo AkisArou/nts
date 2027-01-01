@@ -18,21 +18,25 @@ export const measuredDirectory = (run: string, step: string): string => join(run
 export function measuredWriter(env: Readonly<NodeJS.ProcessEnv> = process.env) {
   const { NTS_GATE_STEP: step, NTS_GATE_RUN_DIR: run } = env;
   if (!run || !step || !steps.has(step)) return undefined;
-  return (record: string, text: string) => {
-    const directory = measuredDirectory(run, step);
+  const directory = measuredDirectory(run, step);
+  const write = (record: string, text: string) => {
     const file = resolve(directory, record);
     if (relative(directory, file) !== record || isAbsolute(record) || record.startsWith("../")) throw Error(`invalid measured record path: ${record}`);
     durableBytes(file, text);
   };
+  return Object.assign(write, { complete: () => durableBytes(join(directory, "complete"), "") });
 }
 
 export function passedSteps(run: string): Set<string> {
-  const file = join(run, "summary.tsv");
+  const file = join(run, "summary.json");
   if (!existsSync(file)) return new Set();
-  return new Set(readFileSync(file, "utf8").split("\n").slice(1).flatMap(line => {
-    const [step, verdict] = line.split("\t");
-    return step && verdict === "PASS" ? [step] : [];
-  }));
+  const summary: { steps?: { name: string; verdict: string }[] } = JSON.parse(readFileSync(file, "utf8"));
+  return new Set(summary.steps?.filter(step => step.verdict === "PASS").map(step => step.name));
+}
+
+export function recordsComparisonPassed(passed: ReadonlySet<string>, record: string): boolean {
+  const backend = /^results\/typescript\/([^/]+)\//.exec(record)?.[1];
+  return backend ? passed.has(`typescript-${backend}`) : record.startsWith("tests/outcomes/") && passed.has("outcomes");
 }
 
 export function readMeasuredRecords(run: string, steps: readonly string[], files: readonly string[]): Map<string, string> {

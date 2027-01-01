@@ -7,6 +7,7 @@ import { testScratch } from "../gate/test-scratch.ts";
 import { fixtureContract } from "../gate/verdict-contract-fixture.ts";
 import { recordLandingFixture } from "../landing/verdict-fixture.ts";
 import { verdictPath } from "../landing/verdict.ts";
+import { measuredWriter, readMeasuredRecords } from "../records/measured.ts";
 import { listedIn } from "../records/pending.ts";
 import { measureWithLanding } from "./landing-verdict.ts";
 import { fullCheckBound, readMeasuredRun, readSummary, verdictOf, type Measurement } from "./measure.ts";
@@ -72,6 +73,25 @@ test("a fresh deferred failure remains the commit's failure beside reused passes
   assert.equal(result.steps.tests, "PASS");
   assert.equal(result.steps.examples, "FAIL");
   assert.equal(result.reasons.examples, "fixture failure");
+});
+
+for (const complete of [true, false]) test(`reused comparisons carry their exact attempt's records (available: ${complete})`, t => {
+  const f = fixture(t), step = "typescript-c", record = "results/typescript/c/cases.tsv";
+  const notice = `improved, record pending: tests/typescript/case.ts in ${record}: refused -> pass\n`;
+  const receipt = recordLandingFixture(f.home, commit, tree, [step], { logs: { [step]: notice } });
+  const part = join(f.home, "copied-part");
+  const log = join(part, step + ".log");
+  mkdirSync(part);
+  writeFileSync(log, notice);
+  receipt.steps[0]!.outcome.log = log;
+  writeFileSync(verdictPath(f.home, commit), JSON.stringify(receipt));
+  const writer = measuredWriter({ NTS_GATE_STEP: step, NTS_GATE_RUN_DIR: part })!;
+  writer(record, "candidate rows\n");
+  if (complete) writer.complete();
+  const result = measureWithLanding({ ...f.options, requested: [step] });
+  assert.equal(result.verdict, "green");
+  assert.deepEqual(f.measured, complete ? [] : [[step]]);
+  assert.deepEqual(readMeasuredRecords(result.run, [step], [record]), new Map(complete ? [[record, "candidate rows\n"]] : []));
 });
 
 test("a fresh gate report failure holds the core beside reused passes", t => {

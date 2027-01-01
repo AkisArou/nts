@@ -827,29 +827,44 @@ test("a test262 delta applies where main has no row for its case, and a case mai
   assert.ok(later.lines.includes(`  skipped ${T262}: test/harness/new-pass.js: its sources changed; the next records run takes it up`), later.lines.join("\n"));
 });
 
-for (const changed of [false, true]) test(`completed gate comparisons record without rerunning the compiler (main changed: ${changed})`, async t => {
+for (const {changed, integrityStatus} of [
+  {changed:false, integrityStatus:0},
+  {changed:true, integrityStatus:0},
+  {changed:false, integrityStatus:1},
+]) test(`completed comparisons are reused and only unmeasured pending cases run (main changed: ${changed}, integrity exit: ${integrityStatus})`, async t => {
   const root = tree(t), main = testScratch(t, "measured-main"), run = testScratch(t, "measured-run");
   cpSync(root, main, { recursive: true });
   const put = (step: string, file: string, text: string) =>
     measuredWriter({ NTS_GATE_STEP: step, NTS_GATE_RUN_DIR: run })!(file, text);
   const old = "tests/typescript/family/recorded.ts", pending = "tests/typescript/family/new.ts";
+  const outcome = "tests/outcomes/new/outcome.json";
   const pass = new Map<string, TypeScriptObservation>([[old, { kind: "pass" }], [pending, { kind: "pass" }]]);
   for (const backend of BACKENDS) {
     const file = `results/typescript/${backend}/cases.tsv`;
     put(`typescript-${backend}`, file, mergeTypeScriptRecord(readFileSync(join(root, file), "utf8"), pass));
   }
   put("outcomes", "tests/outcomes/recorded/outcome.json", stored("agrees", node));
-  writeFileSync(join(run, "summary.tsv"), "step\tverdict\ntypescript-c\tPASS\ntypescript-llvm\tFAIL\noutcomes\tPASS\n");
+  writeFileSync(join(run, "summary.json"), JSON.stringify({ steps: [
+    { name: "typescript-c", verdict: "PASS" },
+    { name: "typescript-llvm", verdict: "FAIL" },
+    { name: "outcomes", verdict: "PASS" },
+  ] }));
   const recording = createRecorder(RECORD_FAMILIES, undefined, { recordingRun: run });
-  const file = join(run, DELTA_FILE);
-  assert.equal(recording.recordPending(root, ["typescript", "outcomes"], () => assert.fail("ran a measurement"), () => {}, new Map(), file), 0);
+  const file = join(run, DELTA_FILE), log: string[] = [];
+  assert.equal(recording.recordPending(root, ["typescript", "outcomes"], args => {
+    assert.deepEqual(args, ["tooling/conformance/outcomes-check.ts", "--record-pending", "new"]);
+    write(root, outcome, stored("agrees", node));
+    return integrityStatus;
+  }, line => log.push(line), new Map(), file), integrityStatus);
+  assert.equal(log.includes("  outcomes: the recorder exited 1"), integrityStatus === 1);
   const delta = parseDelta(readFileSync(file, "utf8"));
-  assert.deepEqual(delta.rows.map(row => [row.record, row.case]), [
+  assert.deepEqual(delta.rows.map(row => [row.record, row.case]).sort(), [
     ["results/typescript/c/cases.tsv", pending],
     ["results/typescript/c/cases.tsv", old],
+    [outcome, "tests/outcomes/new"],
     ["tests/outcomes/recorded/outcome.json", "tests/outcomes/recorded"],
   ]);
   if (changed) write(main, pending, readFileSync(join(main, pending), "utf8") + "// landed change\n");
-  assert.deepEqual((await applied(main, delta)).counts, { applied: changed ? 2 : 3, already: 0, skipped: changed ? 1 : 0 });
+  assert.deepEqual((await applied(main, delta)).counts, { applied: changed ? 3 : 4, already: 0, skipped: changed ? 1 : 0 });
   assert.equal(findPending(main, "typescript").some(row => row.record === "results/typescript/c/cases.tsv"), changed);
 });

@@ -257,12 +257,12 @@ for (const [writer, file] of [["--record", recordFile], ["--record-pending", rec
   const problem=recordWriterProblem(writer,NTS,provenanceOf(NTS));
   if(problem)cannotMeasure(problem);
 }
-// The TypeScript writer measures the whole selection, and test262's the cases
-// its census listed: either way against its own record, with no other
-// selection, and writing no full record.
-if (recordPendingFile && (pathsFrom.length > 0 || recordFile || recordedFile || flag("--check", null) || (TYPESCRIPT ? casesNamed.length > 0 : casesNamed.length === 0))) {
+// The TypeScript writer can fill selected gaps in a completed comparison.
+// The test262 writer takes the cases its census listed. Both write against
+// their own record.
+if (recordPendingFile && (pathsFrom.length > 0 || recordFile || recordedFile || flag("--check", null) || (!TYPESCRIPT && casesNamed.length === 0))) {
   cannotMeasure(TYPESCRIPT
-    ? "--record-pending runs the whole TypeScript selection against its own record, with no other selection or record flag"
+    ? "--record-pending runs TypeScript against its own record, with optional --case names and no other record flag"
     : "test262's --record-pending measures exactly the cases a census listed (--case <path>, repeated) against its own record, with no other selection or record flag");
 }
 // **A report is the whole directory's.** Its denominator is the selection, so
@@ -274,7 +274,7 @@ if (reportFile && (TYPESCRIPT || recordedFile || recordPendingFile || pathsFrom.
 if (KEPT_ANSWERS && (!TYPESCRIPT || recordFile || recordPendingFile || process.env.NTS_GATE_STEP)) {
   cannotMeasure("--kept-answers checks a change on the TypeScript suite: a gate step and a record writer measure node themselves");
 }
-if (casesNamed.length > 0 && !(recordPendingFile && !TYPESCRIPT)) cannotMeasure("--case names the cases test262's --record-pending measures, and nothing else");
+if (casesNamed.length > 0 && !recordPendingFile) cannotMeasure("--case names the cases --record-pending measures, and nothing else");
 if (!Number.isInteger(repeats) || repeats < 1 || (repeats > 1 && !(recordPendingFile && !TYPESCRIPT))) {
   cannotMeasure("--repeats takes a whole number of at least 1, and only test262's --record-pending repeats");
 }
@@ -523,29 +523,30 @@ const namesHarness = (diagnostic) =>
 // --- attempts, in parallel workers -----------------------------------------
 
 let poolInterrupted = false;
-async function runAll(all: string[]) {
+async function runAll(all: string[], recheck = false) {
   let results = new Map();
   let paths = all;
   if (paths.length === 0) return results;
+  const checkpoint = recheck ? null : rowsFile;
   // The harness is part of what a row measured: a stand-in that gains an
   // overload changes which cases typecheck, so rows from two harnesses are two
   // runs even under one compiler.
   const header = { fingerprint: FINGERPRINT, under, harness: HARNESS_HASH, output_prefix: OUTPUT_PREFIX_VERSION,
     verdict_policy: CENSUS_VERDICT_POLICY,
     ...(TYPESCRIPT ? { observations: TYPESCRIPT_OBSERVATIONS_VERSION, oracleIdentity: SOURCE_ORACLE } : {}) };
-  if (rowsFile && resume && existsSync(rowsFile)) {
+  if (checkpoint && resume && existsSync(checkpoint)) {
     try{
-      const saved=resumeCheckpoint(rowsFile,readFileSync(rowsFile,"utf8"),header,paths);
+      const saved=resumeCheckpoint(checkpoint,readFileSync(checkpoint,"utf8"),header,paths);
       results=saved.rows;
       if(saved.obsoleteTimeouts.size){
         process.stderr.write(`  resume discarded: ${rowsFile} has census verdict policy ${saved.previousPolicy??"missing"}; measuring ${saved.obsoleteTimeouts.size} legacy timeout row(s) again\n`);
         for(const path of saved.obsoleteTimeouts)process.stderr.write(`    ${path}\n`);
       }
     }catch(error){cannotMeasure(error.message);}
-    writeFileSync(rowsFile, [JSON.stringify(header), ...[...results.values()].map((row) => JSON.stringify(row))].join("\n") + "\n");
+    writeFileSync(checkpoint, [JSON.stringify(header), ...[...results.values()].map((row) => JSON.stringify(row))].join("\n") + "\n");
     process.stderr.write(`  resumed: ${results.size} row(s) kept from ${rowsFile}\n`);
     paths = paths.filter((path) => !results.has(path));
-  } else if (rowsFile) writeFileSync(rowsFile, `${JSON.stringify(header)}\n`);
+  } else if (checkpoint) writeFileSync(checkpoint, `${JSON.stringify(header)}\n`);
   let done = 0;
   const started = Date.now();
   // The workers' memory is the run's reservation in the machine's memory
@@ -569,13 +570,13 @@ async function runAll(all: string[]) {
         paths, jobs: workers, memory: memoryRun(), workerBytes: MEMORY_CAP_KB * 1024, key: `conformance262-${BACKEND}`, what: `conformance262 --backend ${BACKEND}: ${paths.length} case(s)`,
         // One gate token per in-flight case: an elastic step's share follows its work.
         token: (path, signal) => acquireToken({ project: path,backend:BACKEND }, signal),
-        args: (index) => [fileURLToPath(new URL("./attempt262-worker.ts", import.meta.url)), join(SCRATCH, `w${index}`), PINNED, CC, SUITE, String(MEMORY_CAP_KB), OBJECT_CACHE, BACKEND, FRESH ? "fresh" : "roots", LANGUAGE],
+        args: (index) => [fileURLToPath(new URL("./attempt262-worker.ts", import.meta.url)), join(SCRATCH, `w${index}`), PINNED, CC, SUITE, String(MEMORY_CAP_KB), OBJECT_CACHE, BACKEND, FRESH || recheck ? "fresh" : "roots", LANGUAGE],
         report,
         onRow: (row) => {
           results.set(row.path, row);
           done += 1;
           recordCensusPhaseFrame(row.phase_costs);
-          if (rowsFile) appendFileSync(rowsFile, `${JSON.stringify(row)}\n`);
+          if (checkpoint) appendFileSync(checkpoint, `${JSON.stringify(row)}\n`);
           if (done % 500 === 0) {
             const rate = done / ((Date.now() - started) / 1000);
             lowestAvailableGb = Math.min(lowestAvailableGb, machineState().available_gb);
@@ -1244,10 +1245,32 @@ else if(pendingWrite?.write) {
   say(pendingRecordedLine(recordPendingFile,recordUpdates.size));
 }
 const keepRecord = measuredWriter();
-if (keepRecord && checkFile && recordUpdates.size && mayRecord && !undelivered.size &&
+if (keepRecord && checkFile && mayRecord && !undelivered.size &&
     !problems.length && !evidence.failures.length && !evidence.instruments.length && (TYPESCRIPT || !degraded)) {
+  if (!TYPESCRIPT && recordUpdates.size) {
+    // Two fresh observations confirm just the updates before they leave the
+    // gate. A held recheck or a differing outcome leaves the old row in place.
+    const counted = passedByOverride;
+    for (let repeat = 0; repeat < 2 && recordUpdates.size && !poolInterrupted; repeat++) {
+      const confirmed = await runAll([...recordUpdates.keys()], true);
+      for (const { record: { path, negative } } of cases) {
+        const expected = recordUpdates.get(path);
+        if (!expected) continue;
+        const row = confirmed.get(path);
+        const judged = row && !row.hold && !row.timeoutDiagnostic && (negative ? judgeNegative(row, negative) : classify(row));
+        if (judged && judged.outcome === expected.outcome &&
+            (judged.outcome !== "fail" || judged.detail === expected.detail)) continue;
+        say(`  unstable, record held: ${path}`);
+        recordUpdates.delete(path);
+      }
+    }
+    passedByOverride = counted;
+  }
   const text = readFileSync(checkFile, "utf8");
-  keepRecord(relative(ROOT, resolve(ROOT, checkFile)), TYPESCRIPT ? mergeTypeScriptRecord(text, recordUpdates) : mergeTest262Record(text, recordUpdates));
+  if (!poolInterrupted && !evidence.failures.length && !evidence.instruments.length) {
+    if (recordUpdates.size) keepRecord(relative(ROOT, resolve(ROOT, checkFile)), TYPESCRIPT ? mergeTypeScriptRecord(text, recordUpdates) : mergeTest262Record(text, recordUpdates));
+    keepRecord.complete();
+  }
 }
 console.log(out.join("\n"));
 
