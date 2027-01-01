@@ -18,7 +18,7 @@ impl FuncBuilder<'_> {
         } else {
             self.inspect_bin(site, BinOp::Eq, length, zero, HirType::Bool)
         };
-        let identity = self.inspect_enter(frame, view, empty, Format::View { name, prefix })?;
+        self.inspect_enter(frame, view, empty, Format::View { name, prefix })?;
         let output = self.inspect_output(site);
         let remaining = self.inspect_view_elements(frame, view, length, output, false)?;
         if frame.hidden {
@@ -47,14 +47,7 @@ impl FuncBuilder<'_> {
         self.inspect_call(
             site,
             "inspectViewLeave",
-            vec![
-                frame.state,
-                identity,
-                frame.depth,
-                output,
-                prefix,
-                remaining,
-            ],
+            vec![frame.state, frame.depth, output, prefix, remaining],
         )
     }
 

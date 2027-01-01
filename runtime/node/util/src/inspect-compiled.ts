@@ -170,7 +170,6 @@ export function inspectViewEnter(
 
 export function inspectViewLeave(
   state: Inspection,
-  identity: InspectIdentity,
   depth: number,
   output: string[],
   prefix: string,

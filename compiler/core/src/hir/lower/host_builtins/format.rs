@@ -301,8 +301,7 @@ impl FuncBuilder<'_> {
                 self.console_numeric_directive(argument, value, spelled, directive)
             }
             Directive::Json => self.json_console_argument(argument, value, spelled),
-            Directive::String if spelled => Ok(value),
-            Directive::Object | Directive::Hidden if spelled => Ok(value),
+            Directive::String | Directive::Object | Directive::Hidden if spelled => Ok(value),
             Directive::String | Directive::Object | Directive::Hidden => {
                 let depth = match directive {
                     Directive::String => Some(0),

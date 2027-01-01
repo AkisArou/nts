@@ -317,7 +317,7 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    /// Only JSON's circular-structure TypeError becomes a console diagnostic.
+    /// Only JSON's circular-structure `TypeError` becomes a console diagnostic.
     pub(super) fn json_console_walk_failure(
         &mut self,
         site: NodeId,
