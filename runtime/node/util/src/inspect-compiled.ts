@@ -208,6 +208,14 @@ export function inspectErrorLeave(
 
 export { inspectCollectionLabel, inspectEmptyCollection, inspectErrorHeader, inspectMapEntry, inspectRemaining, inspectSymbolProperty } from "./inspect-text.ts";
 
+export function inspectViewDisplayName(name: string, base: string): string {
+  return name === "" ? base : `${name} [${base}]`;
+}
+
+export function inspectViewLabel(name: string, base: string, length: number): string {
+  return name === "" ? `${base}(${length})` : `${name}(${length}) [${base}]`;
+}
+
 export function inspectViewEnter(
   state: Inspection,
   identity: InspectIdentity,

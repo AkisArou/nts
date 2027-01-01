@@ -1,5 +1,8 @@
-use super::{BinOp, Diagnostic, Format, Frame, FuncBuilder, HirType, ManagedType, ValueId};
-use crate::hir::builtin::ElementKind;
+use super::{
+    Absent, BinOp, Diagnostic, Format, Frame, FuncBuilder, HirType, ManagedType, NodeId, OpKind,
+    TEXT, ValueId,
+};
+use crate::hir::{ClassTest, ViewClasses, builtin::ElementKind};
 
 impl FuncBuilder<'_> {
     pub(super) fn inspect_view(
@@ -7,11 +10,11 @@ impl FuncBuilder<'_> {
         frame: Frame,
         view: ValueId,
         kind: ElementKind,
+        classes: &ViewClasses,
     ) -> Result<ValueId, Diagnostic> {
         let site = frame.site;
         let length = self.view_property(site, view, "length")?;
-        let name = self.inspect_text(kind.name(), site);
-        let prefix = self.inspect_call(site, "inspectCollectionLabel", vec![name, length])?;
+        let (name, prefix) = self.inspect_view_labels(site, view, length, kind, classes)?;
         let zero = self.inspect_number(0.0, site);
         let empty = if frame.hidden {
             self.inspect_bool(false, site)
@@ -49,6 +52,63 @@ impl FuncBuilder<'_> {
             "inspectViewLeave",
             vec![frame.state, frame.depth, output, prefix, remaining],
         )
+    }
+
+    fn inspect_view_labels(
+        &mut self,
+        site: NodeId,
+        view: ValueId,
+        length: ValueId,
+        kind: ElementKind,
+        classes: &ViewClasses,
+    ) -> Result<(ValueId, ValueId), Diagnostic> {
+        let base = self.inspect_text(kind.name(), site);
+        let mut subclasses: Vec<_> = classes
+            .iter()
+            .filter(|class| class.element == kind)
+            .collect();
+        if subclasses.is_empty() {
+            let prefix = self.inspect_call(site, "inspectCollectionLabel", vec![base, length])?;
+            return Ok((base, prefix));
+        }
+        // JVM instanceof includes subclasses, so test the most derived class
+        // before any of its ancestors. Native descriptors give the same answer.
+        subclasses.sort_by_cached_key(|class| {
+            let mut parents = 0;
+            let mut base = class.base;
+            while let Some(parent) = base.and_then(|id| classes.get(id)) {
+                parents += 1;
+                base = parent.base;
+            }
+            std::cmp::Reverse(parents)
+        });
+        let origin = self.origin(site);
+        let erased = self.erased(view, Absent::Impossible, &origin);
+        let join = self.new_block();
+        for class in subclasses {
+            let matches = self.push(
+                OpKind::InstanceOf {
+                    value: erased,
+                    classes: vec![class.class],
+                    test: ClassTest::Class,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            let (yes, next) = (self.new_block(), self.new_block());
+            self.inspect_branch(matches, yes, next);
+            self.switch_to(yes);
+            let name = self.inspect_text(&class.name, site);
+            self.inspect_jump(join, vec![name]);
+            self.switch_to(next);
+        }
+        let no_subclass = self.inspect_text("", site);
+        self.inspect_jump(join, vec![no_subclass]);
+        let name = self.push_block_param(join, TEXT, origin);
+        self.switch_to(join);
+        let display = self.inspect_call(site, "inspectViewDisplayName", vec![name, base])?;
+        let prefix = self.inspect_call(site, "inspectViewLabel", vec![name, base, length])?;
+        Ok((display, prefix))
     }
 
     pub(super) fn inspect_buffer(

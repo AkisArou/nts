@@ -843,6 +843,7 @@ pub(super) fn lower_walks(
     lowered: &mut Lowered,
     wanted: &mut std::collections::BTreeSet<usize>,
 ) {
+    let view_classes = std::cell::OnceCell::new();
     for index in 0.. {
         let Some(walk) = shared.inspections.0.borrow().get(index).cloned() else {
             break;
@@ -852,7 +853,13 @@ pub(super) fn lower_walks(
             super::NO_FOREIGN.get_or_init(FxHashMap::default),
             Copy::default(),
         );
-        match write(&mut builder, &walk) {
+        let view_classes =
+            matches!(walk.shape.held, HirType::Managed(ManagedType::View(_))).then(|| {
+                view_classes.get_or_init(|| {
+                    super::expression_types::collect_view_classes(&builder, &lowered.program)
+                })
+            });
+        match write(&mut builder, &walk, view_classes) {
             Ok(function) => lowered.program.funcs.push(function),
             Err(diagnostic) => {
                 lowered
@@ -871,7 +878,11 @@ pub(super) fn lower_walks(
     table::discard_unobserved_prototypes(&mut lowered.program, &shared.inspections);
 }
 
-fn write(builder: &mut FuncBuilder<'_>, walk: &Walk) -> Result<Func, Diagnostic> {
+fn write(
+    builder: &mut FuncBuilder<'_>,
+    walk: &Walk,
+    view_classes: Option<&crate::hir::ViewClasses>,
+) -> Result<Func, Diagnostic> {
     let origin = builder.origin(walk.site);
     let params = [
         ("object", walk.shape.held.clone()),
@@ -903,9 +914,12 @@ fn write(builder: &mut FuncBuilder<'_>, walk: &Walk) -> Result<Func, Diagnostic>
         HirType::Managed(ManagedType::Table(_, entry)) => {
             builder.inspect_dictionary(frame, values[0], entry, walk.shape.children[0])?
         }
-        HirType::Managed(ManagedType::View(kind)) => {
-            builder.inspect_view(frame, values[0], *kind)?
-        }
+        HirType::Managed(ManagedType::View(kind)) => builder.inspect_view(
+            frame,
+            values[0],
+            *kind,
+            view_classes.expect("a view inspection has the program's view classes"),
+        )?,
         HirType::Managed(ManagedType::Buffer) => builder.inspect_buffer(frame, values[0])?,
         HirType::Managed(ManagedType::Object(owner)) => {
             builder.inspect_object(frame, values[0], *owner)?
