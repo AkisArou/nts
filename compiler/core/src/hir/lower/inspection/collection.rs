@@ -83,11 +83,11 @@ impl FuncBuilder<'_> {
             ),
             _ => unreachable!("collection inspection requires a Map or Set"),
         };
-        let size = self.push(OpKind::Length(collection), HirType::NUMBER, origin);
+        let length = self.push(OpKind::Length(collection), HirType::NUMBER, origin);
         let zero = self.inspect_number(0.0, site);
-        let empty = self.inspect_bin(site, BinOp::Eq, size, zero, HirType::Bool);
+        let empty = self.inspect_bin(site, BinOp::Eq, length, zero, HirType::Bool);
         let name = self.inspect_text(kind, site);
-        let prefix = self.inspect_call(site, "inspectCollectionLabel", vec![name, size])?;
+        let prefix = self.inspect_call(site, "inspectCollectionLabel", vec![name, length])?;
         let identity = self.inspect_enter(
             frame,
             collection,
@@ -98,7 +98,7 @@ impl FuncBuilder<'_> {
         let children = self.inspect_deeper(frame);
         self.inspect_collection_entries(
             children,
-            (collection, size),
+            (collection, length),
             (&walk, shape.children),
             output,
         )?;
@@ -112,7 +112,7 @@ impl FuncBuilder<'_> {
     fn inspect_collection_entries(
         &mut self,
         children: Frame,
-        (collection, size): (ValueId, ValueId),
+        (collection, length): (ValueId, ValueId),
         (walk, sources): (&Walk, [Option<TypeId>; 2]),
         output: ValueId,
     ) -> Result<(), Diagnostic> {
@@ -147,7 +147,7 @@ impl FuncBuilder<'_> {
         self.inspect_jump(head, vec![next, more]);
         self.switch_to(end);
 
-        let remaining = self.inspect_bin(site, BinOp::Sub, size, count, HirType::NUMBER);
+        let remaining = self.inspect_bin(site, BinOp::Sub, length, count, HirType::NUMBER);
         let has_more = self.inspect_bin(site, BinOp::Gt, remaining, zero, HirType::Bool);
         let (tail, done) = (self.new_block(), self.new_block());
         self.inspect_branch(has_more, tail, done);

@@ -118,9 +118,9 @@ impl FuncBuilder<'_> {
         }
         let join = self.new_block();
         for actual in cases {
-            let test = self.inspect_object_test(site, erased, actual);
+            let matches_class = self.inspect_object_test(site, erased, actual);
             let (matches, next) = (self.new_block(), self.new_block());
-            self.inspect_branch(test, matches, next);
+            self.inspect_branch(matches_class, matches, next);
             self.switch_to(matches);
             let text = self.inspect_exact_object(frame, erased, actual);
             self.inspect_jump(join, vec![text]);
