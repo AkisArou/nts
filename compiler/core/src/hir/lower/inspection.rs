@@ -126,6 +126,9 @@ impl Entries {
             })
             .flat_map(|module| &module.exports)
             .filter_map(|(name, symbol)| {
+                let symbol = snapshot.symbols[symbol.0 as usize]
+                    .aliased
+                    .unwrap_or(*symbol);
                 let declaration = snapshot.symbols[symbol.0 as usize]
                     .declarations
                     .iter()
@@ -210,7 +213,10 @@ impl FuncBuilder<'_> {
         args: Vec<ValueId>,
     ) -> Result<ValueId, Diagnostic> {
         let entry = self.inspect_entry(name).ok_or_else(|| {
-            self.unsupported(site, "a console inspection without its source provider")
+            self.unsupported(
+                site,
+                &format!("a console inspection without its `{name}` source entry"),
+            )
         })?;
         let callee = self.emitted_callee_name(Some(entry), entry)?;
         let ty = self
