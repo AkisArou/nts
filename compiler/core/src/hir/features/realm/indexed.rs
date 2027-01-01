@@ -2,7 +2,7 @@
 
 use super::{
     IntrinsicId, RealmEntry, RealmKey, RealmNumber, RealmObject, RealmProperty, RealmPropertyKind,
-    RealmSlots, RealmValue, WellKnownSymbol,
+    RealmSlots, RealmValue, StringIndex, WellKnownSymbol,
 };
 
 const OBJECT: Option<IntrinsicId> = Some(IntrinsicId("Object.prototype"));
@@ -156,25 +156,25 @@ indexed_realm! {
     static_properties []
     methods {
         "anchor": 1,
-        "at": 1,
+        "at": 1 => RealmEntry::StringIndex(StringIndex::Relative),
         "big": 0,
         "blink": 0,
         "bold": 0,
         "charAt": 1 => text("nts_str_char_at", 1),
-        "charCodeAt": 1,
-        "codePointAt": 1,
+        "charCodeAt": 1 => RealmEntry::StringIndex(StringIndex::CodeUnit),
+        "codePointAt": 1 => RealmEntry::StringIndex(StringIndex::CodePoint),
         "concat": 1,
         "endsWith": 1,
         "fontcolor": 1,
         "fontsize": 1,
         "fixed": 0,
         "includes": 1,
-        "indexOf": 1,
+        "indexOf": 1 => RealmEntry::StringSearch { helper: "nts_str_index_of_from" },
         "isWellFormed": 0 => RealmEntry::StringHelper {
             helper: "nts_str_is_well_formed", numbers: 0, predicate: true,
         },
         "italics": 0,
-        "lastIndexOf": 1,
+        "lastIndexOf": 1 => RealmEntry::StringSearch { helper: "nts_str_last_index_of_from" },
         "link": 1,
         "localeCompare": 1,
         "match": 1,
@@ -182,7 +182,7 @@ indexed_realm! {
         "normalize": 0,
         "padEnd": 1,
         "padStart": 1,
-        "repeat": 1,
+        "repeat": 1 => RealmEntry::StringRepeat,
         "replace": 2,
         "replaceAll": 2,
         "search": 1,

@@ -335,7 +335,14 @@ Other Array receivers need the generic indexed-object implementation.
 Array and String entries use the catalogue's numeric argument contracts and
 the shared number conversion, including the number hint for object arguments.
 String helpers check the receiver, use the shared implicit string conversion,
-and convert positional arguments in order. String's `valueOf` and `toString`
+and convert positional arguments in order. Extracted `indexOf` and
+`lastIndexOf` convert the search string before the position. Extracted `at`
+and `codePointAt` return `undefined` for a missing element, while
+`charCodeAt` returns NaN. Extracted `repeat` checks the converted count and
+result length through the same guards as a direct call. Binding a supported
+String method stores its receiver and the consumed prefix of its arguments.
+The method performs its conversions when the bound function is invoked.
+String's `valueOf` and `toString`
 read the primitive payload of a String receiver or its immutable wrapper.
 Lowering refuses unsupported calls when the function and receiver are known.
 Uniform entries check receivers whose representations arrive through erasure.

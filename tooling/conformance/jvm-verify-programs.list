@@ -85,3 +85,5 @@
 ../../tests/programs/a-json-parse-with-tagged-objects/tsconfig.json
 ../../tests/programs/a-json-parse-with-recursive-objects/tsconfig.json
 ../../tests/programs/invalid-array-and-view-lengths/tsconfig.json
+../../tests/programs/extracted-string-indexing/tsconfig.json
+../../tests/programs/extracted-string-indexing-control/tsconfig.json

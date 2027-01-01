@@ -120,12 +120,24 @@ pub(crate) enum RealmEntry {
     Number,
     ArrayAt,
     StringIdentity,
+    StringIndex(StringIndex),
+    StringSearch {
+        helper: &'static str,
+    },
+    StringRepeat,
     StringHelper {
         helper: &'static str,
         numbers: u8,
         predicate: bool,
     },
     Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StringIndex {
+    Relative,
+    CodeUnit,
+    CodePoint,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

@@ -46,7 +46,7 @@ pub use realm::{
     IntrinsicId, RealmFunction, RealmKey, RealmNumber, RealmObject, RealmProperty,
     RealmPropertyKind, RealmSlots, RealmValue,
 };
-pub(super) use realm::{RealmEntry, number_constant};
+pub(super) use realm::{RealmEntry, StringIndex, number_constant};
 
 use super::{OpKind, Program};
 

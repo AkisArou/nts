@@ -12,7 +12,8 @@ use super::{
     closure_index, closure_type, syntax,
 };
 use crate::hir::features::{
-    IntrinsicId, RealmEntry, RealmKey, RealmPropertyKind, RealmValue, compiler_realm_object,
+    IntrinsicId, RealmEntry, RealmKey, RealmPropertyKind, RealmValue, StringIndex,
+    compiler_realm_object,
 };
 use crate::hir::{UNIFORM_THIS, tags};
 
@@ -59,7 +60,8 @@ pub(super) fn arity(intrinsic: IntrinsicId) -> usize {
             "Number.prototype.valueOf" => 0,
             _ => 1,
         },
-        RealmEntry::ArrayAt => 1,
+        RealmEntry::ArrayAt | RealmEntry::StringIndex(_) | RealmEntry::StringRepeat => 1,
+        RealmEntry::StringSearch { .. } => 2,
         RealmEntry::StringHelper { numbers, .. } => usize::from(numbers),
         RealmEntry::StringIdentity | RealmEntry::Unsupported => 0,
     }
@@ -99,12 +101,30 @@ pub(super) fn result_type(intrinsic: IntrinsicId) -> HirType {
             _ if receiver_prototype(intrinsic).is_some() => STRING,
             _ => HirType::Bool,
         },
-        RealmEntry::ArrayAt | RealmEntry::Unsupported => HirType::Erased,
+        RealmEntry::ArrayAt
+        | RealmEntry::StringIndex(StringIndex::CodePoint)
+        | RealmEntry::Unsupported => HirType::Erased,
+        RealmEntry::StringIndex(StringIndex::CodeUnit) | RealmEntry::StringSearch { .. } => {
+            HirType::NUMBER
+        }
         RealmEntry::StringHelper {
             predicate: true, ..
         } => HirType::Bool,
-        RealmEntry::StringIdentity | RealmEntry::StringHelper { .. } => STRING,
+        RealmEntry::StringIdentity
+        | RealmEntry::StringIndex(StringIndex::Relative)
+        | RealmEntry::StringHelper { .. }
+        | RealmEntry::StringRepeat => STRING,
     }
+}
+
+pub(super) fn supported_string_entry(intrinsic: IntrinsicId) -> bool {
+    receiver_prototype(intrinsic) == Some("String.prototype")
+        && entry(intrinsic) != RealmEntry::Unsupported
+}
+
+pub(super) fn result_absent(intrinsic: IntrinsicId) -> Option<super::Absent> {
+    (entry(intrinsic) == RealmEntry::StringIndex(StringIndex::Relative))
+        .then_some(super::Absent::Undefined)
 }
 
 fn primitive_prototype(ty: &HirType) -> Option<&'static str> {
@@ -280,11 +300,15 @@ impl FuncBuilder<'_> {
                 }
                 self.read_from.insert(at, receiver);
             }
-            self.used_closures.push(index);
-            self.layouts.push(self.closure_layout(index, Vec::new()));
+            self.demand_intrinsic_layout(index);
             let ty = HirType::Managed(ManagedType::Object(closure_type(index)));
             Ok(self.push(OpKind::ClosureStatic, ty, self.origin(at)))
         })())
+    }
+
+    pub(super) fn demand_intrinsic_layout(&mut self, index: usize) {
+        self.used_closures.push(index);
+        self.layouts.push(self.closure_layout(index, Vec::new()));
     }
 
     pub(super) fn intrinsic_of_layout(&self, ty: TypeId) -> Option<IntrinsicId> {
@@ -606,13 +630,17 @@ impl FuncBuilder<'_> {
         if let Some(value) = value {
             self.terminate(Terminator::Return(Some(value)));
         }
-        Ok(self.finish(
+        let mut func = self.finish(
             super::closure_body_name(index, info.reads_this),
             params,
             ty,
             origin,
             false,
-        ))
+        );
+        if let Some(absent) = result_absent(intrinsic) {
+            func.result_absent = absent;
+        }
+        Ok(func)
     }
 
     fn require_wrapped_receiver(

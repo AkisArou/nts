@@ -1247,7 +1247,7 @@ impl FuncBuilder<'_> {
     /// getting it and the third red-gating while it catches up.
     ///
     /// `v !== v` is true of NaN and of nothing else.
-    fn code_point_or_undefined(&mut self, value: ValueId, origin: &Origin) -> ValueId {
+    pub(super) fn code_point_or_undefined(&mut self, value: ValueId, origin: &Origin) -> ValueId {
         let absent = self.push(
             OpKind::Binary {
                 op: BinOp::Ne,

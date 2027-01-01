@@ -97,6 +97,14 @@ pub(in crate::hir) fn result_crosses(returns: &HirType) -> bool {
 
 impl FuncBuilder<'_> {
     pub(super) fn closure_result_absent(&self, info: &ClosureInfo, returns: &HirType) -> Absent {
+        let intrinsic = match info.source {
+            super::ClosureSource::Intrinsic(intrinsic) => Some(intrinsic),
+            super::ClosureSource::Bound => self.bound_intrinsic(info.node),
+            _ => None,
+        };
+        if let Some(absent) = intrinsic.and_then(super::realm_functions::result_absent) {
+            return absent;
+        }
         let declared = declared_closure_result_absent(self.snapshot, info.node, returns);
         if declared != Absent::Impossible {
             return declared;
@@ -248,6 +256,11 @@ impl FuncBuilder<'_> {
         if ty.0 >= crate::hir::SYNTHETIC_TYPE_FLOOR {
             let info = self.closures.get(closure_index(ty))?;
             if let super::ClosureSource::Intrinsic(intrinsic) = info.source {
+                return Some(super::realm_functions::result_type(intrinsic));
+            }
+            if info.source == super::ClosureSource::Bound
+                && let Some(intrinsic) = self.bound_intrinsic(info.node)
+            {
                 return Some(super::realm_functions::result_type(intrinsic));
             }
             if generic_values::is_canonical(self.snapshot, info) {

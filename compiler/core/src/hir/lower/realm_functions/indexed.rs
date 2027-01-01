@@ -5,7 +5,7 @@ use super::{
     BinOp, Diagnostic, FuncBuilder, HirType, I32, ManagedType, NodeId, OpKind, STRING, Terminator,
     ValueId, Wrapper, entry, is_tag, name, tags,
 };
-use crate::hir::features::{IntrinsicId, RealmEntry};
+use crate::hir::features::{IntrinsicId, RealmEntry, StringIndex};
 
 impl FuncBuilder<'_> {
     /// Keep a known unsupported invocation at the compiler boundary. A
@@ -103,6 +103,13 @@ impl FuncBuilder<'_> {
             RealmEntry::ArrayAt => self
                 .extracted_array_at(at, intrinsic, receiver, first)
                 .map(Some),
+            RealmEntry::StringIndex(index) => self
+                .extracted_string_index(at, intrinsic, receiver, first, index)
+                .map(Some),
+            RealmEntry::StringSearch { helper } => self
+                .extracted_string_search(at, intrinsic, receiver, first, helper)
+                .map(Some),
+            RealmEntry::StringRepeat => self.extracted_string_repeat(at, receiver, first).map(Some),
             RealmEntry::StringHelper {
                 helper, numbers, ..
             } => self
@@ -251,5 +258,85 @@ impl FuncBuilder<'_> {
             )?);
         }
         Ok(self.runtime_call(helper, args, self.returns.clone(), self.origin(at)))
+    }
+
+    fn extracted_string_index(
+        &mut self,
+        at: NodeId,
+        intrinsic: IntrinsicId,
+        receiver: ValueId,
+        position: ValueId,
+        kind: StringIndex,
+    ) -> Result<ValueId, Diagnostic> {
+        let string = self.as_implicit_string_at(at, at, receiver)?;
+        let index =
+            self.tagged_method_number(at, MethodsOf::String, name(intrinsic), 1, position)?;
+        let origin = self.origin(at);
+        Ok(match kind {
+            StringIndex::Relative => {
+                self.runtime_call("nts_str_relative_at", vec![string, index], STRING, origin)
+            }
+            StringIndex::CodeUnit => self.push(
+                OpKind::StringUnitAt {
+                    string,
+                    index,
+                    checked: true,
+                },
+                HirType::NUMBER,
+                origin,
+            ),
+            StringIndex::CodePoint => {
+                let value = self.runtime_call(
+                    "nts_str_code_point_at",
+                    vec![string, index],
+                    HirType::NUMBER,
+                    origin.clone(),
+                );
+                self.code_point_or_undefined(value, &origin)
+            }
+        })
+    }
+
+    fn extracted_string_search(
+        &mut self,
+        at: NodeId,
+        intrinsic: IntrinsicId,
+        receiver: ValueId,
+        needle: ValueId,
+        helper: &str,
+    ) -> Result<ValueId, Diagnostic> {
+        let string = self.as_implicit_string_at(at, at, receiver)?;
+        let text = self.as_implicit_string_at(at, at, needle)?;
+        let position = self.tagged_method_number(
+            at,
+            MethodsOf::String,
+            name(intrinsic),
+            2,
+            ValueId(needle.0 + 1),
+        )?;
+        Ok(self.runtime_call(
+            helper,
+            vec![string, text, position],
+            HirType::NUMBER,
+            self.origin(at),
+        ))
+    }
+
+    fn extracted_string_repeat(
+        &mut self,
+        at: NodeId,
+        receiver: ValueId,
+        count: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        let string = self.as_implicit_string_at(at, at, receiver)?;
+        let count = self.tagged_method_number(at, MethodsOf::String, "repeat", 1, count)?;
+        self.guard_repeat_count(at, count)?;
+        self.guard_repeat_length(at, string, count)?;
+        Ok(self.runtime_call(
+            "nts_str_repeat",
+            vec![string, count],
+            STRING,
+            self.origin(at),
+        ))
     }
 }

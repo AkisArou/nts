@@ -5,9 +5,10 @@ use super::{
     FuncBuilder, HirType, ManagedType, MemberKey, MethodAccessor, NodeId, OpKind, Param,
     ParamShape, RAISING_SUFFIX, SymbolFlags, SymbolId, Terminator, TypeId, TypeKind,
     UniformArguments, ValueId, closure_body_name, closure_index, closure_names, closure_type,
-    literal_methods, member_dispatch_key, names_a_raising_copy, parameters_of,
+    literal_methods, member_dispatch_key, names_a_raising_copy, parameters_of, realm_functions,
     receiving_function_name, syntax, the_function_of,
 };
+use crate::hir::features::IntrinsicId;
 
 /// One job per module an `import()` names: see [`ClosureSource::ModuleJob`].
 /// Per module rather than per site, because what a job does depends only on the
@@ -155,6 +156,9 @@ impl FuncBuilder<'_> {
         &mut self,
         site: NodeId,
     ) -> Result<(Vec<Field>, Vec<Param>, HirType), Diagnostic> {
+        if let Some(intrinsic) = self.bound_intrinsic(site) {
+            return self.bound_intrinsic_shape(site, intrinsic);
+        }
         let callee = self
             .call_site(site)
             .ok_or_else(|| self.unsupported(site, "a `bind` with no callee"))?
@@ -185,22 +189,7 @@ impl FuncBuilder<'_> {
         let function_ty = self
             .type_of(function)
             .ok_or_else(|| self.unrepresentable(function, "a bound function"))?;
-        let mut fields = vec![
-            Field {
-                name: ("function".to_owned()).into(),
-                ty: function_ty,
-                readonly: true,
-                declared_by: None,
-                written: None,
-            },
-            Field {
-                name: ("this".to_owned()).into(),
-                ty: HirType::Erased,
-                readonly: true,
-                declared_by: None,
-                written: None,
-            },
-        ];
+        let mut fields = bound_target_fields(function_ty);
         for (at, parameter) in target.parameters.iter().take(bound).enumerate() {
             if parameter.rest {
                 return Err(self.unsupported(site, "a `bind` that binds into a rest parameter"));
@@ -208,19 +197,64 @@ impl FuncBuilder<'_> {
             let ty = self
                 .represent(parameter.ty)
                 .ok_or_else(|| self.unrepresentable(site, "a bound argument"))?;
-            fields.push(Field {
-                name: format!("bound{at}").into(),
-                ty,
-                readonly: true,
-                declared_by: None,
-                written: None,
-            });
+            fields.push(bound_argument_field(at, ty));
         }
         let params = self.bound_parameters(site, &result)?;
         let returns = self
             .represent(result.return_type)
             .ok_or_else(|| self.unrepresentable(site, "a bound function's result"))?;
         Ok((fields, params, returns))
+    }
+
+    pub(super) fn bound_intrinsic(&self, site: NodeId) -> Option<IntrinsicId> {
+        let receiver = self.call_site(site)?.member(self)?.receiver;
+        self.intrinsic_callback(receiver)
+            .filter(|&intrinsic| realm_functions::supported_string_entry(intrinsic))
+    }
+
+    pub(super) fn bound_intrinsic_of_value(&self, value: ValueId) -> Option<IntrinsicId> {
+        let HirType::Managed(ManagedType::Object(class)) = self.values[value.0 as usize].ty else {
+            return None;
+        };
+        if !crate::hir::is_closure_type(class) {
+            return None;
+        }
+        let info = self.closures.get(closure_index(class))?;
+        (info.source == ClosureSource::Bound)
+            .then(|| self.bound_intrinsic(info.node))
+            .flatten()
+    }
+
+    fn bound_intrinsic_shape(
+        &self,
+        site: NodeId,
+        intrinsic: IntrinsicId,
+    ) -> Result<(Vec<Field>, Vec<Param>, HirType), Diagnostic> {
+        let index = realm_functions::closure_index_of(&self.closures, intrinsic)
+            .ok_or_else(|| self.unsupported(site, "a bound builtin without a callable entry"))?;
+        let arity = realm_functions::arity(intrinsic);
+        let bound = self.arguments_of(site).len().saturating_sub(1).min(arity);
+        let mut fields =
+            bound_target_fields(HirType::Managed(ManagedType::Object(closure_type(index))));
+        fields.extend((0..bound).map(|at| bound_argument_field(at, HirType::Erased)));
+        let origin = self.origin(site);
+        // The target converts these arguments at invocation. The bound
+        // closure retains supplied arguments and forwards both parts raw.
+        let params = std::iter::once((
+            "this".to_owned(),
+            HirType::Managed(ManagedType::Object(TypeId(0))),
+        ))
+        .chain((bound..arity).map(|at| (format!("arg{at}"), HirType::Erased)))
+        .map(|(name, ty)| Param {
+            name,
+            shape: ParamShape::Ordinary,
+            ty,
+            origin: origin.clone(),
+            known: Facts::TOP,
+            written: None,
+        })
+        .collect();
+        Ok((fields, params, realm_functions::result_type(intrinsic)))
     }
 
     /// A bound function's own parameters: the closure, then what remains of the
@@ -319,6 +353,12 @@ impl FuncBuilder<'_> {
         // materialising it looks its layout up.
         self.layouts
             .push(self.closure_layout(index, fields.clone()));
+        if let Some(target) = self
+            .bound_intrinsic(site)
+            .and_then(|intrinsic| realm_functions::closure_index_of(&self.closures, intrinsic))
+        {
+            self.demand_intrinsic_layout(target);
+        }
         for field in &fields {
             self.materialize(site, &field.ty)?;
         }
@@ -369,7 +409,14 @@ impl FuncBuilder<'_> {
         let answered = self.call_a_closure_entry(site, callee, Some(this), args, &returns)?;
         let carried = (!matches!(returns, HirType::Void | HirType::Never)).then_some(answered);
         self.terminate(Terminator::Return(carried));
-        Ok(self.finish(name, params, returns, origin, false))
+        let mut func = self.finish(name, params, returns, origin, false);
+        if let Some(absent) = self
+            .bound_intrinsic(site)
+            .and_then(realm_functions::result_absent)
+        {
+            func.result_absent = absent;
+        }
+        Ok(func)
     }
 
     /// Whether bound arguments beyond the signature's stored positions cannot
@@ -450,8 +497,22 @@ impl FuncBuilder<'_> {
         function: ValueId,
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
-        if let Some(intrinsic) = self.intrinsic_of_value(function) {
+        let builtin = self.bound_intrinsic(id);
+        if let Some(intrinsic) = self.intrinsic_of_value(function)
+            && builtin != Some(intrinsic)
+        {
             return Err(self.unsupported(id, &format!("binding builtin `{}`", intrinsic.0)));
+        }
+        if let Some(intrinsic) = builtin
+            && self.intrinsic_of_value(function) != Some(intrinsic)
+        {
+            return Err(self.unsupported(
+                id,
+                &format!(
+                    "binding builtin `{}` without its callable layout",
+                    intrinsic.0
+                ),
+            ));
         }
         let Some(index) = self
             .closures
@@ -466,6 +527,7 @@ impl FuncBuilder<'_> {
         let (fields, _, _) = self.bound_shape(id)?;
         let stored = fields.len().saturating_sub(2);
         if arguments.len().saturating_sub(1) > stored
+            && builtin.is_none()
             && !self.bound_extras_are_ignored(function, stored)
         {
             return Err(self.unsupported(
@@ -1268,4 +1330,27 @@ impl FuncBuilder<'_> {
 pub(super) fn method_value_entry_name(name: &str, raises: bool) -> String {
     let suffix = if raises { RAISING_SUFFIX } else { "" };
     format!("@methodValue:{name}{suffix}")
+}
+
+fn bound_target_fields(function: HirType) -> Vec<Field> {
+    [("function", function), ("this", HirType::Erased)]
+        .into_iter()
+        .map(|(name, ty)| Field {
+            name: name.into(),
+            ty,
+            readonly: true,
+            declared_by: None,
+            written: None,
+        })
+        .collect()
+}
+
+fn bound_argument_field(at: usize, ty: HirType) -> Field {
+    Field {
+        name: format!("bound{at}").into(),
+        ty,
+        readonly: true,
+        declared_by: None,
+        written: None,
+    }
 }

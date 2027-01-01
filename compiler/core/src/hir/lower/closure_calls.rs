@@ -242,6 +242,22 @@ impl FuncBuilder<'_> {
         this: ValueId,
         list: NodeId,
     ) -> Result<ValueId, Diagnostic> {
+        if (self
+            .intrinsic_of_value(function)
+            .is_some_and(super::realm_functions::supported_string_entry)
+            || self.bound_intrinsic_of_value(function).is_some())
+            && self.kind_of(list) == Some(syntax::ARRAY_LITERAL_EXPRESSION)
+        {
+            let elements = self.children(list);
+            if elements.iter().all(|&element| {
+                !matches!(
+                    self.kind_of(element),
+                    Some(syntax::SPREAD_ELEMENT | syntax::OMITTED_EXPRESSION)
+                )
+            }) {
+                return self.call_through_closure(id, member, function, Some(this), &elements);
+            }
+        }
         let shapes = self.parameter_shapes(id);
         let rest = shapes.iter().position(|(_, rest)| *rest);
         if rest.is_none() || self.tuple_argument_positions(list).is_some() {
@@ -572,7 +588,7 @@ impl FuncBuilder<'_> {
         arguments: &[NodeId],
     ) -> Result<ValueId, Diagnostic> {
         let mut args = vec![receiver];
-        if self.intrinsic_of_value(receiver).is_some()
+        if self.passes_raw_intrinsic_arguments(receiver)
             && arguments
                 .iter()
                 .all(|&at| self.kind_of(at) != Some(syntax::SPREAD_ELEMENT))
@@ -623,6 +639,11 @@ impl FuncBuilder<'_> {
         }
         let callee = self.closure_callee(id, callee_node, receiver)?;
         self.finish_closure_call(id, receiver, this, callee, args)
+    }
+
+    fn passes_raw_intrinsic_arguments(&self, receiver: ValueId) -> bool {
+        self.intrinsic_of_value(receiver).is_some()
+            || self.bound_intrinsic_of_value(receiver).is_some()
     }
 
     /// A call that does not dispatch. Argument evaluation and an ordinary
