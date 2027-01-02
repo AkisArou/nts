@@ -1,0 +1,9 @@
+{
+  "run": "build",
+  "category": "refused",
+  "nts": "NTS1001 `Object.setPrototypeOf`, which is prototype and descriptor reflection: a value's shape is fixed when it is laid out, so there is no prototype object to hold a property, no descriptor to redefine one with, and nothing that can be given a different shape at run time",
+  "ran": "SIGABRT; nts: refused at run time: reading `t`, which a statement that was refused would have assigned: `Object.setPrototypeOf`, which is prototype and descriptor reflection: a value's shape is fixed when it is laid out, so there is no prototype object to hold a property, no descriptor to redefine one with, and nothing that can be given a different shape at run time is not supported by this lowering yet",
+  "node": "exit 0",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

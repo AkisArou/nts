@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "aborted",
+  "nts": "SIGABRT; nts: refused at run time: a computed key outside the names of its type, which may be another member of `Point`",
+  "node": "exit 1; nts: uncaught Observed: x:false y:false z:false =x:false y:false z:false ;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

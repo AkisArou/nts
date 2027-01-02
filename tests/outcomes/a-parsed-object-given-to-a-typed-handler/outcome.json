@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "aborted",
+  "nts": "exit 1; nts: refused: a dictionary read as `User`, which it is not",
+  "node": "exit 1; nts: uncaught Observed: 3 Bo=3 Bo;1=1;7 Ann=7 Ann;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

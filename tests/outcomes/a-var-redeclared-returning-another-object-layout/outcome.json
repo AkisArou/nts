@@ -2,12 +2,12 @@
   "version": 1,
   "check": {
     "version": 1,
-    "status": "partial",
+    "status": "all_unavailable",
     "counts": {
       "functions": 2,
       "expected": 58,
-      "compared": 29,
-      "unavailable": 29,
+      "compared": 0,
+      "unavailable": 58,
       "runtime_declined": 0,
       "timeouts": 0,
       "approximated": 0,
@@ -29,6 +29,11 @@
         "stage": "lowering",
         "code": "NTS1001",
         "message": "a module-scope variable whose initializer was refused above is not supported by this lowering yet"
+      },
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "`make` on an erased value, which has no method table here is not supported by this lowering yet"
       }
     ],
     "disagreements": [],
@@ -37,8 +42,8 @@
   },
   "run": "check",
   "category": "refused",
-  "nts": "NTS1001 a function's answer: the anonymous `{ b }` where the anonymous `{ a, b }` is wanted -- the anonymous `{ a, b }` declares 2 fields and the anonymous `{ b }` holds 1, so `b` has no storage at any offset and a pointer cast cannot widen a struct is not supported by this lowering yet | NTS1001 a module-scope variable whose initializer was refused above is not supported by this lowering yet",
+  "nts": "NTS1001 a function's answer: the anonymous `{ b }` where the anonymous `{ a, b }` is wanted -- the anonymous `{ a, b }` declares 2 fields and the anonymous `{ b }` holds 1, so `b` has no storage at any offset and a pointer cast cannot widen a struct is not supported by this lowering yet | NTS1001 a module-scope variable whose initializer was refused above is not supported by this lowering yet | NTS1001 `make` on an erased value, which has no method table here is not supported by this lowering yet",
   "node": null,
-  "measured_with": "36a04d8fc582b92d",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

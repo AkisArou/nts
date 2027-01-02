@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "aborted",
+  "nts": "SIGABRT; nts: refused at run time: an array read as `number[]` whose elements are not held as numbers, which this compiler holds as another kind of element",
+  "node": "exit 1; nts: uncaught Observed: numbers=2 2;strings=2 bc;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

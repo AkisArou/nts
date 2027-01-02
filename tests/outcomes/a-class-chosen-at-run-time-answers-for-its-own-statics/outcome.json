@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "agrees",
+    "counts": {
+      "functions": 5,
+      "expected": 117,
+      "compared": 117,
+      "unavailable": 0,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 0,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 117,
+      "received": 117,
+      "complete": true
+    },
+    "refusals": [],
+    "disagreements": [],
+    "aborts": [],
+    "error": null
+  },
+  "run": "check",
+  "category": "agrees",
+  "nts": "agrees: 117 compared, 117 expected, 0 disagreements",
+  "node": null,
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

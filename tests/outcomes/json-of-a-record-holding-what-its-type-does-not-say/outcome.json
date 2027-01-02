@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "aborted",
+  "nts": "SIGABRT; nts: refused at run time: `JSON.stringify` of a table with an entry its type does not say it has",
+  "node": "exit 1; nts: uncaught Observed: through the wider type (control)={\"a\":1,\"z\":\"wide\"};through its own={\"a\":1,\"z\":\"wide\"};",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

@@ -1,0 +1,150 @@
+{
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "disagrees",
+    "counts": {
+      "functions": 2,
+      "expected": 58,
+      "compared": 58,
+      "unavailable": 0,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 29,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 58,
+      "received": 58,
+      "complete": true
+    },
+    "refusals": [],
+    "disagreements": [
+      {
+        "compiled": "twoEvaluations 0 3ff0000000000000",
+        "node": "twoEvaluations 0 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 1 3ff0000000000000",
+        "node": "twoEvaluations 1 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 2 3ff0000000000000",
+        "node": "twoEvaluations 2 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 3 3ff0000000000000",
+        "node": "twoEvaluations 3 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 4 3ff0000000000000",
+        "node": "twoEvaluations 4 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 5 3ff0000000000000",
+        "node": "twoEvaluations 5 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 6 3ff0000000000000",
+        "node": "twoEvaluations 6 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 7 3ff0000000000000",
+        "node": "twoEvaluations 7 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 8 3ff0000000000000",
+        "node": "twoEvaluations 8 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 9 3ff0000000000000",
+        "node": "twoEvaluations 9 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 10 3ff0000000000000",
+        "node": "twoEvaluations 10 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 11 3ff0000000000000",
+        "node": "twoEvaluations 11 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 12 3ff0000000000000",
+        "node": "twoEvaluations 12 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 13 3ff0000000000000",
+        "node": "twoEvaluations 13 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 14 3ff0000000000000",
+        "node": "twoEvaluations 14 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 15 3ff0000000000000",
+        "node": "twoEvaluations 15 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 16 3ff0000000000000",
+        "node": "twoEvaluations 16 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 17 3ff0000000000000",
+        "node": "twoEvaluations 17 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 18 3ff0000000000000",
+        "node": "twoEvaluations 18 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 19 3ff0000000000000",
+        "node": "twoEvaluations 19 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 20 3ff0000000000000",
+        "node": "twoEvaluations 20 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 21 3ff0000000000000",
+        "node": "twoEvaluations 21 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 22 3ff0000000000000",
+        "node": "twoEvaluations 22 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 23 3ff0000000000000",
+        "node": "twoEvaluations 23 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 24 3ff0000000000000",
+        "node": "twoEvaluations 24 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 25 3ff0000000000000",
+        "node": "twoEvaluations 25 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 26 3ff0000000000000",
+        "node": "twoEvaluations 26 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 27 3ff0000000000000",
+        "node": "twoEvaluations 27 0000000000000000"
+      },
+      {
+        "compiled": "twoEvaluations 28 3ff0000000000000",
+        "node": "twoEvaluations 28 0000000000000000"
+      }
+    ],
+    "aborts": [],
+    "error": null
+  },
+  "run": "check",
+  "category": "wrong-answer",
+  "nts": "disagrees: 58 compared, 58 expected, 29 disagreements",
+  "node": null,
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

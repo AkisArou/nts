@@ -1,0 +1,150 @@
+{
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "disagrees",
+    "counts": {
+      "functions": 2,
+      "expected": 58,
+      "compared": 58,
+      "unavailable": 0,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 29,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 58,
+      "received": 58,
+      "complete": true
+    },
+    "refusals": [],
+    "disagreements": [
+      {
+        "compiled": "twoEvaluations 0 str 1,55",
+        "node": "twoEvaluations 0 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 1 str 1,55",
+        "node": "twoEvaluations 1 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 2 str 1,55",
+        "node": "twoEvaluations 2 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 3 str 1,55",
+        "node": "twoEvaluations 3 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 4 str 1,55",
+        "node": "twoEvaluations 4 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 5 str 1,55",
+        "node": "twoEvaluations 5 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 6 str 1,55",
+        "node": "twoEvaluations 6 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 7 str 1,55",
+        "node": "twoEvaluations 7 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 8 str 1,55",
+        "node": "twoEvaluations 8 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 9 str 1,55",
+        "node": "twoEvaluations 9 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 10 str 1,55",
+        "node": "twoEvaluations 10 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 11 str 1,55",
+        "node": "twoEvaluations 11 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 12 str 1,55",
+        "node": "twoEvaluations 12 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 13 str 1,55",
+        "node": "twoEvaluations 13 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 14 str 1,55",
+        "node": "twoEvaluations 14 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 15 str 1,55",
+        "node": "twoEvaluations 15 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 16 str 1,55",
+        "node": "twoEvaluations 16 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 17 str 1,55",
+        "node": "twoEvaluations 17 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 18 str 1,55",
+        "node": "twoEvaluations 18 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 19 str 1,55",
+        "node": "twoEvaluations 19 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 20 str 1,55",
+        "node": "twoEvaluations 20 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 21 str 1,55",
+        "node": "twoEvaluations 21 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 22 str 1,55",
+        "node": "twoEvaluations 22 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 23 str 1,55",
+        "node": "twoEvaluations 23 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 24 str 1,55",
+        "node": "twoEvaluations 24 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 25 str 1,55",
+        "node": "twoEvaluations 25 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 26 str 1,55",
+        "node": "twoEvaluations 26 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 27 str 1,55",
+        "node": "twoEvaluations 27 str 9,84,121,112,101,69,114,114,111,114"
+      },
+      {
+        "compiled": "twoEvaluations 28 str 1,55",
+        "node": "twoEvaluations 28 str 9,84,121,112,101,69,114,114,111,114"
+      }
+    ],
+    "aborts": [],
+    "error": null
+  },
+  "run": "check",
+  "category": "wrong-answer",
+  "nts": "disagrees: 58 compared, 58 expected, 29 disagreements",
+  "node": null,
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

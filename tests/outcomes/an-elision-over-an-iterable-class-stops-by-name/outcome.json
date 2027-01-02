@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "aborted",
-  "nts": "SIGABRT; nts: refused at run time: an array pattern stepping an object through its own `[Symbol.iterator]`",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: before=0;control=2;made=1;stepped=1;",
   "node": "exit 1; nts: uncaught Observed: before=0;control=2;made=1;stepped=1;",
-  "measured_with": "bd1e4df0d635a66b",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

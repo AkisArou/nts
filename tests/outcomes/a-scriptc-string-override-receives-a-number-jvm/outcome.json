@@ -2,22 +2,53 @@
   "version": 1,
   "check": {
     "version": 1,
-    "status": "error",
-    "counts": null,
-    "oracle": null,
-    "refusals": [],
+    "status": "all_unavailable",
+    "counts": {
+      "functions": 1,
+      "expected": 29,
+      "compared": 0,
+      "unavailable": 29,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 0,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 29,
+      "received": 29,
+      "complete": true
+    },
+    "refusals": [
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "an erased value where a concrete representation is wanted is not supported by this lowering yet"
+      },
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "`TypedHandler#handle@erased` is reached through `Handler#handle`, which passes parameter 1 as an erased value where this one declares a string -- one dispatch slot, two representations, so the value would be read as something it is not"
+      },
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "`TypedHandler#handle@raises@erased` is reached through `Handler#handle@raises`, which passes parameter 1 as an erased value where this one declares a string -- one dispatch slot, two representations, so the value would be read as something it is not"
+      },
+      {
+        "stage": "lowering",
+        "code": "NTS1003",
+        "message": "`work` cannot be compiled because it calls `call@0obj7@raises`, and an erased value where a concrete representation is wanted is not supported by this lowering yet"
+      }
+    ],
     "disagreements": [],
     "aborts": [],
-    "error": {
-      "kind": "preparation",
-      "source": null,
-      "message": "invalid HIR: CallArgumentType { func: \"call@0obj7@raises\", callee: \"TypedHandler#handle@raises\", at: 1, expected: Managed(String), found: Erased }"
-    }
+    "error": null
   },
   "run": "check",
-  "category": "invalid-hir",
-  "nts": "invalid HIR: CallArgumentType { func: \"call@0obj7@raises\", callee: \"TypedHandler#handle@raises\", at: 1, expected: Managed(String), found: Erased }",
+  "category": "refused",
+  "nts": "NTS1001 an erased value where a concrete representation is wanted is not supported by this lowering yet | NTS1001 `TypedHandler#handle@erased` is reached through `Handler#handle`, which passes parameter 1 as an erased value where this one declares a string -- one dispatch slot, two representations, so the value would be read as something it is not | NTS1001 `TypedHandler#handle@raises@erased` is reached through `Handler#handle@raises`, which passes parameter 1 as an erased value where this one declares a string -- one dispatch slot, two representations, so the value would be read as something it is not | NTS1003 `work` cannot be compiled because it calls `call@0obj7@raises`, and an erased value where a concrete representation is wanted is not supported by this lowering yet",
   "node": null,
-  "measured_with": "bee35ab3febd5f1c",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

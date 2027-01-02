@@ -1,9 +1,9 @@
 {
   "run": "build",
   "category": "refused",
-  "nts": "NTS1001 an array of Erased where an array of Float { bits: 64 } is wanted -- the two hold different widths, so a pointer to one is not a pointer to the other",
-  "ran": "exit 1; nts: uncaught Observed: ",
+  "nts": "NTS1001 a walk of an interface whose `[Symbol.iterator]()` nothing in this program implements",
+  "ran": "SIGABRT; nts: refused at run time: calling `f`, which was refused: a walk of an interface whose `[Symbol.iterator]()` nothing in this program implements is not supported by this lowering yet",
   "node": "exit 1; nts: uncaught Observed: length=2;",
-  "measured_with": "3fb37e1e45c686f5",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

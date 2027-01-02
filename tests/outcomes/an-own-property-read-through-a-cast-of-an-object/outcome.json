@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "wrong-answer",
-  "nts": "exit 1; nts: uncaught Observed: in, hasOwn through a cast=true false;read from a typed binding (control)=7;",
+  "category": "aborted",
+  "nts": "exit 1; nts: refused: a value read as a dictionary, which it is not",
   "node": "exit 1; nts: uncaught Observed: in, hasOwn through a cast=true true;read from a typed binding (control)=7;",
-  "measured_with": "758101d4f97bbadb",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

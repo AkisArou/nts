@@ -1,0 +1,266 @@
+{
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "disagrees",
+    "counts": {
+      "functions": 3,
+      "expected": 87,
+      "compared": 87,
+      "unavailable": 0,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 58,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 87,
+      "received": 87,
+      "complete": true
+    },
+    "refusals": [],
+    "disagreements": [
+      {
+        "compiled": "duringConstructor 0 0000000000000000",
+        "node": "duringConstructor 0 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 0 str 7,102,97,108,115,101,32,48",
+        "node": "onlyDeclared 0 str 6,116,114,117,101,32,48"
+      },
+      {
+        "compiled": "duringConstructor 1 0000000000000000",
+        "node": "duringConstructor 1 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 1 str 7,102,97,108,115,101,32,48",
+        "node": "onlyDeclared 1 str 6,116,114,117,101,32,48"
+      },
+      {
+        "compiled": "duringConstructor 2 0000000000000000",
+        "node": "duringConstructor 2 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 2 str 7,102,97,108,115,101,32,49",
+        "node": "onlyDeclared 2 str 6,116,114,117,101,32,49"
+      },
+      {
+        "compiled": "duringConstructor 3 0000000000000000",
+        "node": "duringConstructor 3 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 3 str 8,102,97,108,115,101,32,45,49",
+        "node": "onlyDeclared 3 str 7,116,114,117,101,32,45,49"
+      },
+      {
+        "compiled": "duringConstructor 4 0000000000000000",
+        "node": "duringConstructor 4 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 4 str 7,102,97,108,115,101,32,50",
+        "node": "onlyDeclared 4 str 6,116,114,117,101,32,50"
+      },
+      {
+        "compiled": "duringConstructor 5 0000000000000000",
+        "node": "duringConstructor 5 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 5 str 7,102,97,108,115,101,32,51",
+        "node": "onlyDeclared 5 str 6,116,114,117,101,32,51"
+      },
+      {
+        "compiled": "duringConstructor 6 0000000000000000",
+        "node": "duringConstructor 6 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 6 str 9,102,97,108,115,101,32,48,46,53",
+        "node": "onlyDeclared 6 str 8,116,114,117,101,32,48,46,53"
+      },
+      {
+        "compiled": "duringConstructor 7 0000000000000000",
+        "node": "duringConstructor 7 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 7 str 10,102,97,108,115,101,32,45,48,46,53",
+        "node": "onlyDeclared 7 str 9,116,114,117,101,32,45,48,46,53"
+      },
+      {
+        "compiled": "duringConstructor 8 0000000000000000",
+        "node": "duringConstructor 8 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 8 str 9,102,97,108,115,101,32,49,46,53",
+        "node": "onlyDeclared 8 str 8,116,114,117,101,32,49,46,53"
+      },
+      {
+        "compiled": "duringConstructor 9 0000000000000000",
+        "node": "duringConstructor 9 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 9 str 10,102,97,108,115,101,32,45,49,46,53",
+        "node": "onlyDeclared 9 str 9,116,114,117,101,32,45,49,46,53"
+      },
+      {
+        "compiled": "duringConstructor 10 0000000000000000",
+        "node": "duringConstructor 10 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 10 str 9,102,97,108,115,101,32,51,46,55",
+        "node": "onlyDeclared 10 str 8,116,114,117,101,32,51,46,55"
+      },
+      {
+        "compiled": "duringConstructor 11 0000000000000000",
+        "node": "duringConstructor 11 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 11 str 10,102,97,108,115,101,32,45,51,46,55",
+        "node": "onlyDeclared 11 str 9,116,114,117,101,32,45,51,46,55"
+      },
+      {
+        "compiled": "duringConstructor 12 0000000000000000",
+        "node": "duringConstructor 12 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 12 str 7,102,97,108,115,101,32,55",
+        "node": "onlyDeclared 12 str 6,116,114,117,101,32,55"
+      },
+      {
+        "compiled": "duringConstructor 13 0000000000000000",
+        "node": "duringConstructor 13 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 13 str 8,102,97,108,115,101,32,50,55",
+        "node": "onlyDeclared 13 str 7,116,114,117,101,32,50,55"
+      },
+      {
+        "compiled": "duringConstructor 14 0000000000000000",
+        "node": "duringConstructor 14 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 14 str 9,102,97,108,115,101,32,49,48,48",
+        "node": "onlyDeclared 14 str 8,116,114,117,101,32,49,48,48"
+      },
+      {
+        "compiled": "duringConstructor 15 0000000000000000",
+        "node": "duringConstructor 15 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 15 str 9,102,97,108,115,101,32,50,53,53",
+        "node": "onlyDeclared 15 str 8,116,114,117,101,32,50,53,53"
+      },
+      {
+        "compiled": "duringConstructor 16 0000000000000000",
+        "node": "duringConstructor 16 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 16 str 9,102,97,108,115,101,32,50,53,54",
+        "node": "onlyDeclared 16 str 8,116,114,117,101,32,50,53,54"
+      },
+      {
+        "compiled": "duringConstructor 17 0000000000000000",
+        "node": "duringConstructor 17 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 17 str 10,102,97,108,115,101,32,49,48,48,48",
+        "node": "onlyDeclared 17 str 9,116,114,117,101,32,49,48,48,48"
+      },
+      {
+        "compiled": "duringConstructor 18 0000000000000000",
+        "node": "duringConstructor 18 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 18 str 10,102,97,108,115,101,32,52,48,57,54",
+        "node": "onlyDeclared 18 str 9,116,114,117,101,32,52,48,57,54"
+      },
+      {
+        "compiled": "duringConstructor 19 0000000000000000",
+        "node": "duringConstructor 19 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 19 str 11,102,97,108,115,101,32,54,53,53,51,53",
+        "node": "onlyDeclared 19 str 10,116,114,117,101,32,54,53,53,51,53"
+      },
+      {
+        "compiled": "duringConstructor 20 0000000000000000",
+        "node": "duringConstructor 20 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 20 str 16,102,97,108,115,101,32,50,49,52,55,52,56,51,54,52,55",
+        "node": "onlyDeclared 20 str 15,116,114,117,101,32,50,49,52,55,52,56,51,54,52,55"
+      },
+      {
+        "compiled": "duringConstructor 21 0000000000000000",
+        "node": "duringConstructor 21 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 21 str 17,102,97,108,115,101,32,45,50,49,52,55,52,56,51,54,52,56",
+        "node": "onlyDeclared 21 str 16,116,114,117,101,32,45,50,49,52,55,52,56,51,54,52,56"
+      },
+      {
+        "compiled": "duringConstructor 22 0000000000000000",
+        "node": "duringConstructor 22 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 22 str 16,102,97,108,115,101,32,50,49,52,55,52,56,51,54,52,56",
+        "node": "onlyDeclared 22 str 15,116,114,117,101,32,50,49,52,55,52,56,51,54,52,56"
+      },
+      {
+        "compiled": "duringConstructor 23 0000000000000000",
+        "node": "duringConstructor 23 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 23 str 16,102,97,108,115,101,32,52,50,57,52,57,54,55,50,57,53",
+        "node": "onlyDeclared 23 str 15,116,114,117,101,32,52,50,57,52,57,54,55,50,57,53"
+      },
+      {
+        "compiled": "duringConstructor 24 0000000000000000",
+        "node": "duringConstructor 24 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 24 str 22,102,97,108,115,101,32,57,48,48,55,49,57,57,50,53,52,55,52,48,57,57,49",
+        "node": "onlyDeclared 24 str 21,116,114,117,101,32,57,48,48,55,49,57,57,50,53,52,55,52,48,57,57,49"
+      },
+      {
+        "compiled": "duringConstructor 25 0000000000000000",
+        "node": "duringConstructor 25 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 25 str 23,102,97,108,115,101,32,45,57,48,48,55,49,57,57,50,53,52,55,52,48,57,57,49",
+        "node": "onlyDeclared 25 str 22,116,114,117,101,32,45,57,48,48,55,49,57,57,50,53,52,55,52,48,57,57,49"
+      },
+      {
+        "compiled": "duringConstructor 26 0000000000000000",
+        "node": "duringConstructor 26 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 26 str 10,102,97,108,115,101,32,49,101,45,56",
+        "node": "onlyDeclared 26 str 9,116,114,117,101,32,49,101,45,56"
+      },
+      {
+        "compiled": "duringConstructor 27 0000000000000000",
+        "node": "duringConstructor 27 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 27 str 11,102,97,108,115,101,32,49,50,51,52,53",
+        "node": "onlyDeclared 27 str 10,116,114,117,101,32,49,50,51,52,53"
+      },
+      {
+        "compiled": "duringConstructor 28 0000000000000000",
+        "node": "duringConstructor 28 3ff0000000000000"
+      },
+      {
+        "compiled": "onlyDeclared 28 str 9,102,97,108,115,101,32,78,97,78",
+        "node": "onlyDeclared 28 str 8,116,114,117,101,32,78,97,78"
+      }
+    ],
+    "aborts": [],
+    "error": null
+  },
+  "run": "check",
+  "category": "wrong-answer",
+  "nts": "disagrees: 87 compared, 87 expected, 58 disagreements",
+  "node": null,
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

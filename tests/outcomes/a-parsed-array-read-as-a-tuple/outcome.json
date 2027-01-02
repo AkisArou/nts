@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "aborted",
+  "nts": "exit 1; nts: refused: an array of tagged values read as a tuple, which it is not",
+  "node": "exit 1; nts: uncaught Observed: 1 b=1 b;2 1=2 1;1 b=1 b;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

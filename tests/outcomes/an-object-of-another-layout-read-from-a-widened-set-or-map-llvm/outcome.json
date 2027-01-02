@@ -1,0 +1,382 @@
+{
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "disagrees",
+    "counts": {
+      "functions": 4,
+      "expected": 116,
+      "compared": 116,
+      "unavailable": 0,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 87,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 116,
+      "received": 116,
+      "complete": true
+    },
+    "refusals": [],
+    "disagreements": [
+      {
+        "compiled": "throughAWiderSet 0 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 0 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 0 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 0 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 0 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 0 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 1 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 1 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 1 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 1 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 1 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 1 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 2 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 2 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 2 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 2 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 2 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 2 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 3 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 3 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 3 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 3 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 3 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 3 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 4 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 4 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 4 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 4 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 4 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 4 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 5 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 5 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 5 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 5 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 5 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 5 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 6 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 6 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 6 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 6 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 6 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 6 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 7 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 7 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 7 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 7 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 7 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 7 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 8 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 8 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 8 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 8 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 8 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 8 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 9 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 9 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 9 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 9 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 9 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 9 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 10 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 10 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 10 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 10 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 10 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 10 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 11 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 11 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 11 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 11 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 11 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 11 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 12 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 12 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 12 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 12 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 12 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 12 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 13 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 13 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 13 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 13 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 13 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 13 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 14 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 14 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 14 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 14 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 14 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 14 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 15 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 15 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 15 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 15 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 15 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 15 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 16 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 16 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 16 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 16 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 16 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 16 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 17 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 17 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 17 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 17 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 17 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 17 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 18 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 18 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 18 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 18 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 18 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 18 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 19 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 19 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 19 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 19 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 19 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 19 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 20 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 20 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 20 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 20 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 20 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 20 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 21 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 21 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 21 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 21 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 21 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 21 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 22 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 22 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 22 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 22 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 22 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 22 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 23 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 23 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 23 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 23 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 23 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 23 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 24 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 24 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 24 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 24 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 24 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 24 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 25 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 25 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 25 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 25 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 25 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 25 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 26 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 26 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 26 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 26 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 26 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 26 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 27 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 27 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 27 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 27 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 27 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 27 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderSet 28 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderSet 28 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughASetOfUnknown 28 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughASetOfUnknown 28 str 5,109,97,116,99,104"
+      },
+      {
+        "compiled": "throughAWiderMap 28 str 8,109,105,115,109,97,116,99,104",
+        "node": "throughAWiderMap 28 str 5,109,97,116,99,104"
+      }
+    ],
+    "aborts": [],
+    "error": null
+  },
+  "run": "check",
+  "category": "wrong-answer",
+  "nts": "disagrees: 116 compared, 116 expected, 87 disagreements",
+  "node": null,
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

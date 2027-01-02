@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "wrong-answer",
-  "nts": "exit 1; nts: uncaught Observed: parseInt(LS 1)=NaN;",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: parseInt(LS 1)=1;",
   "node": "exit 1; nts: uncaught Observed: parseInt(LS 1)=1;",
-  "measured_with": "6aa52e0cc112812d",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

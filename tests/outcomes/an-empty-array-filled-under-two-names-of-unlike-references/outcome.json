@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "aborted",
+  "nts": "SIGABRT; nts: refused at run time: an array read as one of objects whose elements are not held as objects, which this compiler holds as another kind of element",
+  "node": "exit 1; nts: uncaught Observed: apart=1 7 hello;both=2 7 hello;crossed=undefined;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

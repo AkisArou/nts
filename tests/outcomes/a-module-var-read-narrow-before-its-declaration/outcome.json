@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "aborted",
+    "counts": {
+      "functions": 1,
+      "expected": 29,
+      "compared": 0,
+      "unavailable": 0,
+      "runtime_declined": 29,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 0,
+      "aborts": 29
+    },
+    "oracle": {
+      "expected": 29,
+      "received": 29,
+      "complete": true
+    },
+    "refusals": [],
+    "disagreements": [],
+    "aborts": [
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+      "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number"
+    ],
+    "error": null
+  },
+  "run": "check",
+  "category": "aborted",
+  "nts": "nts: refused at run time: `late` (var) was read before its assignment; JS gives undefined here, which this compiler cannot carry where `late`'s type is number",
+  "node": null,
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

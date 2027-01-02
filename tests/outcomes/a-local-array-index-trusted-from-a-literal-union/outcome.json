@@ -2,13 +2,13 @@
   "version": 1,
   "check": {
     "version": 1,
-    "status": "partial",
+    "status": "agrees",
     "counts": {
       "functions": 1,
       "expected": 29,
-      "compared": 5,
+      "compared": 29,
       "unavailable": 0,
-      "runtime_declined": 24,
+      "runtime_declined": 0,
       "timeouts": 0,
       "approximated": 0,
       "disagreements": 0,
@@ -25,9 +25,9 @@
     "error": null
   },
   "run": "check",
-  "category": "aborted",
-  "nts": "24 runtime declines",
+  "category": "agrees",
+  "nts": "agrees: 29 compared, 29 expected, 0 disagreements",
   "node": null,
-  "measured_with": "36a04d8fc582b92d",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

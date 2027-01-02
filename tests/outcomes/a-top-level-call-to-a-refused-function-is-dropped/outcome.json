@@ -1,0 +1,9 @@
+{
+  "run": "build",
+  "category": "refused",
+  "nts": "NTS1001 the value of a `yield`",
+  "ran": "exit 1; nts: uncaught Observed: what the top level did=before;after;;",
+  "node": "exit 1; nts: uncaught Observed: what the top level did=before;main ran 1;after;;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

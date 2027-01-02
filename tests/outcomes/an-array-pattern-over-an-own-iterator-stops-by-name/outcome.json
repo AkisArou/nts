@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: control=1;closed=1;value=1;own closed=2;",
+  "node": "exit 1; nts: uncaught Observed: control=1;closed=1;value=1;own closed=2;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

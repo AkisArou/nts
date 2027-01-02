@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "wrong-answer",
-  "nts": "exit 1; nts: uncaught Observed: first lookup made=false;second lookup made=false;",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: first lookup made=true;second lookup made=true;",
   "node": "exit 1; nts: uncaught Observed: first lookup made=true;second lookup made=true;",
-  "measured_with": "c8b424f379662011",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

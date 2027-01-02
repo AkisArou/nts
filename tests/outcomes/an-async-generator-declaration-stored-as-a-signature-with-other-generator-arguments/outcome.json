@@ -1,8 +1,44 @@
 {
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "all_unavailable",
+    "counts": {
+      "functions": 1,
+      "expected": 29,
+      "compared": 0,
+      "unavailable": 29,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 0,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 29,
+      "received": 29,
+      "complete": true
+    },
+    "refusals": [
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "a function's answer: `AsyncGenerator` where `AsyncGenerator` is wanted -- `AsyncGenerator` holds `@frame:result` and `AsyncGenerator` has no field of that name and type, so a pointer cast leaves the read with nothing to land on is not supported by this lowering yet"
+      },
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "a module-scope variable whose initializer was refused above is not supported by this lowering yet"
+      }
+    ],
+    "disagreements": [],
+    "aborts": [],
+    "error": null
+  },
   "run": "check",
   "category": "refused",
-  "nts": "NTS1001 a generator stepped as `AsyncGenerator<…>`, which no generator in this program extends -- an `async function*` declaration stored as a function type whose `AsyncGenerator<…>` is not its own keeps its own",
+  "nts": "NTS1001 a function's answer: `AsyncGenerator` where `AsyncGenerator` is wanted -- `AsyncGenerator` holds `@frame:result` and `AsyncGenerator` has no field of that name and type, so a pointer cast leaves the read with nothing to land on is not supported by this lowering yet | NTS1001 a module-scope variable whose initializer was refused above is not supported by this lowering yet",
   "node": null,
-  "measured_with": "863af35c4f37908d",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

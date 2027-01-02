@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "partial",
+    "counts": {
+      "functions": 6,
+      "expected": 174,
+      "compared": 145,
+      "unavailable": 29,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 0,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 174,
+      "received": 174,
+      "complete": true
+    },
+    "refusals": [
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "an unchecked JavaScript transfer holding a number where a string is wanted is not supported by this lowering yet"
+      }
+    ],
+    "disagreements": [],
+    "aborts": [],
+    "error": null
+  },
+  "run": "check",
+  "category": "refused",
+  "nts": "NTS1001 an unchecked JavaScript transfer holding a number where a string is wanted is not supported by this lowering yet",
+  "node": null,
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

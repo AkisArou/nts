@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "aborted",
+  "nts": "SIGABRT; nts: refused at run time: a walk of an interface over a value that is no object of a class implementing it",
+  "node": "exit 1; nts: uncaught Observed: literal=9;set=7;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "aborted",
+  "nts": "SIGABRT; nts: refused at run time: whether an object has a key that only some of the objects made like it have",
+  "node": "exit 1; nts: uncaught Observed: truefalse,truetrue=truefalse,truetrue;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

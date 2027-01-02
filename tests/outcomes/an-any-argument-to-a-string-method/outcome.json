@@ -1,9 +1,8 @@
 {
   "run": "build",
-  "category": "refused",
-  "nts": "NTS1001 `concat` with an argument that is not a string",
-  "ran": "exit 0",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: concat=legonull;padEnd=abcfalsefa;",
   "node": "exit 1; nts: uncaught Observed: concat=legonull;padEnd=abcfalsefa;",
-  "measured_with": "381bfabb05622b02",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

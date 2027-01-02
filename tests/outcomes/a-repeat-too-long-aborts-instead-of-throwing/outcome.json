@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "aborted",
-  "nts": "SIGABRT; nts: refused: repeat produces a string longer than 2^32-1",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: fits=ababab;too long=RangeError;",
   "node": "exit 1; nts: uncaught Observed: fits=ababab;too long=RangeError;",
-  "measured_with": "42825d77e95a84bc",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

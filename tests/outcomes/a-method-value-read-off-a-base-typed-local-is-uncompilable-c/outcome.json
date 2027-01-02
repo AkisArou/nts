@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "uncompilable-c",
-  "nts": "error: assignment to 'NtsObj_Base *' from incompatible pointer type 'NtsObj_Child *' [-Wincompatible-pointer-types]",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: a method value read off a base-typed local=21;",
   "node": "exit 1; nts: uncaught Observed: a method value read off a base-typed local=21;",
-  "measured_with": "9b707d7e81e2a94b",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

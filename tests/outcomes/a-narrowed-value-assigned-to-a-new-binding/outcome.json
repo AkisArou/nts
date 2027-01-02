@@ -2,8 +2,8 @@
   "run": "build",
   "category": "refused",
   "nts": "NTS1001 `Base` where `Leaf` is wanted -- `Leaf` declares 2 fields and `Base` holds 1, so `extra` has no storage at any offset and a pointer cast cannot widen a struct",
-  "ran": "exit 1; nts: uncaught Observed: narrowed, read directly=2;a capture of something never narrowed=1;",
+  "ran": "SIGABRT; nts: refused at run time: reading `viaNarrowedConst`, which a statement that was refused would have assigned: `Base` where `Leaf` is wanted -- `Leaf` declares 2 fields and `Base` holds 1, so `extra` has no storage at any offset and a pointer cast cannot widen a struct is not supported by this lowering yet",
   "node": "exit 1; nts: uncaught Observed: narrowed, assigned to a new binding, read=2;narrowed, read directly=2;a capture of something never narrowed=1;",
-  "measured_with": "3fb37e1e45c686f5",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

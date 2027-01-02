@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "wrong-answer",
-  "nts": "exit 1; nts: uncaught Observed: empty=false;typed=true;",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: empty=true;typed=true;",
   "node": "exit 1; nts: uncaught Observed: empty=true;typed=true;",
-  "measured_with": "db59442100b1632d",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

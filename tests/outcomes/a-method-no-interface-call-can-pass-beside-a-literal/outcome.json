@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "aborted",
+  "nts": "SIGABRT; nts: refused at run time: `V#show@Shown` was refused: a call through `Shown` cannot pass its parameters or take its result as `Shown` declares them",
+  "node": "exit 1; nts: uncaught Observed: literal=own;control=s;rest=v0;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

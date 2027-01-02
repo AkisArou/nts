@@ -1,9 +1,9 @@
 {
   "run": "build",
   "category": "refused",
-  "nts": "NTS1001 the anonymous `{ highWaterMark }` where `QueuingStrategy` is wanted -- `QueuingStrategy` declares 2 fields and the anonymous `{ highWaterMark }` holds 1, so `size` has no storage at any offset and a pointer cast cannot widen a struct",
+  "nts": "NTS1001 `ReadableStream` where `ReadableByteStreamHost` is wanted -- `ReadableByteStreamHost` holds `[symbol #30]` and `ReadableStream` has no field of that name and type, so a pointer cast leaves the read with nothing to land on",
   "ran": "exit 0",
   "node": "exit 1; nts: uncaught Observed: first branch=1,2,3;second branch=1,2,3;strings, first=a,b;",
-  "measured_with": "3c4052aa8772e21e",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

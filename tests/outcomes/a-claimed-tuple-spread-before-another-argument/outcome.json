@@ -1,0 +1,8 @@
+{
+  "run": "build",
+  "category": "aborted",
+  "nts": "SIGABRT; nts: refused at run time: a spread of another number of elements than its tuple type says, before another argument",
+  "node": "exit 1; nts: uncaught Observed: built=1,2,9;as long=1,2,9;longer=1,2,9;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

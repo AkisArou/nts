@@ -1,8 +1,8 @@
 {
   "run": "build",
-  "category": "aborted",
-  "nts": "SIGABRT; nts: refused at run time: an object property key, whose ToPrimitive conversion this compiler does not yet perform",
+  "category": "agrees",
+  "nts": "exit 1; nts: uncaught Observed: primitive key control=7;;object key=7;coerced;;",
   "node": "exit 1; nts: uncaught Observed: primitive key control=7;;object key=7;coerced;;",
-  "measured_with": "d3787c41b252cfd4",
+  "measured_with": "fefb57160e609b7e",
   "source": "measured"
 }

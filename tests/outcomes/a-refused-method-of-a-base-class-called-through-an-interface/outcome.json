@@ -1,0 +1,9 @@
+{
+  "run": "build",
+  "category": "refused",
+  "nts": "NTS1001 a parameter of unrepresentable type (a union of `Locale` | an array | string | undefined)",
+  "ran": "SIGABRT; nts: refused at run time: `Base#show` was refused: a parameter of unrepresentable type (a union of `Locale` | an array | string | undefined) is not supported by this lowering yet",
+  "node": "exit 1; nts: uncaught Observed: control=u;inherited=t1;",
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

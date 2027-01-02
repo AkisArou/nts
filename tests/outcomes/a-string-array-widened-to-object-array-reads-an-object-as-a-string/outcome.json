@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "all_unavailable",
+    "counts": {
+      "functions": 1,
+      "expected": 29,
+      "compared": 0,
+      "unavailable": 29,
+      "runtime_declined": 0,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 0,
+      "aborts": 0
+    },
+    "oracle": {
+      "expected": 29,
+      "received": 29,
+      "complete": true
+    },
+    "refusals": [
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "an array of `string` where an array of `Object` is wanted, whose representation is unknown is not supported by this lowering yet"
+      }
+    ],
+    "disagreements": [],
+    "aborts": [],
+    "error": null
+  },
+  "run": "check",
+  "category": "refused",
+  "nts": "NTS1001 an array of `string` where an array of `Object` is wanted, whose representation is unknown is not supported by this lowering yet",
+  "node": null,
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}

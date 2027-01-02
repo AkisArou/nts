@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "check": {
+    "version": 1,
+    "status": "aborted",
+    "counts": {
+      "functions": 2,
+      "expected": 58,
+      "compared": 29,
+      "unavailable": 0,
+      "runtime_declined": 29,
+      "timeouts": 0,
+      "approximated": 0,
+      "disagreements": 0,
+      "aborts": 29
+    },
+    "oracle": {
+      "expected": 58,
+      "received": 58,
+      "complete": true
+    },
+    "refusals": [
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet"
+      },
+      {
+        "stage": "lowering",
+        "code": "NTS1001",
+        "message": "a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet"
+      }
+    ],
+    "disagreements": [],
+    "aborts": [
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+      "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet"
+    ],
+    "error": null
+  },
+  "run": "check",
+  "category": "aborted",
+  "nts": "nts: refused at run time: calling `size`, which was refused: a parameter of unrepresentable type (a union of `ArrayLike` | number | string) is not supported by this lowering yet",
+  "node": null,
+  "measured_with": "bab68b5b2a5cad85",
+  "source": "measured"
+}
