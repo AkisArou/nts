@@ -142,6 +142,12 @@ impl NativeCpu {
             Self::default()
         }
     }
+
+    /// x86-64-v3 has scalar LZCNT and no vector leading-zero count.
+    #[must_use]
+    pub fn scalar_lzcnt(self) -> bool {
+        self.isa == X86_64_V3
+    }
 }
 
 /// The warning policy emitted C is held to: `-Wall -Wextra -Werror`, read

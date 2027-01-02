@@ -49,6 +49,9 @@ mod callback_result_ownership;
 #[path = "class_factories.rs"]
 mod class_factories;
 
+#[path = "clz32.rs"]
+mod clz32;
+
 #[path = "com_classes.rs"]
 mod com_classes;
 

@@ -80,6 +80,8 @@ const COUNT_ADAPTER_COMPATIBILITY = [
   ["tooling/bench/src/build.rs", "acc8a9d756c3a8f4e8ed1936410e6e2287835d62", "e027a29376b8ad17e4c5ca7593ac302b95d8fe1d"],
   // #2003 links the table prototype runtime only where reached. Existing benchmark images match after stripping.
   ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "2a219325a5ecaedec5c2dc2817668f704d0632ad"],
+  // #2043 passes the host CPU to LLVM emission and uses the same count instrument and work windows.
+  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "f9802f5b43a0229101ad0db2ab5b67d77f23d261"],
 ] as const;
 
 export interface HostTools { clang: string; perf: string }

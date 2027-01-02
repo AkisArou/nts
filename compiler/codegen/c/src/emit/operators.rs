@@ -861,6 +861,20 @@ fn holds_an_integer(ty: &HirType) -> bool {
     matches!(ty, HirType::Int { .. } | HirType::BigInt | HirType::Bool)
 }
 
+fn count_leading_zeros(name: &str, operand: ValueId) -> String {
+    let bits = value_name(operand);
+    // AVX2 widens ctlz to a shift-and-add sequence. Keep the hardware
+    // scalar count (which returns 32 for zero) on targets that have it
+    // and lack a vector count.
+    format!(
+        "#if defined(__LZCNT__) && !defined(__AVX512CD__)\n\
+         __asm__(\"{{lzcntl %1, %0|lzcnt %0, %1}}\" : \"=r\"({name}) : \"r\"({bits}) : \"cc\");\n\
+         #else\n\
+         {name} = {bits} == 0 ? 32u : (uint32_t)__builtin_clz({bits});\n\
+         #endif"
+    )
+}
+
 /// The C spelling of a unary operation.
 pub(super) fn unary_text(
     func: &Func,
@@ -899,10 +913,7 @@ pub(super) fn unary_text(
         // JavaScript's -- on every input, including the negatives where both
         // are NaN and the negative zero both return unchanged.
         UnOp::Sqrt => format!("{name} = sqrt({});", value_name(operand)),
-        UnOp::CountLeadingZeros => {
-            let bits = value_name(operand);
-            format!("{name} = {bits} == 0 ? 32u : (uint32_t)__builtin_clz({bits});")
-        }
+        UnOp::CountLeadingZeros => count_leading_zeros(name, operand),
         UnOp::Not => format!("{name} = !{};", value_name(operand)),
         UnOp::Truthy => {
             // An integer is truthy exactly when it is non-zero, and `!= 0` says

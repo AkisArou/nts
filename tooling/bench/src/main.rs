@@ -3434,7 +3434,9 @@ fn defines(line: &str, name: &str) -> bool {
 
 fn emit_program(program: &hir::Program, llvm: bool) -> String {
     if llvm {
-        let emitted = nts_codegen_llvm::emit(program, nts_codegen_llvm::Platform::SYSV_X86_64);
+        let platform = nts_codegen_llvm::Platform::SYSV_X86_64
+            .for_cpu(NativeCpu::for_target(std::env::consts::ARCH, false));
+        let emitted = nts_codegen_llvm::emit(program, platform);
         // Silent by default: the second backend refuses whole categories of
         // program and says so once per function, and twenty cases' worth of
         // that would bury the table printed above it. `NTS_DECLINES=1` asks,

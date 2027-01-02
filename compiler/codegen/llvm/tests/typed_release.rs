@@ -392,7 +392,7 @@ fn count_traces(source: &str, llvm: bool) -> String {
 }
 
 fn cross_compile(dir: &Utf8Path, program: &hir::Program) {
-    use nts_codegen_llvm::{Arch, Platform};
+    use nts_codegen_llvm::Platform;
     let targets = [
         (Platform::SYSV_X86_64, "x86_64-unknown-linux-gnu"),
         (Platform::WIN64_X86_64, "x86_64-pc-windows-msvc"),
@@ -401,9 +401,8 @@ fn cross_compile(dir: &Utf8Path, program: &hir::Program) {
         (Platform::WINDOWS_ARM64, "aarch64-pc-windows-msvc"),
         (
             Platform {
-                abi: hir::native::NativeAbi::LP64,
-                arch: Arch::X86_64,
                 darwin: true,
+                ..Platform::SYSV_X86_64
             },
             "x86_64-apple-macosx11.0.0",
         ),

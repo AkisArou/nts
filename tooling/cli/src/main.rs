@@ -5629,6 +5629,7 @@ fn build_c(
         Emission {
             host: providers::event_loop(target, needs, emission.shape == Shape::Executable)?,
             abi: native_abi(&target.os, target.arch.as_deref().unwrap_or(host_arch())),
+            llvm: emission.llvm.map(|platform| platform.for_cpu(tools.cpu)),
             ..emission
         },
         &mut report,
@@ -8692,7 +8693,12 @@ fn llvm_platform(os: &str, arch: &str) -> nts_codegen_llvm::Platform {
     } else {
         nts_codegen_llvm::Arch::X86_64
     };
-    nts_codegen_llvm::Platform { abi, arch, darwin }
+    nts_codegen_llvm::Platform {
+        abi,
+        arch,
+        darwin,
+        scalar_lzcnt: false,
+    }
 }
 
 /// Refused before anything compiles. A `.node` off ELF resolves `napi_*` from

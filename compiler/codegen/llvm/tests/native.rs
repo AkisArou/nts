@@ -1876,8 +1876,7 @@ export function roundTrip(n: number): number { return echo(high()) + n; }
         &prepared.program,
         nts_codegen_llvm::Platform {
             abi: unsigned,
-            arch: nts_codegen_llvm::Arch::X86_64,
-            darwin: false,
+            ..nts_codegen_llvm::Platform::SYSV_X86_64
         },
     );
     assert!(llvm.diagnostics.is_empty(), "{:?}", llvm.diagnostics);
@@ -5987,8 +5986,7 @@ export function probe(seed: number): number {
             &prepared.program,
             nts_codegen_llvm::Platform {
                 abi,
-                arch: nts_codegen_llvm::Arch::X86_64,
-                darwin: false,
+                ..nts_codegen_llvm::Platform::SYSV_X86_64
             },
         );
         assert!(
@@ -6225,8 +6223,7 @@ export function wide(): void { take_long(2147483648n as c_long); }
             &prepared.program,
             nts_codegen_llvm::Platform {
                 abi: win64,
-                arch: nts_codegen_llvm::Arch::X86_64,
-                darwin: false,
+                ..nts_codegen_llvm::Platform::SYSV_X86_64
             },
         )
         .diagnostics,
@@ -6244,8 +6241,7 @@ export function wide(): void { take_long(2147483648n as c_long); }
                 &prepared.program,
                 nts_codegen_llvm::Platform {
                     abi: sysv,
-                    arch: nts_codegen_llvm::Arch::X86_64,
-                    darwin: false,
+                    ..nts_codegen_llvm::Platform::SYSV_X86_64
                 }
             )
             .diagnostics
@@ -6526,7 +6522,6 @@ export function go(s: string & { real: number }): number { return take(s); }
 /// here against `int32_t`/`uint32_t` helpers, the slot a Win64 `long` is; C's
 /// is checked by an LLP64 clang, as the `c_long` test does.
 #[test]
-#[expect(clippy::too_many_lines, reason = "over 100 lines once formatted")]
 fn a_c_long32_is_a_number_on_win64_and_refused_where_long_is_64_bits() {
     // The brands this test is the case for, read from the shared list.
     assert_eq!(
@@ -6554,8 +6549,7 @@ export function negative(): number { return echo_long(-5 as c_long32); }
         &prepared.program,
         nts_codegen_llvm::Platform {
             abi: win64,
-            arch: nts_codegen_llvm::Arch::X86_64,
-            darwin: false,
+            ..nts_codegen_llvm::Platform::SYSV_X86_64
         },
     );
     assert!(llvm.diagnostics.is_empty(), "{:?}", llvm.diagnostics);
@@ -6622,8 +6616,7 @@ export function negative(): number { return echo_long(-5 as c_long32); }
             &prepared.program,
             nts_codegen_llvm::Platform {
                 abi: sysv,
-                arch: nts_codegen_llvm::Arch::X86_64,
-                darwin: false,
+                ..nts_codegen_llvm::Platform::SYSV_X86_64
             },
         )
         .diagnostics,

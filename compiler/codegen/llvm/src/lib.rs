@@ -114,11 +114,14 @@ pub struct Emitted {
 /// `x86_64` Linux and arm64 macOS share a data model and not a convention.
 /// `darwin` is Apple's, whose arm64 convention (clang's `DarwinPCS`) is not
 /// AAPCS64 though the data model and the arch say nothing to tell them apart.
+/// A native build also supplies its ISA selection with [`Platform::for_cpu`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Platform {
     pub abi: NativeAbi,
     pub arch: Arch,
     pub darwin: bool,
+    /// The driver targets scalar LZCNT without a vector equivalent.
+    pub scalar_lzcnt: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,31 +136,45 @@ impl Platform {
         abi: NativeAbi::LP64,
         arch: Arch::X86_64,
         darwin: false,
+        scalar_lzcnt: false,
     };
     /// `x86_64` Windows, mingw and MSVC alike.
     pub const WIN64_X86_64: Self = Self {
         abi: NativeAbi::LLP64,
         arch: Arch::X86_64,
         darwin: false,
+        scalar_lzcnt: false,
     };
     /// arm64 macOS and iOS: Apple's data model and convention.
     pub const APPLE_ARM64: Self = Self {
         abi: NativeAbi::LP64,
         arch: Arch::Aarch64,
         darwin: true,
+        scalar_lzcnt: false,
     };
     /// arm64 Linux and Android: AAPCS64, with an unsigned `char`.
     pub const LINUX_ARM64: Self = Self {
         abi: NativeAbi::LP64_UNSIGNED_CHAR,
         arch: Arch::Aarch64,
         darwin: false,
+        scalar_lzcnt: false,
     };
     /// arm64 Windows.
     pub const WINDOWS_ARM64: Self = Self {
         abi: NativeAbi::LLP64,
         arch: Arch::Aarch64,
         darwin: false,
+        scalar_lzcnt: false,
     };
+
+    /// Use the same ISA as the native driver that will assemble this module.
+    #[must_use]
+    pub fn for_cpu(self, cpu: nts_codegen_common::compile_flags::NativeCpu) -> Self {
+        Self {
+            scalar_lzcnt: self.arch == Arch::X86_64 && cpu.scalar_lzcnt(),
+            ..self
+        }
+    }
 
     /// The attribute a value of `ty` crosses a C call with -- `signext`,
     /// `zeroext`, or nothing -- on either side of it, a parameter or a result:
@@ -4835,7 +4852,7 @@ fn externals(program: &Emission<'_>, platform: Platform) -> Vec<String> {
                 OpKind::Unary {
                     op: UnOp::CountLeadingZeros,
                     ..
-                } if !declared_ctlz => {
+                } if !platform.scalar_lzcnt && !declared_ctlz => {
                     lines.push("declare i32 @llvm.ctlz.i32(i32, i1 immarg) nounwind".to_owned());
                     declared_ctlz = true;
                     continue;
@@ -9174,6 +9191,13 @@ fn unary(
         }
         UnOp::Sqrt => format!(
             "{out} = call double @llvm.sqrt.f64(double {})",
+            name(operand)
+        ),
+        // On this ISA the vectorizer synthesizes a more expensive sequence
+        // than the scalar instruction, which also handles zero. The asm reads
+        // no memory, so surrounding invariant loads can still be hoisted.
+        UnOp::CountLeadingZeros if platform.scalar_lzcnt => format!(
+            "{out} = call i32 asm \"lzcntl $1, $0\", \"=r,r,~{{cc}}\"(i32 {}) nounwind memory(none)",
             name(operand)
         ),
         UnOp::CountLeadingZeros => format!(
