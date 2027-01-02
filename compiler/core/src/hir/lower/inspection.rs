@@ -3,6 +3,7 @@
 
 mod array;
 mod collection;
+mod constructor;
 mod intrinsic;
 mod object;
 mod symbol;
@@ -233,6 +234,11 @@ impl FuncBuilder<'_> {
             let depth = builder.inspect_number(0.0, site);
             builder.inspect_call(site, "inspectString", vec![value, depth])
         })
+    }
+
+    pub(super) fn console_callable_operand(&self, value: ValueId) -> bool {
+        self.console_callable_type(value)
+            .is_some_and(|owner| self.inspects_callable(owner))
     }
 
     fn inspect_entry(&self, name: &str) -> Option<NodeId> {
@@ -499,7 +505,7 @@ impl FuncBuilder<'_> {
                 },
             )),
             HirType::Managed(ManagedType::Object(owner)) if self.inspects_callable(owner) => {
-                self.inspect_callable(site, value, owner)
+                self.inspect_callable(frame, value, owner)
             }
             HirType::Managed(ManagedType::Object(owner)) if self.inspects_object(owner) => {
                 Ok(self.inspect_object_value(frame, value, owner))
@@ -979,6 +985,9 @@ fn write(
             view_classes.expect("a view inspection has the program's view classes"),
         )?,
         HirType::Managed(ManagedType::Buffer) => builder.inspect_buffer(frame, values[0])?,
+        HirType::Managed(ManagedType::Object(owner)) if crate::hir::is_class_token(*owner) => {
+            builder.inspect_constructor_fields(frame, values[0], *owner)?
+        }
         HirType::Managed(ManagedType::Object(owner)) => {
             builder.inspect_object(frame, values[0], *owner)?
         }

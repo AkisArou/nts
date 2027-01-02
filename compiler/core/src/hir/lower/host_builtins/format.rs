@@ -331,6 +331,12 @@ impl FuncBuilder<'_> {
             Directive::Json => self.json_console_argument(argument, value, spelled),
             Directive::String | Directive::Object | Directive::Hidden if spelled => Ok(value),
             Directive::String | Directive::Object | Directive::Hidden => {
+                if directive == Directive::String && self.console_callable_operand(value) {
+                    return Err(self.unsupported(
+                        argument,
+                        "console %s of a callable without its source text",
+                    ));
+                }
                 if directive == Directive::String
                     && let HirType::Managed(ManagedType::Object(owner)) =
                         self.values[value.0 as usize].ty

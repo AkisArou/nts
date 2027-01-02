@@ -125,6 +125,10 @@ export function inspectConstructor(name: string): string {
   return name === "" ? "[class (anonymous)]" : `[class ${name}]`;
 }
 
+export function inspectDerivedConstructor(name: string, base: string): string {
+  return `[class ${name === "" ? "(anonymous)" : name} extends ${base}]`;
+}
+
 export function inspectRegExpWithIndex(
   state: Inspection,
   depth: number,
@@ -146,7 +150,7 @@ export function inspectHole(count: number): string {
   return `<${count} empty item${count === 1 ? "" : "s"}>`;
 }
 
-function inspectLabelledFinish(
+export function inspectLabelledFinish(
   state: Inspection,
   identity: InspectIdentity,
   depth: number,

@@ -116,6 +116,13 @@ impl StaticReceivers {
     pub(super) fn defines_in_place(&self, field: NodeId) -> bool {
         self.slots.iter().any(|slot| slot.definition == Some(field))
     }
+
+    /// A write can add an inherited field to this class's own key order.
+    pub(super) fn adds_inherited_field(&self, class: NodeId) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.class == class && slot.definition.is_none())
+    }
 }
 
 /// Bind every static receiver the program determines. `None` where every site
