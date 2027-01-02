@@ -8,6 +8,18 @@ export function typedControl(): number {
   return 0;
 }
 
+export function bigintViews(): number {
+  console.log(new BigInt64Array(1));
+  console.log(new BigUint64Array(1));
+  return 0;
+}
+
+export function bigintViewsControl(): number {
+  console.log("BigInt64Array(1) [ 0n ]");
+  console.log("BigUint64Array(1) [ 0n ]");
+  return 0;
+}
+
 export function buffer(): number {
   console.log(new Uint8Array([0, 15, 255]).buffer);
   return 0;

@@ -216,6 +216,12 @@ impl FuncBuilder<'_> {
             .filter(|&intrinsic| realm_functions::supported_string_entry(intrinsic))
     }
 
+    /// The stored target of a `bind` whose closure can be constructed.
+    pub(super) fn bound_target_storage(&mut self, site: NodeId) -> Option<HirType> {
+        let (fields, _, _) = self.bound_shape(site).ok()?;
+        Some(fields.into_iter().next()?.ty)
+    }
+
     pub(super) fn bound_intrinsic_of_value(&self, value: ValueId) -> Option<IntrinsicId> {
         let HirType::Managed(ManagedType::Object(class)) = self.values[value.0 as usize].ty else {
             return None;

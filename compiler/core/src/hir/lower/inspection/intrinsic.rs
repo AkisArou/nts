@@ -1,3 +1,4 @@
+use super::super::{ClosureSource, closure_index, closure_type};
 use super::{
     Absent, Diagnostic, Frame, FuncBuilder, HirType, ManagedType, NodeId, OpKind, TEXT, TypeId,
     TypeKind, ValueId, syntax,
@@ -106,39 +107,67 @@ impl FuncBuilder<'_> {
         let name = self
             .function_name(site, value, actual, "name")?
             .ok_or_else(|| self.unsupported(site, "a callable without a name description"))?;
-        let kind = self.inspect_callable_kind(site, value, actual);
-        self.inspect_call(site, "inspectCallable", vec![kind, name])
+        let (kind, bound) = self.inspect_callable_kind(site, value, actual);
+        self.inspect_call(site, "inspectCallable", vec![kind, name, bound])
     }
 
-    fn inspect_callable_kind(&mut self, site: NodeId, value: ValueId, actual: TypeId) -> ValueId {
+    fn inspect_callable_kind(
+        &mut self,
+        site: NodeId,
+        value: ValueId,
+        actual: TypeId,
+    ) -> (ValueId, ValueId) {
+        let origin = self.origin(site);
+        let unbound = self.push(OpKind::ConstBool(false), HirType::Bool, origin.clone());
         if crate::hir::is_closure_type(actual)
-            && let Some(closure) = self.closures.get(super::super::closure_index(actual))
+            && let Some(closure) = self.closures.get(closure_index(actual))
+            && closure.source != ClosureSource::Bound
         {
-            return self.inspect_text(CallableKind::at(self, closure.node).label(), site);
+            return (
+                self.inspect_text(CallableKind::at(self, closure.node).label(), site),
+                unbound,
+            );
         }
         // A signature does not distinguish an async or generator declaration
         // from an ordinary function with the same result. Test their actual
         // closure layouts, which are distinct even across identical signatures.
         let mut cases = CallableKind::NON_PLAIN.map(|kind| (kind, Vec::new()));
         for (index, closure) in self.closures.iter().enumerate() {
-            if !closure.source.has_call_slot() || closure.refusal.is_some() {
+            if !closure.source.has_call_slot()
+                || closure.source == ClosureSource::Bound
+                || closure.refusal.is_some()
+            {
                 continue;
             }
             let kind = CallableKind::at(self, closure.node);
             if let Some((_, classes)) = cases.iter_mut().find(|(candidate, _)| *candidate == kind) {
-                classes.push(super::super::closure_type(index));
+                classes.push(closure_type(index));
             }
         }
         if cases.iter().all(|(_, classes)| classes.is_empty()) {
-            return self.inspect_text(CallableKind::Function.label(), site);
+            return (
+                self.inspect_text(CallableKind::Function.label(), site),
+                unbound,
+            );
         }
-        let origin = self.origin(site);
         let erased = self.erased(value, Absent::Impossible, &origin);
+        let (target, bound) = self.inspect_bound_target(site, erased, unbound);
+        let kind = self.inspect_target_kind(site, target, cases);
+        (kind, bound)
+    }
+
+    fn inspect_target_kind(
+        &mut self,
+        site: NodeId,
+        target: ValueId,
+        cases: [(CallableKind, Vec<TypeId>); 3],
+    ) -> ValueId {
+        let origin = self.origin(site);
         let join = self.new_block();
         for (kind, classes) in cases.into_iter().filter(|(_, classes)| !classes.is_empty()) {
             let matches = self.push(
                 OpKind::InstanceOf {
-                    value: erased,
+                    value: target,
                     classes,
                     test: ClassTest::Class,
                 },
@@ -157,6 +186,64 @@ impl FuncBuilder<'_> {
         let result = self.push_block_param(join, TEXT, origin);
         self.switch_to(join);
         result
+    }
+
+    /// A bind wrapper has an ordinary function header and inherits its kind
+    /// from the target it holds. Follow that field until a declaration owns
+    /// the kind, including when several binds share a site or wrap each other.
+    fn inspect_bound_target(
+        &mut self,
+        site: NodeId,
+        value: ValueId,
+        unbound: ValueId,
+    ) -> (ValueId, ValueId) {
+        let sites: Vec<_> = self
+            .closures
+            .iter()
+            .enumerate()
+            .filter(|(_, closure)| {
+                closure.source == ClosureSource::Bound && closure.refusal.is_none()
+            })
+            .map(|(index, closure)| (closure_type(index), closure.node))
+            .collect();
+        let targets: Vec<_> = sites
+            .into_iter()
+            .filter_map(|(owner, bind)| self.bound_target_storage(bind).map(|ty| (owner, ty)))
+            .collect();
+        if targets.is_empty() {
+            return (value, unbound);
+        }
+        let origin = self.origin(site);
+        let bound = self.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+        let head = self.new_block();
+        let target = self.push_block_param(head, HirType::Erased, origin.clone());
+        let wrapped = self.push_block_param(head, HirType::Bool, origin.clone());
+        self.inspect_jump(head, vec![value, unbound]);
+        self.switch_to(head);
+        for (owner, ty) in targets {
+            let matches = self.push(
+                OpKind::InstanceOf {
+                    value: target,
+                    classes: vec![owner],
+                    test: ClassTest::Class,
+                },
+                HirType::Bool,
+                origin.clone(),
+            );
+            let (yes, next) = (self.new_block(), self.new_block());
+            self.inspect_branch(matches, yes, next);
+            self.switch_to(yes);
+            let object = self.push(
+                OpKind::unerase(target),
+                HirType::Managed(ManagedType::Object(owner)),
+                origin.clone(),
+            );
+            let inner = self.push(OpKind::FieldGet { object, field: 0 }, ty, origin.clone());
+            let erased = self.erased(inner, Absent::Impossible, &origin);
+            self.inspect_jump(head, vec![erased, bound]);
+            self.switch_to(next);
+        }
+        (target, wrapped)
     }
 
     pub(super) fn inspect_date(

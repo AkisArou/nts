@@ -11802,7 +11802,7 @@ mod tests {
     }
 
     #[test]
-    fn folding_after_a_constant_field_read_keeps_a_grown_array_length() {
+    fn standalone_flow_keeps_a_grown_array_length_live() {
         let mut program = allocating(true);
         let func = &mut program.funcs[0];
         let length = ValueId(4);
@@ -11815,9 +11815,7 @@ mod tests {
         func.blocks[0].ops.push(length);
         func.blocks[0].terminator = Terminator::Return(Some(length));
 
-        fold::after_constant_reads(func);
-
-        assert_eq!(func.value(length).kind, OpKind::Length(ValueId(1)));
+        assert!(!flow::analyze(func).get(length).is_singleton());
     }
 
     /// A closure captures by **storing into its frame**, so the array never

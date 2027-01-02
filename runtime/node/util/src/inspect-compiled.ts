@@ -117,7 +117,8 @@ export function inspectDate(time: number): string {
   return Number.isNaN(time) ? "Invalid Date" : formatISO(time);
 }
 
-export function inspectCallable(kind: string, name: string): string {
+export function inspectCallable(kind: string, name: string, bound: boolean): string {
+  if (bound && kind !== "Function") return `[Function: ${name}] ${kind}`;
   return name === "" ? `[${kind} (anonymous)]` : `[${kind}: ${name}]`;
 }
 
