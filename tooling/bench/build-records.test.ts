@@ -522,11 +522,11 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   for(const [name,version] of Object.entries(tools))writeFileSync(join(hostBin,name),`#!${process.execPath}\nif(process.argv[2]!=='--version'){require('node:fs').writeFileSync(${JSON.stringify(marker)},'started');process.exit(97);}\nconsole.log(${JSON.stringify(version)});\n`,{mode:0o755});
   for(const name of ['nts','cc','clang++','git'])symlinkSync(join(bin,name),join(hostBin,name));
   const hostEnv=fixtureEnvironment(t,{NTS_BIN:undefined,PATH:hostBin,TMPDIR:scratch});
-  const {countDriverIdentity}=await import('./count-driver-identity.ts');
+  const {COUNT_DRIVER_ENTRY,countDriverIdentity}=await import('./count-driver-identity.ts');
   const mainDriver=countDriverIdentity(root,git('rev-parse','HEAD'),tools);
   git('checkout','--quiet','-b','candidate');
-  write('tooling/bench/src/main.rs',readFileSync(join(root,'tooling/bench/src/main.rs'),'utf8')+'// a count driver change\n');
-  git('add','tooling/bench/src/main.rs');git('commit','--quiet','-m','change the count driver');
+  write(COUNT_DRIVER_ENTRY,readFileSync(join(root,COUNT_DRIVER_ENTRY),'utf8')+'// a count driver change\n');
+  git('add',COUNT_DRIVER_ENTRY);git('commit','--quiet','-m','change the count driver');
   const candidateDriver=countDriverIdentity(root,git('rev-parse','HEAD'),tools);assert.notEqual(mainDriver,candidateDriver);
   const acceptancesFile=join(root,'tooling/records/native-count-acceptances.json'),policy=readFileSync(acceptancesFile);
   const row=(driver:string,path:string)=>({path,backend:'c',instructions:100,reps:1,source:'a'.repeat(64),driver,commit:'b'.repeat(40),
@@ -603,8 +603,8 @@ test("identity-only CLI holds compile rows without compiler work and leaves new 
   const untrailed=check();assert.equal(untrailed.status,1,untrailed.stdout+untrailed.stderr);
   assert.match(untrailed.stderr,new RegExp(`count acceptance benchmarks/cases/control \\(c\\).* names the count driver ${candidateDriver.slice(0,12)} this change replaces`));
   git('checkout','--quiet','--detach',owned);
-  write('tooling/bench/src/main.rs',readFileSync(join(root,'tooling/bench/src/main.rs'),'utf8')+'// not the reversed culprit\n');
-  git('add','tooling/bench/src/main.rs');git('commit','--quiet','-m',subject,'-m',reverts,'-m',trailers);
+  write(COUNT_DRIVER_ENTRY,readFileSync(join(root,COUNT_DRIVER_ENTRY),'utf8')+'// not the reversed culprit\n');
+  git('add',COUNT_DRIVER_ENTRY);git('commit','--quiet','-m',subject,'-m',reverts,'-m',trailers);
   const forged=check();assert.equal(forged.status,1,forged.stdout+forged.stderr);
   assert.match(forged.stderr,new RegExp(`claims to be a full-check culprit revert of ${culprit.slice(0,12)}, but its tree is not accepted main [0-9a-f]{12} with that commit's diff reversed; it is judged as an ordinary change`));
   assert.match(forged.stderr,/count acceptance benchmarks\/cases\/control \(c\).* names the count driver/);

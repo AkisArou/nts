@@ -14,23 +14,12 @@ import { scratchRepo } from "../landing/scratch-repo.ts";
 import { COUNT_DRIVER_ENTRY, countProbeLauncher } from "./count-probe-launcher.ts";
 import { COUNT_BACKENDS, compareCounts, verdictOf, writeSnapshots, type CountSnapshot } from "../records/native-counts.ts";
 import { cachedRecount, checkProbeBase, chosenBase, comparisonLines, countReplayRequests, countRow, readBands, readBase, recountBase, requireProbeDriver, rowObservations } from "./native-counts.ts";
-import { COUNT_DRIVER_REPLAY_COMPATIBILITY, compatibleCountDriverTree, countDriverIdentity } from "./count-driver-identity.ts";
+import { countDriverIdentity } from "./count-driver-identity.ts";
 import { digestOf, sourceDigest } from "./source-identity.ts";
 
 const DIGEST = "d".repeat(64);
 const header = (digest = DIGEST) => JSON.stringify({ version: 1, status: "header", source_digest: digest });
 const lines = (...rows: unknown[]) => [header(), ...rows.map(row => JSON.stringify(row))].join("\n") + "\n";
-
-test("replay preserves the old measurement identity for exactly its approved driver blob", () => {
-  const { previous, replay } = COUNT_DRIVER_REPLAY_COMPATIBILITY;
-  assert.notEqual(previous, replay);
-  const entry = (blob: string, path = "tooling/bench/count-driver.ts") => `100644 blob ${blob}\t${path}\n`;
-  const unrelated = entry(replay, "benchmarks/common/main.cpp");
-  assert.equal(compatibleCountDriverTree(entry(replay) + unrelated), entry(previous) + unrelated);
-  const later = entry(replay.replace(/^./, c => c === "0" ? "1" : "0"));
-  assert.equal(compatibleCountDriverTree(later + unrelated), later + unrelated);
-  assert.equal(compatibleCountDriverTree(entry(previous)), entry(previous));
-});
 
 test("replay requests only the comparable case and backend cells", () => {
   const event = "benchmarks/cases/event-state", other = "benchmarks/cases/changed", fresh = "benchmarks/cases/new";

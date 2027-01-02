@@ -822,8 +822,9 @@ gate token. Its record is owned by `tooling/records/native-counts.ts`:
   the same compiler again when the instrument changes.
 - **What a row binds.** Its benchmark case; its source identity, the
   case's resolved compile inputs (`build-records.ts`'s
-  `benchmarkIdentities`); the count driver's identity, the committed harness
-  and drivers with the host's clang and perf versions; the commit it was
+  `benchmarkIdentities`); the native count instrument's identity, formed from
+  the committed `tooling/bench/count-driver.ts` and `benchmarks/common/`
+  with the host's clang and perf versions; the commit it was
   measured at; and its net instructions with the repetitions they bracket.
   A count binary not built from the measured commit's sources is refused.
 - **The base rule.** The controller declares `NTS_COUNT_PROTOCOL=1` and names

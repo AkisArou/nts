@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { COUNT_DRIVER_ENTRY as PROBE_DRIVER_ENTRY } from "./count-probe-launcher.ts";
 import { COUNT_DRIVER_ENTRY, COUNT_DRIVER_PATHS, countAcceptanceDriverProblems, countDriverIdentity, countDriverListing, driverIdentityOf, fullCheckCulpritRevert } from "./count-driver-identity.ts";
 import { composeReverts, Git, LANDING_SPAN } from "../full-check/git.ts";
@@ -11,67 +9,33 @@ import { inventories } from "../landing/git.ts";
 import { Queue, readLandedSpan } from "../landing/queue.ts";
 import { scratchRepo } from "../landing/scratch-repo.ts";
 import { compareCounts, verdictOf, type CountAcceptance, type VerifiedDriver } from "../records/native-counts.ts";
-import { gitArguments } from "../gate/git-arguments/main.ts";
 import { recordPath } from "../differential/oracle-record-paths.ts";
 import { censusRecord } from "../records/memory-census-paths.ts";
 
-const ROOT = fileURLToPath(new URL("../..", import.meta.url));
-// The host tools under which the full check measured these identities.
-const MEASURED_TOOLS = { clang: "clang version 23.1.5", perf: "perf version 7.3.4-1" };
+const MEASURED_TOOLS = { clang: "clang fixture", perf: "perf fixture" };
 
-test("the driver's declared paths are the ones every recorded identity listed", () => {
-  assert.deepEqual([...COUNT_DRIVER_PATHS], ["tooling/bench/src", "tooling/bench/Cargo.toml", "tooling/bench/count-driver.ts", "tooling/bench/host-columns.ts", "benchmarks/common"]);
+test("the native count identity follows the instrument's committed inputs", t => {
+  const repo = scratchRepo(t, "native-instrument-inputs");
+  const harness = "benchmarks/common/bench.mjs";
+  const host = "tooling/bench/host-columns.ts", build = "tooling/bench/src/build.rs";
+  const before = repo.commit({ [COUNT_DRIVER_ENTRY]: "a", [harness]: "a", [host]: "a", [build]: "a" }, "initial inputs");
+  const identity = (commit: string, tools = MEASURED_TOOLS) => countDriverIdentity(repo.root, commit, tools);
+  const initial = identity(before);
+  assert.deepEqual([...COUNT_DRIVER_PATHS], ["tooling/bench/count-driver.ts", "benchmarks/common"]);
   assert.equal(COUNT_DRIVER_ENTRY, PROBE_DRIVER_ENTRY);
-});
 
-test("the identity is unchanged by its move: #1420's parent and #1420 keep the identities the acceptances name", () => {
-  // 3aa670f26c is #1420, which changed tooling/bench/src; its parent counted
-  // with the driver the #1129 acceptances name.
-  assert.equal(countDriverIdentity(ROOT, "3aa670f26c7a70119bbc57e80b07e698177f5625^", MEASURED_TOOLS), "04d81548deb8e344b4e646cf0da8495a5edf2a6e9cc725610cdf423c9cedaa0d");
-  assert.equal(countDriverIdentity(ROOT, "3aa670f26c7a70119bbc57e80b07e698177f5625", MEASURED_TOOLS), "031a815f4a847bf44986545ee50afc1f35c8dbc957f3ef67e99d7998de5f3cce");
-  const listing = countDriverListing(ROOT, "3aa670f26c7a70119bbc57e80b07e698177f5625");
-  assert.equal(driverIdentityOf(listing, MEASURED_TOOLS), "031a815f4a847bf44986545ee50afc1f35c8dbc957f3ef67e99d7998de5f3cce");
-});
-
-test("#1492 preserves the native identity for the exact ScriptC adapter blobs", () => {
-  const before = countDriverListing(ROOT, "9d9e2ec127044e157036a131ae162baafc1e7f06");
-  const adapters = [
-    ["tooling/bench/host-columns.ts", "25eda09968f4ca8d6edc2a9211c6cbea0fbdfcdb", "3ea2bb8ae889fadabb8dd5cf76e037d8017f49d8"],
-    ["tooling/bench/src/capture.rs", "1a990832385860baf214702bd96f38680661180f", "8db29b0eb3b9e0db1373bd7b7f751b71c9420c91"],
-    ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "315d7729e89ff2b577082f0143e97754e978477b"],
-  ] as const;
-  const entry = (path: string, blob: string) => `100644 blob ${blob}\t${path}\n`;
-  let after = before;
-  for (const [path, old, updated] of adapters) {
-    assert.ok(after.includes(entry(path, old)));
-    after = after.replace(entry(path, old), entry(path, updated));
+  for (const path of [host, build]) {
+    const after = repo.commit({ [path]: "b" }, `edit ${path}`);
+    assert.equal(identity(after), initial, path);
   }
-  const identity = driverIdentityOf(before, MEASURED_TOOLS);
-  assert.equal(driverIdentityOf(after, MEASURED_TOOLS), identity);
-  for (const [path, old, updated] of adapters) {
-    const bytes = execFileSync("git", gitArguments(["cat-file", "blob", updated]), { cwd: ROOT });
-    bytes[0] = bytes[0]! ^ 1;
-    const edited = execFileSync("git", gitArguments(["hash-object", "--stdin"]), { cwd: ROOT, input: bytes, encoding: "utf8" }).trim();
-    assert.notEqual(driverIdentityOf(after.replace(entry(path, updated), entry(path, edited)), MEASURED_TOOLS), identity);
-    const other = "tooling/bench/src/other.rs";
-    assert.notEqual(driverIdentityOf(after + entry(other, updated), MEASURED_TOOLS),
-      driverIdentityOf(after + entry(other, old), MEASURED_TOOLS));
+  for (const path of [COUNT_DRIVER_ENTRY, harness]) {
+    const after = repo.commit({ [path]: "b" }, `edit ${path}`);
+    assert.notEqual(identity(after), initial, path);
+    assert.equal(identity(repo.commit({ [path]: "a" }, `restore ${path}`)), initial);
   }
-});
-
-test("#1478 preserves the native identity for nts-bench naming the string limit at its default", () => {
-  // f67f263a97 is #1478's base, counted with #1492's main.rs blob.
-  const before = countDriverListing(ROOT, "f67f263a97a54c58b6ad2c3a12a87b2be324ea8b");
-  const path = "tooling/bench/src/main.rs", old = "315d7729e89ff2b577082f0143e97754e978477b", updated = "9dc72836e4f09b1da704abd8dd18cf8c7be69c26";
-  const entry = (blob: string) => `100644 blob ${blob}\t${path}\n`;
-  assert.ok(before.includes(entry(old)));
-  const after = before.replace(entry(old), entry(updated));
-  const identity = driverIdentityOf(before, MEASURED_TOOLS);
-  assert.equal(driverIdentityOf(after, MEASURED_TOOLS), identity);
-  const bytes = execFileSync("git", gitArguments(["cat-file", "blob", updated]), { cwd: ROOT });
-  bytes[0] = bytes[0]! ^ 1;
-  const edited = execFileSync("git", gitArguments(["hash-object", "--stdin"]), { cwd: ROOT, input: bytes, encoding: "utf8" }).trim();
-  assert.notEqual(driverIdentityOf(after.replace(entry(updated), entry(edited)), MEASURED_TOOLS), identity);
+  for (const tool of ["clang", "perf"] as const) {
+    assert.notEqual(identity(before, { ...MEASURED_TOOLS, [tool]: "other version" }), initial, tool);
+  }
 });
 
 const acceptance = (driver: string, path = "benchmarks/cases/fib"): CountAcceptance => ({
@@ -82,7 +46,7 @@ const revision = "d".repeat(40);
 
 test("a driver change fails each acceptance left at accepted main's identity, and passes once it does what verified's driver asks", () => {
   const blob = (digit: string) => digit.repeat(40);
-  const main = `100644 blob ${blob("1")}\ttooling/bench/count-driver.ts\n100644 blob ${blob("2")}\ttooling/bench/src/main.rs\n`;
+  const main = `100644 blob ${blob("1")}\ttooling/bench/count-driver.ts\n100644 blob ${blob("2")}\tbenchmarks/common/bench.mjs\n`;
   const changed = main.replace(blob("2"), blob("3"));
   const tools = { clang: "clang fixture", perf: "perf fixture" };
   const before = driverIdentityOf(main, tools), after = driverIdentityOf(changed, tools), older = "e".repeat(64);
@@ -114,7 +78,7 @@ test("a driver change fails each acceptance left at accepted main's identity, an
 test("a full-check culprit revert passes and names, for each acceptance it strands, the remedy verified's driver asks", () => {
   const blob = (digit: string) => digit.repeat(40);
   // Accepted main carries the culprit's driver B; the revert restores A.
-  const main = `100644 blob ${blob("1")}\ttooling/bench/count-driver.ts\n100644 blob ${blob("2")}\ttooling/bench/src/main.rs\n`;
+  const main = `100644 blob ${blob("1")}\ttooling/bench/count-driver.ts\n100644 blob ${blob("2")}\tbenchmarks/common/bench.mjs\n`;
   const reverted = main.replace(blob("2"), blob("3"));
   const tools = { clang: "clang fixture", perf: "perf fixture" };
   const b = driverIdentityOf(main, tools), a = driverIdentityOf(reverted, tools);
@@ -136,9 +100,9 @@ test("a full-check culprit revert passes and names, for each acceptance it stran
 
 test("benchmark approvals accept the receipt-backed driver span with current generated inventories", t => {
   const repo = scratchRepo(t, "driver-revert-span"), git = new Git(repo.root, repo.env);
-  const driver = "tooling/bench/src/main.rs";
+  const driver = COUNT_DRIVER_ENTRY;
   const inventory = (value: string) => Object.fromEntries(inventories.map(path => [path, value + "\n"]));
-  const parent = repo.commit({ [COUNT_DRIVER_ENTRY]: "// driver\n", [driver]: "base\n", ...inventory("accepted") }, "accepted driver");
+  const parent = repo.commit({ [driver]: "base\n", ...inventory("accepted") }, "accepted driver");
   const a = repo.commit({ [driver]: "first change\n" }, "first driver change");
   const b = repo.commit({ [driver]: "second change\n", ...inventory("driver landing") }, "finish driver landing");
   const main = repo.commit(inventory("later inventory publication"), "regenerate only");

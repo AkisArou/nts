@@ -21,68 +21,16 @@ import { readCountAcceptances, readSnapshots, staleDriverAcceptances, staleDrive
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const path = (url: URL) => relative(ROOT, fileURLToPath(url)).replace(/\/$/, "");
-/**
- * The harness and its drivers, the comparator harness headers its drivers
- * include: with the host's clang and perf, a change to any of them changes the
- * identity. Listed in `git ls-tree` at the measured commit, so the order here
- * does not matter.
- */
+/** The count driver's own entry: a probe counts with the controller's blob of it. */
+export const COUNT_DRIVER_ENTRY = path(fileInput(new URL("./count-driver.ts", import.meta.url)));
+// C and LLVM use the same instrument. The benchmark build and comparators
+// are outside its identity. The full check still measures every native row.
 export const COUNT_DRIVER_PATHS = [
-  path(dataDirectory(new URL("./src/", import.meta.url))),
-  path(fileInput(new URL("./Cargo.toml", import.meta.url))),
-  path(fileInput(new URL("./count-driver.ts", import.meta.url))),
-  path(fileInput(new URL("./host-columns.ts", import.meta.url))),
+  COUNT_DRIVER_ENTRY,
   path(dataDirectory(new URL("../../benchmarks/common/", import.meta.url))),
 ] as const;
-/** The count driver's own entry: a probe counts with the controller's blob of it. */
-export const COUNT_DRIVER_ENTRY = COUNT_DRIVER_PATHS[2];
 // Accepted main's driver listing is read through its owner, never the candidate tree.
 const ACCEPTED_TREE = acceptedRevisionData(new URL("../..", import.meta.url));
-
-// #1313 adds replay of the exact warmup and final brackets already recorded
-// by calibration. This equivalence applies only to these two exact blobs.
-export const COUNT_DRIVER_REPLAY_COMPATIBILITY: Readonly<{ previous: string; replay: string }> = {
-  previous: "281c2aa18f7fb56121f956324ca4529c6849d7d5",
-  replay: "0cf1a0487ce48b7899f5a59b320be71601321bf2",
-};
-// Only these exact adapter blobs preserve the native count driver's identity.
-const COUNT_ADAPTER_COMPATIBILITY = [
-  // The explicit driver path reaches the same instrument.
-  ["tooling/bench/src/cli.rs", "706a2349e905ae27de40c9080e0de8bceae224bb", "8a5f493b4049cb7f2b1ca8977db21a1d4ac53c2f"],
-  ["tooling/bench/src/main.rs", "002ca8071b594445098ab78dabd23ebd3395d4cb", "6558d278b8f71d58bab1f6b6ea9c094237937f51"],
-  // #1492 bounds ScriptC counts and stages declarations for that build only.
-  // The native lane filter skips that build and uses the executable manifest.
-  ["tooling/bench/host-columns.ts", "25eda09968f4ca8d6edc2a9211c6cbea0fbdfcdb", "3ea2bb8ae889fadabb8dd5cf76e037d8017f49d8"],
-  ["tooling/bench/src/capture.rs", "1a990832385860baf214702bd96f38680661180f", "8db29b0eb3b9e0db1373bd7b7f751b71c9420c91"],
-  ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "315d7729e89ff2b577082f0143e97754e978477b"],
-  // #1478 names the new Options field, string_limit, at its language default
-  // on top of #1492's blob; no counted code path changes. Mapped to the blob
-  // the identity was measured with, since a listing line is replaced once.
-  // #1623 replaces these exact-blob lists.
-  ["tooling/bench/src/main.rs", "53b81b24109b04c24a215d8d1b55d54c624532c1", "9dc72836e4f09b1da704abd8dd18cf8c7be69c26"],
-  // #1850 removes the resolved typed-array indexOf refusal from the CLBG diagnostic.
-  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "794cd42dc6c6ff85de8b45315618350651a6185c"],
-  // #1889 shares the provider-flag helper and passes the same defines to the instrument.
-  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "641adaedf805d920c25583d524c0a1757ca0f978"],
-  // #1928 links the closed-pair runtime for a program that has a closed-pair test. A program
-  // without one builds from the same files; build.rs changes only a test's initializer.
-  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "b9b087506adf634cd72ce51780bcecf3e83a69f7"],
-  ["tooling/bench/src/build.rs", "acc8a9d756c3a8f4e8ed1936410e6e2287835d62", "3c684d9633572e842c068ebb0f99b168d3832a15"],
-  // #1969 records compile and link failures per column. Completed native
-  // counts still build and measure with the same commands and work windows.
-  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "42e42b96c37fbab261a1f9c6656f56261caf15ac"],
-  ["tooling/bench/src/build.rs", "acc8a9d756c3a8f4e8ed1936410e6e2287835d62", "89ce6c30b273c74365facd65b844cdefb565db41"],
-  // #2001 changes only the refused-row unit test in main.rs.
-  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "7fd0e82537ebb55017e84366cb0d3e9d5d21fa70"],
-  // #1986 selects the native runtime beside each emitted program. The existing
-  // benchmark images match the base after stripping, and build.rs changes a test initializer.
-  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "3a2e2a7e8dd3a26c7cbf46feb33795231c81505b"],
-  ["tooling/bench/src/build.rs", "acc8a9d756c3a8f4e8ed1936410e6e2287835d62", "e027a29376b8ad17e4c5ca7593ac302b95d8fe1d"],
-  // #2003 links the table prototype runtime only where reached. Existing benchmark images match after stripping.
-  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "2a219325a5ecaedec5c2dc2817668f704d0632ad"],
-  // #2043 passes the host CPU to LLVM emission and uses the same count instrument and work windows.
-  ["tooling/bench/src/main.rs", "578361c4b7733bc3731d6f1877aa76fac983850b", "f9802f5b43a0229101ad0db2ab5b67d77f23d261"],
-] as const;
 
 export interface HostTools { clang: string; perf: string }
 
@@ -104,20 +52,13 @@ export function acceptedCountDriverListing(main: AcceptedRevision): string | { e
 
 const countDriverEntry = (blob: string) => `100644 blob ${blob}\t${COUNT_DRIVER_ENTRY}`;
 
-export function compatibleCountDriverTree(tree: string): string {
-  const { previous, replay } = COUNT_DRIVER_REPLAY_COMPATIBILITY;
-  const replacements = new Map([[countDriverEntry(replay), countDriverEntry(previous)],
-    ...COUNT_ADAPTER_COMPATIBILITY.map(([path, old, updated]) => [`100644 blob ${updated}\t${path}`, `100644 blob ${old}\t${path}`] as const)]);
-  return tree.split("\n").map(line => replacements.get(line) ?? line).join("\n");
-}
-
 /** The identity of a driver listing under `tools`; a probe substitutes the controller's driver blob. */
 export function driverIdentityOf(listing: string, tools: HostTools, controllerBlob?: string): string {
   const entries = listing.split("\n");
   const driver = entries.findIndex(entry => entry.endsWith("\t" + COUNT_DRIVER_ENTRY));
   assert.ok(driver >= 0, "no count driver in the listing");
   if (controllerBlob !== undefined) entries[driver] = countDriverEntry(controllerBlob);
-  return createHash("sha256").update(JSON.stringify({ version: 1, tree: compatibleCountDriverTree(entries.join("\n")), tools })).digest("hex");
+  return createHash("sha256").update(JSON.stringify({ version: 1, tree: entries.join("\n"), tools })).digest("hex");
 }
 
 /** The count driver's identity at `commit`: its committed inputs, and the host tools it counts with. */
@@ -181,7 +122,7 @@ export function countAcceptanceDriverProblems({ candidate, accepted, verified, a
   candidate: string; accepted: string; verified: (host: HostTools) => VerifiedDriver;
   acceptances: readonly CountAcceptance[]; tools: () => HostTools; revert?: CulpritRevert;
 }): CountAcceptanceDriverCheck {
-  if (compatibleCountDriverTree(candidate) === compatibleCountDriverTree(accepted)) return { problems: [], stranded: [] };
+  if (candidate === accepted) return { problems: [], stranded: [] };
   const host = tools(), before = driverIdentityOf(accepted, host), after = driverIdentityOf(candidate, host);
   const stale = staleDriverAcceptances(acceptances, before, after);
   if (!stale.length) return { problems: [], stranded: [] };
@@ -221,7 +162,7 @@ export function checkCountAcceptanceDrivers(root: string, env: NodeJS.ProcessEnv
   if (typeof accepted !== "string") return failed(`accepted main ${main.revision.slice(0, 12)}'s count driver cannot be listed: ${accepted.error}`);
   const head = git(root, ["rev-parse", "HEAD"]).trim(), candidate = countDriverListing(root, head);
   const tools = () => hostTools(env), acceptances = readCountAcceptances();
-  if (compatibleCountDriverTree(candidate) === compatibleCountDriverTree(accepted)) return { problems: [], stranded: [] };
+  if (candidate === accepted) return { problems: [], stranded: [] };
   const claim = fullCheckCulpritRevert(root, head, main.revision);
   const result = countAcceptanceDriverProblems({ candidate, accepted, verified: host => verifiedCountDriver(root, host), acceptances, tools,
     revert: claim && "revert" in claim ? claim.revert : undefined });
