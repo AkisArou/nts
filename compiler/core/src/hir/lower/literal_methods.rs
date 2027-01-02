@@ -211,6 +211,11 @@ impl Supplies {
         }
     }
 
+    /// Whether an assignment that names `member` may reach an object of `owner`.
+    pub(super) fn assigns(&self, owner: TypeId, member: &super::PropertyKey) -> bool {
+        self.writes.contains_key(&(owner, Some(member.clone())))
+    }
+
     pub(super) fn closed_functions(&self) -> Option<&super::closed_calls::Functions> {
         self.functions.as_deref()
     }

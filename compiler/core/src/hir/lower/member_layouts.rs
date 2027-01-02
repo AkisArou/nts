@@ -300,7 +300,7 @@ impl Supplies {
                 needs_a_field && (supply.binds_this || !hierarchy.stands_alone(*ty)) || another();
             decided.insert(*ty, shared);
         }
-        literals
+        let apart: Vec<(NodeId, TypeId, TypeId)> = literals
             .iter()
             .filter(|(_, ty)| decided.get(ty) == Some(&true))
             .filter_map(|&(literal, ty)| {
@@ -310,8 +310,14 @@ impl Supplies {
                     Some(HirType::Managed(ManagedType::Object(_)))
                 );
                 (own != ty && object && probe.reads_alike(literal, own, ty))
-                    .then_some((literal, own))
+                    .then_some((literal, own, ty))
             })
+            .collect();
+        let refused = without_a_table(probe, hierarchy, &apart);
+        apart
+            .into_iter()
+            .filter(|(_, _, ty)| !refused.contains(ty))
+            .map(|(literal, own, _)| (literal, own))
             .collect()
     }
 }
@@ -327,6 +333,50 @@ fn keeps_a_field_elsewhere(probe: &FuncBuilder, class: TypeId, face: TypeId) -> 
     };
     let mut held = fields(class);
     fields(face).any(|name| held.next() != Some(name))
+}
+
+/// The interfaces one of whose literals cannot be laid out at its own type,
+/// because no table row can name what a call finds: the program assigns the
+/// method, `w.write = …`, or writes a member it does not name, `o[k] = v`. The
+/// literals of such an interface stay at it, where the method is a field that
+/// holds whatever was written last, and only an object without that field is
+/// refused.
+fn without_a_table(
+    probe: &FuncBuilder,
+    hierarchy: &Hierarchy,
+    apart: &[(NodeId, TypeId, TypeId)],
+) -> rustc_hash::FxHashSet<TypeId> {
+    let mut refused = rustc_hash::FxHashSet::default();
+    if apart.is_empty() {
+        return refused;
+    }
+    let mut supplies = super::literal_methods::Supplies::default();
+    for &(literal, own, _) in apart {
+        supplies.register(own, literal, hierarchy.stands_alone(own));
+    }
+    supplies.collect_writes(probe, &hierarchy.faces);
+    for &(literal, own, ty) in apart {
+        if supplies.is_legacy(ty) {
+            continue;
+        }
+        let writes = |name: &PropertyKey| {
+            probe
+                .children(literal)
+                .into_iter()
+                .any(|member| probe.member_key(member).as_ref() == Some(name))
+        };
+        let fits = probe
+            .properties(ty)
+            .iter()
+            .filter(|wanted| wanted.kind == MemberKind::Method && writes(&wanted.name))
+            .all(|wanted| {
+                !supplies.assigns(own, &wanted.name) && supplies.fits(probe, hierarchy, own, wanted)
+            });
+        if !fits {
+            refused.insert(ty);
+        }
+    }
+    refused
 }
 
 /// Whether `ty` declares `member` as a method of its own: a signature written
