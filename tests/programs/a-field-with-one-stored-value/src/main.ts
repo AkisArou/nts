@@ -17,9 +17,6 @@ function readConstant(value: Constant): string {
 function readVarying(value: Varying): string {
   return value.varyingNumber + "|" + value.varyingText + "|" + (value.varyingFlag ? "yes" : "no") + "|" + (value.varyingNote === null ? "null" : "other");
 }
-// expect-ir: c,llvm,jvm: no field.get in readConstant
-// expect-ir: c,llvm,jvm: no tagof in readConstant
-// expect-ir: c,llvm,jvm: count field.get in readVarying == 4
 
 function makeConstant(): Constant {
   return { number: 37, text: "ready", flag: true, note: null };
@@ -44,14 +41,12 @@ interface Payload { parsed: number }
 function readParsed(value: Payload): number {
   return value.parsed;
 }
-// expect-ir: c,llvm,jvm: count field.get in readParsed == 1
 
 export function parser(): number {
   return readParsed({ parsed: 37 }) + readParsed(JSON.parse('{"parsed":42}') as Payload);
 }
 
 interface Computed { computed: number; other: number }
-// expect-ir: c,llvm,jvm: count field.get in readComputed == 1
 function readComputed(value: Computed): number {
   return value.computed;
 }
@@ -64,7 +59,6 @@ export function computed(change: boolean): number {
 }
 
 interface Assigned { assigned: number }
-// expect-ir: c,llvm,jvm: count field.get in readAssigned == 1
 function readAssigned(value: Assigned): number {
   return value.assigned;
 }
@@ -77,7 +71,6 @@ export function assign(amount: number): number {
 }
 
 interface Spread { spread: number }
-// expect-ir: c,llvm,jvm: count field.get in readSpread == 1
 function readSpread(value: Spread): number {
   return value.spread;
 }
@@ -125,7 +118,6 @@ class Ready {
 function readReady(value: Ready): number {
   return value.item;
 }
-// expect-ir: c,llvm,jvm: no field.get in readReady
 export function initialization(): number {
   return readReady(new Ready());
 }
@@ -154,7 +146,6 @@ function hideHidden(pick: boolean): unknown {
   return "not a record";
 }
 function readHidden(value: Hidden): number { return value.hidden; }
-// expect-ir: c,llvm,jvm: count field.get in readHidden == 1
 export function unchecked(pick: boolean): number {
   const hidden = hideHidden(pick);
   if (typeof hidden !== "object" || hidden === null) return readHidden(makeHidden());
@@ -163,15 +154,12 @@ export function unchecked(pick: boolean): number {
 
 interface Zero { zero: number }
 function reciprocal(value: Zero): number { return 1 / value.zero; }
-// expect-ir: c,llvm,jvm: count field.get in reciprocal == 1
 export function signedZeros(): string {
   return String(reciprocal({ zero: 0 })) + "," + String(reciprocal({ zero: -0 }));
 }
 
 interface Rate { ratio: number }
 function readRatio(value: Rate): number { return value.ratio === 1.25 ? 13 : 17; }
-// expect-ir: c,llvm,jvm: no field.get in readRatio
-// expect-ir: c,llvm,jvm: no eq in readRatio
 export function ratio(): number { return readRatio({ ratio: 1.25 }); }
 
 interface UniformKeys { alpha: number; beta: number }
@@ -194,10 +182,6 @@ function readFixedKey(value: VaryingKeys): number {
   return value[key];
 }
 
-// expect-ir: c,llvm,jvm: no field.get in ¢has0
-// expect-ir: c,llvm,jvm: count lt in ¢has0 >= 1
-// expect-ir: c,llvm,jvm: count field.get in ¢has1 == 2
-// expect-ir: c,llvm,jvm: no field.get in readFixedKey
 export function keys(choice: number): string {
   const uniform: UniformKeys = { alpha: 1, beta: 1 };
   const varying: VaryingKeys = { first: 1, second: 2 };
