@@ -248,7 +248,10 @@ impl FuncBuilder<'_> {
             return result;
         }
         let place = self.place_of(lhs_node)?;
-        let current = self.read_place(lhs_node, &place)?;
+        let mut current = self.read_place(lhs_node, &place)?;
+        if self.javascript_binding_read(lhs_node).is_some() {
+            current = self.javascript_binding_value(current);
+        }
         let addend = self.lower_expression(rhs_node)?;
         if let Some(result) =
             self.primitive_compound(id, [lhs_node, rhs_node], [current, addend], compound)

@@ -4,8 +4,9 @@ use super::{
     ClosureInfo, ClosureSource, Diagnostic, Field, FuncBuilder, Hierarchy, HirType, Layout,
     LoweringSnapshot, ManagedType, MemberKey, MemberKind, Naming, NodeId, NodeKind, OpKind, Place,
     PropertyKey, SemanticSnapshot, TypeId, TypeKind, ValueId, absent_of_result, access_families,
-    access_family_functions, class_symbol, interfaces, is_an_instantiation, is_anonymous_shape,
-    literal_field_names, literal_methods, may_merge, named, syntax, wire_naming,
+    access_family_functions, class_symbol, in_a_slot, interfaces, is_an_instantiation,
+    is_anonymous_shape, literal_field_names, literal_methods, may_merge, named, syntax,
+    wire_naming,
 };
 
 /// How the literals of a type supply one of its methods.
@@ -701,7 +702,9 @@ impl FuncBuilder<'_> {
             // unknown = "text"; held = n` rebound `held` to an `f64`, and a
             // later `typeof held` then had no tag to read.
             Place::Binding { ref ty, .. } => ty.clone(),
-            Place::Setter { ref wants, .. } => wants.clone(),
+            // The setter's parameter is a slot, so a setter of `undefined`
+            // takes its argument with a tag, as `lower_param` declares it.
+            Place::Setter { ref wants, .. } => wants.clone().map(in_a_slot),
             // The setter's own parameter converts what it is given, as a
             // plain `=` does.
             Place::NativeAccessor { .. } | Place::NamedProperty { .. } => None,

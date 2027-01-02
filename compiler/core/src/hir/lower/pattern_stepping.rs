@@ -667,12 +667,7 @@ impl FuncBuilder<'_> {
                 Branch::Value(read),
             )
         } else {
-            self.lower_branching_value(
-                target,
-                absent,
-                Branch::Expression(default),
-                Branch::Present(read),
-            )
+            self.default_or_arrived(target, absent, target, default, read)
         }
     }
 

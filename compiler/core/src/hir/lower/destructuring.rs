@@ -452,12 +452,9 @@ impl FuncBuilder<'_> {
             // the same question about the same node.
             let read = match shorthand_default {
                 Some(default) => match self.defaulted_when(element, property, read)? {
-                    Some(absent) => self.lower_branching_value(
-                        destination,
-                        absent,
-                        Branch::Expression(default),
-                        Branch::Present(read),
-                    )?,
+                    Some(absent) => {
+                        self.default_or_arrived(destination, absent, property, default, read)?
+                    }
                     // No room for an absence, so the default is unreachable and
                     // the language agrees: it is never evaluated.
                     None => read,
@@ -539,12 +536,7 @@ impl FuncBuilder<'_> {
         if let Some(default) = default
             && let Some(absent) = self.defaulted_when(element, property, read)?
         {
-            read = self.lower_branching_value(
-                destination,
-                absent,
-                Branch::Expression(default),
-                Branch::Present(read),
-            )?;
+            read = self.default_or_arrived(destination, absent, property, default, read)?;
         }
         if let Some(place) = place {
             let read = if index_of_key(&key).is_some()
@@ -693,6 +685,28 @@ impl FuncBuilder<'_> {
                 self.origin(element),
             ))),
         }
+    }
+
+    /// What the element `binding` takes: its `default` where `absent` holds,
+    /// and the `read` of `property` where a value arrived.
+    pub(super) fn default_or_arrived(
+        &mut self,
+        binding: NodeId,
+        absent: ValueId,
+        property: NodeId,
+        default: NodeId,
+        read: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        self.lower_branching_value(
+            binding,
+            absent,
+            Branch::Expression(default),
+            Branch::Arrived {
+                read,
+                property,
+                default,
+            },
+        )
     }
 
     /// Bind every name a destructuring pattern introduces.
@@ -863,12 +877,7 @@ impl FuncBuilder<'_> {
                 return Ok(Some(read));
             };
             return self
-                .lower_branching_value(
-                    binding,
-                    absent,
-                    Branch::Expression(default),
-                    Branch::Present(read),
-                )
+                .default_or_arrived(binding, absent, property, default, read)
                 .map(Some);
         }
         // A concrete element type has no `undefined` to hold, so exhaustion is
@@ -1541,12 +1550,9 @@ impl FuncBuilder<'_> {
                         // The *binding's* node, not the element's: its type is
                         // the one the default has already been folded into,
                         // which is what both arms have to produce.
-                        Some(absent) => self.lower_branching_value(
-                            binding,
-                            absent,
-                            Branch::Expression(default),
-                            Branch::Present(read),
-                        )?,
+                        Some(absent) => {
+                            self.default_or_arrived(binding, absent, property, default, read)?
+                        }
                         // No room for an absence, so the default is
                         // unreachable. The language agrees: it is never
                         // evaluated.

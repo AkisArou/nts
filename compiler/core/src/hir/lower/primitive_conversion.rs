@@ -702,6 +702,10 @@ impl FuncBuilder<'_> {
                         | HirType::Managed(ManagedType::String | ManagedType::Symbol)
                 );
         }
+        // The checker's type of a joined binding leaves its other kinds out.
+        if self.javascript_binding_read(operand).is_some() {
+            return false;
+        }
         self.snapshot
             .node_types
             .get(&operand)

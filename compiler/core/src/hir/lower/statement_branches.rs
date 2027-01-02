@@ -187,6 +187,13 @@ pub(super) enum Branch {
     /// *falsy*, and `undefined` is falsy, so the same read there would be a
     /// payload that is not present.
     Present(ValueId),
+    /// The same of a pattern's element with a default, which says where the
+    /// element's own type and the default's are read.
+    Arrived {
+        read: ValueId,
+        property: NodeId,
+        default: NodeId,
+    },
 }
 
 impl FuncBuilder<'_> {

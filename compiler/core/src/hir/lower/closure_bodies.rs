@@ -989,6 +989,7 @@ impl FuncBuilder<'_> {
                 // void function, and the emitter declares no variable for a
                 // void-typed value to live in.
                 let carried = if matches!(return_type, HirType::Void) {
+                    self.require_nothing_returned(body, value)?;
                     None
                 } else {
                     Some(self.coerce(value, &return_type, body)?)

@@ -252,6 +252,32 @@ fn checked_family_payload(
 /// type `schema` states: one of `accepted`'s tags, or an absence `schema`
 /// declares and a pointer can hold -- either, where no type is in hand to say
 /// which.
+/// Stops by name unless `read` carries one of the `accepted` tags.
+pub(super) fn stop_unless_tagged(
+    builder: &mut FuncBuilder<'_>,
+    at: NodeId,
+    read: ValueId,
+    accepted: &[u32],
+    what: &str,
+) {
+    let held = tag_of(builder, at, read);
+    let origin = builder.origin(at);
+    let mut other = builder.push(OpKind::ConstBool(true), HirType::Bool, origin.clone());
+    for &tag in accepted {
+        let differs = compare(builder, at, held, BinOp::Ne, tag);
+        other = builder.push(
+            OpKind::Binary {
+                op: BinOp::BitAnd,
+                lhs: other,
+                rhs: differs,
+            },
+            HirType::Bool,
+            origin.clone(),
+        );
+    }
+    super::assertions::decline_when(builder, at, other, what);
+}
+
 fn stop_unless_carried(
     builder: &mut FuncBuilder<'_>,
     at: NodeId,

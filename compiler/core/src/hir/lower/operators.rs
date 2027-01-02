@@ -104,6 +104,21 @@ impl FuncBuilder<'_> {
         Ok(before)
     }
 
+    /// A bitwise operand as the number the operator reads. A boolean is one by
+    /// `ToNumber`, which the operator asks for: `(x !== 0) & (y !== 1)` is a
+    /// conversion and not a store of a boolean in a number's place.
+    fn bitwise_operand(&mut self, id: NodeId, value: ValueId) -> Result<ValueId, Diagnostic> {
+        if self.values[value.0 as usize].ty == HirType::Bool {
+            return self.number_from_primitive(
+                id,
+                value,
+                super::primitive_conversion::NumberHint::Number,
+                true,
+            );
+        }
+        self.coerce(value, &HirType::NUMBER, id)
+    }
+
     /// A bitwise operator, with its `ToInt32`/`ToUint32` coercions made explicit.
     ///
     /// **Its operands go through [`Self::coerce`] rather than straight into the
@@ -145,8 +160,8 @@ impl FuncBuilder<'_> {
         }
         // Both operands, because either can be the erased one: `count >>> n` and
         // `n >>> count` are the same hazard at different indices.
-        let lhs = self.coerce(lhs, &HirType::NUMBER, id)?;
-        let rhs = self.coerce(rhs, &HirType::NUMBER, id)?;
+        let lhs = self.bitwise_operand(id, lhs)?;
+        let rhs = self.bitwise_operand(id, rhs)?;
         let left_coercion = if matches!(op, BinOp::UShr) {
             UnOp::ToUint32
         } else {

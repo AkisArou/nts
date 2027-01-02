@@ -1358,7 +1358,12 @@ impl FuncBuilder<'_> {
                 self.write_place(id, &place, value)?;
                 Ok(value)
             }
-            Branch::Present(value) => self.narrowed(id, value),
+            Branch::Present(value) => self.present_operand(id, value),
+            Branch::Arrived {
+                read,
+                property,
+                default,
+            } => self.present_element(id, read, property, default),
             Branch::Unerased(value, ty) => {
                 let origin = self.origin(id);
                 Ok(self.push(OpKind::unerase(value), ty, origin))

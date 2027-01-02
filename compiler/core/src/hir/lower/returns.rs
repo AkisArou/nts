@@ -1086,7 +1086,10 @@ impl FuncBuilder<'_> {
             // which the emitter declares no variable for. `return v4;`
             // with no `v4`: uncompilable C from a function the lowering
             // called complete.
-            (Some(_), _) if matches!(self.returns, HirType::Void) => None,
+            (Some(value), Some(expression)) if matches!(self.returns, HirType::Void) => {
+                self.require_nothing_returned(expression, value)?;
+                None
+            }
             (Some(value), Some(expression)) => {
                 let want = self.returns.clone();
                 Some(self.coerce_returned_value(id, expression, value, &want)?)

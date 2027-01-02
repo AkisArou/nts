@@ -4,7 +4,7 @@ use super::{
     Diagnostic, FuncBuilder, HirType, ManagedType, NodeId, OpKind, TypeId, ValueId,
     parameters::in_javascript, syntax,
 };
-use crate::hir::Absent;
+use crate::hir::{Absent, claims, tags};
 use nts_semantic_schema::{SymbolId, SymbolRecord, TypeKind, VariableKind};
 use rustc_hash::FxHashMap;
 
@@ -96,8 +96,13 @@ impl FuncBuilder<'_> {
         if writes.is_empty() {
             return None;
         }
+        // A type of only `undefined` or `null` is erased in a slot and still
+        // promises what every read of the name holds: `typeof c` and `c ===
+        // undefined` answer from it. Any other erased type is read by its tag
+        // already.
+        let absent = self.declared_absent(name);
         let declared = self.javascript_write_type(name);
-        if declared == Some(HirType::Erased) {
+        if declared == Some(HirType::Erased) && !absent {
             return None;
         }
         let mut members: Vec<_> = declared.into_iter().collect();
@@ -122,7 +127,9 @@ impl FuncBuilder<'_> {
                 members.push(written);
             }
         }
-        (members.len() > 1).then_some(WriteJoin { members, complete })
+        // An absence has no storage of its own for a write to fit, so it takes
+        // every write with its tag.
+        (absent || members.len() > 1).then_some(WriteJoin { members, complete })
     }
 
     fn javascript_write_at(&self, at: NodeId) -> Option<(HirType, bool)> {
@@ -174,11 +181,196 @@ impl FuncBuilder<'_> {
     }
 
     fn javascript_write_type(&self, value: NodeId) -> Option<HirType> {
-        let schema = *self.snapshot.node_types.get(&value)?;
-        if super::absence::parts_within(self.snapshot, schema, None).are_only_absences() {
+        if self.declared_absent(value) {
             return Some(HirType::Erased);
         }
-        super::representations::representation(self.snapshot, schema)
+        super::representations::representation(
+            self.snapshot,
+            *self.snapshot.node_types.get(&value)?,
+        )
+    }
+
+    /// Whether the checker gives `at` no value but `undefined` or `null`.
+    fn declared_absent(&self, at: NodeId) -> bool {
+        self.snapshot.node_types.get(&at).is_some_and(|&schema| {
+            super::absence::parts_within(self.snapshot, schema, None).are_only_absences()
+        })
+    }
+
+    /// Whether `at` reads a place the checker says holds only `undefined` or
+    /// `null`, in a file where it let any value be stored there. The place
+    /// keeps the value's tag ([`super::in_a_slot`]) and the type of an
+    /// expression built from the read leaves that value out.
+    pub(super) fn reads_an_unnamed_kind(&self, at: NodeId) -> bool {
+        let at = self.through_parentheses(at);
+        self.snapshot.has_javascript
+            && matches!(
+                self.kind_of(at),
+                Some(
+                    syntax::IDENTIFIER
+                        | syntax::PROPERTY_ACCESS_EXPRESSION
+                        | syntax::ELEMENT_ACCESS_EXPRESSION
+                )
+            )
+            && self.in_unchecked_javascript(at)
+            && self
+                .snapshot
+                .node_types
+                .get(&at)
+                .is_some_and(|&schema| self.names_no_value(schema))
+    }
+
+    /// Whether `schema` has no value but `undefined` or `null`, or none left
+    /// once the checker narrowed those away.
+    fn names_no_value(&self, schema: TypeId) -> bool {
+        matches!(self.snapshot.types[schema.0 as usize].kind, TypeKind::Never)
+            || super::absence::parts_within(self.snapshot, schema, None).are_only_absences()
+    }
+
+    /// The left operand of the `a ?? b` or `a || b` at `id`, where it is
+    /// present and the operator answers it. The operator's type is `b`'s alone
+    /// where the checker thinks `a` is never there, and a joined binding's is
+    /// its declaration's, so the tag says whether the value is of that type.
+    pub(super) fn present_operand(
+        &mut self,
+        id: NodeId,
+        value: ValueId,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.snapshot.has_javascript
+            && self.kind_of(id) == Some(syntax::BINARY_EXPRESSION)
+            && let Some(&left) = self.children(id).first()
+        {
+            let unnamed = self.reads_an_unnamed_kind(left);
+            if unnamed
+                || self
+                    .javascript_binding_read(self.through_parentheses(left))
+                    .is_some()
+            {
+                self.stop_unless_the_kind_named(id, value, unnamed);
+            }
+        }
+        self.narrowed(id, value)
+    }
+
+    /// A pattern's element where it is present, at the type the element and
+    /// its `default` have together: the default's alone where the checker
+    /// thinks the element is never there.
+    pub(super) fn present_element(
+        &mut self,
+        id: NodeId,
+        read: ValueId,
+        property: NodeId,
+        default: NodeId,
+    ) -> Result<ValueId, Diagnostic> {
+        if self.snapshot.has_javascript && self.in_unchecked_javascript(id) {
+            let unnamed = self.element_has_no_kind(id, property, default);
+            self.stop_unless_the_kind_named(id, read, unnamed);
+        }
+        self.narrowed(id, read)
+    }
+
+    /// Whether the type a pattern gives `id` says nothing of the element that
+    /// arrived: the source declares it as no value, or nothing is known of it
+    /// and `id` has the type of the `default` alone.
+    fn element_has_no_kind(&self, id: NodeId, property: NodeId, default: NodeId) -> bool {
+        if let Some(element) = self.element_taken_apart(property) {
+            return self.names_no_value(element);
+        }
+        let schema = |node: NodeId| self.snapshot.node_types.get(&node).copied();
+        self.declared_absent(property)
+            || schema(id)
+                .zip(schema(default))
+                .is_some_and(|(all, default)| all == default || self.same_data_layout(all, default))
+    }
+
+    /// The type the value a pattern takes apart gives the element `property`
+    /// names, without the element's default. The checker types the pattern
+    /// itself as that value.
+    fn element_taken_apart(&self, property: NodeId) -> Option<TypeId> {
+        let mut element = property;
+        let (pattern, object) = loop {
+            let parent = self.syntactic_parent(element)?;
+            match self.kind_of(parent)? {
+                syntax::OBJECT_BINDING_PATTERN | syntax::OBJECT_LITERAL_EXPRESSION => {
+                    break (parent, true);
+                }
+                syntax::ARRAY_BINDING_PATTERN | syntax::ARRAY_LITERAL_EXPRESSION => {
+                    break (parent, false);
+                }
+                syntax::BINDING_ELEMENT
+                | syntax::PROPERTY_ASSIGNMENT
+                | syntax::SHORTHAND_PROPERTY_ASSIGNMENT
+                | syntax::PARENTHESIZED_EXPRESSION
+                | syntax::BINARY_EXPRESSION => element = parent,
+                _ => return None,
+            }
+        };
+        let source = self.after_substitution(*self.snapshot.node_types.get(&pattern)?);
+        if object {
+            let key = self.property_key(property)?;
+            return Some(super::interfaces::property(self.snapshot, source, &key)?.ty);
+        }
+        let position = self
+            .children(pattern)
+            .iter()
+            .position(|&child| child == element)?;
+        match &self.snapshot.types.get(source.0 as usize)?.kind {
+            TypeKind::Array(element) => Some(*element),
+            TypeKind::Tuple(tuple) if position < tuple.fixed_length as usize => {
+                tuple.elements.get(position).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// Stops by name where a tagged `value` is not of the kind `id` is typed.
+    /// A tag names no layout, so where the type says nothing of this value
+    /// (`unnamed`) no object is known to be the one `id` is read as.
+    fn stop_unless_the_kind_named(&mut self, id: NodeId, value: ValueId, unnamed: bool) {
+        if self.values[value.0 as usize].ty != HirType::Erased {
+            return;
+        }
+        let Some(want) = self.type_of(id) else {
+            return;
+        };
+        let Some(tag) = claims::claimed_tag(&want) else {
+            return;
+        };
+        let mut accepted = if unnamed && matches!(tag, tags::OBJECT | tags::FUNCTION) {
+            Vec::new()
+        } else {
+            claims::accepted(tag).to_vec()
+        };
+        // `null` reaches past a pattern's default, and a pointer has room for
+        // it. Where the type says nothing of this value, it must admit one.
+        let admits_null = |schema: &TypeId| self.parts_of(*schema).null;
+        if want.is_managed()
+            && (!unnamed || self.snapshot.node_types.get(&id).is_some_and(admits_null))
+        {
+            accepted.push(tags::NULL);
+        }
+        let what = claims::declined(tag);
+        super::claimed_reads::stop_unless_tagged(self, id, value, &accepted, what);
+    }
+
+    /// A `return` in a function whose result is only `undefined` carries no
+    /// value, so one that turns out to hold something stops here by name.
+    pub(super) fn require_nothing_returned(
+        &mut self,
+        at: NodeId,
+        value: ValueId,
+    ) -> Result<(), Diagnostic> {
+        let op = &self.values[value.0 as usize];
+        if op.ty == HirType::Void
+            || matches!(op.kind, OpKind::ConstUndefined)
+            || !self.reads_an_unnamed_kind(at)
+        {
+            return Ok(());
+        }
+        let value = self.coerce(value, &HirType::Erased, at)?;
+        let what = "a value returned where its JavaScript type is only `undefined`";
+        super::claimed_reads::stop_unless_tagged(self, at, value, &[tags::UNDEFINED], what);
+        Ok(())
     }
 
     fn javascript_write_fits(&self, written: &HirType, declared: &HirType) -> bool {
