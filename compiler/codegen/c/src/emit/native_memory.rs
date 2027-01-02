@@ -1076,11 +1076,9 @@ pub(super) fn bridges(
                     *argument = format!("(NtsHeader *)({argument})");
                 }
             }
+            program.dispatch_arguments(compiled, &mut arguments)?;
         } else {
             program.direct_arguments(compiled, &mut arguments)?;
-        }
-        if dispatched.is_some() {
-            program.pad_arguments(compiled, &mut arguments)?;
         }
         let call = match dispatched {
             Some(slot) => format!(

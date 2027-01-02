@@ -142,11 +142,28 @@ impl<'a> Emission<'a> {
         function: &Func,
         arguments: &mut Vec<String>,
     ) -> Result<(), Diagnostic> {
-        self.dispatch_abi.direct_arguments(function, arguments);
-        self.pad_arguments(function, arguments)
+        if let (Some(ty), Some(argument)) = (self.receiver_type(function), arguments.first_mut()) {
+            *argument = format!("({ty})({argument})");
+        }
+        self.pad_arguments(function, arguments)?;
+        self.dispatch_abi
+            .definition_convention(function)
+            .arguments(self.dispatch_abi.parameter_types(function), arguments);
+        Ok(())
     }
 
-    pub(super) fn pad_arguments(
+    pub(super) fn dispatch_arguments(
+        &self,
+        function: &Func,
+        arguments: &mut Vec<String>,
+    ) -> Result<(), Diagnostic> {
+        self.pad_arguments(function, arguments)?;
+        dispatch_abi::Convention::Internal
+            .arguments(self.dispatch_abi.parameter_types(function), arguments);
+        Ok(())
+    }
+
+    fn pad_arguments(
         &self,
         function: &Func,
         arguments: &mut Vec<String>,

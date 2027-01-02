@@ -1,4 +1,4 @@
-//! The C function type published by each program-owned indirect entry.
+//! The C calling convention for program-owned definitions and dispatch entries.
 //!
 //! Equal pointer bits do not make different C function types compatible.
 //! Receiver-only differences are removed at the definition, with a typed
@@ -32,6 +32,71 @@ struct Entry {
     ordinal: usize,
     receiver: Receiver,
     adapter: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Convention {
+    Internal,
+    Boundary,
+}
+
+impl Convention {
+    pub(super) fn splits(self, ty: &HirType) -> bool {
+        matches!((self, ty), (Self::Internal, HirType::Erased))
+    }
+
+    pub(super) fn parameter(
+        self,
+        ty: &HirType,
+        name: Option<&str>,
+        scalar_type: impl FnOnce() -> Result<String, Diagnostic>,
+        out: &mut Vec<String>,
+    ) -> Result<(), Diagnostic> {
+        if self.splits(ty) {
+            out.extend(match name {
+                Some(name) => [
+                    format!("uint32_t {name}_tag"),
+                    format!("uint64_t {name}_payload"),
+                ],
+                None => ["uint32_t".to_owned(), "uint64_t".to_owned()],
+            });
+        } else {
+            let scalar = scalar_type()?;
+            out.push(match name {
+                Some(name) => format!("{scalar} {name}"),
+                None => scalar,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn arguments<'a>(
+        self,
+        types: impl Iterator<Item = &'a HirType>,
+        arguments: &mut Vec<String>,
+    ) {
+        if !matches!(self, Self::Internal) {
+            return;
+        }
+        let mut split = types
+            .enumerate()
+            .filter(|(_, ty)| self.splits(ty))
+            .peekable();
+        if split.peek().is_none() {
+            return;
+        }
+        for (at, argument) in std::mem::take(arguments).into_iter().enumerate() {
+            if split.next_if(|(index, _)| *index == at).is_some() {
+                arguments.extend([format!("({argument}).tag"), format!("({argument}).payload")]);
+            } else {
+                arguments.push(argument);
+            }
+        }
+    }
+}
+
+pub(super) fn erased_value(name: &str) -> String {
+    format!("(NtsValue){{.tag = {name}_tag, .payload = {name}_payload}}")
 }
 
 /// Bound to one immutable Program. Names here are the Program's unique Func
@@ -146,7 +211,14 @@ impl<'a> Plan<'a> {
                 .iter()
                 .skip(1)
                 .any(|param| object_reference(&param.ty))
-                || object_reference(&function.return_type);
+                || object_reference(&function.return_type)
+                || (source_symbols.is_public(name)
+                    && function
+                        .params
+                        .iter()
+                        .map(|param| &param.ty)
+                        .chain(parameters.extra(function).iter().copied())
+                        .any(|ty| Convention::Internal.splits(ty)));
             entries.insert(
                 name,
                 Entry {
@@ -233,10 +305,63 @@ impl<'a> Plan<'a> {
             .chain(self.parameters.extra(function).iter().copied())
     }
 
-    pub(super) fn direct_arguments(&self, function: &Func, arguments: &mut [String]) {
-        if let (Some(ty), Some(argument)) = (self.receiver_type(function), arguments.first_mut()) {
-            *argument = format!("({ty})({argument})");
+    /// Public functions retain the aggregate for their external callers.
+    /// An indirect entry for such a function adapts the internal convention.
+    pub(super) fn definition_convention(&self, function: &Func) -> Convention {
+        if self.owns(function) && !self.source_symbols.is_public(&function.name) {
+            Convention::Internal
+        } else {
+            Convention::Boundary
         }
+    }
+
+    pub(super) fn definition_parameter(
+        &self,
+        program: &Emission<'_>,
+        function: &Func,
+        at: usize,
+        name: Option<&str>,
+        out: &mut Vec<String>,
+    ) -> Result<(), Diagnostic> {
+        if let Some(param) = function.params.get(at) {
+            self.definition_convention(function).parameter(
+                &param.ty,
+                name,
+                || {
+                    if at == 0
+                        && let Some(receiver) = self.receiver_type(function)
+                    {
+                        Ok(receiver.to_owned())
+                    } else {
+                        c_type_of(program, &param.ty, &param.origin)
+                    }
+                },
+                out,
+            )
+        } else {
+            let ty = self.parameters.extra(function)[at - function.params.len()];
+            self.definition_convention(function).parameter(
+                ty,
+                name,
+                || channel_type(program, ty, false, &function.origin),
+                out,
+            )
+        }
+    }
+
+    pub(super) fn dispatch_parameters(
+        &self,
+        program: &Emission<'_>,
+        function: &Func,
+        named: bool,
+    ) -> Result<Vec<String>, Diagnostic> {
+        dispatch_parameters(
+            program,
+            self.parameter_types(function),
+            self.dispatch_receiver(function),
+            &function.origin,
+            named,
+        )
     }
 
     fn symbol(&self, program: &Emission<'_>, name: &str) -> String {
@@ -338,16 +463,7 @@ pub(super) fn pointer_type<'a>(
     receiver: &str,
     origin: &Origin,
 ) -> Result<String, Diagnostic> {
-    let params = parameters
-        .enumerate()
-        .map(|(at, ty)| {
-            if at == 0 {
-                Ok(receiver.to_owned())
-            } else {
-                channel_type(program, ty, false, origin)
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let params = dispatch_parameters(program, parameters, receiver, origin, false)?;
     Ok(format!(
         "{} (*)({})",
         channel_type(program, returns, false, origin)?,
@@ -359,6 +475,32 @@ pub(super) fn pointer_type<'a>(
     ))
 }
 
+fn dispatch_parameters<'a>(
+    program: &Emission<'_>,
+    parameters: impl Iterator<Item = &'a HirType>,
+    receiver: &str,
+    origin: &Origin,
+    named: bool,
+) -> Result<Vec<String>, Diagnostic> {
+    let mut out = Vec::new();
+    for (at, ty) in parameters.enumerate() {
+        let name = named.then(|| format!("__nts_a{at}"));
+        Convention::Internal.parameter(
+            ty,
+            name.as_deref(),
+            || {
+                if at == 0 {
+                    Ok(receiver.to_owned())
+                } else {
+                    channel_type(program, ty, false, origin)
+                }
+            },
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
 fn emit_reference_adapter(
     writer: &mut CodeWriter,
     program: &Emission<'_>,
@@ -367,19 +509,7 @@ fn emit_reference_adapter(
 ) -> Result<(), Diagnostic> {
     let parameters = program
         .dispatch_abi
-        .parameter_types(function)
-        .enumerate()
-        .map(|(at, ty)| {
-            Ok(format!(
-                "{} __nts_a{at}",
-                if at == 0 {
-                    program.dispatch_abi.dispatch_receiver(function).to_owned()
-                } else {
-                    channel_type(program, ty, false, &function.origin)?
-                }
-            ))
-        })
-        .collect::<Result<Vec<_>, Diagnostic>>()?;
+        .dispatch_parameters(program, function, true)?;
     let returns = channel_type(program, &function.return_type, false, &function.origin)?;
     writer.line(
         &function.origin,
@@ -388,32 +518,7 @@ fn emit_reference_adapter(
             format_signature(name, &returns, &parameters, false)
         ),
     );
-    let mut arguments = function
-        .params
-        .iter()
-        .enumerate()
-        .map(|(at, param)| {
-            if at == 0 {
-                return Ok(format!("__nts_a{at}"));
-            }
-            let wanted = c_type_of(program, &param.ty, &param.origin)?;
-            Ok(if object_reference(&param.ty) {
-                format!("({wanted})__nts_a{at}")
-            } else {
-                format!("__nts_a{at}")
-            })
-        })
-        .collect::<Result<Vec<_>, Diagnostic>>()?;
-    arguments.extend(
-        program
-            .dispatch_abi
-            .parameters
-            .extra(function)
-            .iter()
-            .enumerate()
-            .map(|(at, _)| format!("__nts_a{}", function.params.len() + at)),
-    );
-    program.direct_arguments(function, &mut arguments)?;
+    let arguments = adapter_arguments(program, function)?;
     let call = format!(
         "{}({})",
         program.function(&function.name),
@@ -431,6 +536,33 @@ fn emit_reference_adapter(
     writer.dedent();
     writer.line(&function.origin, "}");
     Ok(())
+}
+
+fn adapter_arguments(program: &Emission<'_>, function: &Func) -> Result<Vec<String>, Diagnostic> {
+    let plan = &program.dispatch_abi;
+    let convention = plan.definition_convention(function);
+    let mut arguments = Vec::new();
+    for (at, ty) in plan.parameter_types(function).enumerate() {
+        let name = format!("__nts_a{at}");
+        if convention.splits(ty) {
+            arguments.extend([format!("{name}_tag"), format!("{name}_payload")]);
+        } else if Convention::Internal.splits(ty) {
+            arguments.push(erased_value(&name));
+        } else if at == 0
+            && let Some(receiver) = plan.receiver_type(function)
+        {
+            arguments.push(format!("({receiver})({name})"));
+        } else if at != 0
+            && object_reference(ty)
+            && let Some(param) = function.params.get(at)
+        {
+            let wanted = c_type_of(program, ty, &param.origin)?;
+            arguments.push(format!("({wanted}){name}"));
+        } else {
+            arguments.push(name);
+        }
+    }
+    Ok(arguments)
 }
 /// The function referenced by a native row cell and the receiver ABI it uses.
 #[derive(Clone, Copy)]

@@ -16,7 +16,13 @@ fn run(name: &str, source: &str, expected: i32, reference_result: bool) {
     execute(name, source, &caller, reference_result, true);
 }
 
-fn execute(name: &str, source: &str, caller: &str, reference_result: bool, table_call: bool) {
+fn execute(
+    name: &str,
+    source: &str,
+    caller: &str,
+    reference_result: bool,
+    table_call: bool,
+) -> String {
     let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
         .canonicalize_utf8()
@@ -110,6 +116,7 @@ fn execute(name: &str, source: &str, caller: &str, reference_result: bool, table
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    text.to_owned()
 }
 
 #[test]
@@ -143,6 +150,37 @@ export function run(n:number):number {
         8,
         false,
     );
+}
+
+#[test]
+fn private_erased_entries_split_arguments_and_public_entries_keep_their_type() {
+    let text = execute(
+        "erased-arguments",
+        r"
+export function identity(value: unknown): unknown { return value; }
+function choose(n: number): (value: unknown) => unknown {
+    const calls: Array<(value: unknown) => unknown> = [
+        (value) => value,
+        (value) => typeof value === 'number' ? value + n : value,
+        (value) => typeof value === 'number' ? value - n : value
+    ];
+    return calls[(((n | 0) % 3) + 3) % 3];
+}
+export function run(n: number): boolean {
+    const read = choose(n);
+    return read(n) === identity(n * 2);
+}",
+        r#"#include "program.h"
+#include "nts_runtime.h"
+_Static_assert(_Generic(&identity, NtsValue (*)(NtsValue): 1, default: 0), "public ABI");
+int main(void) {
+    return run(7.0) && !run(8.0) && nts_value_number(identity(nts_value_of_number(11.0))) == 11.0 ? 0 : 1;
+}
+"#,
+        false,
+        true,
+    );
+    assert!(text.contains("NtsValue (*)(NtsHeader *, uint32_t, uint64_t, uint32_t, uint64_t)"));
 }
 
 #[test]

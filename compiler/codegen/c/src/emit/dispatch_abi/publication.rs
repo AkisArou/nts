@@ -1,6 +1,6 @@
 //! Read-only physical entries, tied to their producer and surviving output.
 use super::{Plan, channel_type};
-use crate::emit::{Emission, c_type_of, return_c_type};
+use crate::emit::{Emission, return_c_type};
 use nts_core::hir::{Func, Global, Layout, Program};
 use nts_diagnostics::Diagnostic;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -92,22 +92,9 @@ impl<'p> Plan<'p> {
             return Ok(None);
         };
         let emission = Emission::planned(self);
-        let mut parameters = function
-            .params
-            .iter()
-            .enumerate()
-            .map(|(at, param)| {
-                if at == 0
-                    && let Some(receiver) = self.receiver_type(function)
-                {
-                    Ok(receiver.to_owned())
-                } else {
-                    c_type_of(&emission, &param.ty, &param.origin)
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for ty in self.parameters.extra(function) {
-            parameters.push(channel_type(&emission, ty, false, &function.origin)?);
+        let mut parameters = Vec::new();
+        for at in 0..function.params.len() + self.parameters.extra(function).len() {
+            self.definition_parameter(&emission, function, at, None, &mut parameters)?;
         }
         Ok(Some(PhysicalEntry {
             function,
@@ -155,17 +142,7 @@ impl<'p> Plan<'p> {
             return Ok(None);
         }
         let emission = Emission::planned(self);
-        let parameters = self
-            .parameter_types(function)
-            .enumerate()
-            .map(|(at, ty)| {
-                if at == 0 {
-                    Ok(self.dispatch_receiver(function).to_owned())
-                } else {
-                    channel_type(&emission, ty, false, &function.origin)
-                }
-            })
-            .collect::<Result<Vec<_>, Diagnostic>>()?;
+        let parameters = self.dispatch_parameters(&emission, function, false)?;
         Ok(Some(PhysicalEntry {
             function,
             symbol: self.symbol(&emission, name),

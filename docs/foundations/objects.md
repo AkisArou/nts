@@ -887,6 +887,11 @@ A value whose type is decided at run time (`any`, `unknown`, a union of
 unlike representations) is a 16-byte **tagged value** (`NtsValue`): a 32-bit
 tag and an 8-byte payload holding a double, a boolean or a reference.
 
+On C and LLVM, an internal call passes each tagged argument as two scalar
+parameters in tag, payload order. This lets the target ABI assign registers
+and stack slots to the two parts independently. Tagged storage and results
+keep their aggregate form, as do calls across the native public ABI.
+
 - **The tags are `typeof`'s answers:** `undefined`, `boolean`, `number`,
   `string`, `function`, `symbol`, `object`, `null`, `bigint` (in an owned box),
   and a block of eight for foreign objects (GObject, Objective-C, COM, a host's

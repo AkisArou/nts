@@ -308,13 +308,6 @@ fn abi_arguments(
                 arguments[at] = format!("(NtsHeader *){}", value_name(*argument));
             }
         }
-    } else if let Some(declared) = declared {
-        context.program.direct_arguments(declared, &mut arguments)?;
-    }
-    if matches!(callee, Callee::Virtual { .. })
-        && let Some(declared) = declared
-    {
-        context.program.pad_arguments(declared, &mut arguments)?;
     }
     if let Some(at) = dispatch_abi::slot_argument(callee)
         && let Some(value) = args.get(at)
@@ -333,6 +326,19 @@ fn abi_arguments(
                 )
             })?;
         arguments[at] = format!("{column}u");
+    }
+    match (callee, declared) {
+        (Callee::Closure { .. }, _) => dispatch_abi::Convention::Internal
+            .arguments(args.iter().map(|arg| &func.value(*arg).ty), &mut arguments),
+        (Callee::Virtual { .. }, Some(declared)) => {
+            context
+                .program
+                .dispatch_arguments(declared, &mut arguments)?;
+        }
+        (Callee::Direct(_), Some(declared)) => {
+            context.program.direct_arguments(declared, &mut arguments)?;
+        }
+        _ => {}
     }
     Ok(arguments)
 }

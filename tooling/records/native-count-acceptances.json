@@ -106,6 +106,19 @@
       "issue": 1848
     },
     {
+      "path": "benchmarks/cases/jetstream-gaussian-blur",
+      "backend": "c",
+      "instructions": 273828140,
+      "reps": 1,
+      "source": "3e7101528b6f73d67344da3d1423189107bd60688d41e4d1458ef5934c81833c",
+      "driver": "a8b09fefd88b7198b68217ca7ec9ee29afbd70b8a12ed4761151e13b1805a5f2",
+      "commit": "cbc11b2aa98d34e978f6dc0eb94957de329ec2e1",
+      "evidence": "~/.cache/nts-scratch/2038/2038-gaussian-blur-count-acceptance.tsv",
+      "sha256": "42beb6b22672a8baf01406727eabfed26440719cf113393a737feda9a3950cda",
+      "decision": "Coordinator acceptance in Signalbox #718 for #2038. The image constructor calls a zero-argument closure through an eight-argument erased slot, so C now pushes the scalar placeholders separately.",
+      "issue": 2038
+    },
+    {
       "path": "benchmarks/cases/json-build-join",
       "backend": "c",
       "instructions": 100144174,

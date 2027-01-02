@@ -295,30 +295,29 @@ pub(super) fn signature(program: &Emission<'_>, func: &Func) -> Result<String, D
     let returns = return_c_type(program, &func.return_type, &func.origin)?;
     let public = program.source_symbols.is_public(func.name.as_str());
     let mut params = Vec::new();
-    for (index, (param, value)) in func.params.iter().zip(parameter_values(func)?).enumerate() {
-        let (ty, name) = if index == 0
-            && let Some(ty) = program.dispatch_abi.receiver_type(entry)
-        {
-            (ty.to_owned(), "__nts_receiver".to_owned())
+    for (index, value) in parameter_values(func)?.into_iter().enumerate() {
+        let name = if index == 0 && program.dispatch_abi.receiver_type(entry).is_some() {
+            "__nts_receiver".to_owned()
         } else {
-            (
-                c_type_of(program, &param.ty, &param.origin)?,
-                parameter_name(index, value),
-            )
+            parameter_name(index, value)
         };
-        params.push(format!("{ty} {name}"));
+        program.dispatch_abi.definition_parameter(
+            program,
+            entry,
+            index,
+            Some(&name),
+            &mut params,
+        )?;
     }
-    for (at, ty) in program
-        .dispatch_abi
-        .parameters
-        .extra(entry)
-        .iter()
-        .enumerate()
-    {
-        params.push(format!(
-            "{} __nts_ignored{at}",
-            dispatch_abi::channel_type(program, ty, false, &func.origin)?
-        ));
+    for at in 0..program.dispatch_abi.parameters.extra(entry).len() {
+        let name = format!("__nts_ignored{at}");
+        program.dispatch_abi.definition_parameter(
+            program,
+            entry,
+            func.params.len() + at,
+            Some(&name),
+            &mut params,
+        )?;
     }
     let signature = format_signature(&program.function(&func.name), &returns, &params, public);
     // Throw-only blocks moved out of a hot function (`cold_regions`): kept
@@ -348,6 +347,56 @@ fn parameter_values(func: &Func) -> Result<Vec<Option<ValueId>>, Diagnostic> {
 /// has no `Param` op -- a name of its own that no value can take.
 fn parameter_name(index: usize, value: Option<ValueId>) -> String {
     value.map_or_else(|| format!("__nts_unread{index}"), value_name)
+}
+
+fn emit_parameter_locals(
+    writer: &mut CodeWriter,
+    func: &Func,
+    context: &Context<'_>,
+) -> Result<(), Diagnostic> {
+    let program = context.program;
+    let plan = &program.dispatch_abi;
+    let entry = program.entry_declaration(func);
+    let convention = plan.definition_convention(entry);
+    for (at, (param, id)) in func.params.iter().zip(parameter_values(func)?).enumerate() {
+        let name = parameter_name(at, id);
+        let read = id.is_some_and(|id| context.read.contains(&id));
+        if at == 0
+            && let Some(receiver) = plan.receiver_type(entry)
+        {
+            if read {
+                let ty = c_type_of(program, &param.ty, &param.origin)?;
+                writer.line(
+                    &param.origin,
+                    format!("{ty} {name} = ({ty})__nts_receiver;"),
+                );
+            } else {
+                writer.line(&param.origin, format!("(void)({receiver})__nts_receiver;"));
+            }
+        } else if convention.splits(&param.ty) && read {
+            let value = dispatch_abi::erased_value(&name);
+            writer.line(&param.origin, format!("NtsValue {name} = {value};"));
+        } else if !read {
+            discard_parameter(writer, &param.origin, &name, convention.splits(&param.ty));
+        }
+    }
+    for (at, ty) in plan.parameters.extra(entry).iter().enumerate() {
+        discard_parameter(
+            writer,
+            &func.origin,
+            &format!("__nts_ignored{at}"),
+            convention.splits(ty),
+        );
+    }
+    Ok(())
+}
+
+fn discard_parameter(writer: &mut CodeWriter, origin: &Origin, name: &str, split: bool) {
+    if split {
+        writer.line(origin, format!("(void){name}_tag; (void){name}_payload;"));
+    } else {
+        writer.line(origin, format!("(void){name};"));
+    }
 }
 
 pub(super) fn format_signature(
@@ -483,37 +532,7 @@ fn emit_body(
     // to `64` and stops looking at its argument. The signature still has to
     // match, so the parameter stays and is discarded explicitly.
     writer.indent();
-    let entry = context.program.entry_declaration(func);
-    for (index, (param, id)) in func.params.iter().zip(parameter_values(func)?).enumerate() {
-        if index == 0
-            && let Some(receiver) = context.program.dispatch_abi.receiver_type(entry)
-        {
-            if let Some(id) = id.filter(|id| read.contains(id)) {
-                let ty = c_type_of(context.program, &param.ty, &param.origin)?;
-                writer.line(
-                    &param.origin,
-                    format!("{ty} {} = ({ty})__nts_receiver;", value_name(id)),
-                );
-            } else {
-                writer.line(&param.origin, format!("(void)({receiver})__nts_receiver;"));
-            }
-        } else if id.is_none_or(|id| !read.contains(&id)) {
-            writer.line(
-                &param.origin,
-                format!("(void){};", parameter_name(index, id)),
-            );
-        }
-    }
-    for (at, _) in context
-        .program
-        .dispatch_abi
-        .parameters
-        .extra(entry)
-        .iter()
-        .enumerate()
-    {
-        writer.line(&func.origin, format!("(void)__nts_ignored{at};"));
-    }
+    emit_parameter_locals(writer, func, context)?;
     writer.dedent();
 
     writer.indent();
