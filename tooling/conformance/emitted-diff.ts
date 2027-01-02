@@ -1,516 +1,358 @@
-import {registerCommandCloser, runAsCommand} from '../differential/command-entry/main.ts';
-// What two compilers emit differently for the runtime, per module -- and, with
-// `--axis`, what that difference does to node's own tests.
-//
-//   node tooling/conformance/emitted-diff.ts <before> <after> [project ...]
-//                                        (default: runtime/node/*, runtime/web-platform)
-//   node tooling/conformance/emitted-diff.ts <before> <after> --axis
-//   node tooling/conformance/emitted-diff.ts <before> <after> --rc     under reference counting
-//   node tooling/conformance/emitted-diff.ts --self-test
-//
-// # Why
-//
-// 7f7bf5340 (`Array.isArray` of a value narrowed to `object`) read neutral in
-// four instruments: the census (refusals, sites, definitions, messages),
-// `refusal-diff` (0 moves), the examples differential (361 unchanged) and
-// the definitions floor. It changed the emitted C of every node module and
-// fixed two live wrong answers in files everything imports. Each of those
-// instruments asks *whether* code compiles; none asks what it answers. The
-// compiled axis does, and nothing pointed it at the change.
-//
-// So this names the modules whose emitted program differs -- the blast
-// radius, and the honest answer to "did my change do anything" -- and `--axis`
-// runs node's tests for exactly those, under both compilers, per test file.
-// The axis over everything is about 16 minutes; over a few modules it is not.
-//
-// # Differs, robustly to renumbering
-//
-// A byte diff selects every module every time: one new closure renumbers
-// `Closure1818`, every `obj` type id after it and every temporary. In `stream`
-// the byte diff was 5,562 lines and the finding was `nts_is_array` going 5 to
-// 8. So each module is read as:
-//
-//   helpers    calls per runtime helper (`nts_*(`) -- the line that says what
-//              a change did, in a second
-//   functions  a multiset of function bodies, each **alpha-renamed**: every
-//              identifier with a digit in it becomes its spelling with digits
-//              removed plus the order it first appears in *that* function. A
-//              renumbering is invisible; `return v1` against `return v2` is
-//              not, which it would be if the digits were simply erased
-//   bytes      the size of program.c, which was the only evidence a `&&`
-//              fold fired at all: corpus-neutral in counts, 456 bytes smaller
-//
-// Top-level declarations (program.h, and program.c between functions) are one
-// more body, so a changed layout or constant table differs too.
-//
-// **"Emitted C differs" is still not "behaviour differs"**: a changed body can
-// be equivalent. That is what `--axis` is for, and why a differing module is
-// a selection and not a verdict.
-//
-// # The provider is part of the question
-//
-// `--rc` (or `NTS_RC=1`, as agree.mjs reads it) emits under reference
-// counting, and `--axis` then builds its addons counted too (build.sh's
-// `NTS_CONFORMANCE_RC`). Without it the provider is `NoGc`, `rc.rs` never
-// runs, and a change to where releases go reads "29 of 29 byte-identical" --
-// true and vacuous, and nearly quoted as evidence on 2026-09-28. So every
-// result names its provider, and a change to counting owes a run with `--rc`.
-//
-// # What it cannot see
-//
-// `runtime/web-platform` differs or not like any module, but the compiled axis
-// is node's tests and has no row for it. A module that differs and passes
-// nothing on the axis either way is selected and says nothing: the axis is
-// only as sharp as the module's real passes (see compiled-axis.floor).
-//
-// Exit 0: measured, and under `--axis` no test file lost a real pass. Exit 1:
-// an observed artifact failure or a lost pass. An unmeasured axis holds with
-// exit 124; a definite failure before a stall still fails. Exit 2: no start.
-
-import { spawn, spawnSync } from "node:child_process";
-import { nodeEnvironment,nodeToolingEnvironment } from "./node-environment.ts";
-import {childTemporary} from '../gate/host-environment.ts';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readAxis, axisFailure } from "./compiled-axis-rows.mjs";
-import { ToolingInstrumentError } from "../gate/step-result.ts";
-import { reportCheckFailure, checkFailurePolicy } from "../differential/check-report.ts";
-import { armLines, oneChange } from "./pin.ts";
+import { isCommandExit, runAsCommand } from "../differential/command-entry/main.ts";
+import { oracleEntryInputs, withPreparedOracle } from "../gate/canonical-environment.ts";
+import { hostObservations } from "../gate/host-observations.ts";
+import { processPhases } from "../gate/phase-sequence.ts";
+import { CORPORA, filesUnder, population, prepareProject, prioritized, sharedInputs, type Corpus, type Subject } from "./emission-inputs.ts";
+import { answer, BACKEND_NAMES, command, emit, nativeSource, nodeAnswer, stripped, workload, type Arm, type Backend, type Context, type Emitted } from "./emission-observe.ts";
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = join(HERE, "../..");
-const WORKERS = Number(process.env.NTS_EMITTED_JOBS ?? 4);
+const ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const SELF = fileURLToPath(import.meta.url);
+const CACHE = join(homedir(), ".cache/nts-emitted-diff");
+export const EMISSION_KEY = "emission-compare";
 
-const IDENT = /[A-Za-z_][A-Za-z0-9_]*/g;
-const HELPER = /\bnts_[A-Za-z0-9_]+(?=\()/g;
-// A definition starts at column 0 and ends its line with `) {`; its body ends
-// at the next line that is exactly `}`. That is how both backends' C printer
-// lays a function out, and a body the reader misses lands in the declarations
-// body, so it still differs rather than vanishing.
+type Status = "equal" | "changed" | "regressed" | "unmeasured";
+type Row = { status: Status; detail: string; path?: string };
+export type Settings = Context & { before: Arm; after: Arm; cache: string; shared: string };
+
+const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
+
+const generatedName = (name: string) => name.replace(/\d+/g, "#");
+const IDENT = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z_][A-Za-z0-9_]*/g;
 const DEFINITION = /^[A-Za-z_][^;=]*?\b([A-Za-z_][A-Za-z0-9_]*)\(.*\) \{$/;
+const HELPER = /\bnts_[A-Za-z0-9_]+(?=\()/g;
 
-/** `text` with each identifier containing a digit alpha-renamed within it. */
-export function alphaRename(text) {
-  const order = new Map();
-  return text.replace(IDENT, (id) => {
-    if (!/\d/.test(id)) return id;
+/** Keep each identifier distinct inside its body, and keep string literals. */
+function alphaRename(text: string): string {
+  const order = new Map<string, number>();
+  return text.replace(IDENT, id => {
+    if (!/^[A-Za-z_]/.test(id) || !/\d/.test(id)) return id;
     if (!order.has(id)) order.set(id, order.size);
-    return `${id.replace(/\d+/g, "#")}@${order.get(id)}`;
+    return `${generatedName(id)}@${order.get(id)}`;
   });
 }
 
-/** A module's emitted program as helpers, renamed bodies by name, and bytes. */
-export function summarise(program, header = "") {
-  const helpers = new Map();
-  for (const m of program.matchAll(HELPER)) helpers.set(m[0], (helpers.get(m[0]) ?? 0) + 1);
-  const bodies = new Map();
-  let order = 0;
-  const add = (name, text) => bodies.set(name, [...(bodies.get(name) ?? []), { renamed: alphaRename(text), raw: text, order: order++ }]);
-  const declarations = [header];
+function readC(program: string, header: string) {
+  const declarations = [header], bodies: string[] = [], published: string[] = [];
   const lines = program.split("\n");
   for (let i = 0; i < lines.length; i++) {
-    const head = DEFINITION.exec(lines[i]);
-    if (!head) {
-      declarations.push(lines[i]);
+    const line = lines[i]!, definition = DEFINITION.exec(line);
+    const end = definition ? lines.indexOf("}", i + 1) : -1;
+    if (end < 0) {
+      declarations.push(line);
       continue;
     }
-    const end = lines.indexOf("}", i + 1);
-    if (end < 0) {
-      declarations.push(...lines.slice(i));
-      break;
-    }
-    add(head[1].replace(/\d+/g, "#"), lines.slice(i, end + 1).join("\n"));
+    bodies.push(alphaRename(lines.slice(i, end + 1).join("\n")));
+    const name = definition![1]!;
+    if (!line.startsWith("static ") && !name.startsWith("__nts_")) published.push(generatedName(name));
     i = end;
   }
-  add("(declarations)", declarations.join("\n"));
-  for (const list of bodies.values()) list.sort((a, b) => (a.renamed < b.renamed ? -1 : a.renamed > b.renamed ? 1 : 0));
-  return { helpers, bodies, bytes: program.length, text: `${header}\n${program}` };
+  return { declarations: alphaRename(declarations.join("\n")), bodies: bodies.sort(), published };
 }
 
-/** How `after` differs from `before`: helper deltas, changed/added/removed functions, bytes. */
-export function compare(before, after) {
-  const helpers = [];
-  for (const name of new Set([...before.helpers.keys(), ...after.helpers.keys()])) {
-    const a = before.helpers.get(name) ?? 0;
-    const b = after.helpers.get(name) ?? 0;
-    if (a !== b) helpers.push({ name, before: a, after: b });
-  }
-  helpers.sort((x, y) => Math.abs(y.after - y.before) - Math.abs(x.after - x.before) || x.name.localeCompare(y.name));
-  let changed = 0;
-  let added = 0;
-  let removed = 0;
-  const names = [];
-  const renumbered = [];
-  const sameMultiset = (xs, ys) => xs.length === ys.length && [...xs].sort().every((x, i) => x === [...ys].sort()[i]);
-  for (const name of new Set([...before.bodies.keys(), ...after.bodies.keys()])) {
-    const a = before.bodies.get(name) ?? [];
-    const b = after.bodies.get(name) ?? [];
-    // A multiset difference: `Closure#__call` names many bodies.
-    const left = a.map((x) => x.renamed);
-    let only = 0;
-    for (const body of b.map((x) => x.renamed)) {
-      const at = left.indexOf(body);
-      if (at >= 0) left.splice(at, 1);
-      else only += 1;
-    }
-    if (left.length === 0 && only === 0) {
-      // The same program up to renaming -- and still a fact when the text
-      // moved: a value added or removed where no C shows it shifts every id
-      // after it, and that shift is the only evidence it happened.
-      if (!sameMultiset(a.map((x) => x.raw), b.map((x) => x.raw))) renumbered.push({ name, order: Math.min(...b.map((x) => x.order)) });
-      continue;
-    }
-    names.push(name);
-    const both = Math.min(left.length, only);
-    changed += both;
-    removed += left.length - both;
-    added += only - both;
-  }
-  const functions = before.bodies.size;
-  renumbered.sort((x, y) => x.order - y.order);
-  const identical = before.text === after.text;
-  return { helpers, changed, added, removed, names: names.sort(), functions, bytes: after.bytes - before.bytes, differs: names.length > 0, renumbered: renumbered.map((r) => r.name), renumberedOnly: names.length === 0 && !identical, identical };
-}
-
-/**
- * **The unmeasured count is part of every verdict line, not a line above it.**
- * A change that produces invalid HIR leaves one arm with no program.c, and
- * refusal-diff cannot see that either. On 2026-09-29 "0 emit a different
- * program" over the projects that remained read as clean, with the loss
- * printed just above it.
- */
-function notMeasuredClause(unmeasured, total) {
-  return unmeasured === 0 ? "" : `; ${unmeasured} of ${total} project(s) NOT MEASURED, and byte-identical says nothing about them`;
-}
-
-// **Seen to tell renumbering from change before it is trusted.**
-/**
- * A module's refusals: every line of its `emit-c` output naming an NTS code,
- * sorted, duplicates kept. **Compared beside the C**, because `emit-c` prints
- * them on stderr and exits 0 while compiling what it can: a change that moves
- * a refusal without moving a byte of C read "byte-identical" here until
- * 2026-10-14 (CompilerHelper2's GIR preflight, checked with a stderr capture
- * of its own).
- */
-export function refusalLines(text) {
-  return text.split("\n").map((l) => l.trim()).filter((l) => /\bNTS\d{4}\b/.test(l)).sort();
-}
-
-/** What moved between two sorted refusal lists, as a multiset. */
-export function refusalDelta(before, after) {
-  const count = (lines) => lines.reduce((m, l) => m.set(l, (m.get(l) ?? 0) + 1), new Map());
-  const [a, b] = [count(before), count(after)];
-  const added = [];
-  const removed = [];
-  for (const line of new Set([...a.keys(), ...b.keys()])) {
-    const d = (b.get(line) ?? 0) - (a.get(line) ?? 0);
-    for (let i = 0; i < d; i++) added.push(line);
-    for (let i = 0; i < -d; i++) removed.push(line);
-  }
-  return { added, removed, moved: added.length + removed.length > 0 };
-}
-
-function selfTest() {
-  {
-    const out = "warning: x\nsrc/a.ts:3:1: NTS1001 a refused thing\nsrc/b.ts:9:2: NTS1003 `f` cannot be compiled\n";
-    const lines = refusalLines(out);
-    if (lines.length !== 2) return `refusalLines read ${lines.length} refusal(s) from two`;
-    if (refusalDelta(lines, [...lines].reverse().sort()).moved) return "the same refusals in another order read as moved";
-    const moved = refusalDelta(lines, refusalLines(out.replace("NTS1001 a refused thing", "NTS1001 another")));
-    if (!moved.moved || moved.added.length !== 1 || moved.removed.length !== 1) return "one changed refusal was not seen as one added and one removed";
-    if (!refusalDelta(lines, [...lines, lines[0]]).moved) return "a refusal printed once more was not seen";
-  }
-  if (notMeasuredClause(0, 5) !== "" || !notMeasuredClause(1, 5).includes("1 of 5 project(s) NOT MEASURED")) return `the verdict's unmeasured clause: ${JSON.stringify([notMeasuredClause(0, 5), notMeasuredClause(1, 5)])}`;
-  const prog = (a, b, t, extra = "") => [
-    `static NtsObj_Closure${a} * g${t};`,
-    `double f${a}(double v0) {`,
-    `  double v${b} = nts_unit(v0);`,
-    `  return v${b} + ${extra || "1"};`,
-    "}",
-    `void Closure${a}__call(NtsObj_Closure${a} * v0) {`,
-    "  nts_is_array(v0);",
-    "}",
-  ].join("\n");
-  // Current C-private names must remain visible to the reader, while only
-  // actual runtime calls contribute to helper counts.
-  const privateText = [
-    "static double __nts_fn_internal_17(double __nts_v0) {",
-    "  double __nts_v1 = nts_unit(__nts_v0);",
-    "  return __nts_v1;",
-    "}",
-    "double work(double __nts_v0) {",
-    "  return __nts_fn_internal_17(__nts_v0);",
-    "}",
-  ].join("\n");
-  const privateFacts = summarise(privateText);
-  if (privateFacts.bodies.get("__nts_fn_internal_#")?.length !== 1 ||
-      privateFacts.bodies.get("work")?.length !== 1 || privateFacts.helpers.size !== 1 ||
-      privateFacts.helpers.get("nts_unit") !== 1)
-    return "private C names hid a body or were counted as runtime calls";
-  const base = summarise(prog(12, 3, 7));
-  const renumbered = compare(base, summarise(prog(19, 5, 2)));
-  if (renumbered.differs) return `a renumbering read as a change: ${renumbered.names.join(", ")}`;
-  // ...and never as "the same": the shift is the only evidence a value came or went.
-  if (!renumbered.renumberedOnly || !renumbered.renumbered.includes("f#")) return `a renumbering read as nothing: ${JSON.stringify(renumbered.renumbered)}`;
-  const same = compare(base, summarise(prog(12, 3, 7)));
-  if (!same.identical || same.renumberedOnly || same.differs) return "an identical program read as moved";
-  const shifted = compare(base, summarise(prog(12, 4, 7)));
-  if (shifted.renumbered.join() !== "f#" || shifted.differs) return `one function's shifted value: ${JSON.stringify(shifted)}`;
-  const literal = compare(base, summarise(prog(12, 3, 7, "2")));
-  if (!literal.differs || literal.names.join() !== "f#" || literal.changed !== 1) return `a changed literal: ${JSON.stringify(literal.names)}`;
-  const swapped = summarise(prog(12, 3, 7).replace("return v3", "return v0"));
-  if (!compare(base, swapped).differs) return "`return v3` against `return v0` read as the same body";
-  const helper = compare(base, summarise(`${prog(12, 3, 7)}\nvoid h(void) {\n  nts_is_array(0);\n}`));
-  if (helper.helpers.map((h) => `${h.name} ${h.before}->${h.after}`).join() !== "nts_is_array 1->2" || helper.added !== 1) return `a new call: ${JSON.stringify(helper)}`;
-  const table = compare(base, summarise(prog(12, 3, 7).replace(" * g7;", " * g7 = 0;")));
-  if (table.names.join() !== "(declarations)") return `a changed declaration: ${table.names.join()}`;
-  return null;
-}
-
-runAsCommand(import.meta.url,async()=>{
-const argv = process.argv.slice(2);
-const broken = selfTest();
-if (broken) {
-  console.log(`  NOT MEASURED: self-test failed -- ${broken}`);
-  return 2;
-}
-if (argv.includes("--self-test")) {
-  console.log("  self-test: a renumbering is the same program and reported as renumbered, never as identical; a literal, a swapped operand, a new call and a declaration each differ; a moved refusal is seen; a verdict names its unmeasured projects");
-  return 0;
-}
-
-/** Reference counting: the flag, or `NTS_RC` as the differential reads it. */
-const RC = argv.includes("--rc") || (process.env.NTS_RC ?? "0") !== "0";
-const PROVIDER = RC ? "reference counting (--rc)" : "no-gc (the default; rc.rs does not run)";
-const positional = argv.filter((a) => !a.startsWith("--"));
-const [beforeBin, afterBin, ...named] = positional;
-if (!beforeBin || !afterBin) {
-  console.log("  usage: emitted-diff.ts <before-nts> <after-nts> [project ...] [--axis] [--one-change]");
-  return 2;
-}
-for (const bin of [beforeBin, afterBin]) {
-  if (!existsSync(bin)) {
-    console.log(`  NOT MEASURED: no compiler at ${bin}`);
-    return 2;
-  }
-}
-if (argv.includes("--one-change")) {
-  const why = oneChange(beforeBin, afterBin);
-  if (why) {
-    console.log(`  NOT MEASURED: --one-change, and ${why}`);
-    return 2;
-  }
-}
-
-const projects = (named.length > 0
-  ? named
-  : [
-    ...readdirSync(join(ROOT, "runtime/node"), { withFileTypes: true })
-      .filter((e) => e.isDirectory() && existsSync(join(ROOT, "runtime/node", e.name, "tsconfig.json")))
-      .map((e) => `runtime/node/${e.name}`),
-    "runtime/web-platform",
-  ]).sort();
-
-// Emitted C for 27 modules twice is hundreds of megabytes: under ~/.cache,
-// never the /tmp tmpfs. Each arm pinned, with its own snapshot cache.
-const base = join(homedir(), ".cache/nts-emitted-diff");
-mkdirSync(base, { recursive: true });
-const scratch = mkdtempSync(join(base, "run-"));
-registerCommandCloser('scratch conformance/emitted-diff.ts',{close:()=>rmSync(scratch,{recursive:true,force:true})});
-
-const arms = [["before", beforeBin], ["after", afterBin]].map(([name, source]) => {
-  const dir = join(scratch, name);
-  mkdirSync(join(dir, "snapshots"), { recursive: true });
-  const nts = join(dir, "nts");
-  copyFileSync(source, nts);
-  chmodSync(nts, 0o755);
-  return { name, source, dir, nts };
-});
-const run = (cmd, args, env) =>
-  new Promise((done) => {
-    const child = spawn(cmd, args, { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
-    let out = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (out += d));
-    const timer = setTimeout(() => child.kill("SIGKILL"), 900_000);
-    child.on("error", (error) => { clearTimeout(timer); done({ error, out }); });
-    child.on("close", (status, signal) => { clearTimeout(timer); done({ status, signal, out }); });
+function removed(before: readonly string[], after: readonly string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const value of after) counts.set(value, (counts.get(value) ?? 0) + 1);
+  return before.filter(value => {
+    const count = counts.get(value) ?? 0;
+    counts.set(value, count - 1);
+    return count <= 0;
   });
-
-/** One module under one arm, emitted the way build.sh emits an addon. */
-async function emit(arm, project) {
-  const out = join(arm.dir, "out", project.replace(/\//g, "_"));
-  const env = nodeEnvironment(process.env, { TMPDIR: join(arm.dir, "tmp") });
-  const r = await run(arm.nts, ["emit-c", join(project, "tsconfig.json"), "--out", out, "--napi", ...(RC ? ["--rc"] : [])], env);
-  const program = join(out, "program.c");
-  // "Wrote nothing" is also what a run that never happened looks like, so a
-  // missing program is not measured rather than an empty module.
-  if (r.error || r.signal || !existsSync(program)) {
-    return { unmeasured: `emit-c ${r.signal ?? r.error?.message ?? `exit ${r.status}`}, no program.c -- ${r.out.trim().split("\n").pop()?.slice(0, 100) ?? ""}` };
-  }
-  const header = existsSync(join(out, "program.h")) ? readFileSync(join(out, "program.h"), "utf8") : "";
-  const summary = summarise(readFileSync(program, "utf8"), header);
-  rmSync(out, { recursive: true, force: true });
-  return { ...summary, refusals: refusalLines(r.out) };
 }
 
-const started = Date.now();
-const results = new Map();
-let next = 0;
-await Promise.all(Array.from({ length: Math.min(WORKERS, projects.length) }, async () => {
-  while (next < projects.length) {
-    const project = projects[next++];
-    const [before, after] = [await emit(arms[0], project), await emit(arms[1], project)];
-    results.set(project, { before, after });
-  }
-}));
-
-console.log(`  before ${beforeBin}, after ${afterBin} (both pinned), ${projects.length} project(s) in ${Math.round((Date.now() - started) / 1000)} s`);
-for (const line of armLines(beforeBin, afterBin)) console.log(`  ${line}`);
-console.log(`  provider: ${PROVIDER}`);
-const unmeasured = [];
-const differing = [];
-const renumberedOnly = [];
-const refusalsOnly = [];
-const refusalText = (r) =>
-  `${r.removed.length} gone, ${r.added.length} new` +
-  (r.added[0] ? `; first new: ${r.added[0].slice(0, 140)}` : "") +
-  (r.removed[0] ? `; first gone: ${r.removed[0].slice(0, 140)}` : "");
-for (const project of projects) {
-  const { before, after } = results.get(project);
-  if (before.unmeasured || after.unmeasured) {
-    unmeasured.push(`${project}: ${before.unmeasured ? `before: ${before.unmeasured}` : ""}${after.unmeasured ? ` after: ${after.unmeasured}` : ""}`.trim());
-    continue;
-  }
-  const d = compare(before, after);
-  const refused = refusalDelta(before.refusals, after.refusals);
-  if (d.renumberedOnly) {
-    renumberedOnly.push({ project, d, refused });
-    continue;
-  }
-  if (!d.differs) {
-    if (refused.moved) refusalsOnly.push({ project, refused });
-    continue;
-  }
-  differing.push(project);
-  const helpers = d.helpers.slice(0, 6).map((h) => `${h.name} ${h.before} -> ${h.after}`).join(", ");
-  console.log(`\n  ${project}`);
-  console.log(`    functions  ${d.changed} changed, ${d.added} added, ${d.removed} removed, of ${d.functions}; ${d.bytes >= 0 ? "+" : ""}${d.bytes} bytes`);
-  console.log(`    helpers    ${helpers || "no call count moved"}${d.helpers.length > 6 ? `, +${d.helpers.length - 6} more` : ""}`);
-  console.log(`    in         ${d.names.slice(0, 8).join(", ")}${d.names.length > 8 ? `, +${d.names.length - 8} more` : ""}`);
-  if (d.renumbered.length > 0) console.log(`    renumbered ${d.renumbered.slice(0, 4).join(", ")}${d.renumbered.length > 4 ? `, +${d.renumbered.length - 4} more` : ""}`);
-  if (refused.moved) console.log(`    refusals   ${refusalText(refused)}`);
-}
-for (const { project, refused } of refusalsOnly) {
-  console.log(`\n  ${project}: THE SAME C, DIFFERENT REFUSALS -- what is refused moved where the program did not`);
-  console.log(`    refusals   ${refusalText(refused)}`);
-}
-// **Renumbered only is a finding, not a "no".** The same program up to
-// renaming, and different text: a value was added or removed where no C
-// shows it, and every id after it shifted. The first function in file order
-// is where the shift starts. On 2026-09-28 this was the whole of the evidence
-// for a `ConstUndefined` produced at a generator's frame pointer -- no count
-// moved, and a diff that normalised it away would have said nothing changed.
-for (const { project, d } of renumberedOnly) {
-  console.log(`\n  ${project}: RENUMBERED ONLY -- a value came or went where no C shows it`);
-  console.log(`    starts in  ${d.renumbered[0] ?? "(the text moved, no function's body did)"}${d.renumbered.length > 1 ? `; ${d.renumbered.length} function(s) shifted: ${d.renumbered.slice(0, 6).join(", ")}${d.renumbered.length > 6 ? ", ..." : ""}` : ""}`);
-}
-for (const u of unmeasured) console.log(`  NOT MEASURED  ${u}`);
-const measuredCount = projects.length - unmeasured.length;
-const notMeasured = notMeasuredClause(unmeasured.length, projects.length);
-console.log(`\n  of ${measuredCount} measured project(s), under ${RC ? "reference counting" : "no-gc"}: ${differing.length} emit a different program, ${renumberedOnly.length} the same program renumbered, ${refusalsOnly.length} the same program refusing differently, ${measuredCount - differing.length - renumberedOnly.length - refusalsOnly.length} byte-identical with the same refusals${notMeasured}`);
-
-const axisModules = differing.filter((p) => p.startsWith("runtime/node/")).map((p) => p.slice("runtime/node/".length));
-if (!argv.includes("--axis")) {
-  if (axisModules.length > 0) console.log(`  the compiled axis for them: add --axis (${axisModules.join(" ")})`);
-  return unmeasured.length === 0 ? 0 : 1;
-}
-if (differing.includes("runtime/web-platform")) console.log("  runtime/web-platform differs and has no compiled axis: its difference is unmeasured behaviourally");
-if (axisModules.length === 0) {
-  console.log("  no node module differs: the axis has nothing to run");
-  return unmeasured.length === 0 ? 0 : 1;
+export function classifyC(before: string, after: string, beforeHeader: string, afterHeader: string) {
+  const a = readC(before, beforeHeader), b = readC(after, afterHeader);
+  const changes = [];
+  if (a.declarations !== b.declarations) changes.push("layout");
+  if (removed(a.bodies, b.bodies).length || removed(b.bodies, a.bodies).length) changes.push("bodies");
+  const calls = (text: string) => [...text.matchAll(HELPER)].map(match => match[0]);
+  const x = calls(before), y = calls(after), helperChanges = new Set([...removed(x, y), ...removed(y, x)]);
+  const helpers = [...helperChanges].slice(0, 6)
+    .map(name => `${name} ${x.filter(call => call === name).length}->${y.filter(call => call === name).length}`);
+  const lost = removed(a.published, b.published);
+  return { changes: changes.length ? [...changes, ...helpers] : ["renumbering only"], lost };
 }
 
-/**
- * compiled-axis.sh for `modules` under one arm: its rows, and each measured
- * module's real passes (intact minus those that survive emptying).
- */
-function axis(arm, modules) {
-  const addons = join(arm.dir, "addons");
-  mkdirSync(addons, { recursive: true });
-  const child=childTemporary(process.env,join(arm.dir,"tmp"),"axis-");
-  const axisEnv = nodeToolingEnvironment(child.env, { NTS_BIN: arm.nts, NTS_ADDON_OUT: addons, ...(RC ? { NTS_CONFORMANCE_RC: "1" } : {}) });
-  const r = spawnSync("bash", [join(HERE, "compiled-axis.sh"), ...modules], {
-    cwd: ROOT,
-    encoding: "utf8",
-    maxBuffer: 1 << 26,
-    env: axisEnv,
+function refusals(emission: Emitted) {
+  return emission.diagnostics.split("\n").filter(line => /\b(?:NTS\d{4}|TS\d{4,5})\b/.test(line)).sort();
+}
+
+function artifacts(before: Emitted, after: Emitted, kind: "files" | "support") {
+  if (before === after) return [];
+  return [...new Set([...before[kind], ...after[kind]])].filter(file =>
+    !before[kind].includes(file) || !after[kind].includes(file) ||
+    !readFileSync(join(before.out, file)).equals(readFileSync(join(after.out, file))));
+}
+
+function summarize(backend: Backend, before: Emitted, after: Emitted, files: string[]) {
+  const diagnosticA = refusals(before), diagnosticB = refusals(after);
+  const gained = removed(diagnosticB, diagnosticA), cleared = removed(diagnosticA, diagnosticB);
+  const changes = [];
+  let lost: string[] = [];
+  if (gained.length) changes.push(`refusal gained (${gained[0]!.trim()})`);
+  if (cleared.length) changes.push(`refusal lost (${cleared[0]!.trim()})`);
+  if (files.length && backend === "c") {
+    const read = (arm: Emitted, file: string) => arm.files.includes(file) ? readFileSync(join(arm.out, file), "utf8") : "";
+    const result = classifyC(read(before, "program.c"), read(after, "program.c"), read(before, "program.h"), read(after, "program.h"));
+    changes.push(...result.changes);
+    lost = result.lost;
+  } else if (files.length) {
+    changes.push(`bodies (${files.slice(0, 3).join(", ")})`);
+  }
+  return { changes, lost };
+}
+
+async function observe(settings: Settings, subject: Subject, backend: Backend, project: ReturnType<typeof prepareProject>,
+  entry: string | undefined, path: string, oracle: () => ReturnType<typeof nodeAnswer>): Promise<Row> {
+  const before = await emit(settings, subject, project, backend, settings.before, join(path, "before"), entry);
+  const sameCompiler = settings.before.identity === settings.after.identity;
+  const after = sameCompiler ? before : await emit(settings, subject, project, backend, settings.after, join(path, "after"), entry);
+  if (before.status === "unmeasured" || after.status === "unmeasured") {
+    return { status: "unmeasured", detail: `before ${before.detail}; after ${after.detail}`, path };
+  }
+  const different = artifacts(before, after, "files");
+  const { changes, lost } = summarize(backend, before, after, different);
+  if (before.status === "emitted" && after.status !== "emitted") {
+    return { status: "regressed", detail: `${after.status}: ${after.detail}${changes.length ? ", " + changes.join(", ") : ""}`, path };
+  }
+  if (lost.length && after.status === "emitted") {
+    return { status: "regressed", detail: `lost function ${lost.slice(0, 6).join(", ")}`, path };
+  }
+  if (before.status === "crash" || after.status === "crash") {
+    return { status: "unmeasured", detail: `compiler crash: before ${before.detail}; after ${after.detail}`, path };
+  }
+  if (before.status === "refused" && after.status === "refused" && changes.length) {
+    return { status: "changed", detail: changes.join(", "), path };
+  }
+  if (!changes.length && before.status === after.status) {
+    const support = after.status === "emitted" ? artifacts(before, after, "support") : [];
+    if (!support.length) return { status: "equal", detail: "identical" };
+    changes.push(`native support changed (${support.slice(0, 3).join(", ")})`);
+    // Library and addon emission may have no standalone link recipe. Their
+    // check or runtime suite builds the callable code and exercises it.
+    if (before.executable && after.executable) {
+      const a = await stripped(settings, backend, settings.before, before, before.executable);
+      const b = await stripped(settings, backend, settings.after, after, after.executable);
+      if (!Buffer.isBuffer(a) || !Buffer.isBuffer(b)) return {
+        status: Buffer.isBuffer(a) && !Buffer.isBuffer(b) && b.kind === "wrong" ? "regressed" : "unmeasured",
+        detail: `stripped executable: ${Buffer.isBuffer(a) ? "before linked" : a.detail}; ${Buffer.isBuffer(b) ? "after linked" : b.detail}`, path,
+      };
+      if (a.equals(b)) return { status: "equal", detail: "identical stripped executables" };
+      changes.push("stripped executable changed");
+    }
+  }
+  const next = await answer(settings, subject, project, backend, settings.after, after, oracle);
+  const note = changes.join(", ") || "emission status changed";
+  if (next.kind === "unmeasured") return { status: "unmeasured", detail: `${note}; ${next.detail}`, path };
+  const axis = project.mode === "axis" && backend === "c" && subject.name.startsWith("runtime/node/");
+  const partial = next.coverage && next.coverage.compared < next.coverage.expected;
+  if (next.kind === "agrees" && !axis && !partial) return { status: "changed", detail: `${note}; ${next.detail}`, path };
+  const previous = await answer(settings, subject, project, backend, settings.before, before, oracle);
+  if (previous.kind === "unmeasured") return { status: "unmeasured", detail: `${note}; before: ${previous.detail}`, path };
+  const lostTests = axis && previous.kind === "agrees" && next.kind === "agrees"
+    ? removed(JSON.parse(previous.observation!), JSON.parse(next.observation!)) : [];
+  if (lostTests.length) return { status: "regressed", detail: `lost Node test ${lostTests[0]}`, path };
+  if (next.coverage && previous.coverage && (next.coverage.compared < previous.coverage.compared ||
+      next.coverage.unavailable > previous.coverage.unavailable || next.coverage.declined > previous.coverage.declined)) {
+    return { status: "regressed", detail: `${note}; lost compiled cases (${previous.coverage.compared} to ${next.coverage.compared} compared)`, path };
+  }
+  if (axis && next.kind === "agrees" && next.observation === "[]") {
+    return { status: "unmeasured", detail: "compiled Node tests produced no real passes", path };
+  }
+  if (next.kind === "agrees") return { status: "changed", detail: note, path };
+  if (previous.kind === "wrong" && previous.observation !== undefined && previous.observation === next.observation) {
+    return { status: "changed", detail: `${note}; same existing failure: ${next.detail}`, path };
+  }
+  return { status: "regressed", detail: `${note}; ${next.detail}`, path };
+}
+
+function compiler(bin: string, ctx: Context): Promise<Arm> {
+  return command(ctx, bin, ["version"]).then(result => {
+    if (result.status !== 0 || result.error) throw Error(`cannot identify ${bin}: ${result.error?.message ?? result.stderr}`);
+    const bytes = digest(readFileSync(bin));
+    const source = /^source digest (\S+)$/m.exec(result.stdout)?.[1];
+    return { bin, identity: digest(JSON.stringify([source, bytes])) };
   });
-  const text = `${r.stdout ?? ""}${r.stderr ?? ""}`;
-  const passes = new Map();
-  let rows;
-  try { rows = readAxis(text); }
+}
+
+/** Include the source of local relative imports, including benchmark rows
+ * which import the workload of a neighboring row. Shared roots are hashed once. */
+function sourceDigest(root: string, starts: readonly string[], shared: string): string {
+  const hash = createHash("sha256").update(shared);
+  const files = new Set(starts);
+  for (const path of files) {
+    const data = readFileSync(path);
+    hash.update(JSON.stringify([relative(root, path), digest(data)]));
+    if (!/\.[cm]?[jt]sx?$/.test(path)) continue;
+    for (const match of data.toString("utf8").matchAll(/["'](\.\.?\/[^"'\r\n]+)["']/g)) {
+      const base = resolve(dirname(path), match[1]!);
+      const resolved = [base, base.replace(/\.js$/, ".ts"), base + ".ts", join(base, "index.ts")].find(candidate =>
+        candidate.startsWith(root) && statSync(candidate, { throwIfNoEntry: false })?.isFile());
+      if (resolved) files.add(resolved);
+    }
+  }
+  return hash.digest("hex");
+}
+
+function retain(path: string, status: Status) {
+  if (status === "equal") {
+    rmSync(path, { recursive: true, force: true });
+    return;
+  }
+  const before = join(path, "before"), after = join(path, "after");
+  for (const side of [before, after]) {
+    if (!existsSync(side)) continue;
+    for (const file of filesUnder(side)) {
+      const name = relative(side, file);
+      if (!nativeSource(name) && !/^(?:program\.ll|nts-runtime\.jar|stripped|(?:emit|node|answer)\.(?:stdout|stderr))$/.test(name) &&
+          !/\.(?:class|log)$/.test(name)) rmSync(file);
+    }
+  }
+  if (!existsSync(before) || !existsSync(after)) return;
+  for (const file of filesUnder(before)) {
+    const twin = join(after, relative(before, file));
+    if (existsSync(twin) && readFileSync(file).equals(readFileSync(twin))) {
+      rmSync(file);
+      rmSync(twin);
+    }
+  }
+}
+
+async function compareSubject(settings: Settings, subject: Subject, publish: (backend: Backend, row: Row, reused: boolean) => void) {
+  const key = sourceDigest(settings.root, subject.files, settings.shared + subject.name);
+  const cache = join(settings.cache, key);
+  mkdirSync(cache, { recursive: true });
+  const pending = BACKEND_NAMES.filter(backend => {
+    const receipt = join(cache, backend + ".json");
+    if (!existsSync(receipt)) return true;
+    publish(backend, JSON.parse(readFileSync(receipt, "utf8")), true);
+    return false;
+  });
+  if (!pending.length) return;
+  const work = mkdtempSync(join(cache, "run-"));
+  const project = prepareProject(settings.root, subject, join(work, "input"));
+  let entry: string | undefined;
+  try { entry = await workload(settings, project, settings.after); }
   catch (error) {
-    for (const m of modules) passes.set(m, { unmeasured: error.message, cause: new ToolingInstrumentError("tooling-setup", `invalid axis records: ${error.message}`), completedFailures: 0 });
-    return passes;
+    if (isCommandExit(error)) throw error;
+    for (const backend of pending) publish(backend, { status: "unmeasured", detail: String(error), path: work }, false);
+    return;
   }
-  for (const m of modules) {
-    const row = rows.get(m);
-    if (row?.failed) {
-      passes.set(m, { failed: row.failed });
-    } else if (!row || row.unmeasured || r.error || r.signal || r.status === null) {
-      const cause = row?.unmeasured ? axisFailure(row) : new ToolingInstrumentError("tooling-setup", `axis did not complete for ${m}: ${r.error?.message ?? r.signal ?? "no structured module row"}`);
-      passes.set(m, { unmeasured: cause.message, cause, completedFailures: row?.completedFailures ?? 0 });
-    } else {
-      passes.set(m, { real: new Set(row.realFiles) });
+  let node: ReturnType<typeof nodeAnswer> | undefined;
+  for (const backend of pending) {
+    const path = join(work, backend);
+    let row: Row;
+    try {
+      row = await observe(settings, subject, backend, project, entry, path,
+        () => node ??= nodeAnswer(subject, project, join(work, "node")));
+    } catch (error) {
+      if (isCommandExit(error)) throw error;
+      row = { status: "unmeasured", detail: String(error), path };
     }
+    retain(path, row.status);
+    if (row.status !== "unmeasured") {
+      const receipt = join(path, "..", backend + ".json");
+      writeFileSync(receipt, JSON.stringify(row));
+      renameSync(receipt, join(cache, backend + ".json"));
+    }
+    publish(backend, row, false);
   }
-  return passes;
+  // An equal run leaves only its receipts. Differing arms share the input.
+  if (!pending.some(backend => existsSync(join(work, backend)))) rmSync(work, { recursive: true, force: true });
 }
 
-console.log(`\n  the compiled axis over ${axisModules.length} module(s), under each compiler`);
-const [axisBefore, axisAfter] = arms.map((arm) => {
-  const t = Date.now();
-  const passes = axis(arm, axisModules);
-  console.log(`    ${arm.name}: ${Math.round((Date.now() - t) / 1000)} s`);
-  return passes;
-});
-let lost = 0;
-let axisUnmeasured = 0;
-let axisFailed = 0;
-const axisIncomplete = [];
-let axisCompletedFailures = 0;
-for (const m of axisModules) {
-  const a = axisBefore.get(m);
-  const b = axisAfter.get(m);
-  if (a.failed || b.failed) {
-    axisFailed += 1;
-    console.log(`  FAIL ${m}: ${a.failed ? `before: ${a.failed} ` : ""}${b.failed ? `after: ${b.failed}` : ""}`.trimEnd());
-    continue;
+export async function compareGroups(settings: Settings, subjects: Subject[], first: boolean, log = console.log): Promise<number> {
+  const totals = { equal: 0, changed: 0, regressed: 0, unmeasured: 0 };
+  const clock = hostObservations(settings.env);
+  let size = 18, group = 0, reused = 0;
+  for (let at = 0; at < subjects.length;) {
+    const batch = subjects.slice(at, at + size), started = clock.now();
+    const counts = { equal: 0, changed: 0, regressed: 0, unmeasured: 0 };
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(6, batch.length) }, async () => {
+      while (next < batch.length) {
+        const subject = batch[next++]!;
+        const publish = (backend: Backend, row: Row, cached: boolean) => {
+          counts[row.status]++;
+          totals[row.status]++;
+          reused += Number(cached);
+          if (row.status !== "equal") log(`${row.status.toUpperCase()} ${subject.name} [${backend}] ${row.detail}` +
+            (row.path ? ` | before ${join(row.path, "before")} | after ${join(row.path, "after")}` : "") + (cached ? " (kept)" : ""));
+        };
+        try { await compareSubject(settings, subject, publish); }
+        catch (error) {
+          if (isCommandExit(error)) throw error;
+          for (const backend of BACKEND_NAMES) publish(backend, { status: "unmeasured", detail: String(error) }, false);
+        }
+      }
+    }));
+    const elapsed = (clock.now() - started) / 1000;
+    log(`group ${++group} (${batch.length} programs, ${Math.round(elapsed)}s): ${counts.equal} equal, ${counts.changed} changed, ${counts.regressed} regressed, ${counts.unmeasured} unmeasured`);
+    if (first && counts.regressed) break;
+    at += batch.length;
+    // Leave room for unusually expensive programs without changing a verdict.
+    const suggested = Math.round(size * 45 / Math.max(elapsed, 1));
+    size = Math.max(6, Math.min(36, suggested));
   }
-  if (a.unmeasured || b.unmeasured) {
-    axisUnmeasured += 1;
-    for (const row of [a, b].filter(row => row.unmeasured)) {
-      axisIncomplete.push(row.cause); axisCompletedFailures += row.completedFailures;
-    }
-    console.log(`  NOT MEASURED  ${m}: ${a.unmeasured ? `before: ${a.unmeasured} ` : ""}${b.unmeasured ? `after: ${b.unmeasured}` : ""}`.trimEnd());
-    continue;
-  }
-  const gone = [...a.real].filter((t) => !b.real.has(t)).sort();
-  const gained = [...b.real].filter((t) => !a.real.has(t)).sort();
-  lost += gone.length;
-  console.log(`  ${m.padEnd(16)} ${a.real.size} -> ${b.real.size} real pass(es)`);
-  for (const t of gone) console.log(`    LOST    ${t}`);
-  for (const t of gained) console.log(`    gained  ${t}   (read it: an unsound change gains too)`);
+  const completed = Object.values(totals).reduce((a, b) => a + b, 0);
+  log(`${completed} of ${subjects.length * BACKEND_NAMES.length} comparisons: ${totals.equal} equal, ${totals.changed} changed, ${totals.regressed} regressed, ${totals.unmeasured} unmeasured, ${reused} kept`);
+  return totals.regressed ? 1 : totals.unmeasured || !completed ? 2 : 0;
 }
-console.log(lost === 0 && axisUnmeasured === 0 && axisFailed === 0 ? `  no test file lost a real pass${notMeasured}` : `  ${lost} real pass(es) lost, ${axisFailed} artifact failure(s), ${axisUnmeasured} module(s) not measured${notMeasured}`);
-if (axisIncomplete.length) {
-  axisCompletedFailures += lost + axisFailed;
-  const failure = axisIncomplete.find(error => checkFailurePolicy(error, axisCompletedFailures).disposition === "operator-hold") ?? axisIncomplete.find(error => checkFailurePolicy(error, axisCompletedFailures).disposition !== "verdict") ?? axisIncomplete[0];
-  return reportCheckFailure(failure, process.env, axisCompletedFailures);
-}
-return lost === 0 && axisUnmeasured === 0 && axisFailed === 0 && unmeasured.length === 0 ? 0 : 1;
 
+function parse(args: string[]) {
+  const [before, after, ...rest] = args;
+  if (!before || !after) throw Error("usage: emitted-diff.ts <before> <after> [--only benchmarks,programs,outcomes,typescript,runtime] [--first]");
+  let only: string[] | undefined, first = false;
+  for (const flag of rest) {
+    if (flag === "--first") first = true;
+    else if (flag === "--only") only = [];
+    else if (flag.startsWith("--only=")) only = flag.slice("--only=".length).split(",");
+    else if (only && !only.length && !flag.startsWith("--")) only = flag.split(",");
+    else throw Error(`unknown option ${flag}`);
+  }
+  const selected = only ?? [...CORPORA];
+  if (!selected.length || selected.some(name => !CORPORA.some(corpus => corpus === name))) throw Error("unknown or empty corpus selection");
+  return { before: resolve(before), after: resolve(after), corpora: [...new Set(selected)] as Corpus[], first };
+}
+
+async function main(args: string[], env: NodeJS.ProcessEnv) {
+  const options = parse(args), context = { root: ROOT, env: { ...env, NTS_CHECKERS: "1" } };
+  const before = await compiler(options.before, context), after = await compiler(options.after, context);
+  const files = [SELF, fileURLToPath(new URL("./emission-observe.ts", import.meta.url)), fileURLToPath(new URL("./emission-inputs.ts", import.meta.url)),
+    ...sharedInputs.flatMap(url => statSync(url, { throwIfNoEntry: false })?.isDirectory() ? filesUnder(fileURLToPath(url)) : existsSync(url) ? [fileURLToPath(url)] : [])];
+  const shared = sourceDigest(ROOT, files, digest(JSON.stringify([process.version, env.JAVA_HOME, env.CC, env.NTS_LLVM_CC])));
+  const cache = join(CACHE, digest(JSON.stringify([before.identity, after.identity])));
+  console.log(`kept results: ${cache}`);
+  const subjects = prioritized(population(ROOT, options.corpora));
+  return compareGroups({ ...context, before, after, cache, shared }, subjects, options.first);
+}
+
+runAsCommand(import.meta.url, async () => {
+  const args = process.argv.slice(2);
+  try {
+    if (args.length === 1 && args[0] === "--self-test") {
+      const test = fileURLToPath(new URL("./emitted-diff.test.ts", import.meta.url));
+      const { base } = oracleEntryInputs();
+      const result = await processPhases().run("taskset", ["-c", "0-3,6-31", process.execPath, "--test", test], { cwd: ROOT, env: base });
+      return result.status === 0 ? 0 : 2;
+    }
+    if (args[0] === "--admitted") return await withPreparedOracle(env => main(args.slice(1), env), {
+      entry: import.meta.url, ambient: true, admission: { key: EMISSION_KEY, what: "emitted-diff Node oracle setup" },
+    });
+    parse(args);
+    mkdirSync(CACHE, { recursive: true });
+    const { base } = oracleEntryInputs();
+    const result = await processPhases().run("taskset", ["-c", "0-3,6-31", process.execPath,
+      fileURLToPath(new URL("../gate/admit.ts", import.meta.url)), "--key", EMISSION_KEY, "--writes", CACHE, "--",
+      process.execPath, SELF, "--admitted", ...args], { cwd: ROOT, env: base });
+    return result.status === 0 || result.status === 1 ? result.status : 2;
+  } catch (error) {
+    if (isCommandExit(error)) throw error;
+    console.error(`UNMEASURED ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
 });

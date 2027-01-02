@@ -31,6 +31,35 @@ the first column is the more urgent of the two by a distance.
 | `honours-addon-out.mjs` | which instruments measure the shared artifact directory by accident? |
 | `refusal-census.mjs` | which lowering roots are worth the most, counted by cause? |
 | `interpreted-lane.sh` | does the implementation still pass everything it runs? |
+| `emitted-diff.ts` | which programs emit differently between two compilers, and which of those now disagree with Node? |
+
+## Compare two compilers
+
+```sh
+node tooling/conformance/emitted-diff.ts <before-nts> <after-nts> --first
+node tooling/conformance/emitted-diff.ts <before-nts> <after-nts> --only benchmarks,programs
+node tooling/conformance/emitted-diff.ts --self-test
+```
+
+By default the comparison includes `benchmarks`, `programs`, `outcomes`,
+`typescript` and `runtime`. It starts with small representatives and prints
+one summary per group. `--first` finishes the group that finds a regression
+and leaves later groups for another run. Native emission uses reference
+counting. When the generated code is the same, the comparison checks each
+compiler's emitted native support files. If those differ, it compares
+stripped executables where both compilers supply a link command. For library
+or addon emission without a link command, the project check or runtime suite
+builds and exercises the code.
+
+Changed emission selects the programs to execute. The report names each
+backend, gives the kind of emission change and links the directory for each
+arm. Byte-identical files are deleted. Completed comparisons are kept under
+`~/.cache/nts-emitted-diff/`, keyed on both compilers and the program inputs.
+Rerunning reuses those comparisons and retries unfinished work.
+
+Exit 0 means no regression was observed and every selected comparison was
+measured. Exit 1 means a regression was observed. Exit 2 means the tool
+could not finish a comparison. A timeout is an unmeasured comparison.
 
 ## Interpreting results
 

@@ -340,7 +340,7 @@ export function bindOracleSeal(planned:GateEnvironment,context:Context,cap:unkno
 
 type EntryCapability={source?:string;seal?:unknown;admission?:{kind:string;temporary?:RunTemporary}};
 /** Preserve the enclosing capability while deciding whether this source owns its seal. */
-export function oracleEntryInputs(launcher:NodeJS.ProcessEnv,values:Readonly<Record<string,string>>){
+export function oracleEntryInputs(launcher:NodeJS.ProcessEnv=process.env,values:Readonly<Record<string,string>>={}){
   refuseDeclinedOracle(launcher);
   const context:Context|undefined=launcher[ENVIRONMENT_CONTEXT]?JSON.parse(launcher[ENVIRONMENT_CONTEXT]):undefined;
   if(context){

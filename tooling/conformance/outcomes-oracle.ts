@@ -6,12 +6,12 @@ import {ToolingInstrumentError} from '../gate/step-result.ts';
 import {OUTCOME_ORACLE_PRELOADS} from './outcomes-project.ts';
 import {beforeTerminalDiagnostic} from './output-prefix.ts';
 
-export function observeOutcomeNode(owner:OraclePrepared,entry:string,directory:string){
+export function observeOutcomeNode(owner:OraclePrepared,entry:string,directory:string,preloads:readonly string[]=OUTCOME_ORACLE_PRELOADS){
   const execution=oracleExecution(owner);
   const finish=()=>{const result=finishOracleSnapshot(owner);if(!result.ready)throw Error(result.why);};
   try{
     // An oracle child, as every other: the policy's heap, which no inherited option overrides.
-    const args=[...execution.args,'--no-warnings',...OUTCOME_ORACLE_PRELOADS.flatMap(file=>['--import',file]),entry],env={...process.env,...execution.env};
+    const args=[...execution.args,'--no-warnings',...preloads.flatMap(file=>['--import',file]),entry],env={...process.env,...execution.env};
     const problem=oracleChildProblem(process.execPath,args,env);
     if(problem)throw new ToolingInstrumentError('tooling-setup','outcome oracle refused: '+problem);
     const ran=spawnSync(process.execPath,args,{encoding:'utf8',timeout:30_000,cwd:directory,env});

@@ -556,6 +556,13 @@ the accepted on-device skip and the platforms that may stay unrun, lives in
 [AGENTS.md](../AGENTS.md) says which changes owe which proof. These are the
 details.
 
+**To show what a compiler change reaches**, run
+`node tooling/conformance/emitted-diff.ts <before-nts> <after-nts> --first`.
+Use an exact-base pin and your build. The tool compares C, LLVM and JVM
+emission, then checks changed programs against Node, using the before
+compiler to attribute differences. Its group summaries and kept artifacts
+show the coverage of the run. [Comparison options](../tooling/conformance/README.md#compare-two-compilers)
+
 **The five test262 records** are `language`, `builtins`, `annexb`, `staging` and
 `harness` under `results/test262/c/`, held by the full check's `test262-cases`,
 `test262-builtins-cases` and `test262-rest-cases` steps. Each is run against a
