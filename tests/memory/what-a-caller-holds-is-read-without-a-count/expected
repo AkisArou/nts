@@ -1,0 +1,11 @@
+ideal 7
+allocated 4
+answer 60
+
+Seven operations, and every one gives something up. The array is released
+once and releases its three elements; the boxes are frame objects, and each
+gives up its item when the frame ends. Reading costs nothing: `look` takes its
+box from a caller that holds it for the whole call, so neither the box nor the
+item read out of it is counted in the loop.
+
+Allocations: the array and three items.

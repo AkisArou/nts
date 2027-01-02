@@ -1015,7 +1015,10 @@ pub(super) fn analyze(
 ) -> Map {
     let owns = kept_parameters(func, summaries);
     let mut regions = CallRegions::of(func);
-    let held = owned_for_the_call(func, layouts, &mut regions);
+    let mut held = owned_for_the_call(func, layouts, &mut regions);
+    // A parameter this function keeps holds the reference the caller gave up,
+    // so it anchors as an owned local does.
+    held.extend(owns.iter().copied());
     let vouched = summaries
         .slots
         .parameters
@@ -1050,9 +1053,10 @@ pub(super) fn analyze(
     }
     let SlotOwnership {
         borrows,
+        anchors,
         mut take_pairs,
     } = slot_ownership(func, layouts, summaries, &held, &initializing, &owns, live);
-    hold_anchors(func, &anchors(func, &borrows, &held), &mut regions, live);
+    hold_anchors(func, &anchors, &mut regions, live);
     // Last, since an anchor held to an exit holds its count past any store.
     let closings = taken_slots::settle(
         func,
@@ -1659,11 +1663,12 @@ impl<'a> CallRegions<'a> {
 
 /// Whether a container is alive for a reason nothing here can affect.
 ///
-/// A parameter is, because the caller holds it. One that is itself a settled
+/// A parameter is, because the caller holds it for the call, and one this
+/// function keeps is held like an owned local. One that is itself a settled
 /// borrow is, one step up, and the chain ends at a parameter -- so `bodies[i]`
 /// qualifies once `bodies` does, which is the shape `NBodySystem#advance` is
-/// made of. An owned local is, because this pass stretches its live range to
-/// every exit; see [`owned_for_the_call`].
+/// made of. An owned value is, because this pass stretches its live range to
+/// every exit ([`hold_anchors`]); see [`owned_for_the_call`].
 fn anchored(func: &Func, standing: &Standing<'_>, container: ValueId) -> bool {
     matches!(func.values[container.0 as usize].kind, OpKind::Param(_))
         || standing.settled.contains(&container)
@@ -2565,13 +2570,11 @@ fn initializing_stores(
 /// at one exit would give back one reference for however many objects the loop
 /// made.
 ///
-/// A value a `Return` hands back is here too. It is alive until the return, so
-/// it anchors perfectly well; what it must *not* get is the live-range stretch,
-/// because a value both returned and released at the same exit is consumed
-/// twice. [`anchors`] is where that line is drawn, and drawing it here instead
-/// cost `traversal` and `local-anchor` their whole walk -- both build a list in
-/// a helper and hand back the head, so the one value the cursor could anchor to
-/// was the one value excluded.
+/// A value a `Return` hands back is here too, and is held like any other: the
+/// exit that returns it moves its reference to the caller, and an exit that
+/// does not gives it back (`rc`'s `settle`). `if (full) { return box; }` used
+/// to leave `box` without the stretch, and the exits after it read an item
+/// borrowed out of a box already released.
 ///
 /// Excludes loads, which are borrow candidates and are anchored by `settled`
 /// one step further up instead.
@@ -2604,79 +2607,6 @@ fn owned_for_the_call(
         }
     }
     held
-}
-
-/// The owned values that borrows actually depend on, and so have to be kept.
-///
-/// Two ways to become one: being the container a settled load reads out of,
-/// and being handed to a block parameter that settled. The second is the one
-/// that matters for a walk -- the head of a list is passed into the loop and
-/// never named again, so without this its reference dies on that edge and the
-/// cursor would outlive it.
-///
-/// Only the ones that are used. Stretching every entry-block value to every
-/// exit would delay frees nothing asked to delay and turn moves into copies.
-fn anchors(
-    func: &Func,
-    crossing: &rustc_hash::FxHashSet<ValueId>,
-    owned: &rustc_hash::FxHashSet<ValueId>,
-) -> rustc_hash::FxHashSet<ValueId> {
-    // A returned value is alive until the return without any help, and giving
-    // it the stretch would have it released at the same exit that hands it
-    // back: one reference, two consumers.
-    let returned: rustc_hash::FxHashSet<ValueId> = func
-        .blocks
-        .iter()
-        .filter_map(|block| match block.terminator {
-            super::Terminator::Return(Some(value)) => Some(value),
-            _ => None,
-        })
-        .collect();
-    let mut kept = rustc_hash::FxHashSet::default();
-    for &value in crossing {
-        let container = match &func.values[value.0 as usize].kind {
-            OpKind::FieldGet { object, .. } => Some(*object),
-            OpKind::ArrayGet { array, .. } => Some(*array),
-            _ => None,
-        };
-        if let Some(container) = container
-            && owned.contains(&container)
-            && !returned.contains(&container)
-        {
-            kept.insert(container);
-        }
-    }
-    for block in &func.blocks {
-        let carries = block.params.iter().any(|param| crossing.contains(param));
-        if !carries {
-            continue;
-        }
-        for other in &func.blocks {
-            let args = match &other.terminator {
-                super::Terminator::Jump { args, .. } => vec![args],
-                super::Terminator::Branch {
-                    then_args,
-                    else_args,
-                    ..
-                } => vec![then_args, else_args],
-                _ => Vec::new(),
-            };
-            for list in args {
-                for (slot, arg) in list.iter().enumerate() {
-                    if block
-                        .params
-                        .get(slot)
-                        .is_some_and(|param| crossing.contains(param))
-                        && owned.contains(arg)
-                        && !returned.contains(arg)
-                    {
-                        kept.insert(*arg);
-                    }
-                }
-            }
-        }
-    }
-    kept
 }
 
 /// The borrows that outlive their own block, and the block parameters carrying
@@ -2755,6 +2685,23 @@ fn stack_rooted(func: &Func, value: ValueId) -> bool {
 #[derive(Default)]
 struct SlotOwnership {
     borrows: rustc_hash::FxHashSet<ValueId>,
+    /// The owned values the borrows' proofs rest on, and so have to be kept
+    /// for as long as anything may lean on them ([`hold_anchors`]).
+    ///
+    /// Named by the proof itself ([`unproved_borrows`]), not worked out again:
+    /// the container a settled load reads out of, the owned value an edge
+    /// hands to a settled block parameter -- the head of a list is passed into
+    /// the walk and never named again, so without this its reference dies on
+    /// that edge and the cursor outlives it -- and the container an
+    /// initializing store housed such a value in. A parameter this function
+    /// keeps is one of them ([`kept_parameters`]): once the function has
+    /// stored it the caller holds nothing, and `this.box = box; this.box =
+    /// null` frees it.
+    ///
+    /// Only the ones that are used. Stretching every entry-block value to
+    /// every exit would delay frees nothing asked to delay and turn moves into
+    /// copies.
+    anchors: rustc_hash::FxHashSet<ValueId>,
     /// The stores that hand their previous reference to a load.
     take_pairs: rustc_hash::FxHashMap<ValueId, ValueId>,
 }
@@ -2868,10 +2815,37 @@ fn slot_ownership(
         settle(&mut crossing);
     }
     take_pairs.retain(|_, load| !crossing.contains(load));
+    let settled = Standing {
+        settled: &crossing,
+        owned,
+        settled_globals: &summaries.settled_globals,
+        defined_in: &defined_in,
+        reaches: &reaches,
+        exposure: &exposure,
+    };
+    let anchors = owned_anchors(func, layouts, &settled, &incoming);
     SlotOwnership {
         borrows: crossing,
+        anchors,
         take_pairs,
     }
+}
+
+/// The owned values the finished proof rests on ([`SlotOwnership::anchors`]).
+fn owned_anchors(
+    func: &Func,
+    layouts: &[Layout],
+    standing: &Standing<'_>,
+    incoming: &[Vec<(BlockId, Vec<ValueId>)>],
+) -> rustc_hash::FxHashSet<ValueId> {
+    let mut anchors = rustc_hash::FxHashSet::default();
+    let unproved = unproved_borrows(func, layouts, standing, incoming, |_, anchor| {
+        if standing.owned.contains(&anchor) {
+            anchors.insert(anchor);
+        }
+    });
+    debug_assert_eq!(unproved, []);
+    anchors
 }
 
 fn borrow_seeds(
