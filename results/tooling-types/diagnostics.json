@@ -481,6 +481,9 @@
         "tooling/conformance/ecmascript/icu-host.ts",
         "tooling/conformance/ecmascript/regexp-literal-oracle.ts",
         "tooling/conformance/ecmascript/test262.ts",
+        "tooling/conformance/emission-inputs.ts",
+        "tooling/conformance/emission-observe.ts",
+        "tooling/conformance/emitted-diff.test.ts",
         "tooling/conformance/emitted-diff.ts",
         "tooling/conformance/expect-ir.ts",
         "tooling/conformance/fixture-configs.mjs",
@@ -1386,7 +1389,6 @@
         "tooling/conformance/compiled-axis.ts": 1,
         "tooling/conformance/ecmascript/icu-compiled/src/calendar-data.ts": 1,
         "tooling/conformance/ecmascript/test262.ts": 11,
-        "tooling/conformance/emitted-diff.ts": 51,
         "tooling/conformance/expect-ir.ts": 1,
         "tooling/conformance/fixture-configs.mjs": 2,
         "tooling/conformance/fixtures.mjs": 8,
@@ -1492,7 +1494,7 @@
         "tooling/unicode-cases/regexp.ts": 8,
         "tooling/unicode-cases/url-hosts.ts": 2
       },
-      "source": "sha256:49f4b498d8ea8e99e230e88e13fb8bf53390985fc13ad1c6d8851e050fa3ce2a"
+      "source": "sha256:19bfdeaa2c8a3ee836063ea748dd1ee192840ed43269214a2c8555425b290091"
     }
   }
 }
