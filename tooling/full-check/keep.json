@@ -43,7 +43,7 @@
   "nts/case-roots": { "kind": "kept", "writer": "tooling/census/project.ts", "why": "the census's case roots, which it expires itself" },
   "nts/c-objects": { "kind": "kept", "writer": "tooling/census/conformance262.ts", "why": "compiled runtime objects, by content" },
   "nts/conformance262": { "kind": "aged", "days": 14, "writer": "tooling/census/census-scratch.ts", "why": "what stopped runs left" },
-  "nts/oracle-entries": { "kind": "aged", "days": 14, "writer": "tooling/gate/canonical-environment.ts", "why": "what stopped runs left" },
+  "nts/oracle-entries": { "kind": "aged", "days": 1, "writer": "tooling/gate/canonical-environment.ts", "why": "what stopped runs left" },
   "nts/differential-objects": { "kind": "kept", "writer": "tooling/differential/src/objects.rs", "why": "the differential's objects, by content" },
   "nts/expect-ir": { "kind": "aged", "days": 14, "writer": "tooling/conformance/expect-ir.ts", "why": "what stopped runs left" },
   "nts/gate-scope-entries": { "kind": "aged", "days": 14, "writer": "tooling/gate/scopes/step-scope.ts", "why": "what stopped runs left" },
