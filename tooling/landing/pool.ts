@@ -77,6 +77,8 @@ const GB = 2 ** 30, HOUR = 3_600_000;
 export const LANDED_REFS = "refs/nts/landed/";
 /** A free tree idle longer than this goes in the hourly upkeep: its checkout and build output are 7 to 15 GB. */
 export const IDLE_LIMIT_MS = 12 * HOUR;
+/** Parked tasks resume in the tree they left, so held trees wait longer than IDLE_LIMIT_MS. */
+const HELD_IDLE_MS = 7 * 24 * HOUR;
 /** The free trees the upkeep always keeps, warm for the next tasks. */
 export const WARM_MINIMUM = 2;
 /** How long the upkeep waits for another command's pool operation: the longest, a `take` that lays out a checkout, is under a minute. */
@@ -161,6 +163,9 @@ export class TreeInUse extends PoolRetry {
 /** Git can change a checkout independently of the pool's locks. */
 class TreeCheckoutChanged extends PoolRetry {}
 
+/** Git refused to switch this checkout. Other checkouts can still be reset. */
+class TreeSwitchRefused extends Error {}
+
 /** A live process lacks enough owned evidence to decide which tree it uses. */
 export class PoolOwnershipUnavailable extends PoolRetry {
   constructor(cause:TreeOwnershipUnavailable){super(cause.message,{cause});}
@@ -175,10 +180,6 @@ function observed<T>(read:()=>T):T{
 function run(git: Git, args: readonly string[], cwd: string) {
   const r = spawnSync("git", gitArguments(args), { cwd, env: git.env ?? process.env, encoding: "utf8", maxBuffer: 64 << 20 });
   return { status: r.status ?? 1, stdout: (r.stdout ?? "").trim(), stderr: (r.stderr ?? "").trim() };
-}
-function checkedOutput(r: GitResult, args: readonly string[], cwd: string): string {
-  if (r.status !== 0) throw new Error(`git ${args.join(" ")} in ${cwd}: ${r.stderr || `exit ${r.status}`}`);
-  return r.stdout;
 }
 const STATUS_ARGS = ["status", "--porcelain", "--untracked-files=normal"];
 const HEAD_LOG_ARGS = ["reflog", "-1", "--date=unix", "--format=%gd", "HEAD"];
@@ -218,6 +219,18 @@ export function duTarget(tree: string): number | null {
   return bytes;
 }
 
+/** Probe or clear only the aliases at the target root and its immediate children. */
+function targetLinks(tree: string, unlink = false): boolean {
+  const target = join(tree, "target"), info = lstatSync(target, { throwIfNoEntry: false });
+  if (!info?.isSymbolicLink() && !info?.isDirectory()) return false;
+  // Keep link selection and removal in one physical walk, including when target itself is a link.
+  const action = unlink ? ["-delete"] : ["-printf", "link", "-quit"];
+  const result = spawnSync("find", ["-P", target, "-maxdepth", "1", "-type", "l", ...action], { encoding: "utf8" });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new TreeCheckoutChanged(result.stderr.trim() || `find did not finish in ${target}`);
+  return result.stdout !== "";
+}
+
 /** The pool's trees that Git registers: those whose gate-run receipts may
  * attribute an unreadable process. */
 export function registeredRunTrees(pool:PoolFolders,registered:readonly {path:string}[]):string[]{
@@ -246,6 +259,7 @@ export type PoolEffects = {
   removePresence: typeof removeWorkerPresence;
   migrationPending: typeof migrationPending;
   migratePresence: typeof migrateWorkerPresence;
+  targetLinks?: typeof targetLinks;
 };
 
 const livePoolEffects: PoolEffects = {
@@ -254,6 +268,7 @@ const livePoolEffects: PoolEffects = {
   pin: (path,create)=>TreePin.open(path,create), treeResource:path=>GateResource.tryAcquire(path),
   completedBuild, presence:workerPresence, assertPresenceWritable:assertWorkerPresenceWritable, writePresence:writeWorkerPresence,
   removePresence:removeWorkerPresence, migrationPending, migratePresence:migrateWorkerPresence,
+  targetLinks,
 };
 
 export class Pool {
@@ -274,8 +289,10 @@ export class Pool {
     });
   }
 
-  private checked(args: readonly string[], cwd: string): string {
-    return checkedOutput(this.effects.run(this.git,args,cwd),args,cwd);
+  private checked(args: readonly string[], cwd: string, Failure: new (message: string) => Error = Error): string {
+    const result = this.effects.run(this.git, args, cwd);
+    if (result.status !== 0) throw new Failure(`git ${args.join(" ")} in ${cwd}: ${result.stderr || `exit ${result.status}`}`);
+    return result.stdout;
   }
 
   private names(): string[] {
@@ -677,7 +694,7 @@ export class Pool {
       let reset: { users: TreeUser[] };
       try { reset = this.resetTree(tree, false); }
       catch (error) {
-        if (error instanceof TreeCheckoutChanged) return kept(error.message);
+        if (error instanceof TreeCheckoutChanged || error instanceof TreeSwitchRefused) return kept(error.message);
         if (error instanceof TreeOwned) return kept(`pool tree ${tree.name} stays on its branch: ${error.message}; the next upkeep resets it once nothing uses it`);
         if (!(error instanceof PoolOwnershipUnavailable)&&!(error instanceof TreeInUse)) throw error;
         return kept(`pool tree ${tree.name} stays on its branch: ${error.message}; the next upkeep resets it once a complete observation finds nothing uses it`);
@@ -736,48 +753,65 @@ export class Pool {
    */
   private settle(tree: PoolTree, landed: string): { outcome: BranchOutcome[] } | { why: string } | null {
     if (tree.head !== landed) { this.forgetLanded(tree.branch!,landed); return null; }
-    if (tree.presence?.diagnostic) return {why:tree.presence.diagnostic};
-    if (tree.changes.length) return { why: `it has uncommitted changes: ${tree.changes.slice(0, 3).join("; ")}` };
-    let reset: { users: TreeUser[] };
-    try { reset = this.resetTree(tree, false); }
+    const why = this.resetForUpkeep(tree);
+    return why ? { why } : { outcome: [this.deleteLandedBranch(tree.branch!, landed)] };
+  }
+
+  private resetForUpkeep(tree: PoolTree, idleBefore?: number): string | null {
+    if (tree.presence?.diagnostic) return tree.presence.diagnostic;
+    if (tree.changes.length) return `it has uncommitted changes: ${tree.changes.slice(0, 3).join("; ")}`;
+    if (idleBefore !== undefined && tree.branch === null) return "HEAD is detached";
+    return this.upkeepRefusal(() => this.resetTree(tree, false, idleBefore));
+  }
+
+  private upkeepRefusal(work: () => { users: TreeUser[] }): string | null {
+    try {
+      const { users } = work();
+      return users.length ? `${using(users)} (a shell or editor with its working directory there counts too)` : null;
+    }
     catch (error) {
-      if (error instanceof TreeCheckoutChanged || error instanceof TreeOwned) return {why:error.message};
-      if (error instanceof PoolOwnershipUnavailable||error instanceof TreeInUse) return { why: `${error.message}; kept until a complete observation finds nothing uses it` };
+      if (error instanceof TreeCheckoutChanged || error instanceof TreeSwitchRefused || error instanceof TreeOwned) return error.message;
+      if (error instanceof PoolOwnershipUnavailable||error instanceof TreeInUse) return `${error.message}; kept until a complete observation finds nothing uses it`;
       throw error;
     }
-    if (reset.users.length) return { why: `${using(reset.users)} (a shell or editor with its working directory there counts too)` };
-    return {outcome:[this.deleteLandedBranch(tree.branch!,landed)]};
   }
 
   /**
    * Detach a tree at main -- unless a live process uses it: its users then
    * come back, and nothing changed. This is the one observation a reset
-   * reads; its callers (give, release, settle) decide from its answer. They
+   * reads; its callers (give, release, upkeep) decide from its answer. They
    * retain the operation intent and tree resource throughout, so no take or
    * attach hands the tree out between the observation and the reset. `PoolOwnershipUnavailable` when no
    * complete observation certifies the tree idle.
    */
-  private resetTree(tree: PoolTree, discard: boolean): { users: TreeUser[] } {
-    const {path,name}=tree;
+  private resetTree({ path, name, branch, head }: PoolTree, discard: boolean, idleBefore?: number): { users: TreeUser[] } {
+    return this.withUnusedTree(path, () => {
+      this.effects.assertPresenceWritable(path);
+      const current = this.inventory([name])[0]!;
+      if(current.presence?.diagnostic)throw new TreeCheckoutChanged(current.presence.diagnostic);
+      if(current.state==='held-detached')throw new TreeCheckoutChanged('cannot reset '+path+': attached worker holds its detached checkout');
+      if(current.branch!==branch||current.head!==head||current.state==='missing')throw new TreeCheckoutChanged('cannot reset '+path+': checkout changed during ownership observation');
+      if (!discard && current.changes.length) throw new TreeCheckoutChanged('cannot reset '+path+': checkout has uncommitted changes');
+      if (idleBefore !== undefined && (current.state !== "held" || current.movedAt === null || current.movedAt > idleBefore))
+        throw new TreeCheckoutChanged('cannot reset '+path+': checkout is no longer idle');
+      this.checked(discard ? ["checkout", "-q", "--detach", "--force", "refs/heads/main"]
+        : ["switch", "-q", "--detach", "refs/heads/main"], path, TreeSwitchRefused);
+      this.checked(rebuildIndexArguments("HEAD"), path);
+      this.effects.removePresence(path);
+      if (discard) this.checked(["clean", "-fdq", "-e", "third_party", "-e", "node_modules", "-e", "**/node_modules"], path);
+    });
+  }
+
+  private withUnusedTree(path: string, work: () => void): { users: TreeUser[] } {
     const resource=this.treeLock(path);
     try{
-    return this.pinned(path,false,pin=>{
-    const users=this.users(path,pin);
-    if(users.length)return {users};
-    observed(()=>this.capacity.assertWorkerAbsent(path,pin));
-    this.effects.assertPresenceWritable(path);
-    const current=this.inventory([name])[0]!;
-    if(current.presence?.diagnostic)throw new TreeCheckoutChanged(current.presence.diagnostic);
-    if(current.state==='held-detached')throw new TreeCheckoutChanged('cannot reset '+path+': attached worker holds its detached checkout');
-    if(current.branch!==tree.branch||current.head!==tree.head||current.state==='missing')throw new TreeCheckoutChanged('cannot reset '+path+': checkout changed during ownership observation');
-    if (!discard && current.changes.length) throw new TreeCheckoutChanged('cannot reset '+path+': checkout has uncommitted changes');
-    this.checked(discard ? ["checkout", "-q", "--detach", "--force", "refs/heads/main"]
-      : ["switch", "-q", "--detach", "refs/heads/main"], path);
-    this.checked(rebuildIndexArguments("HEAD"), path);
-    this.effects.removePresence(path);
-    if (discard) this.checked(["clean", "-fdq", "-e", "third_party", "-e", "node_modules", "-e", "**/node_modules"], path);
-    return {users:[]};
-    });
+      return this.pinned(path,false,pin=>{
+        const users=this.users(path,pin);
+        if(users.length)return {users};
+        observed(()=>this.capacity.assertWorkerAbsent(path,pin));
+        work();
+        return {users};
+      });
     }finally{resource.close();}
   }
 
@@ -808,10 +842,10 @@ export class Pool {
 
   /**
    * The upkeep: first each landed tree is reset once nothing uses it and
-   * nothing is left in it (`settle`). Then free trees idle longer than
+   * nothing is left in it (`settle`). Then idle task trees go back with their
+   * branches kept, and aliases in free targets are unlinked. Free trees idle longer than
    * `idleMs` go, cold ones first, then the longest idle, while more than
-   * `keep` trees are free. Pending worker detaches complete under the same
-   * ownership guards, without changing their held branch or task work.
+   * `keep` trees are free.
    * Each operation waits up to `OPERATION_WAIT_MS` for another command's; the shared pool lock never spans
    * a reset, scan or removal. `phase` is told as each phase starts and is
    * called back when it ends, so the hourly journal names a hang's phase.
@@ -854,6 +888,39 @@ export class Pool {
         }
       }
     }, OPERATION_WAIT_MS));
+    timed("idle tree returns", () => {
+      const before = now - HELD_IDLE_MS, landed = this.landed();
+      for (const { name, path, checkout, presence } of this.checkouts(this.names())) {
+        if (!checkout) continue;
+        const state = heldState(checkout, presence, landed);
+        if (state !== "held" && state !== "held-detached") continue;
+        const movedAt = this.headMoved(path);
+        if (movedAt === null || movedAt > before) continue;
+        this.locked(() => {
+          const tree = this.inventory([name])[0]!;
+          if ((tree.state !== "held" && tree.state !== "held-detached") || tree.movedAt === null || tree.movedAt > before) return;
+          const why = this.resetForUpkeep(tree, before);
+          if (why) log(`pool: kept idle tree ${name} (${taskOf(tree) ?? path}): ${why}`);
+          else log(`pool: gave back tree ${name} and kept its branch ${tree.branch}`);
+        }, OPERATION_WAIT_MS);
+      }
+    });
+    timed("free target links", () => {
+      const landed = this.landed();
+      for (const { name, path, checkout, presence } of this.checkouts(this.names())) {
+        if (!checkout || heldState(checkout, presence, landed) !== null) continue;
+        try {
+          if (!this.effects.targetLinks?.(path)) continue;
+          const why = this.locked(() => this.upkeepRefusal(() => this.withUnusedTree(path, () => {
+            if (this.inventory([name])[0]!.state === "free") this.effects.targetLinks?.(path, true);
+          })), OPERATION_WAIT_MS);
+          if (why) log(`pool: kept target links in tree ${name}: ${why}`);
+        } catch (error) {
+          if (!(error instanceof TreeCheckoutChanged) && !['ENOENT', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+          log(`pool: kept target links in tree ${name}: ${(error as Error).message}`);
+        }
+      }
+    });
     out.reclamation=timed("disk reclamation", () => this.capacity.upkeep({before:now-idleMs,keep,newTrees:this.freeFolder(),
       removed:row=>log(`disk: removed ${row.root}, ${row.kind}, ${row.allocatedBytes} allocated bytes; free-space change ${row.freeBytesChange} bytes; ${row.facts.join('; ')}`)}));
     for(const {kind,root} of out.reclamation.removed){

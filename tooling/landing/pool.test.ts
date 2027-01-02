@@ -5,6 +5,8 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 import { assertStateVersion } from "../gate/state-version.ts";
 import { DISK_TRASH } from "../gate/disk-reclamation.ts";
+import { hostObservations } from "../gate/host-observations.ts";
+import { ownMemory } from "../gate/test-memory.ts";
 import { advanceMain } from "./git.ts";
 import { describePool, IDLE_LIMIT_MS, OPERATION_WAIT_MS, Pool, type PoolTree, PoolFull, PoolRetry, poolExit, pruneLines, registeredRunTrees, TreeInUse, reportPoolStatus, statusJson, WARM_MINIMUM } from "./pool.ts";
 import { observedPool, observedProcess, GB, DAY, FLOOR, NOW, type ObservedPool } from "./pool-observations-fixture.ts";
@@ -900,6 +902,102 @@ test("a landed branch that moves on is its task's again: its mark goes and its t
   assert.equal(s.git(["rev-parse", "--abbrev-ref", "HEAD"], a.path), "fix/a");
 });
 
+const WEEK = 7 * DAY;
+for (const presence of ["detached", "attached"] as const) test(`the upkeep gives back an idle tree with ${presence} presence and take restores its branch`, t => {
+  const { p, s, at, withTime } = pool(t, 1);
+  const tree = at(WEEK).take("fix/idle");
+  const tip = withTime(NOW - WEEK, () => s.commit({ "work.txt": "keep this commit\n" }, "task work", tree.path));
+  if (presence === "detached") p.detach("fix/idle");
+  assert.equal(workerPresence(tree.path, "fix/idle")?.state, presence);
+
+  const log: string[] = [];
+  p.prune({ now: NOW, log: line => log.push(line) });
+  assert.deepEqual(names(p), ["1 free"]);
+  assert.match(log.join("\n"), /gave back tree 1.*fix\/idle/);
+  assert.equal(s.git(["rev-parse", "refs/heads/fix/idle"]), tip);
+  const resumed = p.take("fix/idle");
+  assert.equal(resumed.head, tip);
+  assert.equal(readFileSync(join(resumed.path, "work.txt"), "utf8"), "keep this commit\n");
+});
+
+test("the upkeep keeps recent, dirty, busy and detached HEAD checkouts", t => {
+  let observeUsers = (_path: string): TreeUser[] => [];
+  const { p, s, at, files, withTime } = pool(t, 4, { users: path => observeUsers(path) });
+  const recent = at(WEEK - DAY / 24).take("fix/recent");
+  const dirty = at(WEEK).take("fix/dirty");
+  const busy = at(WEEK).take("fix/busy");
+  const detached = at(WEEK).take("fix/detached");
+  for (const tree of [recent, dirty, busy]) p.detach(tree.branch!);
+  writeFileSync(join(dirty.path, "left.txt"), "keep this file\n");
+  const shell = observedProcess(fixture(), 42, "cat");
+  files.symlinkSync(busy.path, join(shell.task, "cwd"));
+  observeUsers = shell.users;
+  withTime(NOW - WEEK, () => s.git(["switch", "-q", "--detach", "HEAD"], detached.path));
+
+  const log: string[] = [];
+  p.prune({ now: NOW, log: line => log.push(line) });
+  assert.deepEqual(p.trees().map(tree => tree.branch), [recent.branch, dirty.branch, busy.branch, null]);
+  assert.equal(readFileSync(join(dirty.path, "left.txt"), "utf8"), "keep this file\n");
+  const lines = log.join("\n");
+  assert.match(lines, /fix\/dirty.*uncommitted changes/);
+  assert.match(lines, /fix\/busy.*pid 42 cat/);
+  assert.match(lines, /tree 4.*HEAD is detached/);
+});
+
+function realUpkeepPool(t: TestContext, name: string) {
+  const s = scratchRepo(t, name), dir = join(s.dir, "pool");
+  s.commit({ ".gitignore": "/target\n", "Cargo.toml": "[workspace]\n[profile.nts-dev]\ndebug=0\n" }, "build policy");
+  s.env.GIT_COMMITTER_DATE = `@${NOW / 1000} +0000`;
+  const host = hostObservations(ownMemory(join(s.dir, "observations"), { disk: { freeBytes: 1000 * GB, freeInodes: 2 ** 30 } }));
+  const p = new Pool(dir, { root: s.root, env: s.env }, undefined, { host, users: () => [], reclamation: { services: [], ownership: () => {} } });
+  return { s, p };
+}
+
+test("the upkeep keeps an idle tree whose Git switch fails and continues", t => {
+  const { s, p } = realUpkeepPool(t, "pool-switch-refusal");
+  s.env.GIT_COMMITTER_DATE = `@${(NOW - WEEK) / 1000} +0000`;
+  p.init(2);
+  const blocked = p.take("fix/blocked");
+  p.take("fix/idle");
+  p.detach("fix/blocked");
+  p.detach("fix/idle");
+  const lock = join(s.git(["rev-parse", "--absolute-git-dir"], blocked.path), "index.lock");
+  fs.writeFileSync(lock, "");
+  assert.equal(s.git(["status", "--porcelain"], blocked.path), "");
+  s.env.GIT_COMMITTER_DATE = `@${NOW / 1000} +0000`;
+
+  const log: string[] = [];
+  const pass = p.prune({ now: NOW, log: line => log.push(line) });
+  assert.match(log[0]!, /kept idle tree 1.*fix\/blocked.*index\.lock/);
+  assert.deepEqual(names(p), ["1 held fix/blocked", "2 free"]);
+  assert.equal(p.trees()[0]!.presence?.state, "detached");
+  assert.ok(pass.reclamation, "disk reclamation still runs");
+
+  fs.unlinkSync(lock);
+  p.prune({ now: NOW });
+  assert.deepEqual(names(p), ["1 free", "2 free"]);
+});
+
+test("the upkeep unlinks target aliases in free checkouts without following them", t => {
+  const { s, p } = realUpkeepPool(t, "pool-target-links");
+  const [whole, child] = p.init(2), external = join(s.dir, "external");
+  const wholeTarget = join(whole!.path, "target"), childTarget = join(child!.path, "target");
+  fs.mkdirSync(external);
+  fs.writeFileSync(join(external, "keep"), "external output\n");
+  fs.symlinkSync(join(external, "keep"), join(external, "link"));
+  fs.symlinkSync(external, wholeTarget);
+  fs.mkdirSync(join(childTarget, "physical"), { recursive: true });
+  fs.symlinkSync(external, join(childTarget, "alias"));
+  fs.symlinkSync(external, join(childTarget, "physical", "nested"));
+
+  p.prune({ now: NOW });
+  assert.equal(fs.lstatSync(wholeTarget, { throwIfNoEntry: false }), undefined);
+  assert.equal(fs.lstatSync(join(childTarget, "alias"), { throwIfNoEntry: false }), undefined);
+  assert.equal(fs.readFileSync(join(external, "keep"), "utf8"), "external output\n");
+  assert.equal(fs.readlinkSync(join(external, "link")), join(external, "keep"));
+  assert.equal(fs.readlinkSync(join(childTarget, "physical", "nested")), external);
+});
+
 test("the upkeep removes free trees idle past the limit, cold ones first, keeps the warm minimum, and never touches a held or dirty tree", t => {
   assert.equal(IDLE_LIMIT_MS, DAY / 2);
   assert.equal(WARM_MINIMUM, 2);
@@ -928,7 +1026,7 @@ test("the upkeep removes free trees idle past the limit, cold ones first, keeps 
   effects.run = run;
   assert.equal(pruned.free, 4);
   assert.equal(after.includes("status"), false, "counting what is left runs nothing in a tree");
-  assert.deepEqual(phases, ["landed tree resets", "worker presence migration", "landed branch cleanup", "disk reclamation"]
+  assert.deepEqual(phases, ["landed tree resets", "worker presence migration", "landed branch cleanup", "idle tree returns", "free target links", "disk reclamation"]
     .flatMap(name => [`${name} starts`, `${name} ends`]), "each phase is named as it starts and ends, so a hang names its phase");
   assert.deepEqual(pruned.removed.map(r => r.name), ["3"], "the unbuilt checkout goes through Git");
   assert.deepEqual(pruned.reclamation?.removed.map(row=>row.kind),['unbuilt-checkout','free-build-output']);
@@ -937,7 +1035,7 @@ test("the upkeep removes free trees idle past the limit, cold ones first, keeps 
   for(const n of ['4','5'])assert.ok(existsSync(join(p.dir,n,'target/nts-dev')),'two useful targets stay warm');
   assert.equal(s.git(["rev-parse", "--abbrev-ref", "HEAD"], join(p.dir, "1")), "fix/held");
   assert.equal(readFileSync(join(p.dir, "6", "uncommitted.txt"), "utf8"), "nobody committed this\n");
-  assert.deepEqual(log.map(line => /^disk: removed (\S+), (\S+), /.exec(line)?.slice(1)),
+  assert.deepEqual(log.filter(line => line.startsWith("disk: removed ")).map(line => /^disk: removed (\S+), (\S+), /.exec(line)?.slice(1)),
     pruned.reclamation?.removed.map(row => [row.root, row.kind]), "each removal is said once");
   assert.deepEqual(p.prune({now:NOW}).removed.map(row=>row.name),['2'],'a later idle upkeep can remove the now unbuilt checkout');
   assert.deepEqual(names(p), ["1 held fix/held", "4 free", "5 free", "6 dirty"]);
