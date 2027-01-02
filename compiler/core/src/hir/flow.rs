@@ -884,7 +884,7 @@ type Relations = Vec<(ValueId, ValueId)>;
 /// copy was a clone of a map with one `String` per function, made once per
 /// function per round, and on a 3,000-function module that quadratic was
 /// three quarters of the compile.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Whole {
     /// What each function returns, by name.
     pub returns: FxHashMap<String, Facts>,
@@ -921,6 +921,20 @@ pub struct Whole {
     /// to an array between its allocation and a read of its length -- and that
     /// is not a local question. See [`super::arrays_can_grow`].
     pub growable: bool,
+}
+
+impl Default for Whole {
+    fn default() -> Self {
+        Self {
+            returns: FxHashMap::default(),
+            slot_returns: FxHashMap::default(),
+            field_facts: FxHashMap::default(),
+            global_facts: FxHashMap::default(),
+            element_facts: FxHashMap::default(),
+            // A standalone analysis has no proof that an array's length is fixed.
+            growable: true,
+        }
+    }
 }
 
 /// A whole-program lookup and the key used to wake its readers.
@@ -4051,7 +4065,10 @@ mod tests {
     #[test]
     fn rpo_completes_deep_reverse_merge_with_precise_scalar_and_guard_facts() {
         let params = [Facts::constant(0.0).join(Facts::constant(10.0))];
-        let whole = Whole::default();
+        let whole = Whole {
+            growable: false,
+            ..Whole::default()
+        };
         let written = Written::default();
         let context = Context {
             params: &params,
