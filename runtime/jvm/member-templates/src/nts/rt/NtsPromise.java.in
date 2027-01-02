@@ -247,6 +247,51 @@ public final class NtsPromise {
     }
 
     /**
+     * The state of a fixed tuple already holds its inputs. For settled inputs
+     * it can itself be the queued job, once per input, with a bit for each
+     * position queued in ascending order.
+     */
+    public abstract static class IndexedReaction implements NtsResumable {
+        private long ready;
+
+        private boolean queueReady(int index) {
+            long bit = 1L << index;
+            if (index >= Long.SIZE || Long.compareUnsigned(ready, bit) >= 0) { return false; }
+            ready |= bit;
+            return true;
+        }
+
+        @Override public final void @@RESUME@@() {
+            long queued = ready;
+            ready = queued & (queued - 1);
+            @@RESUME@@(Long.numberOfTrailingZeros(queued));
+        }
+
+        public abstract void @@RESUME@@(int index);
+    }
+
+    private static final class IndexedWaiter implements NtsResumable {
+        private final IndexedReaction reaction;
+        private final int index;
+
+        IndexedWaiter(IndexedReaction reaction, int index) {
+            this.reaction = reaction;
+            this.index = index;
+        }
+
+        @Override public void @@RESUME@@() { reaction.@@RESUME@@(index); }
+    }
+
+    public static void subscribeIndexed(NtsPromise promise, IndexedReaction reaction, int index) {
+        if (promise.state != PENDING && reaction.queueReady(index)) {
+            markHandled(promise);
+            NtsEnv.microtask(NtsEnv.current(), reaction);
+        } else {
+            subscribe(promise, new IndexedWaiter(reaction, index));
+        }
+    }
+
+    /**
      * One {@code Promise.all}: how many inputs are still pending, what it
      * resolves with, and -- the one thing each kind supplies -- how a settled
      * value is stored at its input's index. The kinds are the values array's
@@ -321,32 +366,33 @@ public final class NtsPromise {
             }
         }
     }
-    private static NtsPromise combine(NtsPromise[] promises, All group) {
+    private static NtsPromise combine(Object[] promises, int length, All group) {
         NtsPromise result = new NtsPromise();
-        if (group != null) { group.remaining = promises.length; }
-        if (promises.length == 0) {
+        if (group != null) { group.remaining = length; }
+        if (length == 0) {
             // An empty `Promise.all` resolves immediately, and with the array
             // rather than with nothing: `(await Promise.all([])).length` is 0,
             // not a read of `undefined`.
             if (group != null) { settle(result, FULFILLED, NtsValue.ofObject(group.values)); }
             return result;
         }
-        for (int i = 0; i < promises.length; i++) {
-            subscribe(promises[i], new Waiting(promises[i], result, group, i));
+        for (int i = 0; i < length; i++) {
+            NtsPromise input = (NtsPromise) promises[i];
+            subscribe(input, new Waiting(input, result, group, i));
         }
         return result;
     }
     public static NtsPromise all(NtsPromise[] promises, double[] values) {
-        return combine(promises, new AllNumbers(values, values));
+        return combine(promises, promises.length, new AllNumbers(values, values));
     }
     public static NtsPromise all(NtsPromise[] promises, boolean[] values) {
-        return combine(promises, new AllBooleans(values, values));
+        return combine(promises, promises.length, new AllBooleans(values, values));
     }
     public static NtsPromise all(NtsPromise[] promises, Object[] values) {
-        return combine(promises, new AllReferences(values, values));
+        return combine(promises, promises.length, new AllReferences(values, values));
     }
     public static NtsPromise allValues(NtsPromise[] promises, NtsValue[] values) {
-        return combine(promises, new AllValues(values, values));
+        return combine(promises, promises.length, new AllValues(values, values));
     }
     // A growable program's arrays are wrappers: the promises in an NtsArrayL,
     // the values in the wrapper of their kind, which is what the program reads
@@ -354,21 +400,29 @@ public final class NtsPromise {
     // nothing else holds the values array until the group resolves with it, so
     // nothing can grow it and replace them first.
     public static NtsPromise all(NtsArrayL promises, NtsArrayD values) {
-        return combine(promisesOf(promises), new AllNumbers(values.items, values));
+        return combine(promises.items, promises.length, new AllNumbers(values.items, values));
     }
     public static NtsPromise all(NtsArrayL promises, NtsArrayZ values) {
-        return combine(promisesOf(promises), new AllBooleans(values.items, values));
+        return combine(promises.items, promises.length, new AllBooleans(values.items, values));
     }
     public static NtsPromise all(NtsArrayL promises, NtsArrayL values) {
-        return combine(promisesOf(promises), new AllReferences(values.items, values));
+        return combine(promises.items, promises.length, new AllReferences(values.items, values));
     }
     public static NtsPromise allValues(NtsArrayL promises, NtsArrayL values) {
-        return combine(promisesOf(promises), new AllValues(values.items, values));
+        return combine(promises.items, promises.length, new AllValues(values.items, values));
     }
-    private static NtsPromise[] promisesOf(NtsArrayL promises) {
-        NtsPromise[] out = new NtsPromise[promises.length];
-        for (int i = 0; i < out.length; i++) { out[i] = (NtsPromise) promises.items[i]; }
-        return out;
+
+    public static NtsPromise race(NtsPromise[] promises) {
+        for (NtsPromise input : promises) {
+            if (input.state == PENDING) { continue; }
+            // The first settled input is queued now. A pending input can
+            // only queue its reaction in a later job. Every input still
+            // handles rejections, even when it cannot win the race.
+            NtsPromise result = new NtsPromise();
+            subscribe(input, new Waiting(input, result, null, 0));
+            for (NtsPromise ignored : promises) { markHandled(ignored); }
+            return result;
+        }
+        return combine(promises, promises.length, null);
     }
-    public static NtsPromise race(NtsPromise[] promises) { return combine(promises, null); }
 }

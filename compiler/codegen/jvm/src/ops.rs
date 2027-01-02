@@ -3688,23 +3688,23 @@ impl Emitter<'_> {
         resume: &str,
         origin: &nts_semantic_schema::Origin,
     ) -> Result<Placed, Diagnostic> {
-        let ty = types::descriptor(
-            types::Shape::packaged(self.program, self.shape.package),
-            self.ty(state),
-        )
-        .ok_or_else(|| refuse(self.func, "a shared reaction with unrepresentable state"))?;
-        let class = crate::shared_reactions::class_name(self.shape.package, resume);
+        let HirType::Managed(ManagedType::Object(id)) = self.ty(state) else {
+            return Err(refuse(self.func, "a shared reaction with non-object state"));
+        };
+        let position = self
+            .program
+            .layout_index(*id)
+            .and_then(|at| self.program.shared_reactions.position(at, resume))
+            .ok_or_else(|| refuse(self.func, "a shared reaction without a dispatch position"))?;
         self.load(code, pool, promise)?;
-        code.new_object(origin, pool, &class);
-        code.dup(origin);
         self.load(code, pool, state)?;
-        code.invoke_special(origin, pool, &class, "<init>", &format!("({ty})V"));
+        code.const_int(origin, pool, position);
         code.invoke_static(
             origin,
             pool,
             types::PROMISE,
-            "subscribe",
-            "(Lnts/rt/NtsPromise;Lnts/rt/NtsResumable;)V",
+            "subscribeIndexed",
+            crate::shared_reactions::SUBSCRIBE,
         );
         Ok(Placed::Stored)
     }

@@ -803,6 +803,7 @@ public final class RuntimeRegression {
     private static void testPromises() {
         testRejectedValues();
         testPromiseAllKinds();
+        testIndexedWaiterOrder();
         testRejectionCandidates();
         testPromiseJoin();
         final StringBuilder out = new StringBuilder();
@@ -848,6 +849,48 @@ public final class RuntimeRegression {
         NtsEnv.microtask(NtsEnv.current(), record(out, "m")); NtsEnv.drain(NtsEnv.current());
         equal(out.toString(), "TMmt", "tick/microtask checkpoint ordering");
     }
+
+    private static void testIndexedWaiterOrder() {
+        NtsEnv env = NtsEnv.current();
+        final NtsPromise ready = NtsPromise.newPromise();
+        final NtsPromise pending = NtsPromise.newPromise();
+        NtsPromise.fulfillNumber(ready, 3);
+        final StringBuilder actual = new StringBuilder();
+        NtsPromise.IndexedReaction reaction = new NtsPromise.IndexedReaction() {
+            @Override public void ¢nts$resume(int at) {
+                actual.append(at).append(',');
+            }
+        };
+        for (int at = 0; at < 10; at++) { NtsPromise.subscribeIndexed(ready, reaction, at); }
+        for (int at = 0; at < 5; at++) { check(NtsEnv.step(env), "indexed job available"); }
+        equal(actual.toString(), "0,1,2,3,4,", "step consumes one indexed job");
+
+        // Start with an ordinary frame, then grow a mixed waiter list.
+        // Ordinary frames must stay between the same positions.
+        NtsPromise.subscribe(pending, record(actual, "start,"));
+        for (int at = 10; at < 50; at++) {
+            NtsPromise.subscribeIndexed(pending, reaction, at);
+            if (at == 20) { NtsPromise.subscribe(pending, record(actual, "middle,")); }
+        }
+        NtsPromise.fulfillNumber(pending, 9);
+        NtsEnv.drain(env);
+        StringBuilder expected = new StringBuilder();
+        for (int at = 0; at < 50; at++) {
+            if (at == 10) { expected.append("start,"); }
+            if (at == 21) { expected.append("middle,"); }
+            expected.append(at).append(',');
+        }
+        equal(actual.toString(), expected.toString(), "mixed waiter order");
+
+        actual.setLength(0);
+        NtsPromise.subscribeIndexed(ready, reaction, 63);
+        NtsEnv.microtask(env, record(actual, "between,"));
+        NtsPromise.subscribeIndexed(ready, reaction, 0);
+        NtsPromise.subscribeIndexed(ready, reaction, 64);
+        NtsEnv.drain(env);
+        equal(actual.toString(), "63,between,0,64,", "positions outside the ready mask");
+    }
+
     /**
      * The rejection candidates while a drain runs: the handled ones leave when
      * the array fills, and the others stay in the order they rejected.

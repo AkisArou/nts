@@ -31,6 +31,13 @@ something on main ([Wasm](../targets/wasm.md)).
 | **emission** | **built:** class files for Java 8, no `invokedynamic` | *decided:* lower to Binaryen IR and let Binaryen optimize and write the module | as hosted |
 | **status** | `jvm` 748/748; test262 language 4255/4333; 2398/2398 classes verify; Android APK and AAR build, `dex` 852/852 | being rebuilt on Binaryen IR: nothing built yet, the first implementation archived ([Wasm](../targets/wasm.md)) | nothing built |
 
+On the JVM, a `Promise.all` over a tuple uses its shared state as the FIFO
+entry for already settled inputs whose positions fit its ready mask. A
+pending input carries its position and a reference to the shared state
+in a waiter, which goes through the same FIFO when the input settles.
+A single ordinary `await` keeps its resumption frame inline in the promise
+and enqueues it directly.
+
 ## Proposed decisions
 
 Each is a recommendation; the user approves or changes it.

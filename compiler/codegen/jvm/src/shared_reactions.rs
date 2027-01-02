@@ -1,113 +1,127 @@
-//! Bridge a direct reaction entry and its shared state to `NtsResumable`.
+//! A shared state dispatches the indexed waiters that refer to it.
 
-use std::collections::BTreeSet;
-
-use nts_core::hir::{Func, OpKind};
+use nts_core::hir::{HirType, Layout, ManagedType, OpKind, Program};
 use nts_diagnostics::Diagnostic;
 use nts_jvm_emitter::class::access;
 use nts_jvm_emitter::code::Code;
-use nts_jvm_emitter::{Class, ClassBuilder, Kind, Pool, VType};
+use nts_jvm_emitter::{ClassBuilder, Kind, Pool, VType};
+use nts_semantic_schema::{Origin, TypeId};
+use rustc_hash::FxHashMap;
 
 use crate::{JvmProgram, body, entry, generated_members, types};
 
-pub(super) fn class_name(package: &str, resume: &str) -> String {
-    format!(
-        "{}$Reaction${}",
-        body::program_class(package),
-        generated_members::escaped_name(resume),
-    )
+pub(super) const STATE_CLASS: &str = "nts/rt/NtsPromise$IndexedReaction";
+const RUN: &str = "(I)V";
+pub(super) const SUBSCRIBE: &str = "(Lnts/rt/NtsPromise;Lnts/rt/NtsPromise$IndexedReaction;I)V";
+
+/// Dense dispatch positions for each physical state layout. Assign them in
+/// placement order, using the same index to emit subscriptions and dispatch.
+#[derive(Debug, Default)]
+pub(super) struct Index<'a> {
+    entries: FxHashMap<usize, Vec<&'a str>>,
+    positions: FxHashMap<(usize, &'a str), i32>,
 }
 
-/// One adapter class per entry. A normal suspended frame is its own adapter;
-/// shared state can be queued several times with a different entry each time.
-pub(super) fn emit(package: &str, program: &JvmProgram<'_>) -> Result<Vec<Class>, Diagnostic> {
-    let mut names = BTreeSet::new();
-    for func in &program.funcs {
-        for value in func.blocks.iter().flat_map(|block| &block.ops) {
-            if let OpKind::Suspend {
-                resume,
-                shared: true,
-                ..
-            } = &func.value(*value).kind
-            {
-                names.insert(resume.as_str());
+impl<'a> Index<'a> {
+    pub(super) fn placed(program: &'a Program, by_type: &FxHashMap<TypeId, usize>) -> Self {
+        let mut index = Self::default();
+        for func in &program.funcs {
+            for op in func.placed() {
+                let OpKind::Suspend {
+                    frame,
+                    resume,
+                    shared: true,
+                    ..
+                } = &op.kind
+                else {
+                    continue;
+                };
+                let HirType::Managed(ManagedType::Object(id)) = func.value(*frame).ty else {
+                    continue;
+                };
+                let Some(&layout) = by_type.get(&id) else {
+                    continue;
+                };
+                index.positions.entry((layout, resume)).or_insert_with(|| {
+                    let entries = index.entries.entry(layout).or_default();
+                    let position = i32::try_from(entries.len()).expect("shared reaction count");
+                    entries.push(resume);
+                    position
+                });
             }
         }
+        index
     }
-    names
-        .into_iter()
-        .map(|resume| {
-            let target = program
-                .funcs
-                .iter()
-                .find(|func| func.name == resume)
-                .ok_or_else(|| {
-                    Diagnostic::error(
-                        "NTS4008",
-                        "a shared reaction body absent from the program",
-                        crate::program_origin(program).location,
-                    )
-                })?;
-            adapter(package, program, target)
-        })
-        .collect()
+
+    pub(super) fn position(&self, layout: usize, resume: &str) -> Option<i32> {
+        self.positions.get(&(layout, resume)).copied()
+    }
+
+    pub(super) fn uses_layout(&self, layout: usize) -> bool {
+        self.entries.contains_key(&layout)
+    }
 }
 
-fn adapter(package: &str, program: &JvmProgram<'_>, target: &Func) -> Result<Class, Diagnostic> {
-    let origin = &target.origin;
+/// The tuple state's own forwarder. The waiter carries the position across
+/// settlement, so every position calls its typed body with the same receiver.
+pub(super) fn declare(
+    package: &str,
+    program: &JvmProgram<'_>,
+    layout: &Layout,
+    (builder, pool): (&mut ClassBuilder, &mut Pool),
+    origin: &Origin,
+) -> Result<(), Diagnostic> {
+    let Some(entries) = program
+        .index(layout)
+        .and_then(|at| program.shared_reactions.entries.get(&at))
+    else {
+        return Ok(());
+    };
+
     let error = |message| Diagnostic::error("NTS4008", message, origin.location);
-    let shape = types::Shape::packaged(program, package);
-    let state = target
-        .params
-        .first()
-        .and_then(|param| types::descriptor(shape, &param.ty))
-        .ok_or_else(|| error("a shared reaction with unrepresentable state".to_owned()))?;
-    let state_class = state
-        .strip_prefix('L')
-        .and_then(|name| name.strip_suffix(';'))
-        .ok_or_else(|| error("a shared reaction with non-object state".to_owned()))?;
-    let signature = format!("({state})V");
-    let class = class_name(package, &target.name);
-    let mut pool = Pool::new();
-    let mut builder = ClassBuilder::new(&class, "java/lang/Object");
-    builder.access |= access::FINAL;
-    builder.source_file = Some("nts".to_owned());
-    builder.interfaces.push(types::RESUMABLE.to_owned());
-    builder.field(access::PRIVATE | access::FINAL, "state", &state);
-
-    let receiver = VType::Object(class.clone());
-    let mut init = Code::new(
-        vec![receiver.clone(), VType::Object(state_class.to_owned())],
-        2,
-    );
-    init.initialize_locals(origin, 2);
-    init.load(origin, Kind::Ref, 0);
-    init.invoke_special(origin, &mut pool, "java/lang/Object", "<init>", "()V");
-    init.load(origin, Kind::Ref, 0);
-    init.load(origin, Kind::Ref, 1);
-    init.put_field(origin, &mut pool, &class, "state", &state);
-    init.ret(origin, None);
-    let init = init
-        .finish(&pool)
-        .map_err(|why| error(format!("the shared reaction constructor: {why}")))?;
-    builder.method(access::PACKAGE, "<init>", &signature, Some(init));
-
-    let mut run = Code::new(vec![receiver], 1);
-    run.load(origin, Kind::Ref, 0);
-    run.get_field(origin, &mut pool, &class, "state", &state);
-    run.invoke_static(
-        origin,
-        &mut pool,
-        &body::program_class(package),
-        entry::implementation_name(program, target),
-        &signature,
-    );
-    run.ret(origin, None);
-    let run = run
-        .finish(&pool)
+    let class = types::class_name(package, layout);
+    let program_class = body::program_class(package);
+    let signature = format!("(L{class};)V");
+    let mut code = Code::new(vec![VType::Object(class), VType::Integer], 2);
+    let invalid = code.label();
+    let labels: Vec<_> = entries.iter().map(|_| code.label()).collect();
+    code.load(origin, Kind::Int, 1);
+    code.table_switch(origin, invalid, &labels);
+    for (&name, label) in entries.iter().zip(labels) {
+        let target = program
+            .funcs
+            .iter()
+            .find(|func| func.name == name)
+            .ok_or_else(|| {
+                error(format!(
+                    "shared reaction body `{name}` absent from the program"
+                ))
+            })?;
+        code.bind(label);
+        code.load(origin, Kind::Ref, 0);
+        code.invoke_static(
+            origin,
+            pool,
+            &program_class,
+            entry::implementation_name(program, target),
+            &signature,
+        );
+        code.ret(origin, None);
+    }
+    code.bind(invalid);
+    let exception = "java/lang/IllegalStateException";
+    code.new_object(origin, pool, exception);
+    code.dup(origin);
+    code.invoke_special(origin, pool, exception, "<init>", "()V");
+    code.athrow(origin);
+    let rendered = code
+        .finish(pool)
         .map_err(|why| error(format!("the shared reaction forwarder: {why}")))?;
-    builder.method(access::PUBLIC, generated_members::RESUME, "()V", Some(run));
-    builder
-        .build(pool)
-        .map_err(|why| error(format!("the shared reaction class: {why}")))
+    builder.method(
+        access::PUBLIC,
+        generated_members::RESUME,
+        RUN,
+        Some(rendered),
+    );
+    Ok(())
 }

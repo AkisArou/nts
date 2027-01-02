@@ -510,10 +510,6 @@ fn emit_program(
     published.extend(key_names);
     published.extend(matchers);
     published.extend(literal_classes);
-    match shared_reactions::emit(package, program) {
-        Ok(classes) => published.extend(classes),
-        Err(diagnostic) => diagnostics.push(diagnostic),
-    }
     match member_pairs::attribute(program, published.classes(), &builder) {
         Ok(attribute) => builder
             .attributes
@@ -969,6 +965,12 @@ fn view_subclass(
 /// base keeps it, and that base, a signature class, extends the root in turn.
 /// See `types::callable_class`.
 fn super_class(package: &str, program: &JvmProgram<'_>, layout: &nts_core::hir::Layout) -> String {
+    if program
+        .index(layout)
+        .is_some_and(|at| program.shared_reactions.uses_layout(at))
+    {
+        return shared_reactions::STATE_CLASS.to_owned();
+    }
     let root = (!hierarchy::is_interface(program, layout)
         && types::is_callable_storage(program, layout))
     .then(|| types::callable_class(package));
@@ -1808,6 +1810,7 @@ fn object_class(
         }
         None
     };
+    shared_reactions::declare(package, program, layout, (&mut builder, &mut pool), &origin)?;
 
     // **Dispatch first, and the order is load-bearing rather than tidy.**
     // Both of these declare instance methods on this class, and for a method
