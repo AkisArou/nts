@@ -2699,6 +2699,7 @@ static SIGNATURES: &[Declared] = &[
     ("nts_promise_resolve_value", None, None, Raising::MayRaise),
     ("nts_promise_state", None, None, Raising::NoRaise),
     ("nts_promise_subscribe", None, None, Raising::MayRaise),
+    ("nts_promise_suspend", None, None, Raising::MayRaise),
     ("nts_promise_value", None, None, Raising::NoRaise),
     ("nts_raise", None, None, Raising::MayRaise),
     ("nts_raise_take", None, None, Raising::NoRaise),

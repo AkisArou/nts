@@ -34,8 +34,9 @@
 //!
 //! **What can start a collection.** Every release of anything but a string: a
 //! count that survives may buffer a candidate, and one that reaches zero ends
-//! in `nts_destroy`, whose drain polls. A string's release does neither. An
-//! allocation polls nothing. A call may do anything its callee may, unless the
+//! in `nts_destroy`, whose drain polls. A string's release does neither. A frame
+//! suspended on a promise is offered as it is handed over
+//! (`nts_promise_suspend`), which polls too. An allocation polls nothing. A call may do anything its callee may, unless the
 //! callee is counted already and holds none of these ([`Quiet`]), or is a
 //! runtime helper listed as releasing nothing
 //! ([`super::super::runtime::polls_no_collector`]).

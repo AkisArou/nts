@@ -1,0 +1,13 @@
+ideal 19
+allocated 18
+candidates 5
+because What the case is for is the leak check beside these numbers. The generator
+because the last call left is resumed by this one and suspends on a promise nobody
+because can settle. Its frame holds that promise, its reaction holds the frame, and
+because the waiting requests, their promises and their reactions hang on the frame.
+because No count falls, so nothing but the move itself can offer the frame, and
+because fifteen objects leaked a call.
+because
+because Operations, nineteen, and allocations, eighteen: a measurement, not an
+because argument, recorded so that a change that adds counting or allocation to a
+because request is seen rather than absorbed.

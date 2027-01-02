@@ -580,6 +580,22 @@ fn combinators_settle_in_the_order_node_settles_them() {
     );
 }
 
+/// A frame or an adoption that gives its count to a promise's reaction closes a
+/// cycle with no count falling, so the move itself offers it to the collector.
+#[test]
+fn a_suspended_state_is_offered_to_the_collector() {
+    let report = run_suite(
+        "suspended_cycles",
+        &[
+            "-DNTS_PROVIDER_RC",
+            "-DNTS_POISON=1",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ],
+    );
+    assert_eq!(checks(&report), 10, "{report}");
+}
+
 /// The libuv host, on a real loop.
 ///
 /// Skipped rather than failed where libuv is not installed: it is a system

@@ -36,6 +36,23 @@ impl Eq for Pair {}
 #[cfg(test)]
 thread_local! { static PAIR_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+/// The runtime function that takes a `Suspend`'s state and the count it gives.
+///
+/// Waiting on no promise, the state goes to the microtask queue, which is
+/// outside every cycle. A frame suspended on a promise gives its own count to
+/// that promise's reaction and holds the promise, so the move can close a cycle
+/// and the runtime offers the frame to the collector. A shared state's count was
+/// taken for this one job, and the function that made the state releases its own
+/// afterwards, which offers it.
+#[must_use]
+pub const fn suspension_helper(waits: bool, shared: bool) -> &'static str {
+    match (waits, shared) {
+        (false, _) => "nts_enqueue_microtask",
+        (true, false) => "nts_promise_suspend",
+        (true, true) => "nts_promise_subscribe",
+    }
+}
+
 /// What a `Retain`/`Release` of a value of some type calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Counter {

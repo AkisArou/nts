@@ -629,7 +629,8 @@ rare and cheap:
   from a container or a caller, and there it is one comparison (Koka measured
   about 1%).
 - **Cycles:** the collector only ever sees heap objects of a type that can form
-  a cycle, after a decrement that left them alive.
+  a cycle, after a decrement that left them alive or a
+  [move that can close one](#a-move-that-closes-a-cycle).
   - Whole-program type analysis already removes most types (nts sees every
     class, so it needs none of Nim's "any subclass may close a cycle").
   - Stage 8 proves trees from how they are built. Being unpublished is not
@@ -662,6 +663,33 @@ safe:
   one unit with one count, or as immortal data.
 
 Both wait for workers (stage 9).
+
+### A move that closes a cycle
+
+Trial deletion starts from objects that lost a reference from outside a cycle.
+A decrement is one way to lose it. A move is another: the count goes from a
+running job into a slot, and nothing falls. The moved object is garbage from
+then on only if its new holder was itself reached through the object, so the
+question for each move is **whether the container is held by what moves into
+it**. A container held by anything else loses that holder later, by a decrement
+or by a move that asks the question again.
+
+Where it can be, the move offers the object as a release would, polling the
+collector with it (`nts_promise_suspend`).
+
+| move | answer |
+|---|---|
+| a suspended frame into a promise's reaction | **offers.** The frame holds the promise it waits on. |
+| an adoption into the inner promise's reaction (`return promise`) | **offers.** The adoption holds the inner promise. |
+| a reaction's callback (`then`, `catch`, `finally`) | cannot. The callback object is fresh and takes its own count of the closure; the caller's count of the closure and of the promise falls afterwards. |
+| one element's job of `Promise.all` or `Promise.race` | cannot. Each job takes its own count of the shared state, and its maker releases the first count after subscribing; the caller holds the sources. |
+| an object into a program's own slot, array or call | cannot. Counting keeps a count where the move would close a cycle ([moved into a slot](#moved-into-a-slot)). |
+| reactions into the microtask queue, a tick, a posted task, a timer | cannot. The queue and the host are outside every cycle. |
+| a reason into the raise slot, a rejected promise into the report list | cannot. Both are roots, and leave by a release. |
+| elements moved by `splice`, `pop`, `reverse`, a sort, or the growth of an array, a map or a queue | cannot. They stay with their holder, or go to a fresh result the caller holds. |
+
+An async generator's waiting requests hang on its frame, so the frame's own
+offer covers them.
 
 ### Cycles through foreign objects
 
@@ -802,7 +830,7 @@ requires unique ownership. Retiring a shared string decrements a non-cyclic
 object without polling collection; its final free is leaf cleanup. A collection
 left due inside a region waits for the next new cyclic candidate release,
 checkpoint or explicit collection. Pending roots cannot grow without candidate
-releases, which poll; non-cyclic-only releases add no roots. Its consumption
+releases and offering moves, which poll; non-cyclic-only releases add no roots. Its consumption
 remains part of the ownership contract. Native retains, releases and cleanup
 keep their before/after invalidations. A field write may limit explicit-fact
 invalidation to its static alias ceiling only while its writer is a confined

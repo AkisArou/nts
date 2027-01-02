@@ -5765,6 +5765,12 @@ void nts_promise_reject_error(NtsPromise *promise, const char *name,
  * which is observable through interleaving. */
 void nts_promise_subscribe(NtsPromise *promise, NtsTask reaction);
 
+/* The same, for a state that is suspended on `promise` and gives the reaction
+ * its own count: an `async` function's frame at an `await`. The state holds the
+ * promise, so the two can be garbage from here on with no count having fallen.
+ * This offers the state to the cycle collector and can start a collection. */
+void nts_promise_suspend(NtsPromise *promise, NtsTask suspended);
+
 /* What a settled promise holds, for the resumed frame that has to read it.
  *
  * The compiler knows which one to call, because the payload's representation is

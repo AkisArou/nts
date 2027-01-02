@@ -6,6 +6,7 @@ use super::operations::emit_op;
 use super::program::emit;
 use super::types::{c_type_of, return_c_type};
 use super::{concat, dispatch_abi, literal_data};
+use nts_codegen_common::counting::suspension_helper;
 use nts_codegen_common::literals::Pool as Literals;
 use nts_codegen_common::publication::object_type_name;
 use nts_codegen_common::release::TypedReleases;
@@ -893,14 +894,15 @@ pub(super) fn suspension(
     match &op.kind {
         // `drop` is null: the frame is released by the resumption that runs it,
         // and a task the queue discards instead is one the runtime never had --
-        // `nts_promise_subscribe` is the only path in, and it either keeps the
-        // task or hands it to the microtask queue.
+        // the subscription either keeps the task or hands it to the microtask
+        // queue.
         OpKind::Suspend {
             promise,
             frame,
             resume,
-            ..
+            shared,
         } => {
+            let helper = suspension_helper(promise.is_some(), *shared);
             let task = if program.census.is_some() {
                 format!("{name}_task")
             } else {
@@ -911,10 +913,10 @@ pub(super) fn suspension(
                 )
             };
             Ok(if let Some(promise) = promise {
-                format!("nts_promise_subscribe({}, {task});", value_name(*promise))
+                format!("{helper}({}, {task});", value_name(*promise))
             } else {
                 // An already available value resumes directly on the queue.
-                format!("nts_enqueue_microtask({task});")
+                format!("{helper}({task});")
             })
         }
         _ => Err(Diagnostic::error(

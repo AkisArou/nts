@@ -3073,6 +3073,12 @@ pub const SIGNATURES_WIN64: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_promise_suspend",
+        returns: "void",
+        params: &["ptr", "ptr align 8 dead_on_return"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_promise_value",
         returns: "void",
         params: &[

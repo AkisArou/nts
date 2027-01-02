@@ -226,10 +226,10 @@ static void nts_paint(NtsHeader *object, uint32_t color) {
   object->flags = (object->flags & ~NTS_COLOR_MASK) | color;
 }
 
-/* The two producers -- decrements and fallen foreign holders -- share the
- * metadata contract. A holder has no heap prefix; its family keeps its header
- * valid until collector processing and its old deferred lifetime is retained.
- */
+/* The producers -- decrements, a suspended state's move into a reaction and
+ * fallen foreign holders -- share the metadata contract. A holder has no heap
+ * prefix; its family keeps its header valid until collector processing and its
+ * old deferred lifetime is retained. */
 static void nts_buffer_root(NtsHeader *object) {
   if (object->flags & NTS_BUFFERED) {
     return;
@@ -389,7 +389,8 @@ static NTS_NOINLINE void nts_release_counted(NtsHeader *object) {
      * run program code. This also covers string retirement's direct call to
      * this slow path, matching nts_release's inline non-cyclic path.
      * Pending roots wait for a new cyclic candidate, a checkpoint or explicit
-     * collection. They cannot grow without candidate releases, which poll. */
+     * collection. They cannot grow without candidate releases or the moves
+     * that offer one (`nts_promise_suspend`), and both poll. */
     if (object->descriptor->cyclic) {
       nts_possible_root(object);
       /* Not while destroying: the dying list keeps its next pointer in the

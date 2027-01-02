@@ -64,7 +64,7 @@ for (const backend of ["c", "llvm"] as const) {
   const observed = JSON.parse(execFileSync(executable, [], { encoding: "utf8" })) as { counterSurvived: boolean; liveAfterPromiseRelease: number; literalUnits: number[] };
   const expectedUnits = [65, 0, 233, 937, 55296, 90, 56320, 55357, 56832];
   const code = readFileSync(emission.programPath, "utf8");
-  const nullDropWitness = code.split("\n").filter(line => backend === "c" ? line.includes("nts_promise_subscribe(") && line.includes("&managedAwait__resume, 0,") : /store ptr null, ptr .*\.drop/.test(line));
+  const nullDropWitness = code.split("\n").filter(line => backend === "c" ? line.includes("nts_promise_suspend(") && line.includes("&managedAwait__resume, 0,") : /store ptr null, ptr .*\.drop/.test(line));
   lifetime.push({ backend, ...observed, expectedUnits, literalPreserved: JSON.stringify(observed.literalUnits) === JSON.stringify(expectedUnits),
     nullDropWitness, logPath: emission.logPath, programSha256: hash(emission.programPath), runtimeBundleSha256: runtimeBundleSha256(directory) });
   console.log(`${backend}: managed argument survives=${observed.counterSurvived}; lone-surrogate literal preserved=${JSON.stringify(observed.literalUnits) === JSON.stringify(expectedUnits)}; null await drops=${nullDropWitness.length}`);

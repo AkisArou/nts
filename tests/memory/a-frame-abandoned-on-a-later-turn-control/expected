@@ -1,0 +1,9 @@
+ideal 19
+allocated 6
+because The control: the second promise settles, so the frame runs to its end and
+because counting alone frees it.
+because
+because Operations, nineteen, and allocations, six: a measurement, not an
+because argument, as beside the case this controls. The operations are more because
+because the frame finishes, and the allocations fewer because a settled promise
+because needs no reaction.

@@ -1,4 +1,4 @@
-ideal 63
+ideal 59
 allocated 29
 because What the case is for is the leak check beside these numbers: a cycle
 because through a generator's queue, which only the collector can free. The
@@ -7,7 +7,7 @@ because promise, the promise its reaction, and the reaction the closure that
 because captured the generator. The promise the body awaits never settles, so
 because nothing is ever answered and nothing cuts the cycle.
 because
-because Operations, sixty-three, and allocations, twenty-nine: a measurement,
+because Operations, fifty-nine, and allocations, twenty-nine: a measurement,
 because not an argument, recorded so that a change that adds counting or
 because allocation to a request or its answer is seen rather than absorbed.
 because One of them releases null: a request takes the queue's tail and gives

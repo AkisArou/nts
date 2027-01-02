@@ -129,6 +129,26 @@ static void nts_promise_require_owner(const char *what) {
   }
 }
 
+/* Give back a reaction whose state and successor have both been taken. The
+ * list it was unlinked from held its only count, so with nothing left to
+ * release its block goes straight back. One the collector has hold of takes the
+ * general way. */
+static inline void nts_reaction_retire(NtsReaction *reaction) {
+  NtsHeader *object = &reaction->header;
+  if (__builtin_expect(object->reserved != 1 ||
+                           (object->flags & (NTS_DYING | NTS_BUFFERED)) != 0,
+                       0)) {
+    nts_release(object);
+    return;
+  }
+#ifdef NTS_COUNT_OPERATIONS
+  nts_env->releases++;
+#endif
+  object->reserved = 0;
+  nts_env->reclaimed++;
+  nts_free_block(object);
+}
+
 /* Hand every reaction to the microtask queue, oldest subscription first.
  *
  * The chain is newest-first because subscribing prepends, so it is reversed
@@ -154,7 +174,7 @@ static void nts_promise_schedule(NtsPromise *promise) {
     nts_enqueue_microtask(task);
     /* The queue holds the state now; the reaction object itself is done. */
     ordered->state = 0;
-    nts_release((NtsHeader *)ordered);
+    nts_reaction_retire(ordered);
     ordered = next;
   }
 }
@@ -286,8 +306,10 @@ void nts_promise_reject(NtsPromise *promise, NtsHeader *reason) {
              : nts_value_of_undefined());
 }
 
-void nts_promise_subscribe(NtsPromise *promise, NtsTask reaction) {
-  nts_promise_require_owner("nts_promise_subscribe");
+/* Whether the promise keeps the reaction. A settled one queues it instead. By
+ * address, so that nothing of the task is carried across the allocation. */
+static inline bool nts_promise_keep(NtsPromise *promise,
+                                    const NtsTask *reaction) {
   /* Before the settled test, so that subscribing to an *already rejected*
      promise handles it: that is the `p.catch(...)` written on the line after
      the rejection, and it is inside the same turn. */
@@ -296,15 +318,45 @@ void nts_promise_subscribe(NtsPromise *promise, NtsTask reaction) {
     /* Settled already -- but still a microtask, not an inline call. Running it
      * here would resolve one tick early, and the difference is observable
      * through interleaving with any other pending promise. */
-    nts_enqueue_microtask(reaction);
-    return;
+    nts_enqueue_microtask(*reaction);
+    return false;
   }
   NtsReaction *entry = (NtsReaction *)nts_object_new(&nts_desc_reaction);
-  entry->run = reaction.run;
-  entry->drop = reaction.drop;
-  entry->state = (NtsHeader *)reaction.state;
+  entry->run = reaction->run;
+  entry->drop = reaction->drop;
+  entry->state = (NtsHeader *)reaction->state;
   entry->next = promise->reactions;
   promise->reactions = entry;
+  return true;
+}
+
+void nts_promise_subscribe(NtsPromise *promise, NtsTask reaction) {
+  nts_promise_require_owner("nts_promise_subscribe");
+  nts_promise_keep(promise, &reaction);
+}
+
+/* The state's count moves from the running job to the reaction. The state
+ * holds the promise, so the move can close a cycle, state to promise to
+ * reaction to state, and take away the last reference from outside it. No
+ * count falls, so the move offers the state to the collector as a decrement
+ * would, and polls as one does: a program that abandons frames in a loop may
+ * reach no checkpoint. Nothing here is read after the poll, which can free all
+ * three. A settled promise hands the state to the queue, which is outside every
+ * cycle. */
+void nts_promise_suspend(NtsPromise *promise, NtsTask suspended) {
+  nts_promise_require_owner("nts_promise_suspend");
+  if (!nts_promise_keep(promise, &suspended)) {
+    return;
+  }
+#ifdef NTS_PROVIDER_RC
+  NtsHeader *state = (NtsHeader *)suspended.state;
+  /* A loop of awaits finds its frame a candidate already, and it stays one
+   * until a collection looks at it. */
+  if (__builtin_expect(nts_color(state) != NTS_PURPLE, 0)) {
+    nts_possible_root(state);
+    nts_maybe_collect();
+  }
+#endif
 }
 
 double nts_promise_number(const NtsPromise *promise) {
@@ -892,12 +944,12 @@ static void nts_adoption_settled(void *state) {
 
 /* The first hop. Subscribing here rather than in `nts_promise_adopt` is the
  * whole of the tick this costs, and the reference the queue held passes
- * straight to the subscription. */
+ * straight to the subscription. The adoption holds the inner promise, so that
+ * move can close a cycle, as a frame's does. */
 static void nts_adoption_begin(void *state) {
   NtsAdoption *adoption = (NtsAdoption *)state;
-  nts_promise_subscribe(
-      adoption->inner,
-      (NtsTask){nts_adoption_settled, nts_adoption_drop, adoption});
+  nts_promise_suspend(adoption->inner, (NtsTask){nts_adoption_settled,
+                                                 nts_adoption_drop, adoption});
 }
 
 void nts_promise_adopt(NtsPromise *outer, NtsPromise *inner) {

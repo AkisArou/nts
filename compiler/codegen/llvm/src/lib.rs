@@ -78,6 +78,7 @@ pub mod signatures_arm64_windows;
 pub mod signatures_win64;
 
 use nts_codegen_common::constructors as priority;
+use nts_codegen_common::counting::suspension_helper;
 use nts_codegen_common::literals::Pool as LiteralPool;
 pub use nts_codegen_common::product::Product;
 use nts_codegen_common::release::Action;
@@ -2782,16 +2783,12 @@ fn suspension(
             promise,
             frame,
             resume,
-            ..
+            shared,
         } => {
             // With a promise, a subscription; without one, the resumption is
             // queued at once -- the one job a subscription to a fulfilled
             // promise would have queued (`hir::settled`).
-            let helper = if promise.is_some() {
-                "nts_promise_subscribe"
-            } else {
-                "nts_enqueue_microtask"
-            };
+            let helper = suspension_helper(promise.is_some(), *shared);
             let task = runtime_call::pointer_parameter(
                 format!("{out}.task"),
                 signatures::signature_on(helper, platform)
@@ -4494,6 +4491,7 @@ pub const ALWAYS_DECLARED: &[&str] = &[
     // writes -- so no `OpKind::Call` names it and `externals` never would.
     "nts_callback_task",
     "nts_promise_subscribe",
+    "nts_promise_suspend",
     // And the resumption an `await` of a value in hand queues directly, by
     // the raw IR `Suspend` writes when it has no promise.
     "nts_enqueue_microtask",

@@ -2821,6 +2821,12 @@ pub const SIGNATURES: &[Signature] = &[
         attributes: &[],
     },
     Signature {
+        name: "nts_promise_suspend",
+        returns: "void",
+        params: &["ptr", "ptr byval(%struct.NtsTask) align 8"],
+        attributes: &[],
+    },
+    Signature {
         name: "nts_promise_value",
         returns: "{ i32, i64 }",
         params: &["ptr"],
